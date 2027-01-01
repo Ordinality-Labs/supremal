@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,7 +11,8 @@ use forge_store::runner::{LeaseClaim, RunnerStoreError, wire};
 use forge_store::{SqliteStore, sha256_hex};
 use serde_json::{Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::cli::{GlobalContext, RunnerArgs, RunnerCommand};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 const USAGE: &str = "Usage: sup runner <command> [--store PATH] [--json]
   register ID TRUST PLATFORM ARCH [TOOL...]
@@ -36,21 +38,21 @@ impl From<RunnerStoreError> for Error {
     }
 }
 
-pub fn run(args: &[String]) -> ExitCode {
-    let json = args
-        .iter()
-        .take_while(|arg| *arg != "--")
-        .any(|arg| arg == "--json");
-    if let Some((command, args)) = args.split_first()
-        && command == "report"
+pub fn run(args: &RunnerArgs, global: &GlobalContext) -> ExitCode {
+    if let RunnerCommand::Report {
+        target_json,
+        result_json,
+    } = &args.command
     {
-        return crate::runner_report::run(parse_options(args), json);
+        return crate::runner_report::run(
+            target_json,
+            result_json,
+            global.explicit_store(),
+            global.json,
+        );
     }
-    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
-        println!("{USAGE}");
-        return ExitCode::from(EXIT_OK);
-    }
-    let (exit, data) = match execute(args) {
+    let store_path = global.store_path();
+    let (exit, data) = match execute(&args.command, &store_path) {
         Ok(data) => (EXIT_OK, data),
         Err(err) => {
             let (exit, message) = match err {
@@ -66,7 +68,7 @@ pub fn run(args: &[String]) -> ExitCode {
             )
         }
     };
-    if json {
+    if global.json {
         emit_json("runner", exit == EXIT_OK, &data.to_string());
     } else if exit == EXIT_OK {
         println!("{data:#}");
@@ -76,85 +78,77 @@ pub fn run(args: &[String]) -> ExitCode {
     ExitCode::from(exit)
 }
 
-pub(crate) struct Options<'a> {
-    pub(crate) store: Option<&'a str>,
-    pub(crate) positional: Vec<&'a str>,
-}
-
-fn parse_options(args: &[String]) -> Option<Options<'_>> {
-    let mut path = None;
-    let mut positional = Vec::new();
-    let mut flags = true;
-    let mut args = args.iter().map(String::as_str);
-    while let Some(arg) = args.next() {
-        match arg {
-            "--" if flags => flags = false,
-            "--json" if flags => {}
-            "--store" if flags && path.is_none() => {
-                path = Some(
-                    args.next()
-                        .filter(|path| !path.is_empty() && !path.starts_with("--"))?,
-                );
-            }
-            arg if flags && arg.starts_with("--") => return None,
-            value => positional.push(value),
-        }
-    }
-    Some(Options {
-        store: path,
-        positional,
-    })
-}
-
-fn execute(args: &[String]) -> Result<Value, Error> {
-    let (command, args) = args.split_first().ok_or(Error::Usage)?;
-    let Options { store, positional } = parse_options(args).ok_or(Error::Usage)?;
-    let path = store.unwrap_or(DEFAULT_STORE_PATH);
+fn execute(command: &RunnerCommand, path: &Path) -> Result<Value, Error> {
     let open = || SqliteStore::open(path).map_err(Error::Store);
-    match (command.as_str(), positional.as_slice()) {
-        ("register", [id, trust, platform, arch, tools @ ..]) => {
+    match command {
+        RunnerCommand::Register {
+            id,
+            trust,
+            platform,
+            arch,
+            tools,
+        } => {
             let trust_class = wire::parse_trust(trust).ok_or(Error::Usage)?;
             let runner = RunnerRecord {
-                id: (*id).into(),
+                id: id.clone(),
                 status: RunnerStatus::Pending,
                 trust_class,
                 capabilities: forge_core::runner::RunnerConstraints {
-                    platform: (*platform).into(),
-                    arch: (*arch).into(),
-                    tools: tools.iter().map(|tool| (*tool).into()).collect(),
+                    platform: platform.clone(),
+                    arch: arch.clone(),
+                    tools: tools.clone(),
                 },
             };
             Ok(wire::runner(&open()?.register_runner(runner)?))
         }
-        ("approve" | "drain" | "revoke", [id]) => {
+        RunnerCommand::Approve { id } => {
             let mut store = open()?;
-            let runner = match command.as_str() {
-                "approve" => store.approve_runner(id)?,
-                "drain" => store.drain_runner(id)?,
-                _ => store.revoke_runner(id)?,
-            };
-            Ok(wire::runner(&runner))
+            Ok(wire::runner(&store.approve_runner(id)?))
         }
-        ("list", []) => Ok(Value::Array(
+        RunnerCommand::Drain { id } => {
+            let mut store = open()?;
+            Ok(wire::runner(&store.drain_runner(id)?))
+        }
+        RunnerCommand::Revoke { id } => {
+            let mut store = open()?;
+            Ok(wire::runner(&store.revoke_runner(id)?))
+        }
+        RunnerCommand::List => Ok(Value::Array(
             open()?.list_runners()?.iter().map(wire::runner).collect(),
         )),
-        ("enqueue", [trunk]) => enqueue(&mut open()?, trunk, None),
-        ("enqueue", [trunk, change]) => enqueue(&mut open()?, trunk, Some(change)),
-        ("lease", [runner, duration]) => {
-            let duration_ms = positive_number(duration)?;
+        RunnerCommand::Enqueue {
+            trunk_job_json,
+            change_json,
+        } => enqueue(&mut open()?, trunk_job_json, change_json.as_deref()),
+        RunnerCommand::Lease {
+            runner,
+            duration_ms,
+        } => {
+            let duration_ms = positive_number(duration_ms)?;
             let job = open()?.lease_runner_job(runner, now_ms()?, duration_ms)?;
             Ok(job.as_ref().map_or(Value::Null, wire::job))
         }
-        ("renew", [runner, job, fence, duration]) => {
+        RunnerCommand::Renew {
+            runner,
+            job,
+            fence,
+            duration_ms,
+        } => {
             let claim = claim(runner, job, fence)?;
-            let duration_ms = positive_number(duration)?;
+            let duration_ms = positive_number(duration_ms)?;
             Ok(wire::lease(&open()?.renew_runner_lease(
                 claim,
                 now_ms()?,
                 duration_ms,
             )?))
         }
-        ("log", [runner, job, fence, stream, text]) => {
+        RunnerCommand::Log {
+            runner,
+            job,
+            fence,
+            stream,
+            text,
+        } => {
             let claim = claim(runner, job, fence)?;
             let stream = wire::parse_stream(stream).ok_or(Error::Usage)?;
             open()?.append_runner_log(
@@ -162,20 +156,26 @@ fn execute(args: &[String]) -> Result<Value, Error> {
                 now_ms()?,
                 &LogChunk {
                     stream,
-                    text: (*text).into(),
+                    text: text.clone(),
                 },
             )?;
             Ok(json!({"logged": true}))
         }
-        ("result", [runner, job, fence, outcome, files @ ..]) => {
+        RunnerCommand::Result {
+            runner,
+            job,
+            fence,
+            outcome,
+            artifact_files,
+        } => {
             let claim = claim(runner, job, fence)?;
             let outcome = wire::parse_outcome(outcome).ok_or(Error::Usage)?;
             let mut store = open()?;
             let mut artifacts = Vec::new();
-            if !files.is_empty() {
+            if !artifact_files.is_empty() {
                 let blobs = store.runner_blobs(claim, now_ms()?)?;
-                for path in files {
-                    let path = std::path::Path::new(path);
+                for path in artifact_files {
+                    let path = Path::new(path);
                     let name = path
                         .file_name()
                         .and_then(|name| name.to_str())
@@ -197,14 +197,14 @@ fn execute(args: &[String]) -> Result<Value, Error> {
                 JobResultSubmission { outcome, artifacts },
             )?))
         }
-        ("status", []) => {
+        RunnerCommand::Status { job: None } => {
             let mut store = open()?;
             store.expire_runner_leases(now_ms()?)?;
             Ok(Value::Array(
                 store.list_runner_jobs()?.iter().map(wire::job).collect(),
             ))
         }
-        ("status", [id]) => {
+        RunnerCommand::Status { job: Some(id) } => {
             let mut store = open()?;
             store.expire_runner_leases(now_ms()?)?;
             Ok(store
@@ -212,7 +212,7 @@ fn execute(args: &[String]) -> Result<Value, Error> {
                 .as_ref()
                 .map_or(Value::Null, wire::job))
         }
-        _ => Err(Error::Usage),
+        RunnerCommand::Report { .. } => unreachable!("handled before execute"),
     }
 }
 

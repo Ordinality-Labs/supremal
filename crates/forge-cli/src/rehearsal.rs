@@ -19,6 +19,7 @@ use forge_git::{
 use forge_store::{CachedMerge, RehearsalKey, RehearsalKind, SqliteStore};
 use serde_json::{Value, json};
 
+use crate::cli::{GlobalContext, NextArgs, RehearseArgs};
 use crate::{
     EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets,
     warn_on_startup_pause,
@@ -35,73 +36,58 @@ struct Options<'a> {
     output_limit: Option<usize>,
 }
 
-impl<'a> Options<'a> {
-    fn parse(command: &str, args: &'a [String]) -> Result<Self, String> {
-        let mut options = Self {
-            json: false,
-            repo: Path::new("."),
-            trunk: None,
-            heads: Vec::new(),
-            limits: RehearsalLimits::default(),
-            db: None,
-            landing_order: false,
-            output_limit: None,
-        };
-        let mut args = args.iter().map(String::as_str);
-        while let Some(arg) = args.next() {
-            match arg {
-                "--json" => options.json = true,
-                "--landing-order" if command == "rehearse" => options.landing_order = true,
-                "--repo" | "--trunk" | "--head" | "--db" | "--max-heads" | "--timeout-secs"
-                | "--limit" => {
-                    let value = args
-                        .next()
-                        .filter(|value| !value.starts_with('-') && !value.is_empty())
-                        .ok_or_else(|| format!("Missing value for {arg}"))?;
-                    let invalid = || format!("Invalid value for {arg}");
-                    match arg {
-                        "--repo" => options.repo = Path::new(value),
-                        "--trunk" => options.trunk = Some(value),
-                        "--head" => options.heads.push(value),
-                        "--db" => options.db = Some(PathBuf::from(value)),
-                        "--max-heads" => {
-                            options.limits.max_heads = value.parse().map_err(|_| invalid())?
-                        }
-                        "--timeout-secs" => {
-                            options.limits.max_duration =
-                                Duration::from_secs(value.parse().map_err(|_| invalid())?);
-                        }
-                        "--limit" if command == "next" => {
-                            options.output_limit = Some(
-                                value
-                                    .parse::<usize>()
-                                    .ok()
-                                    .filter(|n| *n > 0)
-                                    .ok_or_else(invalid)?,
-                            );
-                        }
-                        _ => return Err(format!("Unsupported option {arg}")),
-                    }
-                }
-                _ => return Err(format!("Unsupported option {}", redact_secrets(arg))),
-            }
-        }
-        Ok(options)
+pub fn run_rehearse(args: &RehearseArgs, global: &GlobalContext) -> ExitCode {
+    let mut limits = RehearsalLimits::default();
+    if let Some(max_heads) = args.max_heads {
+        limits.max_heads = max_heads;
     }
+    if let Some(timeout_secs) = args.timeout_secs {
+        limits.max_duration = Duration::from_secs(timeout_secs);
+    }
+    let options = Options {
+        json: global.json,
+        repo: args.repo.as_deref().unwrap_or_else(|| Path::new(".")),
+        trunk: args.trunk.as_deref(),
+        heads: args.heads.iter().map(String::as_str).collect(),
+        limits,
+        db: global.explicit_store().map(Path::to_path_buf),
+        landing_order: args.landing_order,
+        output_limit: None,
+    };
+    run_with_options("rehearse", options)
 }
 
-pub fn run(command: &str, args: &[String]) -> ExitCode {
-    let options = match Options::parse(command, args) {
-        Ok(options) => options,
-        Err(error) => {
-            return failure(
-                command,
-                args.iter().any(|a| a == "--json"),
-                EXIT_USAGE,
-                &error,
-            );
-        }
+pub fn run_next(args: &NextArgs, global: &GlobalContext) -> ExitCode {
+    let output_limit = match args.limit.as_deref() {
+        Some(value) => match value.parse::<usize>().ok().filter(|n| *n > 0) {
+            Some(n) => Some(n),
+            None => {
+                return failure("next", global.json, EXIT_USAGE, "Invalid value for --limit");
+            }
+        },
+        None => None,
     };
+    let mut limits = RehearsalLimits::default();
+    if let Some(max_heads) = args.max_heads {
+        limits.max_heads = max_heads;
+    }
+    if let Some(timeout_secs) = args.timeout_secs {
+        limits.max_duration = Duration::from_secs(timeout_secs);
+    }
+    let options = Options {
+        json: global.json,
+        repo: args.repo.as_deref().unwrap_or_else(|| Path::new(".")),
+        trunk: args.trunk.as_deref(),
+        heads: args.heads.iter().map(String::as_str).collect(),
+        limits,
+        db: global.explicit_store().map(Path::to_path_buf),
+        landing_order: false,
+        output_limit,
+    };
+    run_with_options("next", options)
+}
+
+fn run_with_options(command: &str, options: Options<'_>) -> ExitCode {
     warn_on_startup_pause();
     let ord = std::env::var_os("SUP_ORD_BIN").map_or_else(OrdinalityAdapter::new, |bin| {
         OrdinalityAdapter::with_command(bin, [] as [&str; 0])

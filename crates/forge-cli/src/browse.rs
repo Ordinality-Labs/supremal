@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use forge_git::browse::{BrowseLimits, RepositoryReader, TreeEntry};
 use serde_json::{Value, json};
 
+use crate::cli::{BrowseArgs, BrowseCommand, GlobalContext};
 use crate::{
     EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets,
 };
@@ -23,55 +24,92 @@ struct Options<'a> {
     raw: bool,
 }
 
-fn options(args: &[String]) -> Option<Options<'_>> {
-    let command = args.first()?.as_str();
-    if !matches!(command, "tree" | "file" | "history" | "blame") {
-        return None;
-    }
-    let (mut repo, mut rev, mut path, mut hex, mut limit, mut max_bytes, mut start, mut skip) =
-        (None, None, None, None, None, None, None, None);
-    let (mut json, mut raw) = (false, false);
-    let mut args = args[1..].iter().map(String::as_str);
-    while let Some(flag) = args.next() {
-        let slot = match flag {
-            "--json" if !json && !raw => {
-                json = true;
-                continue;
-            }
-            "--raw" if !raw && !json => {
-                raw = true;
-                continue;
-            }
-            "--repo" => &mut repo,
-            "--rev" => &mut rev,
-            "--path" => &mut path,
-            "--path-hex" => &mut hex,
-            "--limit" => &mut limit,
-            "--max-bytes" => &mut max_bytes,
-            "--start-line" => &mut start,
-            "--skip" => &mut skip,
-            _ => return None,
-        };
-        if slot
-            .replace(
-                args.next()
-                    .filter(|s| !s.is_empty() && !s.starts_with('-'))?,
-            )
-            .is_some()
-        {
-            return None;
-        }
-    }
-    if path.is_some() && hex.is_some()
-        || raw && command != "file"
-        || start.is_some() && command != "blame"
-        || skip.is_some() && command != "history"
-        || limit.is_some() && command == "file"
-    {
+fn build_options<'a>(args: &'a BrowseArgs, global: &GlobalContext) -> Option<Options<'a>> {
+    let (command, repo, rev, path, hex, limit, max_bytes, start, skip, raw) = match &args.command {
+        BrowseCommand::Tree {
+            repo,
+            rev,
+            path,
+            path_hex,
+            limit,
+            max_bytes,
+        } => (
+            "tree",
+            repo.as_path(),
+            rev.as_str(),
+            path.as_deref(),
+            path_hex.as_deref(),
+            *limit,
+            *max_bytes,
+            None,
+            None,
+            false,
+        ),
+        BrowseCommand::File {
+            repo,
+            rev,
+            path,
+            path_hex,
+            max_bytes,
+            raw,
+        } => (
+            "file",
+            repo.as_path(),
+            rev.as_str(),
+            path.as_deref(),
+            path_hex.as_deref(),
+            None,
+            *max_bytes,
+            None,
+            None,
+            *raw,
+        ),
+        BrowseCommand::History {
+            repo,
+            rev,
+            path,
+            path_hex,
+            limit,
+            max_bytes,
+            skip,
+        } => (
+            "history",
+            repo.as_path(),
+            rev.as_str(),
+            path.as_deref(),
+            path_hex.as_deref(),
+            *limit,
+            *max_bytes,
+            None,
+            *skip,
+            false,
+        ),
+        BrowseCommand::Blame {
+            repo,
+            rev,
+            path,
+            path_hex,
+            limit,
+            max_bytes,
+            start_line,
+        } => (
+            "blame",
+            repo.as_path(),
+            rev.as_str(),
+            path.as_deref(),
+            path_hex.as_deref(),
+            *limit,
+            *max_bytes,
+            *start_line,
+            None,
+            false,
+        ),
+    };
+    if repo.as_os_str().is_empty() || rev.is_empty() || (raw && global.json) {
         return None;
     }
     let path = match (path, hex) {
-        (Some(path), None) => Some(path.as_bytes().to_vec()),
+        (Some(path), None) if !path.is_empty() => Some(path.as_bytes().to_vec()),
         (None, Some(hex)) => Some(unhex(hex)?),
         (None, None) => None,
         _ => return None,
@@ -80,16 +118,12 @@ fn options(args: &[String]) -> Option<Options<'_>> {
         return None;
     }
     let limits = BrowseLimits {
-        max_bytes: max_bytes
-            .map(str::parse)
-            .transpose()
-            .ok()?
-            .unwrap_or(1024 * 1024),
-        max_items: limit.map(str::parse).transpose().ok()?.unwrap_or(100),
+        max_bytes: max_bytes.unwrap_or(1024 * 1024),
+        max_items: limit.unwrap_or(100),
         ..BrowseLimits::default()
     };
-    let start = start.map(str::parse).transpose().ok()?.unwrap_or(1);
-    let skip = skip.map(str::parse).transpose().ok()?.unwrap_or(0);
+    let start = start.unwrap_or(1);
+    let skip = skip.unwrap_or(0);
     if limits.max_bytes == 0
         || limits.max_bytes > 16 * 1024 * 1024
         || limits.max_items == 0
@@ -100,23 +134,19 @@ fn options(args: &[String]) -> Option<Options<'_>> {
     }
     Some(Options {
         command,
-        repo: Path::new(repo?),
-        revision: rev.unwrap_or("HEAD"),
+        repo,
+        revision: rev,
         path,
         limits,
         start,
         skip,
-        json,
+        json: global.json,
         raw,
     })
 }
 
-pub fn run(args: &[String]) -> ExitCode {
-    if args == ["--help"] {
-        println!("{USAGE}");
-        return ExitCode::from(EXIT_OK);
-    }
-    let Some(options) = options(args) else {
+pub fn run(args: &BrowseArgs, global: &GlobalContext) -> ExitCode {
+    let Some(options) = build_options(args, global) else {
         eprintln!("{USAGE}");
         return ExitCode::from(EXIT_USAGE);
     };

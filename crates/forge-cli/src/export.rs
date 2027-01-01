@@ -1,11 +1,12 @@
 //! CLI handlers for `sup export`, `sup restore`, and `sup backup`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use forge_core::packet::redact_secrets;
 use forge_server::claims::now_ms;
 use forge_server::views;
+use forge_store::StorageConfig;
 use forge_store::backup::{
     BackupState, configure_backup_schedule, format_interval, format_utc_timestamp,
     parse_interval_secs, run_scheduled_backup, test_restore_backup,
@@ -13,62 +14,23 @@ use forge_store::backup::{
 use forge_store::export::{
     ExportOptions, ExportSource, export_bundle, restore_bundle, verify_bundle,
 };
-use forge_store::{SqliteStore, StorageConfig};
 use serde_json::json;
 
+use crate::cli::{BackupArgs, BackupCommand, ExportArgs, GlobalContext, RestoreArgs};
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE};
 
 const NAME: &str = "sup";
 
-pub fn run(command: &str, args: &[String]) -> ExitCode {
-    match command {
-        "export" => cmd_export(args),
-        "restore" => cmd_restore(args),
-        "backup" => cmd_backup(args),
-        _ => ExitCode::from(EXIT_USAGE),
-    }
-}
-
-fn cmd_export(args: &[String]) -> ExitCode {
-    let mut output: Option<PathBuf> = None;
-    let mut data_dir: Option<PathBuf> = None;
-    let mut db: Option<PathBuf> = None;
-    let mut json_mode = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--json" => json_mode = true,
-            "--output" | "-o" => {
-                let Some(v) = next_value(args, &mut i) else {
-                    return export_usage();
-                };
-                output = Some(PathBuf::from(v));
-            }
-            "--data-dir" => {
-                let Some(v) = next_value(args, &mut i) else {
-                    return export_usage();
-                };
-                data_dir = Some(PathBuf::from(v));
-            }
-            "--db" => {
-                let Some(v) = next_value(args, &mut i) else {
-                    return export_usage();
-                };
-                db = Some(PathBuf::from(v));
-            }
-            _ => return export_usage(),
-        }
-        i += 1;
-    }
-
-    let Some(output_dir) = output else {
+pub fn run_export(args: &ExportArgs, global: &GlobalContext) -> ExitCode {
+    let output_dir = &args.output;
+    if output_dir.as_os_str().is_empty() {
         return export_usage();
-    };
-    let source = resolve_source(data_dir.as_deref(), db.as_deref());
+    }
+    let json_mode = global.json;
+    let source = resolve_source(global);
     match export_bundle(
         &source,
-        &output_dir,
+        output_dir,
         ExportOptions {
             exported_at_ms: now_ms(),
         },
@@ -109,43 +71,17 @@ fn cmd_export(args: &[String]) -> ExitCode {
     }
 }
 
-fn cmd_restore(args: &[String]) -> ExitCode {
-    let mut bundle: Option<PathBuf> = None;
-    let mut target: Option<PathBuf> = None;
-    let mut verify_only = false;
-    let mut json_mode = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--json" => json_mode = true,
-            "--verify-only" => verify_only = true,
-            "--bundle" => {
-                let Some(v) = next_value(args, &mut i) else {
-                    return restore_usage();
-                };
-                bundle = Some(PathBuf::from(v));
-            }
-            "--target" => {
-                let Some(v) = next_value(args, &mut i) else {
-                    return restore_usage();
-                };
-                target = Some(PathBuf::from(v));
-            }
-            other if !other.starts_with('-') && bundle.is_none() => {
-                bundle = Some(PathBuf::from(other));
-            }
-            _ => return restore_usage(),
-        }
-        i += 1;
-    }
-
-    let Some(bundle_dir) = bundle else {
+pub fn run_restore(args: &RestoreArgs, global: &GlobalContext) -> ExitCode {
+    let Some(bundle_dir) = args.bundle.as_ref().or(args.bundle_pos.as_ref()) else {
         return restore_usage();
     };
+    if bundle_dir.as_os_str().is_empty() {
+        return restore_usage();
+    }
+    let json_mode = global.json;
 
-    if verify_only {
-        return match verify_bundle(&bundle_dir) {
+    if args.verify_only {
+        return match verify_bundle(bundle_dir) {
             Ok(manifest) => {
                 if json_mode {
                     println!(
@@ -174,11 +110,14 @@ fn cmd_restore(args: &[String]) -> ExitCode {
         };
     }
 
-    let Some(target_dir) = target else {
+    let Some(target_dir) = args.target.as_ref() else {
         return restore_usage();
     };
+    if target_dir.as_os_str().is_empty() {
+        return restore_usage();
+    }
 
-    match restore_bundle(&bundle_dir, &target_dir) {
+    match restore_bundle(bundle_dir, target_dir) {
         Ok(report) => {
             if json_mode {
                 println!(
@@ -209,71 +148,41 @@ fn cmd_restore(args: &[String]) -> ExitCode {
     }
 }
 
-fn cmd_backup(args: &[String]) -> ExitCode {
-    let Some((sub, rest)) = args.split_first() else {
-        return backup_usage();
-    };
-    match sub.as_str() {
-        "schedule" => cmd_backup_schedule(rest),
-        "run" => cmd_backup_run(rest),
-        "test-restore" => cmd_backup_test_restore(rest),
-        "status" => cmd_backup_status(rest),
-        _ => backup_usage(),
+pub fn run_backup(args: &BackupArgs, global: &GlobalContext) -> ExitCode {
+    match &args.command {
+        BackupCommand::Schedule {
+            interval,
+            destination,
+            retain,
+        } => cmd_backup_schedule(interval, destination, retain.as_deref(), global),
+        BackupCommand::Run { destination, force } => {
+            cmd_backup_run(destination.as_deref(), *force, global)
+        }
+        BackupCommand::TestRestore { bundle } => cmd_backup_test_restore(bundle.as_deref(), global),
+        BackupCommand::Status => cmd_backup_status(global),
     }
 }
 
-fn cmd_backup_schedule(args: &[String]) -> ExitCode {
-    let mut interval: Option<String> = None;
-    let mut destination: Option<PathBuf> = None;
-    let mut retain: Option<usize> = None;
-    let mut data_dir: Option<PathBuf> = None;
-    let mut json_mode = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--json" => json_mode = true,
-            "--interval" => {
-                let Some(v) = next_value(args, &mut i) else {
-                    return backup_usage();
-                };
-                interval = Some(v.to_owned());
-            }
-            "--destination" => {
-                let Some(v) = next_value(args, &mut i) else {
-                    return backup_usage();
-                };
-                destination = Some(PathBuf::from(v));
-            }
-            "--retain" => {
-                let Some(v) = next_value(args, &mut i) else {
-                    return backup_usage();
-                };
-                match v.parse::<usize>() {
-                    Ok(n) if n > 0 => retain = Some(n),
-                    _ => return emit_error("backup schedule", json_mode, "invalid --retain value"),
-                }
-            }
-            "--data-dir" => {
-                let Some(v) = next_value(args, &mut i) else {
-                    return backup_usage();
-                };
-                data_dir = Some(PathBuf::from(v));
-            }
-            _ => return backup_usage(),
-        }
-        i += 1;
-    }
-
-    let (Some(interval_raw), Some(dest)) = (interval, destination) else {
-        return backup_usage();
+fn cmd_backup_schedule(
+    interval_raw: &str,
+    dest: &Path,
+    retain: Option<&str>,
+    global: &GlobalContext,
+) -> ExitCode {
+    let json_mode = global.json;
+    let retain = match retain {
+        None => None,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if n > 0 => Some(n),
+            _ => return emit_error("backup schedule", json_mode, "invalid --retain value"),
+        },
     };
-    let interval_secs = match parse_interval_secs(&interval_raw) {
+    let interval_secs = match parse_interval_secs(interval_raw) {
         Ok(secs) => secs,
         Err(err) => return emit_error("backup schedule", json_mode, &err.to_string()),
     };
-    let root = resolve_data_root(data_dir.as_deref());
-    match configure_backup_schedule(&root, interval_secs, &dest, retain, now_ms()) {
+    let root = global.data_dir();
+    match configure_backup_schedule(&root, interval_secs, dest, retain, now_ms()) {
         Ok(state) => {
             if json_mode {
                 println!(
@@ -299,43 +208,10 @@ fn cmd_backup_schedule(args: &[String]) -> ExitCode {
     }
 }
 
-fn cmd_backup_run(args: &[String]) -> ExitCode {
-    let mut data_dir: Option<PathBuf> = None;
-    let mut db: Option<PathBuf> = None;
-    let mut destination: Option<PathBuf> = None;
-    let mut force = false;
-    let mut json_mode = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--json" => json_mode = true,
-            "--force" => force = true,
-            "--data-dir" => {
-                let Some(v) = next_value(args, &mut i) else {
-                    return backup_usage();
-                };
-                data_dir = Some(PathBuf::from(v));
-            }
-            "--db" => {
-                let Some(v) = next_value(args, &mut i) else {
-                    return backup_usage();
-                };
-                db = Some(PathBuf::from(v));
-            }
-            "--destination" => {
-                let Some(v) = next_value(args, &mut i) else {
-                    return backup_usage();
-                };
-                destination = Some(PathBuf::from(v));
-            }
-            _ => return backup_usage(),
-        }
-        i += 1;
-    }
-
-    let source = resolve_source(data_dir.as_deref(), db.as_deref());
-    match run_scheduled_backup(&source, now_ms(), force, destination.as_deref()) {
+fn cmd_backup_run(destination: Option<&Path>, force: bool, global: &GlobalContext) -> ExitCode {
+    let json_mode = global.json;
+    let source = resolve_source(global);
+    match run_scheduled_backup(&source, now_ms(), force, destination) {
         Ok(report) => {
             if json_mode {
                 println!(
@@ -363,34 +239,10 @@ fn cmd_backup_run(args: &[String]) -> ExitCode {
     }
 }
 
-fn cmd_backup_test_restore(args: &[String]) -> ExitCode {
-    let mut bundle: Option<PathBuf> = None;
-    let mut data_dir: Option<PathBuf> = None;
-    let mut json_mode = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--json" => json_mode = true,
-            "--bundle" => {
-                let Some(v) = next_value(args, &mut i) else {
-                    return backup_usage();
-                };
-                bundle = Some(PathBuf::from(v));
-            }
-            "--data-dir" => {
-                let Some(v) = next_value(args, &mut i) else {
-                    return backup_usage();
-                };
-                data_dir = Some(PathBuf::from(v));
-            }
-            _ => return backup_usage(),
-        }
-        i += 1;
-    }
-
-    let root = resolve_data_root(data_dir.as_deref());
-    match test_restore_backup(&root, bundle.as_deref(), now_ms()) {
+fn cmd_backup_test_restore(bundle: Option<&Path>, global: &GlobalContext) -> ExitCode {
+    let json_mode = global.json;
+    let root = global.data_dir();
+    match test_restore_backup(&root, bundle, now_ms()) {
         Ok(report) => {
             if json_mode {
                 println!(
@@ -416,26 +268,9 @@ fn cmd_backup_test_restore(args: &[String]) -> ExitCode {
     }
 }
 
-fn cmd_backup_status(args: &[String]) -> ExitCode {
-    let mut data_dir: Option<PathBuf> = None;
-    let mut json_mode = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--json" => json_mode = true,
-            "--data-dir" => {
-                let Some(v) = next_value(args, &mut i) else {
-                    return backup_usage();
-                };
-                data_dir = Some(PathBuf::from(v));
-            }
-            _ => return backup_usage(),
-        }
-        i += 1;
-    }
-
-    let root = resolve_data_root(data_dir.as_deref());
+fn cmd_backup_status(global: &GlobalContext) -> ExitCode {
+    let json_mode = global.json;
+    let root = global.data_dir();
     match BackupState::load_or_default(&root) {
         Ok(state) => {
             if json_mode {
@@ -490,41 +325,27 @@ fn print_tested_restore_line(state: &BackupState) {
     }
 }
 
-fn resolve_data_root(explicit: Option<&Path>) -> PathBuf {
-    if let Some(dir) = explicit {
-        return dir.to_path_buf();
-    }
-    StorageConfig::data_root(SqliteStore::configured_path().as_deref())
-}
-
-fn resolve_source(data_dir: Option<&Path>, db: Option<&Path>) -> ExportSource {
+fn resolve_source(global: &GlobalContext) -> ExportSource {
+    let data_dir = global.explicit_data_dir();
+    let db = global.explicit_store();
     let root = if let Some(dir) = data_dir {
         dir.to_path_buf()
     } else if let Some(db_path) = db {
         StorageConfig::data_root(Some(db_path))
     } else {
-        StorageConfig::data_root(SqliteStore::configured_path().as_deref())
+        global.data_dir()
     };
     let database = db
         .map(Path::to_path_buf)
         .or_else(|| {
             if data_dir.is_none() {
-                SqliteStore::configured_path()
+                global.configured_store().map(Path::to_path_buf)
             } else {
                 None
             }
         })
         .unwrap_or_else(|| root.join("supremal.db"));
     ExportSource::with_database(root, database)
-}
-
-fn next_value<'a>(args: &'a [String], i: &mut usize) -> Option<&'a str> {
-    let next = args.get(*i + 1)?;
-    if next.is_empty() || next.starts_with('-') {
-        return None;
-    }
-    *i += 1;
-    Some(next.as_str())
 }
 
 fn emit_error(command: &str, json_mode: bool, msg: &str) -> ExitCode {
@@ -541,24 +362,11 @@ fn emit_error(command: &str, json_mode: bool, msg: &str) -> ExitCode {
 }
 
 fn export_usage() -> ExitCode {
-    eprintln!("Usage: {NAME} export --output <dir> [--data-dir <dir>] [--db <path>] [--json]");
+    eprintln!("Usage: {NAME} export --output <dir> [--data-dir <dir>] [--store <path>] [--json]");
     ExitCode::from(EXIT_USAGE)
 }
 
 fn restore_usage() -> ExitCode {
     eprintln!("Usage: {NAME} restore --bundle <dir> (--target <dir> | --verify-only) [--json]");
-    ExitCode::from(EXIT_USAGE)
-}
-
-fn backup_usage() -> ExitCode {
-    eprintln!("Usage:");
-    eprintln!(
-        "  {NAME} backup schedule --interval <dur> --destination <dir> [--retain <n>] [--data-dir <dir>] [--json]"
-    );
-    eprintln!(
-        "  {NAME} backup run [--data-dir <dir>] [--db <path>] [--destination <dir>] [--force] [--json]"
-    );
-    eprintln!("  {NAME} backup test-restore [--bundle <dir>] [--data-dir <dir>] [--json]");
-    eprintln!("  {NAME} backup status [--data-dir <dir>] [--json]");
     ExitCode::from(EXIT_USAGE)
 }

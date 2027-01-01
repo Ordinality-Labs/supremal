@@ -1,5 +1,5 @@
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::ExitCode;
 
 use forge_connect::fixture::{
@@ -11,6 +11,7 @@ use forge_store::SqliteStore;
 use forge_store::profile::Profile;
 use serde_json::Value;
 
+use crate::cli::{FixtureArgs, FixtureCommand, FixtureRecordCommand, GlobalContext};
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE};
 
 fn usage() -> ExitCode {
@@ -20,38 +21,54 @@ fn usage() -> ExitCode {
     ExitCode::from(EXIT_USAGE)
 }
 
-pub fn run(args: &[String]) -> ExitCode {
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (command, output) = match args.as_slice() {
-        [command @ .., "--output", path] if !path.is_empty() && !path.starts_with('-') => {
-            (command, Some(*path))
-        }
-        command => (command, None),
-    };
-    let value = match command {
-        ["clean", input] if !input.is_empty() && !input.starts_with('-') => {
+pub fn run(args: &FixtureArgs, global: &GlobalContext) -> ExitCode {
+    let (value, output) = match &args.command {
+        FixtureCommand::Clean { input, output } => {
+            if input.is_empty() || output.as_deref().is_some_and(str::is_empty) {
+                return usage();
+            }
             let Ok(raw) = std::fs::read_to_string(input) else {
                 eprintln!("Could not read fixture input as UTF-8 JSON.");
                 return ExitCode::from(EXIT_UNREADABLE);
             };
-            clean_fixture_json(&raw).map_err(Into::into)
+            (
+                clean_fixture_json(&raw).map_err(Into::into),
+                output.as_deref(),
+            )
         }
-        ["record", "github", repository, "--profile", profile] => {
-            record_github(profile, repository)
-        }
-        ["record", "mergify", repository] => {
-            let scope = ConnectorScope {
-                host: "api.mergify.com".to_owned(),
-                account: None,
-                repository: Some((*repository).to_owned()),
-            };
-            let Ok(key) = std::env::var("SUP_MERGIFY_READ_KEY") else {
-                eprintln!("Mergify recording requires SUP_MERGIFY_READ_KEY (merge_queue: read).");
-                return ExitCode::from(EXIT_FAILED);
-            };
-            record_mergify_fixture_with_key(&key, &scope).map_err(Into::into)
-        }
-        _ => return usage(),
+        FixtureCommand::Record(record) => match &record.command {
+            FixtureRecordCommand::Github {
+                repository,
+                profile,
+                output,
+            } => {
+                if output.as_deref().is_some_and(str::is_empty) {
+                    return usage();
+                }
+                let root = global.data_dir();
+                (record_github(&root, profile, repository), output.as_deref())
+            }
+            FixtureRecordCommand::Mergify { repository, output } => {
+                if output.as_deref().is_some_and(str::is_empty) {
+                    return usage();
+                }
+                let scope = ConnectorScope {
+                    host: "api.mergify.com".to_owned(),
+                    account: None,
+                    repository: Some(repository.clone()),
+                };
+                let Ok(key) = std::env::var("SUP_MERGIFY_READ_KEY") else {
+                    eprintln!(
+                        "Mergify recording requires SUP_MERGIFY_READ_KEY (merge_queue: read)."
+                    );
+                    return ExitCode::from(EXIT_FAILED);
+                };
+                (
+                    record_mergify_fixture_with_key(&key, &scope).map_err(Into::into),
+                    output.as_deref(),
+                )
+            }
+        },
     };
     let value = match value {
         Ok(value) => value,
@@ -73,10 +90,12 @@ pub fn run(args: &[String]) -> ExitCode {
     ExitCode::from(EXIT_OK)
 }
 
-fn record_github(profile: &str, repository: &str) -> Result<Value, Box<dyn std::error::Error>> {
-    let root =
-        std::env::var_os("SUP_DATA_DIR").map_or_else(|| PathBuf::from(".supremal"), PathBuf::from);
-    let profile = Profile::new(&root, profile)?;
+fn record_github(
+    root: &Path,
+    profile: &str,
+    repository: &str,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let profile = Profile::new(root, profile)?;
     let host = AccountId::new("github", "github.com", "0").expect("valid GitHub host");
     let account = SqliteStore::open_readonly(profile.database())?
         .resolve_repository_account(&host, repository)?;

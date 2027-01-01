@@ -11,9 +11,9 @@ use forge_store::result_applicability::{
 use forge_store::{SqliteStore, StoreError};
 use serde_json::{Value, json};
 
+use crate::cli::{GlobalContext, ResultArgs, ResultCommand};
 use crate::{
-    DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE,
-    emit_json, redact_secrets,
+    EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets,
 };
 
 const USAGE: &str = "Usage: sup result explain --input FILE [--store PATH] [--json]\n\
@@ -28,51 +28,7 @@ enum Command {
     ReuseLog { check: Option<String> },
 }
 
-struct Options {
-    command: Command,
-    store: PathBuf,
-    json: bool,
-}
-
 type Outcome = (u8, Value, String);
-
-fn parse(args: &[String]) -> Option<Options> {
-    let (command, rest) = args.split_first()?;
-    let (mut input, mut store, mut check, mut enable) = (None, None, None, None);
-    let mut json = false;
-    let mut args = rest.iter();
-    while let Some(flag) = args.next() {
-        let value = |value: Option<&String>| {
-            value
-                .filter(|value| !value.trim().is_empty() && !value.starts_with("--"))
-                .cloned()
-        };
-        match flag.as_str() {
-            "--input" if input.is_none() => input = Some(PathBuf::from(value(args.next())?)),
-            "--store" if store.is_none() => store = Some(PathBuf::from(value(args.next())?)),
-            "--check" if check.is_none() => check = Some(value(args.next())?),
-            "--enable" if enable.is_none() => enable = Some(true),
-            "--disable" if enable.is_none() => enable = Some(false),
-            "--json" if !json => json = true,
-            _ => return None,
-        }
-    }
-    let command = match command.as_str() {
-        "explain" if check.is_none() && enable.is_none() => Command::Explain(input?),
-        "declare-inputs" if check.is_none() && enable.is_none() => Command::DeclareInputs(input?),
-        "reuse-policy" if input.is_none() => Command::ReusePolicy {
-            check: check?,
-            enable,
-        },
-        "reuse-log" if input.is_none() && enable.is_none() => Command::ReuseLog { check },
-        _ => return None,
-    };
-    Some(Options {
-        command,
-        store: store.unwrap_or_else(|| DEFAULT_STORE_PATH.into()),
-        json,
-    })
-}
 
 impl Command {
     fn name(&self) -> &'static str {
@@ -247,24 +203,67 @@ fn explain(applicability: Applicability, verdict: &str) -> Outcome {
     )
 }
 
-pub(crate) fn run(args: &[String]) -> ExitCode {
-    let (name, json, (exit, data, message)) = if let Some(options) = parse(args) {
-        let outcome = options
-            .command
-            .execute(&options.store)
-            .unwrap_or_else(|error| {
-                let message = redact_secrets(&error.to_string());
-                (EXIT_UNREADABLE, json!({"error": message}), message)
-            });
-        (options.command.name(), options.json, outcome)
+pub(crate) fn run(args: &ResultArgs, global: &GlobalContext) -> ExitCode {
+    let command = match &args.command {
+        ResultCommand::Explain { input } => {
+            if input.as_os_str().to_string_lossy().trim().is_empty() {
+                None
+            } else {
+                Some(Command::Explain(input.clone()))
+            }
+        }
+        ResultCommand::DeclareInputs { input } => {
+            if input.as_os_str().to_string_lossy().trim().is_empty() {
+                None
+            } else {
+                Some(Command::DeclareInputs(input.clone()))
+            }
+        }
+        ResultCommand::ReusePolicy {
+            check,
+            enable,
+            disable,
+        } => {
+            if check.trim().is_empty() {
+                None
+            } else {
+                let enable = if *enable {
+                    Some(true)
+                } else if *disable {
+                    Some(false)
+                } else {
+                    None
+                };
+                Some(Command::ReusePolicy {
+                    check: check.clone(),
+                    enable,
+                })
+            }
+        }
+        ResultCommand::ReuseLog { check } => {
+            if check.as_deref().is_some_and(|c| c.trim().is_empty()) {
+                None
+            } else {
+                Some(Command::ReuseLog {
+                    check: check.clone(),
+                })
+            }
+        }
+    };
+    let (name, (exit, data, message)) = if let Some(command) = command {
+        let store = global.store_path();
+        let outcome = command.execute(&store).unwrap_or_else(|error| {
+            let message = redact_secrets(&error.to_string());
+            (EXIT_UNREADABLE, json!({"error": message}), message)
+        });
+        (command.name(), outcome)
     } else {
         (
             "result",
-            args.iter().any(|arg| arg == "--json"),
             (EXIT_USAGE, json!({"error": USAGE}), USAGE.to_owned()),
         )
     };
-    if json {
+    if global.json {
         emit_json(name, exit == EXIT_OK, &data.to_string());
     } else if matches!(exit, EXIT_USAGE | EXIT_UNREADABLE) {
         eprintln!("{message}");

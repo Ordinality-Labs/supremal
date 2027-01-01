@@ -15,6 +15,7 @@ use forge_git::sandbox::{
 use forge_git::{ManagedMirror, TrunkCheckCommand, safe_git_command};
 use serde_json::{Value, json};
 
+use crate::cli::{GlobalContext, ReproduceArgs};
 use crate::{EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
 
 #[cfg(test)]
@@ -60,43 +61,6 @@ struct Options<'a> {
     image: &'a str,
     execute: bool,
     json: bool,
-}
-
-fn options(args: &[String]) -> Option<Options<'_>> {
-    let mut values = args.iter().map(String::as_str);
-    let job = values
-        .next()
-        .filter(|s| !s.is_empty() && !s.starts_with('-'))?;
-    let (mut input, mut repo, mut image) = (None, None, None);
-    let (mut execute, mut json) = (false, false);
-    while let Some(arg) = values.next() {
-        match arg {
-            "--run" if !execute => execute = true,
-            "--json" if !json => json = true,
-            flag @ ("--input" | "--repo" | "--image") => {
-                let value = values
-                    .next()
-                    .filter(|s| !s.is_empty() && !s.starts_with('-'))?;
-                let slot = match flag {
-                    "--input" => &mut input,
-                    "--repo" => &mut repo,
-                    _ => &mut image,
-                };
-                if slot.replace(value).is_some() {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-    }
-    Some(Options {
-        job,
-        input: input?,
-        repo: repo?,
-        image: image?,
-        execute,
-        json,
-    })
 }
 
 struct Recording {
@@ -460,10 +424,19 @@ fn execute(options: &Options<'_>) -> Result<(u8, Value), &'static str> {
     Ok((exit, plan))
 }
 
-pub(super) fn run(args: &[String]) -> ExitCode {
-    let Some(options) = options(args) else {
+pub(super) fn run(args: &ReproduceArgs, global: &GlobalContext) -> ExitCode {
+    if args.job.is_empty() || args.input.is_empty() || args.repo.is_empty() || args.image.is_empty()
+    {
         eprintln!("{USAGE}");
         return ExitCode::from(EXIT_USAGE);
+    }
+    let options = Options {
+        job: &args.job,
+        input: &args.input,
+        repo: &args.repo,
+        image: &args.image,
+        execute: args.execute,
+        json: global.json,
     };
     let (exit, data) = match execute(&options) {
         Ok(result) => result,

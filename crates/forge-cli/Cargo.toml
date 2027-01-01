@@ -7,6 +7,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+clap = { version = "=4.6.10", features = ["derive", "env"] }
+clap_complete = "=4.6.12"
 flate2 = "=1.1.1"
 forge-connect = { path = "../forge-connect" }
 forge-core = { path = "../forge-core" }

@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 use forge_core::hosted_repo::{HostedRepoId, RepoLimits, RepoVisibility, validate_owner};
@@ -7,70 +6,148 @@ use forge_store::SqliteStore;
 use forge_store::hosted_repo::{HostedRepoError, NewHostedRepo, RestoreTarget};
 use serde_json::{Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json};
+use crate::cli::{GlobalContext, RepoArgs, RepoCommand};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json};
 
-pub(super) fn run(args: &[String]) -> ExitCode {
-    let Some((command, args)) = args.split_first() else {
-        return usage();
-    };
-    let command = command.as_str();
-    let mut args = args.iter();
-    let mut positionals = Vec::new();
-    let (mut actor, mut store, mut description, mut new_name) = (None, None, None, None);
-    let (mut max_repos, mut max_bytes, mut visibility) = (None, None, None);
-    let (mut json_output, mut include_deleted) = (false, false);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--json" if !json_output => json_output = true,
-            "--include-deleted" if command == "list" && !include_deleted => include_deleted = true,
-            "--public" | "--private" if command == "create" && visibility.is_none() => {
-                visibility = Some(if arg == "--public" {
-                    RepoVisibility::Public
-                } else {
-                    RepoVisibility::Private
-                });
-            }
-            "--max-repos" if command == "create" && max_repos.is_none() => {
-                max_repos = args.next().and_then(|value| value.parse().ok());
-                if max_repos.is_none() {
-                    return usage();
-                }
-            }
-            "--max-size-bytes" if command == "create" && max_bytes.is_none() => {
-                max_bytes = args.next().and_then(|value| value.parse().ok());
-                if max_bytes.is_none() {
-                    return usage();
-                }
-            }
-            "--actor" | "--store" | "--description" | "--as" => {
-                let slot = match arg.as_str() {
-                    "--actor" => &mut actor,
-                    "--store" => &mut store,
-                    "--description" if command == "create" => &mut description,
-                    "--as" if command == "restore" => &mut new_name,
-                    _ => return usage(),
-                };
-                if slot.is_some() {
-                    return usage();
-                }
-                *slot = args
-                    .next()
-                    .filter(|value| arg == "--description" || !value.starts_with("--"))
-                    .map(String::as_str);
-                if slot.is_none() {
-                    return usage();
-                }
-            }
-            value if !value.starts_with('-') => positionals.push(value),
-            _ => return usage(),
+pub(super) fn run(args: &RepoArgs, global: &GlobalContext) -> ExitCode {
+    let (
+        command,
+        target,
+        rename_to,
+        actor,
+        description,
+        as_name,
+        max_repos,
+        max_bytes,
+        visibility,
+        include_deleted,
+    ) = match &args.command {
+        RepoCommand::Create {
+            target,
+            actor,
+            public,
+            private,
+            description,
+            max_repos,
+            max_size_bytes,
+        } => {
+            let visibility = if *public {
+                Some(RepoVisibility::Public)
+            } else if *private {
+                Some(RepoVisibility::Private)
+            } else {
+                None
+            };
+            (
+                "create",
+                Some(target.as_str()),
+                None,
+                actor.as_deref(),
+                description.as_deref(),
+                None,
+                *max_repos,
+                *max_size_bytes,
+                visibility,
+                false,
+            )
         }
-    }
-    let target = match (command, positionals.as_slice()) {
-        ("list", []) => None,
-        ("create" | "show" | "archive" | "unarchive" | "delete" | "restore", [target])
-        | ("rename", [target, _]) => Some(*target),
-        _ => return usage(),
+        RepoCommand::List {
+            actor,
+            include_deleted,
+        } => (
+            "list",
+            None,
+            None,
+            actor.as_deref(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            *include_deleted,
+        ),
+        RepoCommand::Show { target, actor } => (
+            "show",
+            Some(target.as_str()),
+            None,
+            actor.as_deref(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        ),
+        RepoCommand::Rename {
+            target,
+            new_name,
+            actor,
+        } => (
+            "rename",
+            Some(target.as_str()),
+            Some(new_name.as_str()),
+            actor.as_deref(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        ),
+        RepoCommand::Archive { target, actor } => (
+            "archive",
+            Some(target.as_str()),
+            None,
+            actor.as_deref(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        ),
+        RepoCommand::Unarchive { target, actor } => (
+            "unarchive",
+            Some(target.as_str()),
+            None,
+            actor.as_deref(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        ),
+        RepoCommand::Delete { target, actor } => (
+            "delete",
+            Some(target.as_str()),
+            None,
+            actor.as_deref(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        ),
+        RepoCommand::Restore {
+            target,
+            actor,
+            as_name,
+        } => (
+            "restore",
+            Some(target.as_str()),
+            None,
+            actor.as_deref(),
+            None,
+            as_name.as_deref(),
+            None,
+            None,
+            None,
+            false,
+        ),
     };
+    let json_output = global.json;
     let actor = actor.unwrap_or("local");
     if validate_owner(actor).is_err() {
         return usage();
@@ -79,10 +156,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
     if !matches!(command, "restore" | "list") && pair.is_none() {
         return usage();
     }
-    let db = store
-        .map(PathBuf::from)
-        .or_else(SqliteStore::configured_path)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
+    let db = global.store_path();
     let mut limits = RepoLimits::default();
     if let Some(max) = max_repos {
         limits.max_repos = max;
@@ -127,7 +201,9 @@ pub(super) fn run(args: &[String]) -> ExitCode {
                 limits,
                 now,
             ),
-            "rename" => store.rename_hosted_repo(actor, owner, name, positionals[1], now),
+            "rename" => {
+                store.rename_hosted_repo(actor, owner, name, rename_to.unwrap_or_default(), now)
+            }
             "archive" => store.archive_hosted_repo(actor, owner, name, now),
             "unarchive" => store.unarchive_hosted_repo(actor, owner, name, now),
             "delete" => store.delete_hosted_repo(actor, owner, name, now),
@@ -136,7 +212,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
                 let target = pair.map_or(RestoreTarget::Id(&id), |(owner, name)| {
                     RestoreTarget::Name { owner, name }
                 });
-                store.restore_hosted_repo(actor, target, new_name, limits, now)
+                store.restore_hosted_repo(actor, target, as_name, limits, now)
             }
             _ => unreachable!(),
         }?;

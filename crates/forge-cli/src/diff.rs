@@ -9,6 +9,7 @@ use forge_core::diff::{
 use forge_git::diff::{compare_revisions, compare_since_last_review, read_derived_config};
 use serde_json::{Value, json};
 
+use crate::cli::{DiffArgs, GlobalContext};
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
 
 const USAGE: &str = "Usage: sup diff --repo <PATH> --base <REV> --head <REV> [--since-base <REV> --since-head <REV>] [--mode unified|split] [--json]";
@@ -22,53 +23,33 @@ struct Options<'a> {
 }
 
 impl<'a> Options<'a> {
-    fn parse(args: &'a [String]) -> Option<Self> {
-        let (mut repo, mut base, mut head, mut since_base, mut since_head, mut mode) =
-            (None, None, None, None, None, None);
-        let mut json = false;
-        let mut args = args.iter().map(String::as_str);
-        while let Some(arg) = args.next() {
-            let slot = match arg {
-                "--json" if !json => {
-                    json = true;
-                    continue;
-                }
-                "--repo" => &mut repo,
-                "--base" => &mut base,
-                "--head" => &mut head,
-                "--since-base" => &mut since_base,
-                "--since-head" => &mut since_head,
-                "--mode" => &mut mode,
-                _ => return None,
-            };
-            let value = args
-                .next()
-                .filter(|v| !v.is_empty() && !v.starts_with('-'))?;
-            if slot.replace(value).is_some() {
-                return None;
-            }
+    fn from_args(args: &'a DiffArgs) -> Option<Self> {
+        if args.repo.as_os_str().is_empty() || args.base.is_empty() || args.head.is_empty() {
+            return None;
         }
+        let since = match (args.since_base.as_deref(), args.since_head.as_deref()) {
+            (None, None) => None,
+            (Some(base), Some(head)) if !base.is_empty() && !head.is_empty() => Some((base, head)),
+            _ => return None,
+        };
+        let mode = match args.mode.as_str() {
+            "unified" => DiffMode::Unified,
+            "split" => DiffMode::Split,
+            _ => return None,
+        };
         Some(Self {
-            repo: Path::new(repo?),
-            base: base?,
-            head: head?,
-            since: match (since_base, since_head) {
-                (None, None) => None,
-                (Some(base), Some(head)) => Some((base, head)),
-                _ => return None,
-            },
-            mode: match mode {
-                None | Some("unified") => DiffMode::Unified,
-                Some("split") => DiffMode::Split,
-                _ => return None,
-            },
+            repo: &args.repo,
+            base: &args.base,
+            head: &args.head,
+            since,
+            mode,
         })
     }
 }
 
-pub fn run(args: &[String]) -> ExitCode {
-    let json = args.iter().any(|arg| arg == "--json");
-    let Some(options) = Options::parse(args) else {
+pub fn run(args: &DiffArgs, global: &GlobalContext) -> ExitCode {
+    let json = global.json;
+    let Some(options) = Options::from_args(args) else {
         return failure(json, EXIT_USAGE, USAGE);
     };
     let limits = DiffLimits::default();

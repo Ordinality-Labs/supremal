@@ -1,7 +1,7 @@
 use std::env;
 use std::fs::File;
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use forge_connect::runner_report::{
@@ -12,19 +12,15 @@ use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult
 use forge_store::SqliteStore;
 use serde_json::{Value, json};
 
-use crate::runner::Options;
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json};
+use crate::{EXIT_FAILED, EXIT_OK, emit_json};
 
-const USAGE: &str = "Usage: sup runner report <target.json> <result.json> [--store PATH] [--json]";
-
-pub(crate) fn run(options: Option<Options<'_>>, json: bool) -> ExitCode {
-    let Some(Options { store, positional }) = options else {
-        return usage(json);
-    };
-    let [target, result] = positional.as_slice() else {
-        return usage(json);
-    };
-    match report(Path::new(target), Path::new(result), store) {
+pub(crate) fn run(
+    target: &str,
+    result: &str,
+    store_override: Option<&Path>,
+    json: bool,
+) -> ExitCode {
+    match report(Path::new(target), Path::new(result), store_override) {
         Ok(outcome) => {
             let (status, message) = match outcome {
                 Outcome::Delivered => ("delivered", "runner result delivered"),
@@ -54,19 +50,10 @@ pub(crate) fn run(options: Option<Options<'_>>, json: bool) -> ExitCode {
     }
 }
 
-fn usage(json: bool) -> ExitCode {
-    if json {
-        emit_json("runner", false, &json!({"error": USAGE}).to_string());
-    } else {
-        eprintln!("{USAGE}");
-    }
-    ExitCode::from(EXIT_USAGE)
-}
-
 fn report(
     target: &Path,
     result: &Path,
-    store_override: Option<&str>,
+    store_override: Option<&Path>,
 ) -> Result<Outcome, Box<dyn std::error::Error>> {
     let target = read(target, "reporting target")?;
     let result = read(result, "runner result")?;
@@ -141,8 +128,8 @@ fn report(
         Host::Forgejo => Authorization::ForgejoToken(&token),
     };
     let store = match store_override {
-        Some(path) => path,
-        None => field(&target, "store")?,
+        Some(path) => path.to_path_buf(),
+        None => PathBuf::from(field(&target, "store")?),
     };
     let mut store = SqliteStore::open(store)?;
     Ok(publish(

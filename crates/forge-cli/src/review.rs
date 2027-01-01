@@ -6,7 +6,8 @@ use forge_store::review::{parse_review_draft, review_draft_json, review_item_jso
 use forge_store::{SqliteStore, StoreError};
 use serde_json::{Map, Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::cli::{GlobalContext, ReviewsArgs, ReviewsCommand, ReviewsDraftCommand};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 #[derive(Clone, Copy)]
 enum Command {
@@ -27,24 +28,6 @@ impl Command {
             Self::Delete => "reviews draft delete",
         }
     }
-
-    fn fields(self) -> &'static [&'static str] {
-        match self {
-            Self::Inbox | Self::List => &[],
-            Self::Save => &[
-                "id",
-                "provider",
-                "instance",
-                "account",
-                "repository",
-                "change",
-                "revision",
-                "body",
-            ],
-            Self::Check => &["id", "revision"],
-            Self::Delete => &["id"],
-        }
-    }
 }
 
 struct Options {
@@ -54,47 +37,61 @@ struct Options {
     json: bool,
 }
 
-fn parse(args: &[String]) -> Option<Options> {
-    let (command, args) = match args.first().map(String::as_str) {
-        Some("draft") => {
-            let command = match args.get(1)?.as_str() {
-                "list" => Command::List,
-                "save" => Command::Save,
-                "check" => Command::Check,
-                "delete" => Command::Delete,
-                _ => return None,
-            };
-            (command, &args[2..])
-        }
-        _ => (Command::Inbox, args),
-    };
-    let mut path = None;
+fn build_options(args: &ReviewsArgs, global: &GlobalContext) -> Option<Options> {
     let mut values = Map::new();
-    let mut json = false;
-    let mut args = args.iter();
-    while let Some(flag) = args.next() {
-        let name = flag.strip_prefix("--")?;
-        match name {
-            "json" if !json => json = true,
-            "store" if path.is_none() => {
-                path = Some(PathBuf::from(args.next().filter(|arg| !arg.is_empty())?));
+    let command = match &args.command {
+        None => Command::Inbox,
+        Some(ReviewsCommand::Draft(draft)) => match &draft.command {
+            ReviewsDraftCommand::List => Command::List,
+            ReviewsDraftCommand::Save {
+                id,
+                provider,
+                instance,
+                account,
+                repository,
+                change,
+                revision,
+                body,
+            } => {
+                for (name, val) in [
+                    ("id", id),
+                    ("provider", provider),
+                    ("instance", instance),
+                    ("account", account),
+                    ("repository", repository),
+                    ("change", change),
+                    ("revision", revision),
+                    ("body", body),
+                ] {
+                    if val.trim().is_empty() {
+                        return None;
+                    }
+                    values.insert(name.to_owned(), json!(val));
+                }
+                Command::Save
             }
-            name if command.fields().contains(&name) => {
-                let value = args.next().filter(|arg| !arg.trim().is_empty())?;
-                if values.insert(name.to_owned(), json!(value)).is_some() {
+            ReviewsDraftCommand::Check { id, revision } => {
+                if id.trim().is_empty() || revision.trim().is_empty() {
                     return None;
                 }
+                values.insert("id".to_owned(), json!(id));
+                values.insert("revision".to_owned(), json!(revision));
+                Command::Check
             }
-            _ => return None,
-        }
-    }
-    (values.len() == command.fields().len()).then(|| Options {
+            ReviewsDraftCommand::Delete { id } => {
+                if id.trim().is_empty() {
+                    return None;
+                }
+                values.insert("id".to_owned(), json!(id));
+                Command::Delete
+            }
+        },
+    };
+    Some(Options {
         command,
-        path: path
-            .or_else(SqliteStore::configured_path)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH)),
+        path: global.store_path(),
         values: Value::Object(values),
-        json,
+        json: global.json,
     })
 }
 
@@ -147,8 +144,8 @@ impl Options {
     }
 }
 
-pub(crate) fn run(args: &[String]) -> ExitCode {
-    let (command, exit, data, json) = match parse(args) {
+pub(crate) fn run(args: &ReviewsArgs, global: &GlobalContext) -> ExitCode {
+    let (command, exit, data, json) = match build_options(args, global) {
         Some(options) => {
             let (exit, data) = options.execute().unwrap_or_else(|error| {
                 (
@@ -168,7 +165,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
                 "--repository REPO --change CHANGE --revision REV --body TEXT\n",
                 "       check: --id ID --revision CURRENT_REV; delete: --id ID"
             )}),
-            args.iter().any(|arg| arg == "--json"),
+            global.json,
         ),
     };
     if json {

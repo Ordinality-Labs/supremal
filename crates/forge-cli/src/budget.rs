@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -9,10 +9,8 @@ use forge_store::{
 };
 use serde_json::{Value, json};
 
-use crate::{
-    DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json,
-    redact_secrets,
-};
+use crate::cli::{BudgetArgs, BudgetCommand, GlobalContext};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets};
 
 const USAGE: &str = "Usage: sup budget <command> [--store PATH] [--json]
   set [--day daily|YYYY-MM-DD] [--repository REPO] [--provider PROVIDER] [--agent AGENT]
@@ -38,18 +36,21 @@ enum Request<'a> {
     Settle(&'a str, Cost, u64),
 }
 
-pub fn run(args: &[String]) -> ExitCode {
-    if matches!(args, [flag] if flag == "--help") {
-        println!("{USAGE}");
-        return ExitCode::from(EXIT_OK);
-    }
-    let Some((command, flags)) = args.split_first() else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(EXIT_USAGE);
+pub fn run(args: &BudgetArgs, global: &GlobalContext) -> ExitCode {
+    let command = match &args.command {
+        BudgetCommand::Set { .. } => "set",
+        BudgetCommand::List { .. } => "list",
+        BudgetCommand::Credit { .. } => "credit",
+        BudgetCommand::Reserve { .. } => "reserve",
+        BudgetCommand::Status { .. } => "status",
+        BudgetCommand::Approve { .. } => "approve",
+        BudgetCommand::Deny { .. } => "deny",
+        BudgetCommand::Cancel { .. } => "cancel",
+        BudgetCommand::Settle { .. } => "settle",
     };
-    let json = flags.iter().any(|flag| flag == "--json");
-    let (exit, value) = match parse(command, flags) {
-        Some((request, path)) => match execute(request, path) {
+    let path = global.store_path();
+    let (exit, value) = match build_request(&args.command) {
+        Some(request) => match execute(request, &path) {
             Ok(value) => (EXIT_OK, value),
             Err(error) => (
                 if matches!(error, StoreError::InvalidInput(_)) {
@@ -62,7 +63,7 @@ pub fn run(args: &[String]) -> ExitCode {
         },
         None => (EXIT_USAGE, json!({ "error": USAGE })),
     };
-    if json {
+    if global.json {
         let label = if exit == EXIT_USAGE {
             "budget".into()
         } else {
@@ -77,96 +78,114 @@ pub fn run(args: &[String]) -> ExitCode {
     ExitCode::from(exit)
 }
 
-fn parse<'a>(command: &str, flags: &'a [String]) -> Option<(Request<'a>, &'a str)> {
-    let mut opts = BTreeMap::new();
-    let mut billed_jobs = Vec::new();
-    let mut args = flags.iter().map(String::as_str);
-    let mut json = false;
-    while let Some(flag) = args.next() {
-        if flag == "--json" && !json {
-            json = true;
-            continue;
-        }
-        let key = flag.strip_prefix("--")?;
-        let value = args
-            .next()
-            .filter(|value| !value.is_empty() && !value.starts_with("--"))?;
-        if command == "credit" && key == "billed-job" {
-            billed_jobs.push(value);
-        } else if opts.insert(key, value).is_some() {
-            return None;
-        }
-    }
-    let path = opts.remove("store").unwrap_or(DEFAULT_STORE_PATH);
-    let request = match command {
-        "set" => Request::Set(
-            Scope {
-                period: match opts.remove("day") {
-                    None => Period::AllTime,
-                    Some("daily") => Period::Daily,
-                    Some(date) => Period::Day(parse_day(date)?),
-                },
-                repository: opts.remove("repository"),
-                provider: opts.remove("provider"),
-                agent: opts.remove("agent"),
-            },
-            limits(&mut opts)?,
-        ),
-        "list" => Request::List(match opts.remove("day") {
-            None => None,
-            Some(day) => Some(parse_day(day)?),
-        }),
-        "credit" => {
-            let provider = opts.remove("provider")?;
-            let account = opts.remove("account")?;
-            let credit = match (number(&mut opts, "balance")?, opts.remove("expires-at-ms")) {
-                (None, None) if billed_jobs.is_empty() => None,
-                (Some(balance), Some(expiry)) => Some(Credit {
-                    balance,
-                    expires_at_ms: expiry.parse().ok()?,
-                }),
-                _ => return None,
-            };
-            Request::Credit(provider, account, credit, billed_jobs)
-        }
-        "reserve" => Request::Reserve(JobRequest {
-            id: opts.remove("id")?,
-            repository: opts.remove("repository")?,
-            provider: opts.remove("provider")?,
-            account: opts.remove("account")?,
-            agent: opts.remove("agent")?,
-            list_money: number(&mut opts, "money")?,
-            minutes: number(&mut opts, "minutes")?,
-            quota_minutes: number(&mut opts, "quota-minutes")?,
-        }),
-        "status" => Request::Status(opts.remove("id")?),
-        "approve" => Request::Approve(opts.remove("id")?, limits(&mut opts)?),
-        "deny" => Request::Deny(opts.remove("id")?),
-        "cancel" => Request::Cancel(opts.remove("id")?),
-        "settle" => Request::Settle(
-            opts.remove("id")?,
-            Cost {
-                money: number(&mut opts, "money")??,
-                minutes: number(&mut opts, "minutes")??,
-            },
-            number(&mut opts, "net-money")??,
-        ),
-        _ => return None,
-    };
-    opts.is_empty().then_some((request, path))
+fn non_empty(value: &str) -> Option<&str> {
+    (!value.is_empty()).then_some(value)
 }
 
-fn number(opts: &mut BTreeMap<&str, &str>, flag: &str) -> Option<Option<u64>> {
-    match opts.remove(flag) {
-        Some(value) => Some(Some(value.parse().ok()?)),
+fn opt_non_empty(value: &Option<String>) -> Option<Option<&str>> {
+    match value.as_deref() {
+        Some(v) => Some(Some(non_empty(v)?)),
         None => Some(None),
     }
 }
 
-fn limits(opts: &mut BTreeMap<&str, &str>) -> Option<Limits> {
-    Some(Limits {
-        money: number(opts, "money")?,
-        minutes: number(opts, "minutes")?,
+fn build_request(cmd: &BudgetCommand) -> Option<Request<'_>> {
+    Some(match cmd {
+        BudgetCommand::Set {
+            day,
+            repository,
+            provider,
+            agent,
+            money,
+            minutes,
+        } => Request::Set(
+            Scope {
+                period: match day.as_deref() {
+                    None => Period::AllTime,
+                    Some("daily") => Period::Daily,
+                    Some(date) => Period::Day(parse_day(date)?),
+                },
+                repository: opt_non_empty(repository)?,
+                provider: opt_non_empty(provider)?,
+                agent: opt_non_empty(agent)?,
+            },
+            Limits {
+                money: *money,
+                minutes: *minutes,
+            },
+        ),
+        BudgetCommand::List { day } => Request::List(match day.as_deref() {
+            None => None,
+            Some(day) => Some(parse_day(day)?),
+        }),
+        BudgetCommand::Credit {
+            provider,
+            account,
+            balance,
+            expires_at_ms,
+            billed_job,
+        } => {
+            let billed_jobs = billed_job
+                .iter()
+                .map(|j| non_empty(j))
+                .collect::<Option<Vec<_>>>()?;
+            let credit = match (*balance, *expires_at_ms) {
+                (None, None) if billed_jobs.is_empty() => None,
+                (Some(balance), Some(expires_at_ms)) => Some(Credit {
+                    balance,
+                    expires_at_ms,
+                }),
+                _ => return None,
+            };
+            Request::Credit(
+                non_empty(provider)?,
+                non_empty(account)?,
+                credit,
+                billed_jobs,
+            )
+        }
+        BudgetCommand::Reserve {
+            id,
+            repository,
+            provider,
+            account,
+            agent,
+            money,
+            minutes,
+            quota_minutes,
+        } => Request::Reserve(JobRequest {
+            id: non_empty(id)?,
+            repository: non_empty(repository)?,
+            provider: non_empty(provider)?,
+            account: non_empty(account)?,
+            agent: non_empty(agent)?,
+            list_money: *money,
+            minutes: *minutes,
+            quota_minutes: *quota_minutes,
+        }),
+        BudgetCommand::Status { id } => Request::Status(non_empty(id)?),
+        BudgetCommand::Approve { id, money, minutes } => Request::Approve(
+            non_empty(id)?,
+            Limits {
+                money: *money,
+                minutes: *minutes,
+            },
+        ),
+        BudgetCommand::Deny { id } => Request::Deny(non_empty(id)?),
+        BudgetCommand::Cancel { id } => Request::Cancel(non_empty(id)?),
+        BudgetCommand::Settle {
+            id,
+            money,
+            minutes,
+            net_money,
+        } => Request::Settle(
+            non_empty(id)?,
+            Cost {
+                money: *money,
+                minutes: *minutes,
+            },
+            *net_money,
+        ),
     })
 }
 
@@ -213,7 +232,7 @@ fn now_ms() -> Result<i64, StoreError> {
         .ok_or_else(|| StoreError::InvalidInput("system time is out of range".into()))
 }
 
-fn execute(request: Request<'_>, path: &str) -> Result<Value, StoreError> {
+fn execute(request: Request<'_>, path: &Path) -> Result<Value, StoreError> {
     let mut store = BudgetStore::open(path)?;
     Ok(match request {
         Request::Set(scope, limits) => json!({ "id": store.set_budget(scope, limits)? }),

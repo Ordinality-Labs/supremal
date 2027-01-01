@@ -6,18 +6,17 @@ use forge_git::refresh::RefreshPreparation;
 use forge_git::{ManagedMirror, resolve_commits};
 use serde_json::{Value, json};
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
+use crate::cli::RefreshArgs;
+use crate::{EXIT_FAILED, EXIT_OK, emit_json, redact_secrets};
 
-pub(super) fn run(args: &[String]) -> ExitCode {
-    let [repo, data_dir, trunk, head, proximity, incident] = args else {
-        return usage();
-    };
-    let context = match (proximity.as_str(), incident.as_str()) {
-        ("near" | "waiting", "incident-open" | "no-incident") => RefreshContext {
-            near_landing: proximity == "near",
-            incident_open: incident == "incident-open",
-        },
-        _ => return usage(),
+pub(super) fn run(args: &RefreshArgs) -> ExitCode {
+    let repo = args.repo.as_str();
+    let data_dir = args.mirror_data_dir.as_str();
+    let trunk = args.trunk.as_str();
+    let head = args.head.as_str();
+    let context = RefreshContext {
+        near_landing: args.proximity == "near",
+        incident_open: args.incident == "incident-open",
     };
     let preparation = (|| {
         let mirror = ManagedMirror::ensure_from_local(data_dir, "refresh", repo)?;
@@ -67,11 +66,4 @@ pub(super) fn run(args: &[String]) -> ExitCode {
     };
     emit_json("refresh", ok, &result.to_string());
     ExitCode::from(if ok { EXIT_OK } else { EXIT_FAILED })
-}
-
-fn usage() -> ExitCode {
-    eprintln!(
-        "Usage: sup refresh REPO DATA_DIR TRUNK HEAD <near|waiting> <no-incident|incident-open>"
-    );
-    ExitCode::from(EXIT_USAGE)
 }

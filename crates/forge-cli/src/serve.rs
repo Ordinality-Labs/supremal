@@ -1,7 +1,5 @@
-use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -10,55 +8,21 @@ use forge_server::api::{ActionIdentity, Server};
 use forge_server::git_http::{
     GitHttpConfig, GitHttpServer, GitTokenStore, TlsConfig, jsonl_access_log, jsonl_access_writer,
 };
-use forge_store::SqliteStore;
 use serde_json::json;
 
-use crate::{DEFAULT_STORE_PATH, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::cli::{GlobalContext, ServeArgs};
+use crate::{EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
-pub fn run(args: &[String]) -> ExitCode {
-    if args.iter().any(|arg| arg == "--git") {
-        return run_git(args);
+pub fn run(args: &ServeArgs, global: &GlobalContext) -> ExitCode {
+    if args.git {
+        return run_git(args, global);
     }
-    let mut bind = None;
-    let mut db = None;
-    let mut actor = None;
-    let mut account = None;
-    let mut json = false;
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        if arg == "--json" && !json {
-            json = true;
-            continue;
-        }
-        let slot = match arg.as_str() {
-            "--bind" => &mut bind,
-            "--db" => &mut db,
-            "--actor" => &mut actor,
-            "--account" => &mut account,
-            _ => return usage(),
-        };
-        if slot.is_some() {
-            return usage();
-        }
-        let Some(value) = args
-            .next()
-            .filter(|arg| !arg.trim().is_empty() && !arg.starts_with("--"))
-        else {
-            return usage();
-        };
-        *slot = Some(value);
-    }
-    let Ok(addr) = bind
-        .map_or("127.0.0.1:0", String::as_str)
-        .parse::<SocketAddr>()
-    else {
+    let Ok(addr) = args.bind.parse::<SocketAddr>() else {
         return usage();
     };
-    let db = db
-        .map(PathBuf::from)
-        .or_else(SqliteStore::configured_path)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
-    let server = match (actor, account) {
+    let db = global.store_path();
+    let json = global.json;
+    let server = match (args.actor.as_ref(), args.account.as_ref()) {
         (None, None) => Server::bind(addr, db),
         (Some(actor), Some(account)) => Server::bind_with_actions(
             addr,
@@ -103,8 +67,8 @@ pub fn run(args: &[String]) -> ExitCode {
     ExitCode::from(EXIT_OK)
 }
 
-fn run_git(args: &[String]) -> ExitCode {
-    let Some(options) = git_options(args) else {
+fn run_git(args: &ServeArgs, global: &GlobalContext) -> ExitCode {
+    let Some(options) = git_options(args, global) else {
         eprintln!(
             "Usage: sup serve --git --repos-dir PATH [--bind ADDR] [--tls-cert PATH --tls-key PATH] [--access-log PATH] [--token-file PATH] [--max-concurrent-per-user N] [--transfer-timeout-secs N] [--max-memory-mb N] [--json]"
         );
@@ -180,67 +144,55 @@ impl GitOptions<'_> {
     }
 }
 
-fn git_options(args: &[String]) -> Option<GitOptions<'_>> {
-    let mut values = HashMap::new();
-    let mut args = args.iter().map(String::as_str);
-    while let Some(arg) = args.next() {
-        let value = match arg {
-            "--git" | "--json" => "",
-            "--bind"
-            | "--repos-dir"
-            | "--tls-cert"
-            | "--tls-key"
-            | "--access-log"
-            | "--token-file"
-            | "--max-concurrent-per-user"
-            | "--transfer-timeout-secs"
-            | "--max-memory-mb" => args
-                .next()
-                .filter(|value| !value.trim().is_empty() && !value.starts_with("--"))?,
-            _ => return None,
-        };
-        if values.insert(arg, value).is_some() {
-            return None;
-        }
+fn git_options<'a>(args: &'a ServeArgs, global: &GlobalContext) -> Option<GitOptions<'a>> {
+    if global.explicit_store().is_some() {
+        return None;
     }
-    let value = |key| values.get(key).copied();
-    let tls = match (value("--tls-cert"), value("--tls-key")) {
-        (Some(cert), Some(key)) => Some((cert, key)),
+    let root = args
+        .repos_dir
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())?;
+    let tls = match (args.tls_cert.as_deref(), args.tls_key.as_deref()) {
+        (Some(cert), Some(key)) if !cert.trim().is_empty() && !key.trim().is_empty() => {
+            Some((cert, key))
+        }
         (None, None) => None,
         _ => return None,
     };
     let mut limits = GitTransferLimits::default();
-    if let Some(value) = value("--max-concurrent-per-user") {
-        limits.max_concurrent_per_user = value.parse().ok().filter(|&value| value > 0)?;
+    if let Some(value) = args.max_concurrent_per_user {
+        if value == 0 {
+            return None;
+        }
+        limits.max_concurrent_per_user = value;
     }
-    if let Some(value) = value("--transfer-timeout-secs") {
+    if let Some(value) = args.transfer_timeout_secs {
         limits.max_transfer_duration_ms = scaled(value, 1000)?;
     }
-    if let Some(value) = value("--max-memory-mb") {
+    if let Some(value) = args.max_memory_mb {
         limits.max_memory_bytes = scaled(value, 1024 * 1024)?;
     }
     Some(GitOptions {
-        bind: value("--bind").unwrap_or("127.0.0.1:0").parse().ok()?,
-        root: value("--repos-dir")?,
+        bind: args.bind.parse().ok()?,
+        root,
         tls,
-        access_log: value("--access-log"),
-        tokens: value("--token-file"),
+        access_log: args.access_log.as_deref(),
+        tokens: args.token_file.as_deref(),
         limits,
-        json: value("--json").is_some(),
+        json: global.json,
     })
 }
 
-fn scaled(value: &str, factor: u64) -> Option<u64> {
-    value
-        .parse::<u64>()
-        .ok()
-        .filter(|&value| value > 0)?
-        .checked_mul(factor)
+fn scaled(value: u64, factor: u64) -> Option<u64> {
+    if value == 0 {
+        return None;
+    }
+    value.checked_mul(factor)
 }
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage: sup serve [--bind 127.0.0.1:0] [--db PATH] [--actor NAME --account PROVIDER:HOST:USER-ID] [--json]"
+        "Usage: sup serve [--bind 127.0.0.1:0] [--store PATH] [--actor NAME --account PROVIDER:HOST:USER-ID] [--json]"
     );
     ExitCode::from(EXIT_USAGE)
 }

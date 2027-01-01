@@ -1,5 +1,4 @@
 use std::{
-    path::PathBuf,
     process::ExitCode,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -10,8 +9,10 @@ use forge_connect::auth::{
 };
 use forge_core::auth::{CredentialRef, CredentialStatus, Provider, identity_scopes};
 use forge_store::SqliteStore;
+use serde_json::{Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, redact_secrets};
+use crate::cli::{AuthArgs, AuthCommand, GlobalContext};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
 
 struct Clock;
 
@@ -31,64 +32,47 @@ impl OAuthClock for Clock {
     }
 }
 
-pub fn run(args: &[String]) -> ExitCode {
-    let Some((command, rest)) = args.split_first() else {
-        return usage();
-    };
-    let mut provider = None;
-    let mut instance = None;
-    let mut client_id = None;
-    let mut reference = None;
-    let mut store = None;
-    let (pairs, remainder) = rest.as_chunks::<2>();
-    for pair in pairs {
-        let dest = match (command.as_str(), pair[0].as_str()) {
-            ("login", "--provider") => &mut provider,
-            ("login", "--instance") => &mut instance,
-            ("login", "--client-id") => &mut client_id,
-            ("status" | "logout", "--id") => &mut reference,
-            ("login" | "status" | "logout", "--store") => &mut store,
-            _ => return usage(),
-        };
-        let value = pair[1].as_str();
-        let legacy_reference = pair[0] == "--id"
-            && value.len() == 43
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b));
-        if value.is_empty()
-            || (value.starts_with("--") && !legacy_reference)
-            || dest.replace(value).is_some()
-        {
-            return usage();
-        }
-    }
-    if !remainder.is_empty() || (command == "logout" && reference.is_none()) {
-        return usage();
-    }
-    let path = store
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("SUP_STORE_PATH").map(PathBuf::from))
-        .unwrap_or_else(|| DEFAULT_STORE_PATH.into());
+fn validate_reference(value: &str) -> bool {
+    let legacy_reference = value.len() == 43
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b));
+    !value.is_empty() && (!value.starts_with("--") || legacy_reference)
+}
+
+pub fn run(args: &AuthArgs, global: &GlobalContext) -> ExitCode {
+    let path = global.store_path();
+    let json_mode = global.json;
     let mut secrets = OsCredentialStore;
     let mut http = CurlOAuthTransport;
-    let result = match command.as_str() {
-        "login" => {
-            let Some(provider) = provider.and_then(Provider::parse) else {
+    let (cmd_name, result) = match &args.command {
+        AuthCommand::Login {
+            provider,
+            client_id,
+            instance,
+        } => {
+            if client_id.is_empty()
+                || client_id.starts_with("--")
+                || instance
+                    .as_deref()
+                    .is_some_and(|v| v.is_empty() || v.starts_with("--"))
+            {
+                return usage();
+            }
+            let Some(provider) = Provider::parse(provider) else {
                 return usage();
             };
-            let Some(client_id) = client_id else {
-                return usage();
-            };
-            let instance = match (instance, provider) {
+            let instance = match (instance.as_deref(), provider) {
                 (Some(instance), _) => instance,
                 (None, Provider::GitHub) => "https://github.com",
                 (None, Provider::GitLab) => "https://gitlab.com",
                 (None, Provider::Forgejo) => return usage(),
             };
-            OAuthConfig::new(provider, instance, client_id).and_then(|config| {
-                for permission in identity_scopes(provider) {
-                    println!("{}", permission.explanation);
+            let res = OAuthConfig::new(provider, instance, client_id).and_then(|config| {
+                if !json_mode {
+                    for permission in identity_scopes(provider) {
+                        println!("{}", permission.explanation);
+                    }
                 }
                 let row = sign_in(
                     &config,
@@ -101,77 +85,154 @@ pub fn run(args: &[String]) -> ExitCode {
                             verification_url,
                             user_code,
                         } => {
-                            println!("Open {verification_url} and enter code {user_code}.");
+                            if json_mode {
+                                eprintln!("Open {verification_url} and enter code {user_code}.");
+                            } else {
+                                println!("Open {verification_url} and enter code {user_code}.");
+                            }
                         }
                         SignInPrompt::Browser { authorization_url } => {
-                            println!("Open {authorization_url} in a browser on this machine.");
+                            if json_mode {
+                                eprintln!("Open {authorization_url} in a browser on this machine.");
+                            } else {
+                                println!("Open {authorization_url} in a browser on this machine.");
+                            }
                         }
                     },
                 )?;
-                println!("{}", status_line(&row));
+                if json_mode {
+                    emit_json("auth login", true, &account_json(&row).to_string());
+                } else {
+                    println!("{}", status_line(&row));
+                }
                 Ok(EXIT_OK)
-            })
+            });
+            ("auth login", res)
         }
-        "status" => (|| {
-            if !path.try_exists().map_err(forge_store::StoreError::from)? {
-                return Ok(no_account(reference));
+        AuthCommand::Status { id } => {
+            if let Some(reference) = id.as_deref()
+                && !validate_reference(reference)
+            {
+                return usage();
             }
-            let mut db = SqliteStore::open(&path)?;
-            let mut rows = if let Some(id) = reference {
-                db.credential_ref(id)?.into_iter().collect()
-            } else {
-                db.credential_refs()?
-            };
-            if rows.is_empty() {
-                return Ok(no_account(reference));
-            }
-            let mut exit = EXIT_OK;
-            for row in &mut rows {
-                if row.status == CredentialStatus::Active {
-                    if let Err(err) = ensure_valid_token(row, &mut http, &mut secrets, &Clock) {
-                        eprintln!(
-                            "Could not verify account {}: {}",
-                            redact_secrets(&row.id),
-                            redact_secrets(&err.to_string())
-                        );
-                        exit = EXIT_FAILED;
-                        continue;
+            let reference = id.as_deref();
+            let res = (|| {
+                if !path.try_exists().map_err(forge_store::StoreError::from)? {
+                    return Ok(no_account("auth status", reference, json_mode));
+                }
+                let mut db = SqliteStore::open(&path)?;
+                let mut rows = if let Some(id) = reference {
+                    db.credential_ref(id)?.into_iter().collect()
+                } else {
+                    db.credential_refs()?
+                };
+                if rows.is_empty() {
+                    return Ok(no_account("auth status", reference, json_mode));
+                }
+                let mut exit = EXIT_OK;
+                let mut accounts = Vec::new();
+                for row in &mut rows {
+                    if row.status == CredentialStatus::Active {
+                        if let Err(err) = ensure_valid_token(row, &mut http, &mut secrets, &Clock) {
+                            let err_msg = redact_secrets(&err.to_string());
+                            if json_mode {
+                                accounts.push(json!({
+                                    "id": redact_secrets(&row.id),
+                                    "provider": row.provider.as_str(),
+                                    "instance": redact_secrets(&row.instance),
+                                    "login": redact_secrets(&row.login),
+                                    "status": "error",
+                                    "error": err_msg,
+                                }));
+                            } else {
+                                eprintln!(
+                                    "Could not verify account {}: {}",
+                                    redact_secrets(&row.id),
+                                    err_msg
+                                );
+                            }
+                            exit = EXIT_FAILED;
+                            continue;
+                        }
+                        db.update_credential_status(row)?;
                     }
-                    db.update_credential_status(row)?;
+                    if json_mode {
+                        accounts.push(account_json(row));
+                    } else {
+                        println!("{}", status_line(row));
+                    }
+                    if row.status != CredentialStatus::Active {
+                        exit = EXIT_FAILED;
+                    }
                 }
-                println!("{}", status_line(row));
-                if row.status != CredentialStatus::Active {
-                    exit = EXIT_FAILED;
+                if json_mode {
+                    emit_json(
+                        "auth status",
+                        exit == EXIT_OK,
+                        &json!({ "accounts": accounts }).to_string(),
+                    );
                 }
+                Ok(exit)
+            })();
+            ("auth status", res)
+        }
+        AuthCommand::Logout { id } => {
+            if !validate_reference(id) {
+                return usage();
             }
-            Ok(exit)
-        })(),
-        "logout" => (|| {
-            let id = reference.ok_or(AuthError::InvalidConfiguration)?;
-            if !path.try_exists().map_err(forge_store::StoreError::from)? {
-                return Ok(no_account(reference));
-            }
-            let mut db = SqliteStore::open(&path)?;
-            let Some(row) = db.credential_ref(id)? else {
-                return Ok(no_account(reference));
-            };
-            logout(&mut db, &row, &mut secrets)?;
-            println!(
-                "Signed out locally. To revoke access on the host, remove the app's authorization there."
-            );
-            Ok(EXIT_OK)
-        })(),
-        _ => return usage(),
+            let reference = Some(id.as_str());
+            let res = (|| {
+                if !path.try_exists().map_err(forge_store::StoreError::from)? {
+                    return Ok(no_account("auth logout", reference, json_mode));
+                }
+                let mut db = SqliteStore::open(&path)?;
+                let Some(row) = db.credential_ref(id)? else {
+                    return Ok(no_account("auth logout", reference, json_mode));
+                };
+                logout(&mut db, &row, &mut secrets)?;
+                if json_mode {
+                    emit_json(
+                        "auth logout",
+                        true,
+                        &json!({ "signed_out": true, "id": redact_secrets(id) }).to_string(),
+                    );
+                } else {
+                    println!(
+                        "Signed out locally. To revoke access on the host, remove the app's authorization there."
+                    );
+                }
+                Ok(EXIT_OK)
+            })();
+            ("auth logout", res)
+        }
     };
     match result {
         Ok(code) => ExitCode::from(code),
-        Err(err) => failure(&err),
+        Err(err) => failure(cmd_name, json_mode, &err),
     }
 }
 
-fn failure(err: &AuthError) -> ExitCode {
-    eprintln!("{}", redact_secrets(&err.to_string()).escape_default());
+fn failure(command: &str, json_mode: bool, err: &AuthError) -> ExitCode {
+    let message = redact_secrets(&err.to_string())
+        .escape_default()
+        .to_string();
+    if json_mode {
+        emit_json(command, false, &json!({ "error": message }).to_string());
+    } else {
+        eprintln!("{message}");
+    }
     ExitCode::from(EXIT_FAILED)
+}
+
+fn account_json(row: &CredentialRef) -> Value {
+    json!({
+        "provider": row.provider.as_str(),
+        "instance": redact_secrets(&row.instance),
+        "login": redact_secrets(&row.login),
+        "id": redact_secrets(&row.id),
+        "status": row.status.as_str(),
+        "message": row.status.message(),
+    })
 }
 
 fn status_line(row: &CredentialRef) -> String {
@@ -193,19 +254,28 @@ fn status_line(row: &CredentialRef) -> String {
     .to_owned()
 }
 
-fn no_account(reference: Option<&str>) -> u8 {
+fn no_account(command: &str, reference: Option<&str>, json_mode: bool) -> u8 {
     if reference.is_some() {
-        eprintln!("No such credential reference. Run sup auth status to list accounts.");
+        let msg = "No such credential reference. Run sup auth status to list accounts.";
+        if json_mode {
+            emit_json(command, false, &json!({ "error": msg }).to_string());
+        } else {
+            eprintln!("{msg}");
+        }
         EXIT_FAILED
     } else {
-        println!("No direct sign-ins. Run sup auth login to add an account.");
+        if json_mode {
+            emit_json(command, true, &json!({ "accounts": [] }).to_string());
+        } else {
+            println!("No direct sign-ins. Run sup auth login to add an account.");
+        }
         EXIT_OK
     }
 }
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage: sup auth login --provider github|gitlab|forgejo --client-id ID [--instance HTTPS_URL] [--store PATH]\n       sup auth status [--id ID] [--store PATH]\n       sup auth logout --id ID [--store PATH]"
+        "Usage: sup auth login --provider github|gitlab|forgejo --client-id ID [--instance HTTPS_URL] [--store PATH] [--json]\n       sup auth status [--id ID] [--store PATH] [--json]\n       sup auth logout --id ID [--store PATH] [--json]"
     );
     ExitCode::from(EXIT_USAGE)
 }

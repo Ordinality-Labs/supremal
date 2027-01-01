@@ -10,9 +10,7 @@ use forge_core::rehearsal::{
 };
 use serde_json::{Value, json};
 
-use crate::{
-    EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets,
-};
+use crate::{EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, emit_json, redact_secrets};
 
 struct RehearsalSnapshot {
     changes: Vec<RehearsalChange>,
@@ -167,11 +165,6 @@ fn parse_derived_rule(entry: &Value) -> Result<DerivedFileRuleEntry, &'static st
         path: parse_string(&entry["path"])?,
         rule: parse_string(&entry["rule"])?,
     })
-}
-
-pub(super) fn usage() -> ExitCode {
-    eprintln!("Usage: sup rehearse [--input FILE] [--json]");
-    ExitCode::from(EXIT_USAGE)
 }
 
 pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {

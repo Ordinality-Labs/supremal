@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::ExitCode;
 
 use forge_connect::GhCliTransport;
@@ -7,34 +7,27 @@ use forge_store::profile::{CachedRepository, Profile};
 use forge_store::{CURRENT_SCHEMA_VERSION, SqliteStore};
 use serde_json::{Value, json};
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
+use crate::cli::{GlobalContext, ProfileAction, ProfileArgs};
+use crate::{EXIT_FAILED, EXIT_OK, emit_json, redact_secrets};
 
-const USAGE: &str = "Usage: sup profile <name> <gh-config|disconnect> <account> [--json]\n       sup profile <name> connect <account> [--gh-user <login>] [--json]\n       sup profile <name> bind <repository> <account> [--json]\n       sup profile <name> <fetch|open> <host> <repository> [--json]\n       sup profile <name> <search|suggest> <text> [--json]";
-
-pub fn run(args: &[String]) -> ExitCode {
-    let json = args.last().is_some_and(|arg| arg == "--json");
-    let args = &args[..args.len() - usize::from(json)];
-    let [name, action, params @ ..] = args else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(EXIT_USAGE);
+pub fn run(args: &ProfileArgs, global: &GlobalContext) -> ExitCode {
+    let action_name = match &args.action {
+        ProfileAction::GhConfig { .. } => "gh-config",
+        ProfileAction::Connect { .. } => "connect",
+        ProfileAction::Disconnect { .. } => "disconnect",
+        ProfileAction::Bind { .. } => "bind",
+        ProfileAction::Fetch { .. } => "fetch",
+        ProfileAction::Open { .. } => "open",
+        ProfileAction::Search { .. } => "search",
+        ProfileAction::Suggest { .. } => "suggest",
     };
-    let expected = match action.as_str() {
-        "gh-config" | "connect" | "disconnect" | "search" | "suggest" => 1,
-        "bind" | "fetch" | "open" => 2,
-        _ => 0,
-    };
-    let connect_login = action == "connect"
-        && matches!(params, [_, flag, login] if flag == "--gh-user" && !login.is_empty() && !login.starts_with('-'));
-    if expected == 0 || (params.len() != expected && !connect_login) {
-        eprintln!("{USAGE}");
-        return ExitCode::from(EXIT_USAGE);
-    }
-    let command = format!("profile {action}");
-    match execute(name, action, params) {
+    let command = format!("profile {action_name}");
+    let root = global.data_dir();
+    match execute(&root, &args.name, &args.action) {
         Ok(value) => {
-            if json {
+            if global.json {
                 emit_json(&command, true, &value.to_string());
-            } else if action == "gh-config" {
+            } else if action_name == "gh-config" {
                 println!("{}", value["path"].as_str().unwrap_or_default());
             } else {
                 println!("{value}");
@@ -43,7 +36,7 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         Err(err) => {
             let error = redact_secrets(&err.to_string());
-            if json {
+            if global.json {
                 emit_json(&command, false, &json!({ "error": error }).to_string());
             } else {
                 eprintln!("{error}");
@@ -54,48 +47,52 @@ pub fn run(args: &[String]) -> ExitCode {
 }
 
 fn execute(
+    root: &Path,
     name: &str,
-    action: &str,
-    params: &[String],
+    action: &ProfileAction,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    let root =
-        std::env::var_os("SUP_DATA_DIR").map_or_else(|| PathBuf::from(".supremal"), PathBuf::from);
-    let profile = Profile::new(&root, name)?;
+    let profile = Profile::new(root, name)?;
     let database = profile.database();
-    match (action, params) {
-        ("connect", [value, ..]) => {
-            let account = parse_account(value)?;
+    match action {
+        ProfileAction::Connect { account, gh_user } => {
+            let account = parse_account(account)?;
             let transport = GhCliTransport::new(profile, account.clone())?;
             let mut store = SqliteStore::open(database)?;
-            transport.connect_account(&mut store, params.get(2).map(String::as_str))?;
+            transport.connect_account(&mut store, gh_user.as_deref())?;
             Ok(json!({ "account": account.to_string(), "active": true }))
         }
-        ("gh-config" | "disconnect", [value]) => {
-            let account = parse_account(value)?;
-            let transport = GhCliTransport::new(profile.clone(), account.clone())?;
-            if action == "gh-config" {
-                Ok(json!({ "account": account.to_string(), "path": profile.gh_config(&account) }))
-            } else {
-                let mut store = SqliteStore::open(database)?;
-                transport.disconnect_account(&mut store)?;
-                Ok(json!({ "account": account.to_string(), "active": false }))
-            }
+        ProfileAction::GhConfig { account } => {
+            let account = parse_account(account)?;
+            let _transport = GhCliTransport::new(profile.clone(), account.clone())?;
+            Ok(json!({ "account": account.to_string(), "path": profile.gh_config(&account) }))
         }
-        ("bind", [repository, account]) => {
+        ProfileAction::Disconnect { account } => {
+            let account = parse_account(account)?;
+            let transport = GhCliTransport::new(profile, account.clone())?;
+            let mut store = SqliteStore::open(database)?;
+            transport.disconnect_account(&mut store)?;
+            Ok(json!({ "account": account.to_string(), "active": false }))
+        }
+        ProfileAction::Bind {
+            repository,
+            account,
+        } => {
             let account = parse_account(account)?;
             SqliteStore::open(database)?.bind_repository(repository, &account)?;
             Ok(json!({ "account": account.to_string(), "repository": repository }))
         }
-        ("open" | "fetch", [host, repository]) => {
+        ProfileAction::Open { host, repository } => {
             let host = AccountId::new("github", host, "0").ok_or("invalid GitHub host")?;
             let store = SqliteStore::open_readonly(&database)?;
-            if action == "open" {
-                return repository_json(
-                    store
-                        .cached_repository(&host, repository)?
-                        .ok_or("repository is not cached in this profile")?,
-                );
-            }
+            repository_json(
+                store
+                    .cached_repository(&host, repository)?
+                    .ok_or("repository is not cached in this profile")?,
+            )
+        }
+        ProfileAction::Fetch { host, repository } => {
+            let host = AccountId::new("github", host, "0").ok_or("invalid GitHub host")?;
+            let store = SqliteStore::open_readonly(&database)?;
             let account = {
                 let store = if store.schema_version()? < CURRENT_SCHEMA_VERSION {
                     drop(store);
@@ -116,26 +113,29 @@ fn execute(
             SqliteStore::open(database)?.cache_repository(&row)?;
             repository_json(row)
         }
-        ("search" | "suggest", [text]) => {
+        ProfileAction::Search { text } => {
             let rows = SqliteStore::open_readonly(database)?.search_cached_repositories(text)?;
             let count = rows.len();
-            let rows = if action == "search" {
-                rows.into_iter()
-                    .map(repository_json)
-                    .collect::<Result<Vec<_>, _>>()?
-            } else {
-                rows.into_iter()
-                    .map(|row| {
-                        json!({
-                            "account": row.account.to_string(),
-                            "repository": row.repository,
-                        })
-                    })
-                    .collect()
-            };
+            let rows = rows
+                .into_iter()
+                .map(repository_json)
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(json!({ "count": count, "rows": rows }))
         }
-        _ => Err("invalid profile command".into()),
+        ProfileAction::Suggest { text } => {
+            let rows = SqliteStore::open_readonly(database)?.search_cached_repositories(text)?;
+            let count = rows.len();
+            let rows: Vec<_> = rows
+                .into_iter()
+                .map(|row| {
+                    json!({
+                        "account": row.account.to_string(),
+                        "repository": row.repository,
+                    })
+                })
+                .collect();
+            Ok(json!({ "count": count, "rows": rows }))
+        }
     }
 }
 

@@ -2,13 +2,14 @@ use std::env;
 use std::process::ExitCode;
 
 use forge_server::views::{self, redact_secrets};
-use forge_store::{SqliteStore, StorageConfig};
+use forge_store::StorageConfig;
 
 mod auth;
 mod browse;
 mod budget;
 mod claim;
 mod classify;
+mod cli;
 mod diff;
 mod export;
 mod fixture;
@@ -31,6 +32,8 @@ mod suggest;
 mod web;
 mod why;
 
+use cli::{Commands, GlobalContext, NextArgs, ReportCommand, SuggestCommand, TrunkArgs, WhyArgs};
+
 const SCHEMA: &str = "ordinality.forge.v1";
 const DEFAULT_STORE_PATH: &str = ".supremal/supremal.db";
 const EXIT_OK: u8 = 0;
@@ -43,7 +46,7 @@ fn main() -> ExitCode {
     const NAME: &str = env!("CARGO_BIN_NAME");
     const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-    let Ok(args) = env::args_os()
+    let Ok(raw_args) = env::args_os()
         .skip(1)
         .map(|arg| arg.into_string())
         .collect::<Result<Vec<_>, _>>()
@@ -51,222 +54,178 @@ fn main() -> ExitCode {
         eprintln!("Invalid argument: arguments must be valid UTF-8");
         return ExitCode::from(EXIT_USAGE);
     };
-    if args.is_empty() {
-        println!("Usage: {NAME} --version [--json]");
-        return ExitCode::from(EXIT_OK);
-    }
 
-    match args[0].as_str() {
-        "auth" => return auth::run(&args[1..]),
-        "browse" => return browse::run(&args[1..]),
-        "budget" => return budget::run(&args[1..]),
-        "classify" => return classify::run(&args[1..]),
-        "fixture" => return fixture::run(&args[1..]),
-        "mirror" => return mirror::run(&args[1..]),
-        "profile" => return profile::run(&args[1..]),
-        "stop" => return stop::run(&args[1..]),
-        "resume" => return stop::resume(&args[1..]),
-        "result" => return result::run(&args[1..]),
-        "repo" => return repo::run(&args[1..]),
-        "reproduce" => return reproduce::run(&args[1..]),
-        "reviews" => return review::run(&args[1..]),
-        "route-sim" => return routing::run(&args[1..]),
-        "runner" => return runner::run(&args[1..]),
-        _ => {}
-    }
+    let (parsed, global) = match cli::parse(&raw_args) {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
+    };
 
-    // Preserve exact legacy --version [--json] behavior.
-    if args.iter().any(|a| a == "--version") {
-        let mut version = false;
-        let mut json = false;
-        for arg in &args {
-            match arg.as_str() {
-                "--version" if !version => version = true,
-                "--json" if !json => json = true,
-                _ => {
-                    eprintln!("Usage: {NAME} --version [--json]");
-                    return ExitCode::from(EXIT_FAILED);
-                }
-            }
+    if parsed.version {
+        if parsed.command.is_some()
+            || global.explicit_store().is_some()
+            || global.explicit_data_dir().is_some()
+        {
+            eprintln!("Usage: {NAME} --version [--json]");
+            return ExitCode::from(EXIT_USAGE);
         }
-        match (version, json) {
-            (true, true) => println!(r#"{{"name":"{NAME}","version":"{VERSION}"}}"#),
-            (true, false) => println!("{NAME} {VERSION}"),
-            _ => {
-                eprintln!("Usage: {NAME} --version [--json]");
-                return ExitCode::from(EXIT_FAILED);
-            }
+        if global.json {
+            println!(r#"{{"name":"{NAME}","version":"{VERSION}"}}"#);
+        } else {
+            println!("{NAME} {VERSION}");
         }
         return ExitCode::from(EXIT_OK);
     }
 
-    let command = args[0].as_str();
-    if command == "--json" {
-        eprintln!("Usage: {NAME} --version [--json]");
-        return ExitCode::from(EXIT_FAILED);
-    }
-    let rest = &args[1..];
-    if command == "serve" {
-        return serve::run(rest);
-    }
-    if matches!(
-        command,
-        "claim" | "claims" | "delegate" | "heartbeat" | "release" | "takeover" | "mcp"
-    ) {
-        return claim::run(command, rest);
-    }
-    if command == "packet" {
-        return packet::run(rest);
-    }
-    if command == "diff" {
-        return diff::run(rest);
-    }
-    if matches!(command, "export" | "restore" | "backup") {
-        return export::run(command, rest);
-    }
-    if command == "refresh" {
-        return refresh::run(rest);
-    }
-    if command == "ui" {
-        return web::run(rest);
-    }
-    if (command == "rehearse" && rest.iter().any(|arg| is_git_rehearsal_arg(arg)))
-        || (command == "next" && rest.iter().any(|arg| arg == "--head"))
-    {
-        return rehearsal::run(command, rest);
-    }
-
-    let mut json = false;
-    let mut fail_on_broken = false;
-    let mut limit: Option<usize> = None;
-    let mut input = None;
-    let mut events = None;
-    let mut html = None;
-    let mut positional: Vec<&str> = Vec::new();
-
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "--json" => json = true,
-            flag @ ("--events" | "--html") if command == "why" => {
-                let target = if flag == "--events" {
-                    &mut events
-                } else {
-                    &mut html
-                };
-                let Some(path) = rest.get(i + 1).filter(|path| {
-                    !path.is_empty()
-                        && (!path.starts_with('-') || (flag == "--html" && *path == "-"))
-                }) else {
-                    return why::usage();
-                };
-                if target.replace(path.as_str()).is_some() {
-                    return why::usage();
-                }
-                i += 1;
-            }
-            "--input" if matches!(command, "suggest" | "rehearse") && input.is_none() => {
-                let Some(path) = rest.get(i + 1).filter(|path| !path.starts_with('-')) else {
-                    return if command == "rehearse" {
-                        rehearse::usage()
-                    } else {
-                        suggest::usage()
-                    };
-                };
-                input = Some(path.as_str());
-                i += 1;
-            }
-            "--input" if command == "suggest" => return suggest::usage(),
-            "--input" if command == "rehearse" => return rehearse::usage(),
-            "--fail-on" => {
-                if command != "trunk" {
-                    eprintln!("--fail-on is only supported by trunk");
-                    return ExitCode::from(EXIT_USAGE);
-                }
-                let Some(val) = rest.get(i + 1) else {
-                    eprintln!("Missing value for --fail-on");
-                    return ExitCode::from(EXIT_USAGE);
-                };
-                if val == "broken" {
-                    fail_on_broken = true;
-                } else {
-                    eprintln!("Unsupported --fail-on value: {}", redact_secrets(val));
-                    return ExitCode::from(EXIT_USAGE);
-                }
-                i += 1;
-            }
-            "--limit" => {
-                if command != "next" {
-                    eprintln!("--limit is only supported by next");
-                    return ExitCode::from(EXIT_USAGE);
-                }
-                let Some(val) = rest.get(i + 1) else {
-                    eprintln!("Missing value for --limit");
-                    return ExitCode::from(EXIT_USAGE);
-                };
-                match val.parse::<usize>() {
-                    Ok(n) if n > 0 => limit = Some(n),
-                    _ => {
-                        eprintln!("Invalid --limit value: {}", redact_secrets(val));
-                        return ExitCode::from(EXIT_USAGE);
-                    }
-                }
-                i += 1;
-            }
-            other if other.starts_with('-') && command == "suggest" => return suggest::usage(),
-            other if other.starts_with('-') && command == "rehearse" => return rehearse::usage(),
-            other if other.starts_with('-') => {
-                eprintln!("Usage: {NAME} --version [--json]");
-                return ExitCode::from(EXIT_FAILED);
-            }
-            other => positional.push(other),
-        }
-        i += 1;
-    }
-
-    if matches!(command, "init" | "trunk" | "next" | "incident")
-        || (command == "why" && !positional.is_empty())
-        || (command == "suggest" && positional == ["order"])
-        || (command == "report" && positional == ["landing"])
-    {
-        warn_on_startup_pause();
-    }
+    let Some(command) = parsed.command else {
+        eprintln!("Usage: {NAME} [OPTIONS] <COMMAND>");
+        return ExitCode::from(EXIT_USAGE);
+    };
 
     match command {
-        "init" => cmd_init(json),
-        "trunk" => cmd_trunk(json, fail_on_broken),
-        "next" => cmd_next(json, limit),
-        "why" if events.is_some() || html.is_some() => why::run(json, &positional, events, html),
-        "why" => cmd_why(json, &positional),
-        "incident" => cmd_incident(json),
-        "doctor" => cmd_doctor(json),
-        "rehearse" if positional.is_empty() => rehearse::run(json, input),
-        "rehearse" => rehearse::usage(),
-        "suggest" if positional == ["order"] => suggest::run(json, input),
-        "suggest" => suggest::usage(),
-        "report" if positional == ["landing"] => cmd_report_landing(json),
-        "report" => {
-            eprintln!("Usage: {NAME} report landing [--json]");
-            ExitCode::from(EXIT_USAGE)
+        Commands::Auth(args) => auth::run(&args, &global),
+        Commands::Browse(args) => browse::run(&args, &global),
+        Commands::Budget(args) => budget::run(&args, &global),
+        Commands::Classify(args) => classify::run(&args, &global),
+        Commands::Fixture(args) => fixture::run(&args, &global),
+        Commands::Mirror(args) => mirror::run(&args, &global),
+        Commands::Profile(args) => profile::run(&args, &global),
+        Commands::Stop(args) => stop::run(&args, &global),
+        Commands::Resume => stop::resume(&global),
+        Commands::Result(args) => result::run(&args, &global),
+        Commands::Repo(args) => repo::run(&args, &global),
+        Commands::Reproduce(args) => reproduce::run(&args, &global),
+        Commands::Reviews(args) => review::run(&args, &global),
+        Commands::RouteSim(args) => routing::run(&args, &global),
+        Commands::Runner(args) => runner::run(&args, &global),
+        Commands::Serve(args) => serve::run(&args, &global),
+        Commands::Claim(args) => claim::run_claim(&args, &global),
+        Commands::Claims => claim::run_claims(&global),
+        Commands::Delegate(args) => claim::run_delegate(&args, &global),
+        Commands::Heartbeat(args) => claim::run_heartbeat(&args, &global),
+        Commands::Release(args) => claim::run_release(&args, &global),
+        Commands::Takeover(args) => claim::run_takeover(&args, &global),
+        Commands::Mcp(args) => claim::run_mcp(&args, &global),
+        Commands::Packet(args) => packet::run(&args, &global),
+        Commands::Diff(args) => diff::run(&args, &global),
+        Commands::Export(args) => export::run_export(&args, &global),
+        Commands::Restore(args) => export::run_restore(&args, &global),
+        Commands::Backup(args) => export::run_backup(&args, &global),
+        Commands::Refresh(args) => refresh::run(&args),
+        Commands::Ui(args) => web::run(&args, &global),
+        Commands::Init => {
+            warn_on_startup_pause();
+            cmd_init(global.json)
         }
-        _ => {
-            eprintln!("Unknown command: {}", redact_secrets(command));
-            ExitCode::from(EXIT_USAGE)
+        Commands::Trunk(args) => run_trunk(&args, &global),
+        Commands::Next(args) => run_next(&args, &global),
+        Commands::Why(args) => run_why(&args, &global),
+        Commands::Incident => {
+            warn_on_startup_pause();
+            cmd_incident(global.json)
         }
+        Commands::Doctor => cmd_doctor(&global),
+        Commands::Rehearse(args) => {
+            if args.repo.is_some()
+                || args.trunk.is_some()
+                || !args.heads.is_empty()
+                || global.explicit_store().is_some()
+                || args.max_heads.is_some()
+                || args.timeout_secs.is_some()
+                || args.landing_order
+            {
+                rehearsal::run_rehearse(&args, &global)
+            } else {
+                rehearse::run(global.json, args.input.as_deref())
+            }
+        }
+        Commands::Suggest(args) => match args.command {
+            SuggestCommand::Order { input } => {
+                warn_on_startup_pause();
+                suggest::run(global.json, input.as_deref())
+            }
+        },
+        Commands::Report(args) => match args.command {
+            ReportCommand::Landing => {
+                warn_on_startup_pause();
+                cmd_report_landing(global.json)
+            }
+        },
+        Commands::Completions(args) => cli::run_completions(&args),
     }
 }
 
-fn is_git_rehearsal_arg(arg: &str) -> bool {
-    matches!(
-        arg,
-        "--repo"
-            | "--trunk"
-            | "--head"
-            | "--db"
-            | "--max-heads"
-            | "--timeout-secs"
-            | "--landing-order"
-    )
+fn run_trunk(args: &TrunkArgs, global: &GlobalContext) -> ExitCode {
+    if args.limit.is_some() {
+        eprintln!("--limit is only supported by next");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    let fail_on_broken = match args.fail_on.as_deref() {
+        None => false,
+        Some("broken") => true,
+        Some(other) => {
+            eprintln!("Unsupported --fail-on value: {}", redact_secrets(other));
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    warn_on_startup_pause();
+    cmd_trunk(global.json, fail_on_broken)
+}
+
+fn run_next(args: &NextArgs, global: &GlobalContext) -> ExitCode {
+    if args.fail_on.is_some() {
+        eprintln!("--fail-on is only supported by trunk");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    if !args.heads.is_empty() {
+        return rehearsal::run_next(args, global);
+    }
+    if args.repo.is_some()
+        || args.trunk.is_some()
+        || args.max_heads.is_some()
+        || args.timeout_secs.is_some()
+    {
+        eprintln!("Usage: sup next [--limit N] [--head <REV>...] [--json]");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    let limit = match args.limit.as_deref() {
+        None => None,
+        Some(val) => match val.parse::<usize>() {
+            Ok(n) if n > 0 => Some(n),
+            _ => {
+                eprintln!("Invalid --limit value: {}", redact_secrets(val));
+                return ExitCode::from(EXIT_USAGE);
+            }
+        },
+    };
+    warn_on_startup_pause();
+    cmd_next(global.json, limit)
+}
+
+fn run_why(args: &WhyArgs, global: &GlobalContext) -> ExitCode {
+    if let Some(html) = args.html.as_deref()
+        && (html.is_empty() || (html.starts_with('-') && html != "-"))
+    {
+        return why::usage();
+    }
+    if let Some(events) = args.events.as_deref()
+        && (events.is_empty() || events.starts_with('-'))
+    {
+        return why::usage();
+    }
+    let changes: Vec<&str> = args.changes.iter().map(String::as_str).collect();
+    if !changes.is_empty() {
+        warn_on_startup_pause();
+    }
+    if args.events.is_some() || args.html.is_some() {
+        why::run(
+            global.json,
+            &changes,
+            args.events.as_deref(),
+            args.html.as_deref(),
+        )
+    } else {
+        cmd_why(global.json, &changes)
+    }
 }
 
 fn warn_on_startup_pause() {
@@ -370,12 +329,12 @@ fn cmd_incident(json: bool) -> ExitCode {
     ExitCode::from(EXIT_OK)
 }
 
-fn cmd_doctor(json: bool) -> ExitCode {
-    let data_root = StorageConfig::data_root(SqliteStore::configured_path().as_deref());
+fn cmd_doctor(global: &GlobalContext) -> ExitCode {
+    let data_root = global.data_dir();
     let config = StorageConfig::load(&data_root);
     let backup = forge_store::backup::BackupState::load_optional(&data_root);
     let response = views::doctor(forge_store::queue_pause_warnings(), config.as_ref(), backup);
-    if json {
+    if global.json {
         println!("{response}");
     } else {
         println!("Doctor (telemetry: off, endpoints contacted: none)");

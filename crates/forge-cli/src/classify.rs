@@ -6,30 +6,15 @@ use std::process::ExitCode;
 use forge_core::failure_class::{Attempt, ExitReason, Report, Scope, classify};
 use serde_json::{Value, json};
 
+use crate::cli::{ClassifyArgs, GlobalContext};
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets};
 
-pub(super) fn run(args: &[String]) -> ExitCode {
-    let mut path = None;
-    let mut json = false;
-    let mut args = args.iter().map(String::as_str);
-    loop {
-        match args.next() {
-            Some("--input") if path.is_none() => {
-                path = args
-                    .next()
-                    .filter(|arg| *arg == "-" || !arg.starts_with('-'));
-                if path.is_none() {
-                    return usage();
-                }
-            }
-            Some("--json") if !json => json = true,
-            None => break,
-            _ => return usage(),
-        }
-    }
-    let Some(path) = path else {
+pub(super) fn run(args: &ClassifyArgs, global: &GlobalContext) -> ExitCode {
+    let path = args.input.as_str();
+    if path.is_empty() || (path != "-" && path.starts_with('-')) {
         return usage();
-    };
+    }
+    let json = global.json;
     if path == "-" {
         return read_and_report(io::stdin().lock(), json);
     }

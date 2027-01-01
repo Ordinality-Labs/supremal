@@ -1,5 +1,4 @@
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -8,35 +7,23 @@ use forge_core::action::ActorRole;
 use forge_store::SqliteStore;
 use serde_json::json;
 
-use super::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, SCHEMA, redact_secrets};
+use super::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, SCHEMA, redact_secrets};
+use crate::cli::{GlobalContext, StopArgs};
 
-fn automation_store_path() -> PathBuf {
-    SqliteStore::configured_path().unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH))
-}
-
-pub(crate) fn run(args: &[String]) -> ExitCode {
-    let mut json = false;
-    let mut reason = None;
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--json" if !json => json = true,
-            "--reason" if reason.is_none() => {
-                reason = args
-                    .next()
-                    .filter(|reason| !reason.trim().is_empty() && !reason.starts_with("--"));
-                if reason.is_none() {
-                    return usage();
-                }
-            }
-            _ => return usage(),
-        }
+pub(crate) fn run(args: &StopArgs, global: &GlobalContext) -> ExitCode {
+    if args
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.trim().is_empty())
+    {
+        return usage();
     }
-    let path = automation_store_path();
-    let reason = reason.map_or_else(
-        || "stopped by local operator".to_owned(),
-        |value| redact_secrets(value),
-    );
+    let path = global.store_path();
+    let json = global.json;
+    let reason = args
+        .reason
+        .as_deref()
+        .map_or_else(|| "stopped by local operator".to_owned(), redact_secrets);
     match stop_all_automation(&path, now_ms(), &reason) {
         Ok(report) => {
             print_report(&report, json);
@@ -129,12 +116,12 @@ fn print_report(report: &StopReport, as_json: bool) {
     }
 }
 
-pub(crate) fn resume(args: &[String]) -> ExitCode {
-    if !args.is_empty() || !io::stdin().is_terminal() {
+pub(crate) fn resume(global: &GlobalContext) -> ExitCode {
+    if !io::stdin().is_terminal() {
         eprintln!("Usage: sup resume (requires interactive confirmation)");
         return ExitCode::from(EXIT_USAGE);
     }
-    let path = automation_store_path();
+    let path = global.store_path();
     print!("Turn automation back on? Type 'resume' to confirm: ");
     let mut answer = String::new();
     if io::stdout().flush().is_err()
