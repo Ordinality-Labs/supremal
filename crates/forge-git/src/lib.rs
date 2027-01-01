@@ -819,10 +819,49 @@ fn remove_children(dir: &Path) -> Result<(), GitError> {
 }
 
 pub(crate) fn remove_dir_force(path: &Path) -> Result<(), GitError> {
-    if !path.exists() {
+    if !path.exists() && fs::symlink_metadata(path).is_err() {
         return Ok(());
     }
+    let _ = make_tree_writable(path);
     fs::remove_dir_all(path)?;
+    Ok(())
+}
+
+fn make_tree_writable(path: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    restore_owner_write(path, &meta)?;
+    if meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            make_tree_writable(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restore_owner_write(path: &Path, meta: &fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = meta.permissions().mode();
+    let add = if meta.is_dir() { 0o700 } else { 0o200 };
+    if mode & add != add {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode | add))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restore_owner_write(path: &Path, meta: &fs::Metadata) -> std::io::Result<()> {
+    let mut perms = meta.permissions();
+    if perms.readonly() {
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(path, perms)?;
+    }
     Ok(())
 }
 
@@ -905,5 +944,34 @@ mod lease_tests {
         drop(other);
         probe.try_lock().unwrap();
         drop(inherited);
+    }
+
+    #[test]
+    fn remove_dir_force_deletes_nested_readonly_trees() {
+        let root = Root::new();
+        let target = root.0.join("readonly-tree");
+        let nested = target.join("sub");
+        fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("data.txt");
+        fs::write(&file, "immutable").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+            fs::set_permissions(&nested, fs::Permissions::from_mode(0o555)).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            for p in [&file, &nested, &target] {
+                let mut perms = fs::metadata(p).unwrap().permissions();
+                perms.set_readonly(true);
+                fs::set_permissions(p, perms).unwrap();
+            }
+        }
+
+        remove_dir_force(&target).unwrap();
+        assert!(!target.exists());
     }
 }

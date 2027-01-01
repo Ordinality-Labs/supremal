@@ -1,9 +1,10 @@
 //! Cumulative next-batch candidate rehearsal and trusted `{tool}`/`{tree}` check execution.
 
 use std::collections::HashMap;
+use std::env;
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -73,26 +74,39 @@ impl ManagedMirror {
             resolved_heads.push((head.change_id, oid));
         }
 
-        let fast_checker_paths: Vec<String> = checks
+        let fast_checker_paths_by_check: Vec<(&str, Vec<String>)> = checks
             .iter()
-            .filter(|c| c.spec.fast && c.spec.class.must_run_on_every_candidate())
-            .flat_map(|c| c.checker_paths.iter().map(|p| normalize_repo_path(p)))
+            .filter(|c| {
+                c.spec.fast
+                    && c.spec.class.must_run_on_every_candidate()
+                    && !c.checker_paths.is_empty()
+            })
+            .map(|c| {
+                let paths = c
+                    .checker_paths
+                    .iter()
+                    .map(|p| normalize_repo_path(p))
+                    .collect();
+                (c.spec.name.as_str(), paths)
+            })
             .collect();
 
         let mut members = Vec::with_capacity(resolved_heads.len());
         for (change_id, oid) in &resolved_heads {
-            let edits_checker = if fast_checker_paths.is_empty() {
-                false
+            let edited_checks = if fast_checker_paths_by_check.is_empty() {
+                Vec::new()
             } else {
                 let changed = self.changed_paths_from_trunk(&trunk_oid, oid)?;
-                changed
+                fast_checker_paths_by_check
                     .iter()
-                    .any(|p| matches_any_checker_path(p, &fast_checker_paths))
+                    .filter(|(_, paths)| changed.iter().any(|p| matches_any_checker_path(p, paths)))
+                    .map(|(check_name, _)| (*check_name).to_owned())
+                    .collect()
             };
             members.push(QueueMember {
                 change_id: *change_id,
                 revision: oid.clone(),
-                edits_checker,
+                edited_checks,
             });
         }
 
@@ -442,7 +456,53 @@ fn materialize_tree(
         });
     }
 
+    make_tree_readonly(dest_dir)?;
+
     Ok(())
+}
+
+fn make_tree_readonly(path: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            make_tree_readonly(&entry.path())?;
+        }
+    }
+    clear_write_permissions(path, &meta)
+}
+
+#[cfg(unix)]
+fn clear_write_permissions(path: &Path, meta: &fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = meta.permissions().mode() & !0o222;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn clear_write_permissions(path: &Path, meta: &fs::Metadata) -> std::io::Result<()> {
+    let mut perms = meta.permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(path, perms)
+}
+
+fn untrusted_reporter(
+    cfg: &TrunkCheckCommand,
+    diagnostic: impl Into<String>,
+) -> CandidateCheckOutcome {
+    CandidateCheckOutcome {
+        check: cfg.spec.name.clone(),
+        class: cfg.spec.class,
+        verdict: CheckVerdict::NotEvaluated,
+        reason: Some(NotEvaluatedReason::UntrustedReporter),
+        used_trusted_trunk_tool: false,
+        ran_in_sandbox: false,
+        diagnostic: Some(diagnostic.into()),
+    }
 }
 
 fn run_trusted_check(
@@ -451,18 +511,18 @@ fn run_trusted_check(
     tree_dir: &Path,
 ) -> CandidateCheckOutcome {
     if cfg.program.contains("{tree}") {
-        return CandidateCheckOutcome {
-            check: cfg.spec.name.clone(),
-            class: cfg.spec.class,
-            verdict: CheckVerdict::NotEvaluated,
-            reason: Some(NotEvaluatedReason::UntrustedReporter),
-            used_trusted_trunk_tool: false,
-            ran_in_sandbox: false,
-            diagnostic: Some(String::from(
-                "check program must come from trusted trunk ({tool}), not candidate tree ({tree})",
-            )),
-        };
+        return untrusted_reporter(
+            cfg,
+            "check program must come from trusted trunk ({tool}), not candidate tree ({tree})",
+        );
     }
+
+    let Ok(canon_tool) = fs::canonicalize(tool_dir) else {
+        return untrusted_reporter(cfg, "failed to canonicalize trusted tool directory");
+    };
+    let Ok(canon_tree) = fs::canonicalize(tree_dir) else {
+        return untrusted_reporter(cfg, "failed to canonicalize candidate tree directory");
+    };
 
     let tool_str = tool_dir.to_string_lossy();
     let tree_str = tree_dir.to_string_lossy();
@@ -477,26 +537,47 @@ fn run_trusted_check(
     } else {
         program_path.to_path_buf()
     };
-    if let (Ok(canon_prog), Ok(canon_tree)) = (
-        fs::canonicalize(&resolved_program),
-        fs::canonicalize(tree_dir),
-    ) && canon_prog.starts_with(&canon_tree)
+    let canon_program = fs::canonicalize(&resolved_program).ok();
+    if let Some(canon_prog) = &canon_program
+        && canon_prog.starts_with(&canon_tree)
     {
-        return CandidateCheckOutcome {
-            check: cfg.spec.name.clone(),
-            class: cfg.spec.class,
-            verdict: CheckVerdict::NotEvaluated,
-            reason: Some(NotEvaluatedReason::UntrustedReporter),
-            used_trusted_trunk_tool: false,
-            ran_in_sandbox: false,
-            diagnostic: Some(String::from(
-                "check program resolves inside candidate tree ({tree})",
-            )),
-        };
+        return untrusted_reporter(cfg, "check program resolves inside candidate tree ({tree})");
     }
 
     let substitute_arg = |s: &str| s.replace("{tool}", &tool_str).replace("{tree}", &tree_str);
     let args: Vec<String> = cfg.args.iter().map(|a| substitute_arg(a)).collect();
+
+    for (raw_arg, sub_arg) in cfg.args.iter().zip(&args) {
+        if arg_references_tree_subpath(
+            raw_arg,
+            sub_arg,
+            tool_dir,
+            tree_dir,
+            &canon_tool,
+            &canon_tree,
+        ) {
+            return untrusted_reporter(
+                cfg,
+                "check arguments must not reference subpaths inside candidate tree ({tree})",
+            );
+        }
+    }
+
+    let program_in_tool = canon_program
+        .as_ref()
+        .is_some_and(|p| p.starts_with(&canon_tool) && p != &canon_tool);
+    let is_interpreter = is_host_interpreter_or_shell(&program)
+        || canon_program
+            .as_deref()
+            .and_then(|p| p.to_str())
+            .is_some_and(is_host_interpreter_or_shell);
+    if !program_in_tool
+        && is_interpreter
+        && let Err(reason) =
+            validate_interpreter_args(&cfg.args, &args, tool_dir, &canon_tool, &canon_tree)
+    {
+        return untrusted_reporter(cfg, reason);
+    }
 
     let mut cmd = Command::new(&program);
     cmd.args(&args)
@@ -504,10 +585,19 @@ fn run_trusted_check(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env_remove("GH_TOKEN")
-        .env_remove("GITHUB_TOKEN")
-        .env_remove("GIT_ASKPASS")
-        .env_remove("SSH_ASKPASS");
+        .env_clear();
+    for key in ["PATH", "HOME", "TMPDIR"] {
+        if let Some(value) = env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    if cfg!(windows) {
+        for key in ["SYSTEMROOT", "PATHEXT"] {
+            if let Some(value) = env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+    }
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -661,4 +751,223 @@ fn matches_any_checker_path(changed: &str, checker_paths: &[String]) -> bool {
             changed == pattern
         }
     })
+}
+
+fn is_host_interpreter_or_shell(program: &str) -> bool {
+    let Some(file_name) = Path::new(program).file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = file_name.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .or_else(|| lower.strip_suffix(".bat"))
+        .unwrap_or(&lower);
+    matches!(
+        stem,
+        "sh" | "bash"
+            | "dash"
+            | "zsh"
+            | "ash"
+            | "ksh"
+            | "fish"
+            | "csh"
+            | "tcsh"
+            | "cmd"
+            | "pwsh"
+            | "powershell"
+            | "env"
+            | "python"
+            | "py"
+            | "pypy"
+            | "pypy3"
+            | "node"
+            | "nodejs"
+            | "deno"
+            | "bun"
+            | "ruby"
+            | "perl"
+            | "php"
+            | "lua"
+            | "awk"
+            | "gawk"
+            | "mawk"
+            | "nawk"
+    ) || stem.starts_with("python3")
+        || stem.starts_with("python2")
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn path_resolves_below_tree_root(
+    candidate: &str,
+    tool_dir: &Path,
+    tree_dir: &Path,
+    canon_tool: &Path,
+    canon_tree: &Path,
+) -> bool {
+    if candidate.is_empty() {
+        return false;
+    }
+    let path = Path::new(candidate);
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        tool_dir.join(path)
+    };
+    if let Ok(canon) = fs::canonicalize(&resolved)
+        && canon.starts_with(canon_tree)
+        && canon != canon_tree
+    {
+        return true;
+    }
+    let lexical = normalize_lexical(&resolved);
+    if (lexical.starts_with(canon_tree) && lexical != canon_tree)
+        || (lexical.starts_with(tree_dir) && lexical != tree_dir)
+    {
+        return true;
+    }
+    if !path.is_absolute() {
+        let canon_lexical = normalize_lexical(&canon_tool.join(path));
+        if canon_lexical.starts_with(canon_tree) && canon_lexical != canon_tree {
+            return true;
+        }
+    }
+    false
+}
+
+fn path_resolves_into_tree(candidate: &str, tool_dir: &Path, canon_tree: &Path) -> bool {
+    if candidate.is_empty() {
+        return false;
+    }
+    let path = Path::new(candidate);
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        tool_dir.join(path)
+    };
+    if let Ok(canon) = fs::canonicalize(&resolved)
+        && canon.starts_with(canon_tree)
+    {
+        return true;
+    }
+    false
+}
+
+fn arg_references_tree_subpath(
+    raw_arg: &str,
+    sub_arg: &str,
+    tool_dir: &Path,
+    tree_dir: &Path,
+    canon_tool: &Path,
+    canon_tree: &Path,
+) -> bool {
+    if raw_arg.contains("{tree}") {
+        let is_exact_tree = raw_arg == "{tree}"
+            || (raw_arg.starts_with('-')
+                && raw_arg
+                    .split_once('=')
+                    .is_some_and(|(_, value)| value == "{tree}"));
+        if !is_exact_tree {
+            return true;
+        }
+    }
+
+    if path_resolves_below_tree_root(sub_arg, tool_dir, tree_dir, canon_tool, canon_tree) {
+        return true;
+    }
+    if let Some((_, rhs)) = sub_arg.split_once('=')
+        && path_resolves_below_tree_root(rhs, tool_dir, tree_dir, canon_tool, canon_tree)
+    {
+        return true;
+    }
+    false
+}
+
+fn is_trusted_tool_script(candidate: &str, tool_dir: &Path, canon_tool: &Path) -> bool {
+    if candidate.is_empty() {
+        return false;
+    }
+    let path = Path::new(candidate);
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        tool_dir.join(path)
+    };
+    fs::canonicalize(&resolved)
+        .is_ok_and(|canon| canon.starts_with(canon_tool) && canon != canon_tool && canon.is_file())
+}
+
+fn validate_interpreter_args(
+    raw_args: &[String],
+    sub_args: &[String],
+    tool_dir: &Path,
+    canon_tool: &Path,
+    canon_tree: &Path,
+) -> Result<(), &'static str> {
+    let mut i = 0;
+    while i < raw_args.len() {
+        let raw = raw_args[i].as_str();
+        let sub = sub_args[i].as_str();
+
+        if raw.contains("{tree}") || path_resolves_into_tree(sub, tool_dir, canon_tree) {
+            return Err(
+                "host interpreter check must specify a trusted {tool} script or -c snippet before {tree}",
+            );
+        }
+
+        if raw == "-c" {
+            let Some((next_raw, next_sub)) = raw_args.get(i + 1).zip(sub_args.get(i + 1)) else {
+                return Err("host interpreter -c flag requires an inline trusted snippet");
+            };
+            if next_raw.is_empty()
+                || next_raw.contains("{tree}")
+                || path_resolves_into_tree(next_sub, tool_dir, canon_tree)
+            {
+                return Err(
+                    "host interpreter -c snippet must not reference candidate tree ({tree})",
+                );
+            }
+            return Ok(());
+        }
+
+        if raw == "--" {
+            let Some(next_sub) = sub_args.get(i + 1) else {
+                return Err("host interpreter check requires a trusted {tool} script entrypoint");
+            };
+            if is_trusted_tool_script(next_sub, tool_dir, canon_tool) {
+                return Ok(());
+            }
+            return Err("host interpreter check script must reside inside trusted trunk ({tool})");
+        }
+
+        if raw.starts_with('-') {
+            if raw == "-m" || raw.starts_with("-m") {
+                return Err(
+                    "host interpreter module execution (-m) is not permitted outside a sandbox",
+                );
+            }
+            i += 1;
+            continue;
+        }
+
+        if is_trusted_tool_script(sub, tool_dir, canon_tool) {
+            return Ok(());
+        }
+        return Err("host interpreter check script must reside inside trusted trunk ({tool})");
+    }
+
+    Err("host interpreter check requires a trusted {tool} script or -c snippet")
 }

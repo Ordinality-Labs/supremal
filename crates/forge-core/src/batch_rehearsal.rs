@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -17,9 +18,9 @@ use crate::trunk::{CheckVerdict, NotEvaluatedReason};
 pub struct QueueMember {
     pub change_id: u64,
     pub revision: String,
-    /// True if this change edits a checker script/tool, which prevents running
-    /// the checker outside a sandbox (Design §4).
-    pub edits_checker: bool,
+    /// Names of checks whose checker scripts/tools are modified by this change,
+    /// which prevents running those checks outside a sandbox (Design §4).
+    pub edited_checks: Vec<String>,
 }
 
 /// Specification of a check considered during batch rehearsal.
@@ -156,12 +157,14 @@ where
     let mut included_changes = Vec::with_capacity(queue.len());
     let mut steps = Vec::with_capacity(queue.len());
     let mut first_breakage: Option<FirstBreakage> = None;
-    let mut any_member_edits_checker = false;
+    let mut edited_checks: BTreeSet<&str> = BTreeSet::new();
     let mut complete = true;
 
     for (position, member) in queue.iter().enumerate() {
         included_changes.push(member.change_id);
-        any_member_edits_checker |= member.edits_checker;
+        for check_name in &member.edited_checks {
+            edited_checks.insert(check_name.as_str());
+        }
 
         let merge = merge_next(&current_base, member);
         match merge {
@@ -196,7 +199,8 @@ where
                 let mut unevaluated_checks = Vec::new();
 
                 for spec in &fast_whole_tree {
-                    let requires_sandbox = spec.requires_sandbox || any_member_edits_checker;
+                    let requires_sandbox =
+                        spec.requires_sandbox || edited_checks.contains(spec.name.as_str());
                     let mut outcome = run_check(&candidate_tree, spec, requires_sandbox);
                     outcome.class = spec.class;
                     if outcome.verdict != CheckVerdict::NotEvaluated && !outcome.ran_in_sandbox {
@@ -291,7 +295,7 @@ mod tests {
         QueueMember {
             change_id: id,
             revision: format!("rev-{id}"),
-            edits_checker: false,
+            edited_checks: Vec::new(),
         }
     }
 
@@ -468,7 +472,7 @@ mod tests {
     #[test]
     fn refuses_untrusted_checker_and_checker_editing_changes() {
         let mut editing = member(77);
-        editing.edits_checker = true;
+        editing.edited_checks = vec![String::from("file-size-ratchet")];
         let queue = vec![member(76), editing];
         let checks = vec![ratchet_spec()];
 
@@ -562,5 +566,57 @@ mod tests {
             Some(NotEvaluatedReason::SandboxUnavailable)
         );
         assert!(!report.complete);
+    }
+
+    #[test]
+    fn checker_edit_only_requires_sandbox_for_matching_check() {
+        let check_a = ratchet_spec();
+        let check_b = CandidateCheckSpec {
+            name: String::from("other-whole-tree"),
+            class: CheckClass::WholeTree,
+            fast: true,
+            requires_sandbox: false,
+        };
+        let mut edits_a = member(10);
+        edits_a.edited_checks = vec![String::from("file-size-ratchet")];
+        let clean_next = member(11);
+        let queue = [edits_a, clean_next];
+        let checks = [check_a, check_b];
+
+        let report = rehearse_next_batch(
+            "trunk",
+            &queue,
+            &checks,
+            |base, m| CandidateMergeOutcome::CleanTextMerge {
+                tree_oid: format!("{base}+{}", m.change_id),
+            },
+            |_tree, spec, requires_sandbox| {
+                let expected_sandbox = spec.name == "file-size-ratchet";
+                assert_eq!(requires_sandbox, expected_sandbox);
+                CandidateCheckOutcome {
+                    check: spec.name.clone(),
+                    class: spec.class,
+                    verdict: CheckVerdict::Pass,
+                    reason: None,
+                    used_trusted_trunk_tool: true,
+                    ran_in_sandbox: false,
+                    diagnostic: None,
+                }
+            },
+        );
+
+        assert!(!report.complete);
+        assert_eq!(report.steps.len(), 2);
+        for step in &report.steps {
+            assert_eq!(step.checks[0].check, "file-size-ratchet");
+            assert_eq!(step.checks[0].verdict, CheckVerdict::NotEvaluated);
+            assert_eq!(
+                step.checks[0].reason,
+                Some(NotEvaluatedReason::CheckerModifiedByChange)
+            );
+            assert_eq!(step.checks[1].check, "other-whole-tree");
+            assert_eq!(step.checks[1].verdict, CheckVerdict::Pass);
+            assert_eq!(step.checks[1].reason, None);
+        }
     }
 }

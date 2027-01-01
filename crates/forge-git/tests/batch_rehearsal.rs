@@ -572,3 +572,366 @@ fn grandchild_holding_output_pipe_does_not_hang_past_timeout() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn checker_paths_are_scoped_per_check_across_batch_steps() {
+    let root = temp_dir("scoped-checker-paths");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    let base_trunk = init_ratchet_repo(&source);
+    fs::write(
+        source.join("scripts").join("check_b.py"),
+        r#"import pathlib, sys
+tree = pathlib.Path(sys.argv[1])
+lines = len((tree / "b.txt").read_text().splitlines())
+if lines > 2:
+    print(f"b.txt too long: {lines}", file=sys.stderr)
+    sys.exit(1)
+"#,
+    )
+    .unwrap();
+    git_ok(&source, &["add", "scripts/check_b.py"]);
+    git_ok(&source, &["commit", "-m", "add independent check_b"]);
+    let trunk = git_ok(&source, &["rev-parse", "HEAD"]);
+    assert_ne!(trunk, base_trunk);
+
+    // PR 201 modifies only check_ratchet.py (checker A).
+    git_ok(&source, &["checkout", "-b", "pr-201", &trunk]);
+    let mut script_a = fs::read_to_string(source.join("scripts").join("check_ratchet.py")).unwrap();
+    script_a.push_str("# modified by pr 201\n");
+    fs::write(source.join("scripts").join("check_ratchet.py"), script_a).unwrap();
+    git_ok(&source, &["add", "scripts/check_ratchet.py"]);
+    git_ok(&source, &["commit", "-m", "pr 201 edits checker A"]);
+    let pr_201 = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // PR 202 touches only b.txt and violates check_b (3 > 2).
+    git_ok(&source, &["checkout", "-b", "pr-202", &trunk]);
+    fs::write(source.join("b.txt"), "b1\nb2\nb3\n").unwrap();
+    git_ok(&source, &["add", "b.txt"]);
+    git_ok(&source, &["commit", "-m", "pr 202 breaks check_b"]);
+    let pr_202 = git_ok(&source, &["rev-parse", "HEAD"]);
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "scoped-paths", &source).unwrap();
+    let check_a = ratchet_check_cmd(
+        vec![String::from("scripts/check_ratchet.py")],
+        Duration::from_secs(15),
+    );
+    let check_b = TrunkCheckCommand {
+        spec: CandidateCheckSpec {
+            name: String::from("b-line-limit"),
+            class: CheckClass::WholeTree,
+            fast: true,
+            requires_sandbox: false,
+        },
+        program: String::from(python_exe()),
+        args: vec![
+            String::from("{tool}/scripts/check_b.py"),
+            String::from("{tree}"),
+        ],
+        checker_paths: vec![String::from("scripts/check_b.py")],
+        timeout: Duration::from_secs(15),
+        sandbox: None,
+    };
+
+    let report = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[
+                QueuedHead {
+                    change_id: 201,
+                    revision: pr_201,
+                },
+                QueuedHead {
+                    change_id: 202,
+                    revision: pr_202,
+                },
+            ],
+            &[check_a, check_b],
+        )
+        .unwrap();
+
+    assert_eq!(report.steps.len(), 2);
+    assert!(!report.complete);
+
+    // Step 0: check_a is refused because PR 201 edited its checker; check_b still passes.
+    assert_eq!(report.steps[0].checks[0].check, "file-size-ratchet");
+    assert_eq!(
+        report.steps[0].checks[0].verdict,
+        CheckVerdict::NotEvaluated
+    );
+    assert_eq!(
+        report.steps[0].checks[0].reason,
+        Some(NotEvaluatedReason::CheckerModifiedByChange)
+    );
+    assert_eq!(report.steps[0].checks[1].check, "b-line-limit");
+    assert_eq!(report.steps[0].checks[1].verdict, CheckVerdict::Pass);
+
+    // Step 1: check_a remains refused; unrelated check_b still runs and catches PR 202's failure.
+    assert_eq!(report.steps[1].checks[0].check, "file-size-ratchet");
+    assert_eq!(
+        report.steps[1].checks[0].verdict,
+        CheckVerdict::NotEvaluated
+    );
+    assert_eq!(
+        report.steps[1].checks[0].reason,
+        Some(NotEvaluatedReason::CheckerModifiedByChange)
+    );
+    assert_eq!(report.steps[1].checks[1].check, "b-line-limit");
+    assert_eq!(report.steps[1].checks[1].verdict, CheckVerdict::Fail);
+    assert!(report.is_flagged());
+    assert_eq!(report.first_breakage.as_ref().unwrap().change_id, 202);
+
+    assert_eq!(fs::read_dir(mirror.scratch_dir()).unwrap().count(), 0);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rejects_interpreter_candidate_tree_args_and_bare_tree() {
+    let root = temp_dir("reject-interpreter-tree-args");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    let trunk = init_ratchet_repo(&source);
+    git_ok(&source, &["checkout", "-b", "pr-untrusted", &trunk]);
+    fs::write(
+        source.join("scripts").join("candidate_script.py"),
+        "import sys\nsys.exit(0)\n",
+    )
+    .unwrap();
+    fs::write(source.join("__main__.py"), "import sys\nsys.exit(0)\n").unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "add candidate scripts"]);
+    let pr_head = git_ok(&source, &["rev-parse", "HEAD"]);
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "reject-args", &source).unwrap();
+
+    let invalid_cases = [
+        (
+            "tree-subpath-script",
+            vec![String::from("{tree}/scripts/candidate_script.py")],
+        ),
+        ("bare-tree-entrypoint", vec![String::from("{tree}")]),
+        (
+            "relative-tree-traversal",
+            vec![String::from("../trees/step-0/scripts/candidate_script.py")],
+        ),
+        (
+            "tool-script-with-tree-subpath",
+            vec![
+                String::from("{tool}/scripts/check_ratchet.py"),
+                String::from("{tree}/a.txt"),
+            ],
+        ),
+    ];
+
+    for (name, args) in invalid_cases {
+        let cmd = TrunkCheckCommand {
+            spec: CandidateCheckSpec {
+                name: String::from(name),
+                class: CheckClass::WholeTree,
+                fast: true,
+                requires_sandbox: false,
+            },
+            program: String::from(python_exe()),
+            args,
+            checker_paths: Vec::new(),
+            timeout: Duration::from_secs(5),
+            sandbox: None,
+        };
+
+        let report = mirror
+            .rehearse_next_batch(
+                &trunk,
+                &[QueuedHead {
+                    change_id: 1,
+                    revision: pr_head.clone(),
+                }],
+                &[cmd],
+            )
+            .unwrap();
+
+        assert!(!report.complete, "case {name} must not be complete");
+        let outcome = &report.steps[0].checks[0];
+        assert_eq!(
+            outcome.verdict,
+            CheckVerdict::NotEvaluated,
+            "case {name} must be NotEvaluated"
+        );
+        assert_eq!(
+            outcome.reason,
+            Some(NotEvaluatedReason::UntrustedReporter),
+            "case {name} must fail with UntrustedReporter"
+        );
+        assert!(!outcome.used_trusted_trunk_tool);
+    }
+
+    assert_eq!(fs::read_dir(mirror.scratch_dir()).unwrap().count(), 0);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn clears_inherited_host_environment_variables() {
+    let root = temp_dir("clear-host-env");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    // Cargo always populates CARGO_PKG_NAME and CARGO_MANIFEST_DIR in test runs.
+    assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+
+    let base_trunk = init_ratchet_repo(&source);
+    fs::write(
+        source.join("scripts").join("check_env.py"),
+        r#"import os, sys
+leaked = [k for k in ("CARGO_PKG_NAME", "CARGO_MANIFEST_DIR", "CARGO") if k in os.environ]
+if leaked:
+    print(f"leaked host env vars: {leaked}", file=sys.stderr)
+    sys.exit(1)
+if "PATH" not in os.environ:
+    print("missing allowlisted PATH", file=sys.stderr)
+    sys.exit(1)
+"#,
+    )
+    .unwrap();
+    git_ok(&source, &["add", "scripts/check_env.py"]);
+    git_ok(&source, &["commit", "-m", "add env hygiene checker"]);
+    let trunk = git_ok(&source, &["rev-parse", "HEAD"]);
+    assert_ne!(trunk, base_trunk);
+
+    git_ok(&source, &["checkout", "-b", "pr-env", &trunk]);
+    fs::write(source.join("a.txt"), "a1\na2\n").unwrap();
+    git_ok(&source, &["add", "a.txt"]);
+    git_ok(&source, &["commit", "-m", "small change"]);
+    let pr_head = git_ok(&source, &["rev-parse", "HEAD"]);
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "env-clean", &source).unwrap();
+    let check = TrunkCheckCommand {
+        spec: CandidateCheckSpec {
+            name: String::from("env-hygiene"),
+            class: CheckClass::WholeTree,
+            fast: true,
+            requires_sandbox: false,
+        },
+        program: String::from(python_exe()),
+        args: vec![
+            String::from("{tool}/scripts/check_env.py"),
+            String::from("{tree}"),
+        ],
+        checker_paths: vec![String::from("scripts/check_env.py")],
+        timeout: Duration::from_secs(15),
+        sandbox: None,
+    };
+
+    let report = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[QueuedHead {
+                change_id: 1,
+                revision: pr_head,
+            }],
+            &[check],
+        )
+        .unwrap();
+
+    assert!(report.complete);
+    assert_eq!(report.steps[0].checks[0].verdict, CheckVerdict::Pass);
+    assert_eq!(fs::read_dir(mirror.scratch_dir()).unwrap().count(), 0);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn materialized_tool_and_tree_dirs_are_read_only_and_cleaned_up() {
+    let root = temp_dir("readonly-trees");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    let base_trunk = init_ratchet_repo(&source);
+    fs::write(
+        source.join("scripts").join("check_readonly.py"),
+        r#"import os, pathlib, sys
+
+tool_dir = pathlib.Path(__file__).resolve().parent.parent
+tree_dir = pathlib.Path(sys.argv[1])
+
+is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+if is_root:
+    sys.exit(0)
+
+def expect_readonly_write(path: pathlib.Path, label: str) -> None:
+    try:
+        path.write_text("mutated\n")
+    except PermissionError:
+        return
+    print(f"expected PermissionError writing {label} ({path})", file=sys.stderr)
+    sys.exit(1)
+
+expect_readonly_write(tool_dir / "baseline.txt", "existing tool file")
+expect_readonly_write(tree_dir / "a.txt", "existing tree file")
+if os.name != "nt":
+    expect_readonly_write(tool_dir / "new_tool_file.txt", "new tool file")
+    expect_readonly_write(tree_dir / "new_tree_file.txt", "new tree file")
+"#,
+    )
+    .unwrap();
+    git_ok(&source, &["add", "scripts/check_readonly.py"]);
+    git_ok(&source, &["commit", "-m", "add readonly checker"]);
+    let trunk = git_ok(&source, &["rev-parse", "HEAD"]);
+    assert_ne!(trunk, base_trunk);
+
+    git_ok(&source, &["checkout", "-b", "pr-ro", &trunk]);
+    fs::write(source.join("a.txt"), "a1\na2\n").unwrap();
+    git_ok(&source, &["add", "a.txt"]);
+    git_ok(&source, &["commit", "-m", "small change"]);
+    let pr_head = git_ok(&source, &["rev-parse", "HEAD"]);
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "readonly", &source).unwrap();
+    let check = TrunkCheckCommand {
+        spec: CandidateCheckSpec {
+            name: String::from("readonly-enforcement"),
+            class: CheckClass::WholeTree,
+            fast: true,
+            requires_sandbox: false,
+        },
+        program: String::from(python_exe()),
+        args: vec![
+            String::from("{tool}/scripts/check_readonly.py"),
+            String::from("{tree}"),
+        ],
+        checker_paths: vec![String::from("scripts/check_readonly.py")],
+        timeout: Duration::from_secs(15),
+        sandbox: None,
+    };
+
+    let report = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[QueuedHead {
+                change_id: 1,
+                revision: pr_head,
+            }],
+            &[check],
+        )
+        .unwrap();
+
+    assert!(
+        report.complete,
+        "diagnostic: {:?}",
+        report.steps[0].checks[0].diagnostic
+    );
+    assert_eq!(report.steps[0].checks[0].verdict, CheckVerdict::Pass);
+    assert_eq!(
+        fs::read_dir(mirror.scratch_dir()).unwrap().count(),
+        0,
+        "ScratchGuard must cleanly remove read-only materialized trees"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
