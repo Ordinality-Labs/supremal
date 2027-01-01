@@ -629,7 +629,7 @@ function start() {
     const reviews = tabs[active].dataset.view === "reviews";
     const repositories = active === repoIndex;
     const markup = renderStatus((reviews || repositories) && data ? { data_status: "ready" } : data, {
-      offline: !navigator.onLine || failures.has(active),
+      offline: failures.has(active),
       loading: pending.has(active),
     });
     if (status.innerHTML !== markup) status.innerHTML = markup;
@@ -683,7 +683,7 @@ function start() {
       if (index === active) {
         paint();
         const data = cache.get(index);
-        const offline = !navigator.onLine || failures.has(index);
+        const offline = failures.has(index);
         const status = viewStatus(data, { offline }, plainText);
         const view = t(tabs[index].dataset.view);
         const complete = t(offline || data?.data_status === "offline"
@@ -918,7 +918,6 @@ function start() {
     panels[active].focus();
   });
   window.addEventListener("hashchange", fromHash);
-  window.addEventListener("offline", paint);
   window.addEventListener("online", () => load(active));
   fromHash();
 }
