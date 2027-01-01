@@ -8,10 +8,10 @@ mod tests;
 
 use std::fmt::Write as _;
 use std::io::{self, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,7 @@ pub use contract::openapi_document;
 const POLL: Duration = Duration::from_millis(50);
 const BACKUP_POLL: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+const OVERLOAD_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_CONNECTIONS: usize = 32;
 const MAX_PAGE: usize = 100;
 
@@ -45,7 +46,17 @@ struct State {
     db: PathBuf,
     storage: StorageConfig,
     stop: AtomicBool,
+    stop_mu: Mutex<()>,
+    stop_cv: Condvar,
     actions: Option<actions::Actions>,
+}
+
+impl State {
+    fn signal_stop(&self) {
+        let _guard = self.stop_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop.store(true, Ordering::Release);
+        self.stop_cv.notify_all();
+    }
 }
 
 impl Server {
@@ -74,7 +85,6 @@ impl Server {
             StorageConfig::load(&StorageConfig::data_root(Some(db))).map_err(io::Error::other)?;
         let listener = TcpListener::bind(addr)?;
         let addr = listener.local_addr()?;
-        listener.set_nonblocking(true)?;
         let mut entropy = [0; 32];
         getrandom::fill(&mut entropy).map_err(|err| io::Error::other(err.to_string()))?;
         let token = entropy
@@ -91,6 +101,8 @@ impl Server {
             db: db.to_owned(),
             storage,
             stop: AtomicBool::new(false),
+            stop_mu: Mutex::new(()),
+            stop_cv: Condvar::new(),
             actions,
         });
         let thread = {
@@ -119,8 +131,13 @@ impl Server {
     }
 
     pub fn shutdown(mut self) -> io::Result<()> {
-        self.state.stop.store(true, Ordering::Relaxed);
+        self.wake_and_stop();
         self.join()
+    }
+
+    fn wake_and_stop(&self) {
+        self.state.signal_stop();
+        let _ = TcpStream::connect_timeout(&self.addr, OVERLOAD_WRITE_TIMEOUT);
     }
 
     fn join(&mut self) -> io::Result<()> {
@@ -134,56 +151,66 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.state.stop.store(true, Ordering::Relaxed);
-        let _ = self.join();
+        if self.thread.is_some() {
+            self.wake_and_stop();
+            let _ = self.join();
+        }
+    }
+}
+
+fn backup_loop(state: &Arc<State>) {
+    let data_root = StorageConfig::data_root(Some(&state.db));
+    loop {
+        if state.stop.load(Ordering::Acquire) {
+            break;
+        }
+        if let Ok(Some(backup_state)) = forge_store::backup::BackupState::load_optional(&data_root)
+            && backup_state.is_due(claims::now_ms())
+        {
+            let source = forge_store::export::ExportSource::with_database(
+                data_root.clone(),
+                state.db.clone(),
+            );
+            let _ =
+                forge_store::backup::run_scheduled_backup(&source, claims::now_ms(), false, None);
+        }
+        let guard = state.stop_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let (_guard, _) = state
+            .stop_cv
+            .wait_timeout_while(guard, BACKUP_POLL, |_| !state.stop.load(Ordering::Acquire))
+            .unwrap_or_else(|e| e.into_inner());
     }
 }
 
 fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
-    let backup_running = Arc::new(AtomicBool::new(false));
-    let mut last_backup_check: Option<Instant> = None;
+    let backup_thread = {
+        let state = Arc::clone(state);
+        thread::Builder::new()
+            .name("sup-backup".into())
+            .spawn(move || backup_loop(&state))?
+    };
     let result = loop {
-        workers.retain(|worker| !worker.is_finished());
-        if state.stop.load(Ordering::Relaxed) {
+        if state.stop.load(Ordering::Acquire) {
             break Ok(());
         }
-        if !backup_running.load(Ordering::Relaxed)
-            && last_backup_check.is_none_or(|t| t.elapsed() >= BACKUP_POLL)
-        {
-            last_backup_check = Some(Instant::now());
-            let data_root = StorageConfig::data_root(Some(&state.db));
-            if let Ok(Some(backup_state)) =
-                forge_store::backup::BackupState::load_optional(&data_root)
-                && backup_state.is_due(claims::now_ms())
-                && backup_running
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                let db = state.db.clone();
-                let flag = Arc::clone(&backup_running);
-                if let Ok(worker) = thread::Builder::new().spawn(move || {
-                    let source = forge_store::export::ExportSource::with_database(data_root, db);
-                    let _ = forge_store::backup::run_scheduled_backup(
-                        &source,
-                        claims::now_ms(),
-                        false,
-                        None,
-                    );
-                    flag.store(false, Ordering::Release);
-                }) {
-                    workers.push(worker);
-                } else {
-                    backup_running.store(false, Ordering::Release);
-                }
-            }
-        }
-        if workers.len() >= MAX_CONNECTIONS {
-            thread::park_timeout(POLL);
-            continue;
-        }
         match listener.accept() {
-            Ok((stream, peer)) if peer.ip().is_loopback() => {
+            Ok((mut stream, peer)) => {
+                if state.stop.load(Ordering::Acquire) {
+                    break Ok(());
+                }
+                if !peer.ip().is_loopback() {
+                    continue;
+                }
+                workers.retain(|worker| !worker.is_finished());
+                if workers.len() >= MAX_CONNECTIONS {
+                    let _ = stream.set_write_timeout(Some(OVERLOAD_WRITE_TIMEOUT));
+                    let fault =
+                        Fault::new(503, "server_overloaded", "server connection limit reached");
+                    let _ = http::json_reply(&mut stream, fault.status, &fault.json());
+                    let _ = stream.shutdown(Shutdown::Write);
+                    continue;
+                }
                 let state = Arc::clone(state);
                 let worker = thread::Builder::new().spawn(move || {
                     let _ = serve(stream, &state);
@@ -193,13 +220,12 @@ fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
                     Err(error) => break Err(error),
                 }
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::park_timeout(POLL),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => break Err(e),
         }
     };
-    state.stop.store(true, Ordering::Relaxed);
+    state.signal_stop();
+    let _ = backup_thread.join();
     for worker in workers {
         let _ = worker.join();
     }
@@ -299,6 +325,7 @@ fn reply(
             request.body(stream, buffered)
         });
     }
+    let started = Instant::now();
     let page = match route {
         Next | Incidents | Claims | Actions | Reviews | ReviewDrafts => Some(Page::parse(&params)?),
         DeleteReviewDraft => {
@@ -310,18 +337,31 @@ fn reply(
             None
         }
     };
-    let value = match route {
+    let mut value = match route {
         Trunk => views::trunk(),
         Next => views::next(page.map(|page| page.limit)),
         Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
         Incidents => views::incidents(),
-        Doctor => views::doctor(
-            SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
-            Ok(&state.storage),
-            forge_store::backup::BackupState::load_optional(&StorageConfig::data_root(Some(
-                &state.db,
-            ))),
-        ),
+        Doctor => {
+            let (warnings, metrics) = match SqliteStore::open_readonly(&state.db) {
+                Ok(store) => (store.queue_pause_warnings(), store.doctor_metrics()),
+                Err(err) => {
+                    let message = err.to_string();
+                    (
+                        Err(forge_store::StoreError::InvalidInput(message.clone())),
+                        Err(forge_store::StoreError::InvalidInput(message)),
+                    )
+                }
+            };
+            views::doctor(
+                warnings,
+                metrics,
+                Ok(&state.storage),
+                forge_store::backup::BackupState::load_optional(&StorageConfig::data_root(Some(
+                    &state.db,
+                ))),
+            )
+        }
         Landing => views::landing_report(),
         OpenApi => openapi_document(),
         Claims => {
@@ -394,6 +434,13 @@ fn reply(
         SubmitAction => return actions::submit(state, request, stream, buffered),
         Events | Repos(_) => unreachable!(),
     };
+    if route != OpenApi {
+        let budget_ms = match route {
+            Next => views::NEXT_BUDGET_MS,
+            _ => views::API_VIEW_BUDGET_MS,
+        };
+        views::BudgetReport::measure(started.elapsed(), budget_ms).apply_to_envelope(&mut value);
+    }
     Ok((200, value))
 }
 

@@ -197,10 +197,13 @@ fn rehearsal_discovers_heads_caches_pairs_and_surfaces_queue_guidance() {
     assert_eq!(data["pairs"][0]["conflict_paths"][0], "path.txt");
     assert_eq!(data["landing_order"]["direct_conflicts"], 1);
     assert_eq!(data["landing_order"]["landing_order_conflicts"], 1);
-    assert_eq!(
-        data,
-        json(&repo.run("rehearse", &args, 0), "rehearse", true)
-    );
+    let mut cached = json(&repo.run("rehearse", &args, 0), "rehearse", true);
+    let mut expected = data.clone();
+    assert!(expected["elapsed_ms"].is_u64());
+    assert!(cached["elapsed_ms"].is_u64());
+    expected.as_object_mut().unwrap().remove("elapsed_ms");
+    cached.as_object_mut().unwrap().remove("elapsed_ms");
+    assert_eq!(expected, cached);
     let text = String::from_utf8(repo.run("rehearse", &["--landing-order"], 0).stdout).unwrap();
     assert!(text.contains("Rehearsal: conflicts"));
     assert!(text.contains("path.txt"));

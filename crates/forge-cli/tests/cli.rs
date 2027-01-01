@@ -1397,3 +1397,184 @@ fn rehearse_rejects_bad_arguments_and_unreadable_input() {
     let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(body["ok"], false);
 }
+
+#[test]
+fn next_and_rehearse_emit_section_19_budget_fields() {
+    let next_out = run(&["next", "--json"]);
+    assert_eq!(next_out.status.code(), Some(0));
+    let next_json: serde_json::Value = serde_json::from_slice(&next_out.stdout).unwrap();
+    assert_eq!(next_json["ok"], true);
+    assert!(next_json["data"]["elapsed_ms"].is_u64());
+    assert_eq!(next_json["data"]["budget_ms"], 200);
+    assert_eq!(next_json["data"]["budget_missed"], false);
+
+    let root = std::env::temp_dir().join(format!("sup-rehearse-budget-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Test User"]);
+    git(&["config", "user.email", "test@example.com"]);
+    std::fs::write(root.join("file.txt"), "base\n").unwrap();
+    git(&["add", "file.txt"]);
+    git(&["commit", "-m", "base"]);
+    git(&["checkout", "-b", "feature-one"]);
+    std::fs::write(root.join("one.txt"), "one\n").unwrap();
+    git(&["add", "one.txt"]);
+    git(&["commit", "-m", "one"]);
+    git(&["checkout", "main"]);
+
+    let single = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args(["rehearse", "--repo"])
+        .arg(&root)
+        .args(["--trunk", "main", "--head", "feature-one", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        single.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&single.stderr)
+    );
+    let single_json: serde_json::Value = serde_json::from_slice(&single.stdout).unwrap();
+    assert_eq!(single_json["ok"], true);
+    assert!(single_json["data"]["elapsed_ms"].is_u64());
+    assert_eq!(single_json["data"]["budget_ms"], 2_000);
+    assert_eq!(single_json["data"]["budget_missed"], false);
+
+    git(&["checkout", "-b", "feature-two"]);
+    std::fs::write(root.join("two.txt"), "two\n").unwrap();
+    git(&["add", "two.txt"]);
+    git(&["commit", "-m", "two"]);
+    git(&["checkout", "main"]);
+
+    let multi = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args(["rehearse", "--repo"])
+        .arg(&root)
+        .args([
+            "--trunk",
+            "main",
+            "--head",
+            "feature-one",
+            "--head",
+            "feature-two",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        multi.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&multi.stderr)
+    );
+    let multi_json: serde_json::Value = serde_json::from_slice(&multi.stdout).unwrap();
+    assert_eq!(multi_json["ok"], true);
+    assert!(multi_json["data"]["elapsed_ms"].is_u64());
+    assert_eq!(multi_json["data"]["budget_ms"], 45_000);
+    assert_eq!(multi_json["data"]["budget_missed"], false);
+
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn doctor_reports_live_disk_use_and_unevaluated_checks_with_fresh_defaults() {
+    let root = std::env::temp_dir().join(format!("sup-doctor-metrics-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let db_path = root.join("supremal.db");
+
+    // Fresh workspace with no SQLite file yet.
+    let fresh = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env("SUP_DATA_DIR", &root)
+        .env("SUP_STORE_PATH", &db_path)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(fresh.status.code(), Some(0));
+    let fresh_json: serde_json::Value = serde_json::from_slice(&fresh.stdout).unwrap();
+    assert_eq!(fresh_json["ok"], true);
+    let find = |body: &serde_json::Value, check: &str| {
+        body["data"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["check"] == check)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(find(&fresh_json, "disk_use")["value"], "0B");
+    assert_eq!(find(&fresh_json, "api_allowance_left")["status"], "unknown");
+    assert_eq!(
+        find(&fresh_json, "api_allowance_left")["value"],
+        "not_connected"
+    );
+    assert_eq!(find(&fresh_json, "unevaluated_checks")["value"], "0");
+
+    // Populate SQLite store with unevaluated checks and rate budget.
+    let mut store = forge_store::SqliteStore::open(&db_path).unwrap();
+    store
+        .upsert_rate_budget(&forge_store::RateBudgetRecord {
+            provider: "github".into(),
+            instance: "github.com".into(),
+            account: "acct-1".into(),
+            hourly_limit: 5000,
+            window_start_ms: 1_000,
+            spent: 100,
+            last_remaining: Some(450),
+            remote_limit: Some(5000),
+            reset_at_ms: Some(i64::MAX),
+            reset_at_raw: None,
+            updated_at_ms: 2_000,
+        })
+        .unwrap();
+    drop(store);
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "INSERT INTO ci_results (provider, instance, repository, reporter_trust, conclusion)
+         VALUES ('github', 'github.com', 'org/repo', 'trusted', NULL)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO ci_results (provider, instance, repository, reporter_trust, conclusion)
+         VALUES ('github', 'github.com', 'org/repo', 'unknown', 'success')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let live = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env("SUP_DATA_DIR", &root)
+        .env("SUP_STORE_PATH", &db_path)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(live.status.code(), Some(0));
+    let live_json: serde_json::Value = serde_json::from_slice(&live.stdout).unwrap();
+    assert_eq!(live_json["ok"], true);
+    let disk = find(&live_json, "disk_use");
+    assert_eq!(disk["status"], "ok");
+    assert_ne!(disk["value"], "0B");
+    let unevaluated = find(&live_json, "unevaluated_checks");
+    assert_eq!(unevaluated["status"], "warning");
+    assert_eq!(unevaluated["value"], "2");
+    assert_ne!(unevaluated["next_step"], "none");
+    let allowance = find(&live_json, "api_allowance_left");
+    assert_eq!(allowance["status"], "ok");
+    assert_eq!(allowance["value"], "450");
+
+    std::fs::remove_dir_all(&root).unwrap();
+}

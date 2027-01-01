@@ -718,6 +718,142 @@ impl SqliteStore {
         Ok(result == "ok")
     }
 
+    /// Read live store diagnostics for `sup doctor` without taking the writer lock.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Wall clock adapter for doctor staleness checks"
+    )]
+    pub fn doctor_metrics(&self) -> Result<DoctorMetrics, StoreError> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        self.doctor_metrics_at(now_ms)
+    }
+
+    /// Read live store diagnostics at a specific wall-clock timestamp (ms since Unix epoch).
+    pub fn doctor_metrics_at(&self, now_ms: i64) -> Result<DoctorMetrics, StoreError> {
+        let disk_use_bytes = sqlite_disk_use_bytes(&self.path);
+        let unevaluated_checks = self.count_unevaluated_checks()?;
+        let (connected_repositories, stalled_reads) = self.count_repository_reads(now_ms)?;
+        let api_allowance_left = self.min_api_allowance_left(now_ms)?;
+        Ok(DoctorMetrics {
+            disk_use_bytes,
+            unevaluated_checks,
+            stalled_reads,
+            connected_repositories,
+            api_allowance_left,
+        })
+    }
+
+    fn table_exists(&self, name: &str) -> Result<bool, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+                [name],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::from)
+    }
+
+    fn count_unevaluated_checks(&self) -> Result<u64, StoreError> {
+        let mut total = 0u64;
+        if self.table_exists("ci_results")? {
+            let count: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM ci_results
+                 WHERE conclusion IS NULL OR reporter_trust = 'unknown'",
+                [],
+                |row| row.get(0),
+            )?;
+            total = total.saturating_add(u64::try_from(count).unwrap_or(0));
+        }
+        if self.table_exists("dispatched_runs")? {
+            let count: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM dispatched_runs WHERE conclusion IS NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            total = total.saturating_add(u64::try_from(count).unwrap_or(0));
+        }
+        Ok(total)
+    }
+
+    fn count_repository_reads(&self, now_ms: i64) -> Result<(u64, u64), StoreError> {
+        const STALLED_READ_THRESHOLD_MS: i64 = 5 * 60 * 1000;
+        if !self.table_exists("repository_bindings")? {
+            return Ok((0, 0));
+        }
+        let has_cache = self.table_exists("repository_cache")?;
+        let has_observations = self.table_exists("observations")?;
+        let stale_before_ms = now_ms.saturating_sub(STALLED_READ_THRESHOLD_MS);
+        let mut stmt = self
+            .conn
+            .prepare("SELECT provider, instance, repository, account FROM repository_bindings")?;
+        let bindings = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let connected = u64::try_from(bindings.len()).unwrap_or(u64::MAX);
+        let mut stalled = 0u64;
+        for (provider, instance, repository, account) in bindings {
+            let latest_obs: Option<i64> = if has_observations {
+                self.conn.query_row(
+                    "SELECT MAX(observed_at_ms) FROM observations
+                     WHERE provider = ?1 AND instance = ?2 AND account = ?3",
+                    params![provider, instance, account],
+                    |row| row.get(0),
+                )?
+            } else {
+                None
+            };
+            let is_stalled = match latest_obs {
+                Some(ts) => ts < stale_before_ms,
+                None => {
+                    if has_cache {
+                        let cached: bool = self.conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM repository_cache
+                             WHERE account = ?1 AND repository = ?2)",
+                            params![account, repository],
+                            |row| row.get(0),
+                        )?;
+                        !cached
+                    } else {
+                        true
+                    }
+                }
+            };
+            if is_stalled {
+                stalled = stalled.saturating_add(1);
+            }
+        }
+        Ok((connected, stalled))
+    }
+
+    fn min_api_allowance_left(&self, now_ms: i64) -> Result<Option<u64>, StoreError> {
+        if !self.table_exists("rate_budgets")? {
+            return Ok(None);
+        }
+        let budgets = self.list_rate_budgets()?;
+        let mut min_left: Option<u64> = None;
+        for record in budgets {
+            let remaining = if record.reset_at_ms.is_some_and(|reset| reset <= now_ms) {
+                record.remote_limit.unwrap_or(record.hourly_limit)
+            } else {
+                record
+                    .last_remaining
+                    .unwrap_or_else(|| record.hourly_limit.saturating_sub(record.spent))
+            };
+            let remaining = u64::from(remaining);
+            min_left = Some(min_left.map_or(remaining, |cur| cur.min(remaining)));
+        }
+        Ok(min_left)
+    }
+
     /// Restrict the SQLite database file to at most `pages` pages (used to
     /// simulate full-disk conditions deterministically in tests).
     #[cfg(test)]
@@ -726,6 +862,39 @@ impl SqliteStore {
             .execute_batch(&format!("PRAGMA max_page_count = {pages};"))?;
         Ok(())
     }
+}
+
+/// Live store diagnostics reported by `sup doctor` and `GET /api/v1/doctor`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DoctorMetrics {
+    pub disk_use_bytes: u64,
+    pub unevaluated_checks: u64,
+    pub stalled_reads: u64,
+    pub connected_repositories: u64,
+    pub api_allowance_left: Option<u64>,
+}
+
+/// Read doctor diagnostics without creating a database or taking the writer lock.
+pub fn doctor_metrics() -> Result<DoctorMetrics, StoreError> {
+    let Some(path) = SqliteStore::configured_path() else {
+        return Ok(DoctorMetrics::default());
+    };
+    if !path.try_exists()? {
+        return Ok(DoctorMetrics::default());
+    }
+    SqliteStore::open_readonly(path)?.doctor_metrics()
+}
+
+fn sqlite_disk_use_bytes(db_path: &Path) -> u64 {
+    let file_size = |path: &Path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let sidecar = |suffix: &str| {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push(suffix);
+        PathBuf::from(os)
+    };
+    file_size(db_path)
+        .saturating_add(file_size(&sidecar("-wal")))
+        .saturating_add(file_size(&sidecar("-shm")))
 }
 
 const ACTION_SELECT: &str =

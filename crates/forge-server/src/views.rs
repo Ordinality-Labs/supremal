@@ -1,10 +1,58 @@
 //! JSON responses shared by the CLI and the local API.
 
+use std::time::Duration;
+
 use forge_store::backup::{BackupState, format_interval, format_utc_timestamp};
-use forge_store::{StorageConfig, StoreError};
+use forge_store::{DoctorMetrics, StorageConfig, StoreError};
 use serde_json::{Value, json};
 
 use crate::SCHEMA;
+
+/// Design §19 performance budgets (p95 targets in milliseconds).
+pub const NEXT_BUDGET_MS: u64 = 200;
+pub const REHEARSE_SINGLE_BUDGET_MS: u64 = 2_000;
+pub const REHEARSE_FULL_BUDGET_MS: u64 = 45_000;
+pub const API_VIEW_BUDGET_MS: u64 = 1_000;
+
+const DISK_USE_WARNING_BYTES: u64 = 1024 * 1024 * 1024;
+const API_ALLOWANCE_LOW_THRESHOLD: u64 = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetReport {
+    pub elapsed_ms: u64,
+    pub budget_ms: u64,
+    pub budget_missed: bool,
+}
+
+impl BudgetReport {
+    pub fn measure(elapsed: Duration, budget_ms: u64) -> Self {
+        let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        Self {
+            elapsed_ms,
+            budget_ms,
+            budget_missed: elapsed_ms > budget_ms,
+        }
+    }
+
+    pub fn apply_to_data(self, data: &mut Value) {
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("elapsed_ms".into(), json!(self.elapsed_ms));
+            obj.insert("budget_ms".into(), json!(self.budget_ms));
+            obj.insert("budget_missed".into(), json!(self.budget_missed));
+        }
+    }
+
+    pub fn apply_to_envelope(self, response: &mut Value) {
+        if let Some(obj) = response.as_object_mut() {
+            if let Some(data) = obj.get_mut("data") {
+                self.apply_to_data(data);
+            }
+            if self.budget_missed {
+                obj.insert("ok".into(), json!(false));
+            }
+        }
+    }
+}
 
 pub fn envelope(command: &str, ok: bool, data: Value) -> Value {
     json!({"schema": SCHEMA, "command": command, "ok": ok, "data": data})
@@ -55,18 +103,118 @@ pub fn incidents() -> Value {
     )
 }
 
+fn format_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    if bytes < KIB {
+        format!("{bytes}B")
+    } else if bytes < MIB {
+        format!("{:.1}KiB", bytes as f64 / KIB as f64)
+    } else if bytes < GIB {
+        format!("{:.1}MiB", bytes as f64 / MIB as f64)
+    } else {
+        format!("{:.1}GiB", bytes as f64 / GIB as f64)
+    }
+}
+
 pub fn doctor(
     warnings: Result<Vec<String>, StoreError>,
+    metrics: Result<DoctorMetrics, StoreError>,
     config: Result<&StorageConfig, &StoreError>,
     backup: Result<Option<BackupState>, StoreError>,
 ) -> Value {
-    let mut findings = vec![
-        json!({"check":"stalled_reads","status":"ok","value":"0","next_step":"none"}),
-        json!({"check":"unevaluated_checks","status":"ok","value":"0","next_step":"none"}),
-        json!({"check":"disk_use","status":"ok","value":"0B","next_step":"none"}),
-        json!({"check":"api_allowance_left","status":"unknown","value":"not_connected","next_step":"run sup init to configure a repository"}),
-        json!({"check":"endpoints_contacted","status":"ok","value":"none","next_step":"none"}),
-    ];
+    let mut findings = match metrics {
+        Ok(metrics) => {
+            let (stalled_status, stalled_next) = if metrics.stalled_reads == 0 {
+                ("ok", "none")
+            } else {
+                (
+                    "warning",
+                    "check host connectivity and sync bound repositories",
+                )
+            };
+            let (unevaluated_status, unevaluated_next) = if metrics.unevaluated_checks == 0 {
+                ("ok", "none")
+            } else {
+                (
+                    "warning",
+                    "inspect pending or untrusted checks with sup trunk",
+                )
+            };
+            let (disk_status, disk_next) = if metrics.disk_use_bytes >= DISK_USE_WARNING_BYTES {
+                ("warning", "run sup backup and prune old cache data")
+            } else {
+                ("ok", "none")
+            };
+            let (allowance_status, allowance_value, allowance_next) =
+                match metrics.api_allowance_left {
+                    Some(0) => (
+                        "warning",
+                        "0".to_owned(),
+                        "wait for the host API rate limit window to reset",
+                    ),
+                    Some(left) if left < API_ALLOWANCE_LOW_THRESHOLD => (
+                        "warning",
+                        left.to_string(),
+                        "reduce host polling until the API rate limit resets",
+                    ),
+                    Some(left) => ("ok", left.to_string(), "none"),
+                    None if metrics.connected_repositories > 0 => (
+                        "unknown",
+                        "unmeasured".to_owned(),
+                        "sync a connected repository to record API allowance",
+                    ),
+                    None => (
+                        "unknown",
+                        "not_connected".to_owned(),
+                        "run sup init to configure a repository",
+                    ),
+                };
+            vec![
+                json!({
+                    "check": "stalled_reads",
+                    "status": stalled_status,
+                    "value": metrics.stalled_reads.to_string(),
+                    "next_step": stalled_next,
+                }),
+                json!({
+                    "check": "unevaluated_checks",
+                    "status": unevaluated_status,
+                    "value": metrics.unevaluated_checks.to_string(),
+                    "next_step": unevaluated_next,
+                }),
+                json!({
+                    "check": "disk_use",
+                    "status": disk_status,
+                    "value": format_bytes(metrics.disk_use_bytes),
+                    "next_step": disk_next,
+                }),
+                json!({
+                    "check": "api_allowance_left",
+                    "status": allowance_status,
+                    "value": allowance_value,
+                    "next_step": allowance_next,
+                }),
+                json!({
+                    "check": "endpoints_contacted",
+                    "status": "ok",
+                    "value": "none",
+                    "next_step": "none",
+                }),
+            ]
+        }
+        Err(err) => {
+            let reason = redact_secrets(&err.to_string());
+            vec![
+                json!({"check":"stalled_reads","status":"error","value":reason,"next_step":"check access to the Supremal store"}),
+                json!({"check":"unevaluated_checks","status":"error","value":"unknown","next_step":"check access to the Supremal store"}),
+                json!({"check":"disk_use","status":"error","value":"0B","next_step":"check access to the Supremal store"}),
+                json!({"check":"api_allowance_left","status":"unknown","value":"not_connected","next_step":"run sup init to configure a repository"}),
+                json!({"check":"endpoints_contacted","status":"ok","value":"none","next_step":"none"}),
+            ]
+        }
+    };
     let (warnings, next_step) = match warnings {
         Ok(warnings) => (warnings, "check the Mergify queue with the operator"),
         Err(_) => (
@@ -80,7 +228,6 @@ pub fn doctor(
             "value":redact_secrets(&warning),"next_step":next_step
         })
     }));
-    let ok = config.is_ok();
     let storage: Vec<_> = match config {
         Ok(config) => config.role_statuses().into_iter().map(|status| {
             let authority = if status.authoritative { "authoritative" } else { "rebuildable" };
@@ -159,6 +306,7 @@ pub fn doctor(
             Value::Null
         }
     };
+    let ok = !findings.iter().any(|finding| finding["status"] == "error");
     envelope(
         "doctor",
         ok,

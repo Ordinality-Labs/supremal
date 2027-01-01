@@ -185,7 +185,14 @@ fn rejects_non_loopback_and_rotates_tokens() {
     server.shutdown().unwrap();
     let v6 = Server::bind("[::1]:0".parse().unwrap(), &db.0).unwrap();
     assert_ne!(v6.session_token(), first);
-    assert_eq!(get(&v6, "/api/v1/trunk"), views::trunk());
+    let mut trunk = get(&v6, "/api/v1/trunk");
+    assert!(trunk["data"]["elapsed_ms"].is_u64());
+    assert_eq!(trunk["data"]["budget_ms"], views::API_VIEW_BUDGET_MS);
+    assert_eq!(trunk["data"]["budget_missed"], false);
+    for key in ["elapsed_ms", "budget_ms", "budget_missed"] {
+        trunk["data"].as_object_mut().unwrap().remove(key);
+    }
+    assert_eq!(trunk, views::trunk());
 }
 
 #[test]
@@ -817,4 +824,120 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(sends.load(Ordering::Relaxed), 3);
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn loopback_next_latency_is_sub_10ms_and_shutdown_wakes_immediately() {
+    let db = Database::new();
+    let server = db.bind();
+    // Warm up one request to avoid first-touch scheduling jitter.
+    let _ = get(&server, "/api/v1/next");
+    let mut latencies_ms = Vec::new();
+    for _ in 0..10 {
+        let started = Instant::now();
+        let body = get(&server, "/api/v1/next");
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["data"]["budget_ms"], views::NEXT_BUDGET_MS);
+        assert_eq!(body["data"]["budget_missed"], false);
+        assert!(body["data"]["elapsed_ms"].is_u64());
+        latencies_ms.push(elapsed_ms);
+    }
+    latencies_ms.sort_by(|a, b| a.total_cmp(b));
+    let p50 = latencies_ms[latencies_ms.len() / 2];
+    assert!(
+        p50 < 10.0,
+        "expected sub-10ms loopback median latency, got {p50:.2}ms ({latencies_ms:?})"
+    );
+    let shutdown_started = Instant::now();
+    server.shutdown().unwrap();
+    assert!(
+        shutdown_started.elapsed() < Duration::from_millis(500),
+        "shutdown took too long: {:?}",
+        shutdown_started.elapsed()
+    );
+}
+
+#[test]
+fn saturated_server_returns_immediate_503_with_retry_after() {
+    let db = Database::new();
+    let server = db.bind();
+    let mut held = Vec::with_capacity(MAX_CONNECTIONS);
+    for _ in 0..MAX_CONNECTIONS {
+        let stream = TcpStream::connect(server.local_addr()).unwrap();
+        held.push(stream);
+    }
+    // Give the accept thread a brief moment to spawn workers for the held connections.
+    thread::park_timeout(Duration::from_millis(50));
+
+    let started = Instant::now();
+    let (status, headers, body) = request(
+        &server,
+        &format!("{}\r\n", head(&server, "GET", "/api/v1/next")),
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(status, 503, "{headers}\n{body}");
+    assert!(
+        headers.contains("Retry-After: 1\r\n"),
+        "missing Retry-After header: {headers}"
+    );
+    let json: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["error"]["code"], "server_overloaded");
+    assert_eq!(json["error"]["status"], 503);
+    assert_eq!(json["error"]["retryable"], true);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "503 rejection stalled for {elapsed:?}"
+    );
+
+    drop(held);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn budget_report_marks_ok_false_when_missed_and_doctor_reports_live_metrics() {
+    let mut missed_envelope = views::next(None);
+    let report = views::BudgetReport::measure(Duration::from_millis(250), views::NEXT_BUDGET_MS);
+    assert!(report.budget_missed);
+    report.apply_to_envelope(&mut missed_envelope);
+    assert_eq!(missed_envelope["ok"], false);
+    assert_eq!(missed_envelope["data"]["elapsed_ms"], 250);
+    assert_eq!(missed_envelope["data"]["budget_ms"], views::NEXT_BUDGET_MS);
+    assert_eq!(missed_envelope["data"]["budget_missed"], true);
+
+    let db = Database::new();
+    let server = db.bind();
+    let store = SqliteStore::open(&db.0).unwrap();
+    store
+        .append_ci_result(
+            forge_store::ci_evidence::CiScope {
+                provider: "github",
+                instance: "github.com",
+                repository: "org/repo",
+            },
+            &forge_core::ci_evidence::CiResult {
+                binding: forge_core::ci_evidence::CheckBinding::default(),
+                reporter_trust: forge_core::ci_evidence::ReporterTrust::Unknown,
+                attempt: Some(1),
+                conclusion: None,
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    let doctor = get(&server, "/api/v1/doctor");
+    assert_eq!(doctor["ok"], true);
+    assert_eq!(doctor["data"]["budget_ms"], views::API_VIEW_BUDGET_MS);
+    assert_eq!(doctor["data"]["budget_missed"], false);
+    let findings = doctor["data"]["findings"].as_array().unwrap();
+    let disk = findings.iter().find(|f| f["check"] == "disk_use").unwrap();
+    assert_ne!(disk["value"], "0B", "expected non-zero live disk_use");
+    let unevaluated = findings
+        .iter()
+        .find(|f| f["check"] == "unevaluated_checks")
+        .unwrap();
+    assert_eq!(unevaluated["status"], "warning");
+    assert_eq!(unevaluated["value"], "1");
+    assert_ne!(unevaluated["next_step"], "none");
 }

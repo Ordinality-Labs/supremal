@@ -72,7 +72,18 @@ fn serve_and_cli_json_agree_including_store_doctor_warnings() {
         conn.read_to_string(&mut raw).unwrap();
         let (head, body) = raw.split_once("\r\n\r\n").unwrap();
         assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
-        let http: Value = serde_json::from_str(body).unwrap();
+        let mut http: Value = serde_json::from_str(body).unwrap();
+        assert!(http["data"]["elapsed_ms"].is_u64(), "{target}: {http}");
+        assert!(http["data"]["budget_ms"].is_u64(), "{target}: {http}");
+        assert_eq!(http["data"]["budget_missed"], false, "{target}: {http}");
+        let mut cli = cli;
+        for value in [&mut http, &mut cli] {
+            if let Some(data) = value["data"].as_object_mut() {
+                data.remove("elapsed_ms");
+                data.remove("budget_ms");
+                data.remove("budget_missed");
+            }
+        }
         assert_eq!(http, cli, "{target}");
     }
     drop(child);

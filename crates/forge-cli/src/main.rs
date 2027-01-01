@@ -314,7 +314,10 @@ fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
 }
 
 fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
-    let response = views::next(limit);
+    let started = std::time::Instant::now();
+    let mut response = views::next(limit);
+    let budget = views::BudgetReport::measure(started.elapsed(), views::NEXT_BUDGET_MS);
+    budget.apply_to_envelope(&mut response);
     let data = &response["data"];
     if json {
         println!("{response}");
@@ -323,6 +326,12 @@ fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
             "Next steps: {} of {} open changes (partial: {}).",
             data["shown"], data["total"], data["partial"]
         );
+        if budget.budget_missed {
+            println!(
+                "WARNING: next exceeded performance budget ({} ms > {} ms).",
+                budget.elapsed_ms, budget.budget_ms
+            );
+        }
     }
     ExitCode::from(if response["ok"] == true {
         EXIT_OK
@@ -374,7 +383,12 @@ fn cmd_doctor(json: bool) -> ExitCode {
     let data_root = StorageConfig::data_root(SqliteStore::configured_path().as_deref());
     let config = StorageConfig::load(&data_root);
     let backup = forge_store::backup::BackupState::load_optional(&data_root);
-    let response = views::doctor(forge_store::queue_pause_warnings(), config.as_ref(), backup);
+    let response = views::doctor(
+        forge_store::queue_pause_warnings(),
+        forge_store::doctor_metrics(),
+        config.as_ref(),
+        backup,
+    );
     if json {
         println!("{response}");
     } else {

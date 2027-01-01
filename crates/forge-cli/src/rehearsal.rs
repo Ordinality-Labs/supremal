@@ -173,7 +173,14 @@ fn run_local(
         return failure(command, options.json, EXIT_FAILED, &error.to_string());
     }
     if command == "next" {
-        return output_next(&options, &heads, &labels, &report, backend.as_ref());
+        return output_next(
+            &options,
+            &heads,
+            &labels,
+            &report,
+            backend.as_ref(),
+            started,
+        );
     }
     let ord = match ord_rehearsal(options.repo, &trunk, &heads, &report, ord, remaining()) {
         Ok(ord) => ord,
@@ -186,6 +193,7 @@ fn run_local(
         &report,
         ord.as_ref(),
         backend.as_ref(),
+        started,
     )
 }
 
@@ -424,9 +432,17 @@ fn output_rehearsal(
     report: &Rehearsal,
     ord: Option<&OrdRehearsal>,
     jj: Option<&JujutsuGitBackend>,
+    started: Instant,
 ) -> ExitCode {
     let coverage = &report.coverage;
     let complete = coverage.complete() && ord.is_none_or(|ord| ord.complete);
+    let budget_ms = if coverage.heads_total <= 1 {
+        forge_server::views::REHEARSE_SINGLE_BUDGET_MS
+    } else {
+        forge_server::views::REHEARSE_FULL_BUDGET_MS
+    };
+    let budget = forge_server::views::BudgetReport::measure(started.elapsed(), budget_ms);
+    let ok = complete && !budget.budget_missed;
     let conflicts = report
         .trunk
         .iter()
@@ -509,7 +525,8 @@ fn output_rehearsal(
         if let Some(jj) = jj {
             data["jujutsu_git_backend"] = jj.json();
         }
-        emit_json("rehearse", complete, &data.to_string());
+        budget.apply_to_data(&mut data);
+        emit_json("rehearse", ok, &data.to_string());
     } else {
         if let Some(jj) = jj {
             jj.print();
@@ -570,8 +587,14 @@ fn output_rehearsal(
                 );
             }
         }
+        if budget.budget_missed {
+            println!(
+                "WARNING: rehearsal exceeded performance budget ({} ms > {} ms).",
+                budget.elapsed_ms, budget.budget_ms
+            );
+        }
     }
-    ExitCode::from(if complete { EXIT_OK } else { EXIT_INCOMPLETE })
+    ExitCode::from(if ok { EXIT_OK } else { EXIT_INCOMPLETE })
 }
 
 fn disagreement_code(kind: DisagreementKind) -> &'static str {
@@ -687,6 +710,7 @@ fn output_next(
     labels: &Labels,
     report: &Rehearsal,
     jj: Option<&JujutsuGitBackend>,
+    started: Instant,
 ) -> ExitCode {
     if !options.json
         && let Some(jj) = jj
@@ -792,6 +816,13 @@ fn output_next(
             })
         })
         .collect();
+    let budget_ms = if report.coverage.heads_total <= 1 {
+        forge_server::views::REHEARSE_SINGLE_BUDGET_MS
+    } else {
+        forge_server::views::REHEARSE_FULL_BUDGET_MS
+    };
+    let budget = forge_server::views::BudgetReport::measure(started.elapsed(), budget_ms);
+    let ok = !partial && !budget.budget_missed;
     if options.json {
         let mut data = json!({
             "items": items, "total": heads.len(), "shown": shown, "partial": partial,
@@ -799,14 +830,21 @@ fn output_next(
         if let Some(jj) = jj {
             data["jujutsu_git_backend"] = jj.json();
         }
-        emit_json("next", !partial, &data.to_string());
+        budget.apply_to_data(&mut data);
+        emit_json("next", ok, &data.to_string());
     } else {
         println!(
             "Next steps: {shown} of {} open changes (partial: {partial}).",
             heads.len()
         );
+        if budget.budget_missed {
+            println!(
+                "WARNING: next exceeded performance budget ({} ms > {} ms).",
+                budget.elapsed_ms, budget.budget_ms
+            );
+        }
     }
-    ExitCode::from(if partial { EXIT_INCOMPLETE } else { EXIT_OK })
+    ExitCode::from(if ok { EXIT_OK } else { EXIT_INCOMPLETE })
 }
 
 struct PersistentCache {
