@@ -24,6 +24,9 @@ Both SHA-1 and SHA-256 repositories
 are supported. Paths are relative to the repository root, including when
 `--repo` points to a working-copy subdirectory.
 
+Blame of an empty committed file at line one returns a complete empty page.
+Missing paths and line ranges beyond the file remain errors.
+
 History follows file renames. Continue with the returned `next_skip` as
 `--skip N`, using the same pinned revision and path. Blame returns `next_line`
 for `--start-line N`. These cursors are null when there is no next page or no

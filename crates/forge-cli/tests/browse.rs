@@ -217,3 +217,24 @@ fn ordinary_json_redacts_recognized_credentials_and_does_not_execute_markup() {
     );
     assert!(file["content"].as_str().unwrap().contains("[REDACTED]"));
 }
+
+#[test]
+fn empty_committed_file_has_complete_empty_blame() {
+    let repo = Repo::new();
+    fs::write(repo.0.join("empty.txt"), b"").unwrap();
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "empty file"]);
+    let result = data(repo.run("blame", &["--path", "empty.txt", "--json"]), 0);
+    assert_eq!(result["lines"], serde_json::json!([]));
+    assert_eq!(result["truncated"], false);
+    assert!(result["next_line"].is_null());
+    data(
+        repo.run(
+            "blame",
+            &["--path", "empty.txt", "--start-line", "2", "--json"],
+        ),
+        1,
+    );
+    let missing = data(repo.run("blame", &["--path", "missing.txt", "--json"]), 1);
+    assert!(missing["error"].is_string());
+}
