@@ -397,7 +397,7 @@ Supremal hosts bare repositories and runs Git's own `upload-pack` and `receive-p
 5. If it fails, attribute the failure (section 5). Trunk: open an incident and do not split. One change: remove it and keep the others in place. Combination or unknown: split, within a limit.
 6. Judge the trunk again after landing.
 
-The queue refuses to start if another merger is active on the branch. It runs in shadow, deciding without acting, before it is allowed to land anything.
+The queue refuses to start if another merger is active on the branch. Bounded representative shadow replay verifies its decisions without acting before production landing is enabled. No fixed-duration observation or minimum job count delays independent development or merging; production actions still require authorization and policy checks.
 
 ## 17. Agents
 

@@ -18,7 +18,8 @@ use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde_json::{Map, Value, json};
 
-use crate::migrations::{CURRENT_SCHEMA_VERSION, read_user_version};
+use crate::migrations::{CURRENT_SCHEMA_VERSION, MIRROR_SCHEMA_VERSION, read_user_version};
+use crate::mirror::mirror_repository_name;
 use crate::roles::{FileDigest, FileStore};
 use crate::{
     BareGitDataStore, FilesystemFileStore, SqliteStore, StorageConfig, StoreError, sha256_hex,
@@ -423,7 +424,57 @@ const EXPORT_TABLES: &[TableSpec] = &[
         order_by: "id",
         autoincrement_col: None,
     },
+    TableSpec {
+        name: "repository_mirrors",
+        columns: &[
+            "repo_id",
+            "direction",
+            "authority_kind",
+            "remote_address",
+            "local_path",
+            "retention_secs",
+            "state",
+            "stopped_reason",
+            "last_attempt_at_ms",
+            "last_success_at_ms",
+            "last_source_commit_at_ms",
+            "refs_behind",
+            "lag_reason",
+            "created_at_ms",
+            "updated_at_ms",
+        ],
+        order_by: "repo_id",
+        autoincrement_col: None,
+    },
+    TableSpec {
+        name: "mirror_retained_commits",
+        columns: &[
+            "id",
+            "repo_id",
+            "ref_name",
+            "old_oid",
+            "change_kind",
+            "retention_ref",
+            "retained_at_ms",
+            "expires_at_ms",
+        ],
+        order_by: "id",
+        autoincrement_col: None,
+    },
+    TableSpec {
+        name: "mirror_remote_refs",
+        columns: &["repo_id", "ref_name", "last_known_oid"],
+        order_by: "repo_id, ref_name",
+        autoincrement_col: None,
+    },
 ];
+
+fn mirror_table(name: &str) -> bool {
+    matches!(
+        name,
+        "repository_mirrors" | "mirror_retained_commits" | "mirror_remote_refs"
+    )
+}
 
 /// Source paths to include in an export bundle.
 #[derive(Debug, Clone)]
@@ -978,6 +1029,7 @@ pub fn export_bundle(
         parts.push(part_for_file(output_dir, &rel_path, "records")?);
     }
 
+    let git_repos = export_git_repos(source.git_dir.as_deref(), &tx)?;
     collect_reconnect_items(&tx, &mut reconnect)?;
     tx.finish()?;
     drop(conn);
@@ -1036,11 +1088,8 @@ pub fn export_bundle(
     // 3. Export bare Git repositories as standard `git bundle` files.
     let mut git_repositories = Vec::new();
     let mut total_git_refs = 0usize;
-    if let Some(git_dir) = &source.git_dir
-        && git_dir.try_exists()?
     {
-        let repos = discover_bare_git_repos(git_dir)?;
-        for (repo_name, repo_path) in repos {
+        for (repo_name, repo_path) in git_repos {
             let refs = list_bare_repo_refs(&repo_path)?;
             let sym_head = read_symbolic_head(&repo_path)?;
             if refs.is_empty() {
@@ -1061,10 +1110,10 @@ pub fn export_bundle(
             }
             checked_git(
                 git_cmd()
-                    .arg("--git-dir")
-                    .arg(&repo_path)
+                    .current_dir(&repo_path)
+                    .arg("--git-dir=.")
                     .args(["bundle", "create"])
-                    .arg(&bundle_abs)
+                    .arg(std::path::absolute(&bundle_abs)?)
                     .arg("--all")
                     .output()?,
             )?;
@@ -1235,6 +1284,13 @@ pub fn verify_bundle(bundle_dir: impl AsRef<Path>) -> Result<ExportManifest, Sto
     // Verify all required record tables are present and counts match manifest.counts.
     for spec in EXPORT_TABLES {
         let rel = format!("records/{}.jsonl", spec.name);
+        if manifest.schema_version < MIRROR_SCHEMA_VERSION
+            && mirror_table(spec.name)
+            && !record_parts.contains_key(spec.name)
+            && !manifest.counts.tables.contains_key(spec.name)
+        {
+            continue;
+        }
         let Some(&actual_count) = record_parts.get(spec.name) else {
             return Err(damaged(&rel, "required record table missing from manifest"));
         };
@@ -1376,6 +1432,12 @@ pub fn restore_bundle(
         if spec.name == "api_events" {
             continue;
         }
+        if manifest.schema_version < MIRROR_SCHEMA_VERSION
+            && mirror_table(spec.name)
+            && !manifest.counts.tables.contains_key(spec.name)
+        {
+            continue;
+        }
         let rel = format!("records/{}.jsonl", spec.name);
         import_table_jsonl(&tx, &bundle_dir.join(&rel), &rel, spec)?;
     }
@@ -1494,6 +1556,8 @@ pub fn restore_bundle(
         }
     }
 
+    restore_mirror_paths(&db_path, target_dir, &manifest.git_repositories)?;
+
     // 5. Restore optional storage.json configuration.
     if manifest
         .parts
@@ -1512,6 +1576,14 @@ pub fn restore_bundle(
         restored_git_refs,
     )?;
     let mut expected_counts = manifest.counts.clone();
+    if manifest.schema_version < MIRROR_SCHEMA_VERSION {
+        for spec in EXPORT_TABLES.iter().filter(|spec| mirror_table(spec.name)) {
+            expected_counts
+                .tables
+                .entry(spec.name.to_owned())
+                .or_insert(0);
+        }
+    }
     // Pre-v7 databases did not have `automation_state`, whereas the restored v15 schema
     // seeds the default singleton row (`stopped = 0`).
     if manifest.schema_version < 7
@@ -1577,14 +1649,9 @@ pub fn compute_inventory(source: &ExportSource) -> Result<ExportInventory, Store
 
     let mut git_repositories = 0usize;
     let mut git_refs = 0usize;
-    if let Some(git_dir) = &source.git_dir
-        && git_dir.try_exists()?
-    {
-        let repos = discover_bare_git_repos(git_dir)?;
-        git_repositories = repos.len();
-        for (_, path) in repos {
-            git_refs += list_bare_repo_refs(&path)?.len();
-        }
+    for (_, path) in export_git_repos(source.git_dir.as_deref(), &conn)? {
+        git_repositories += 1;
+        git_refs += list_bare_repo_refs(&path)?.len();
     }
 
     Ok(ExportInventory {
@@ -1759,7 +1826,11 @@ fn export_table_jsonl(
     while let Some(row) = rows.next()? {
         let mut obj = Map::with_capacity(spec.columns.len());
         for (idx, col) in spec.columns.iter().enumerate() {
-            let val = sql_ref_to_json(row.get_ref(idx)?)?;
+            let val = if spec.name == "repository_mirrors" && *col == "local_path" {
+                json!(mirror_repository_name(&row.get::<_, String>(0)?))
+            } else {
+                sql_ref_to_json(row.get_ref(idx)?)?
+            };
             obj.insert((*col).to_owned(), val);
         }
         serde_json::to_writer(&mut file, &Value::Object(obj))
@@ -2008,8 +2079,8 @@ fn validate_repo_name(name: &str) -> Result<(), StoreError> {
 
 fn read_symbolic_head(repo: &Path) -> Result<Option<String>, StoreError> {
     let output = git_cmd()
-        .arg("--git-dir")
-        .arg(repo)
+        .current_dir(repo)
+        .arg("--git-dir=.")
         .args(["symbolic-ref", "-q", "HEAD"])
         .output()?;
     if !output.status.success() {
@@ -2026,6 +2097,77 @@ fn read_symbolic_head(repo: &Path) -> Result<Option<String>, StoreError> {
     } else {
         Ok(None)
     }
+}
+
+fn export_git_repos(
+    git_dir: Option<&Path>,
+    conn: &Connection,
+) -> Result<Vec<(String, PathBuf)>, StoreError> {
+    let mut repos = match git_dir {
+        Some(dir) if dir.try_exists()? => discover_bare_git_repos(dir)?,
+        _ => Vec::new(),
+    };
+    if table_exists(conn, "repository_mirrors")? {
+        let mut query =
+            conn.prepare("SELECT repo_id, local_path FROM repository_mirrors ORDER BY repo_id")?;
+        for row in query.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (repo_id, path) = row?;
+            let path = PathBuf::from(path).canonicalize()?;
+            if !is_bare_repo_dir(&path)? {
+                return Err(StoreError::InvalidInput(format!(
+                    "mirror repository is not bare: {repo_id}"
+                )));
+            }
+            repos.retain(|(_, existing)| existing.canonicalize().ok().as_ref() != Some(&path));
+            repos.push((mirror_repository_name(&repo_id), path));
+        }
+    }
+    repos.sort_by(|a, b| a.0.cmp(&b.0));
+    if repos.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(StoreError::InvalidInput(
+            "duplicate repository name in export".into(),
+        ));
+    }
+    Ok(repos)
+}
+
+fn restore_mirror_paths(
+    db: &Path,
+    target: &Path,
+    repositories: &[GitRepositoryEntry],
+) -> Result<(), StoreError> {
+    let mut store = SqliteStore::open(db)?;
+    let mirrors = store.list_mirrors()?;
+    let tx = store.conn.transaction()?;
+    for mirror in mirrors {
+        let name = mirror_repository_name(&mirror.repo_id);
+        if mirror.local_path != name || !repositories.iter().any(|repo| repo.name == name) {
+            return Err(damaged(
+                "records/repository_mirrors.jsonl",
+                "missing or invalid mirror repository",
+            ));
+        }
+        let path = target.join("git").join(name).canonicalize()?;
+        let local_path = path
+            .to_str()
+            .ok_or_else(|| StoreError::InvalidInput("mirror path must be UTF-8".into()))?;
+        if let forge_core::mirror::MirrorConfig::Incoming { source } = &mirror.config {
+            forge_git::mirror::protect_incoming(&path, source).map_err(|error| {
+                StoreError::Backend {
+                    backend: "bare-git".into(),
+                    message: error.to_string(),
+                }
+            })?;
+        }
+        tx.execute(
+            "UPDATE repository_mirrors SET local_path = ?2 WHERE repo_id = ?1",
+            (&mirror.repo_id, local_path),
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 fn discover_bare_git_repos(git_dir: &Path) -> Result<Vec<(String, PathBuf)>, StoreError> {
@@ -2073,8 +2215,8 @@ fn is_bare_repo_dir(path: &Path) -> Result<bool, StoreError> {
 fn list_bare_repo_refs(repo: &Path) -> Result<Vec<(String, String)>, StoreError> {
     let output = checked_git(
         git_cmd()
-            .arg("--git-dir")
-            .arg(repo)
+            .current_dir(repo)
+            .arg("--git-dir=.")
             .args(["for-each-ref", "--format=%(refname) %(objectname)", "refs/"])
             .output()?,
     )?;
