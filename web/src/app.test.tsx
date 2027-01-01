@@ -304,15 +304,67 @@ test("untrusted text is escaped in both text and attributes; dates show local ti
   assert.doesNotMatch(trunkHtml, /<img/);
   assert.match(trunkHtml, /title="&lt;img src=x onerror=&quot;x&quot;(?:&gt;|>).*: Pass"/);
 
-  const local = new Intl.DateTimeFormat(undefined, {
-    dateStyle: "medium",
-    timeStyle: "short",
-  }).format(0);
+  const localFormatter = new Intl.DateTimeFormat(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZoneName: "short",
+  });
+  const local = localFormatter.format(0);
+  const tzPart = localFormatter.formatToParts(0).find(part => part.type === "timeZoneName")?.value;
+  assert.ok(tzPart);
   const age = renderHtml(<FormattedAge timestamp={0} now={90000} />);
   assert.ok(age.includes(`1m ago · ${escapeAttr(local)}`));
+  assert.ok(age.includes(escapeAttr(tzPart)));
+  assert.match(age, /datetime="1970-01-01T00:00:00.000Z"/);
   assert.match(age, /title="1970-01-01T00:00:00.000Z \(UTC\)"/);
   assert.equal(renderHtml(<FormattedAge timestamp={null} />), "Time unknown");
   assert.equal(renderHtml(<FormattedAge timestamp={Number.MAX_VALUE} />), "Time unknown");
+});
+
+test("formatAge renders future clock skew explicitly and omits invalid ISO datetime years", () => {
+  const base = Date.UTC(2027, 0, 1, 12, 0, 0);
+  assert.match(renderHtml(<FormattedAge timestamp={base + 500} now={base} />), />In 1s · /);
+  assert.match(renderHtml(<FormattedAge timestamp={base + 45_000} now={base} />), />In 45s · /);
+  assert.match(
+    renderHtml(<FormattedAge timestamp={base + 5 * 60_000} now={base} />),
+    />In 5m · /,
+  );
+  assert.match(
+    renderHtml(<FormattedAge timestamp={base + 3 * 3600_000} now={base} />),
+    />In 3h · /,
+  );
+  assert.match(
+    renderHtml(<FormattedAge timestamp={base + 2 * 86400_000} now={base} />),
+    />In 2d · /,
+  );
+  assert.doesNotMatch(
+    renderHtml(<FormattedAge timestamp={base + 45_000} now={base} />),
+    /Just now/,
+  );
+
+  const year1 = Date.parse("0001-01-01T00:00:00.000Z");
+  const year9999 = Date.parse("9999-12-31T23:59:59.999Z");
+  const year0 = Date.parse("0000-01-01T00:00:00.000Z");
+  const yearNeg = Date.parse("-000001-01-01T00:00:00.000Z");
+  const year10000 = Date.parse("+010000-01-01T00:00:00.000Z");
+
+  assert.match(
+    renderHtml(<FormattedAge timestamp={year1} now={base} />),
+    /<time datetime="0001-01-01T00:00:00.000Z" title="0001-01-01T00:00:00.000Z \(UTC\)">/,
+  );
+  assert.match(
+    renderHtml(<FormattedAge timestamp={year9999} now={base} />),
+    /<time datetime="9999-12-31T23:59:59.999Z" title="9999-12-31T23:59:59.999Z \(UTC\)">/,
+  );
+  for (const outOfRange of [year0, yearNeg, year10000]) {
+    const html = renderHtml(<FormattedAge timestamp={outOfRange} now={base} showUtc />);
+    assert.doesNotMatch(html, /\bdatetime=/);
+    assert.match(html, /^<time title="[^"]+ \(UTC\)">/);
+    assert.match(html, /class="utc"/);
+  }
 });
 
 test("200 changes render in under 1 second p95", tCtx => {
@@ -442,8 +494,12 @@ test("recent commit history always displays local time and adds UTC only when en
   };
   const snapshot: TrunkViewData = { ...trunk, checks: [check] };
   const local = new Intl.DateTimeFormat(undefined, {
-    dateStyle: "medium",
-    timeStyle: "short",
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZoneName: "short",
   }).format(0);
   for (const showUtc of [false, true]) {
     const html = renderHtml(<TrunkView data={snapshot} now={0} showUtc={showUtc} />);
@@ -600,7 +656,16 @@ interface AppFixtureViews {
   repositories?: { data: { actor: string; items: HostedRepository[] } };
 }
 
-function appFixture(tCtx: TestContext, views: AppFixtureViews = { landing, trunk }) {
+interface MockStorage {
+  getItem: (key: string) => string | null;
+  setItem: (key: string, value: string) => void;
+}
+
+function appFixture(
+  tCtx: TestContext,
+  views: AppFixtureViews = { landing, trunk },
+  { localStorage }: { localStorage?: MockStorage } = {},
+) {
   installRaf(tCtx);
   const doc = new MockDocument();
   const root = doc.createElement("div");
@@ -639,18 +704,27 @@ function appFixture(tCtx: TestContext, views: AppFixtureViews = { landing, trunk
     history,
     navigator: { onLine: true },
     fetch: mockFetch,
+    localStorage,
   };
-  for (const [key, value] of Object.entries(globals)) {
-    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
-    Object.defineProperty(globalThis, key, { value, configurable: true });
-    tCtx.after(() => {
-      if (key === "document") {
-        render(null, root as unknown as Element);
-      }
+  const previousDescriptors = Object.entries(globals).map(
+    ([key, value]) => {
+      const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+      Object.defineProperty(globalThis, key, { value, configurable: true });
+      return [key, previous] as const;
+    },
+  );
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    render(null, root as unknown as Element);
+    for (const [key, previous] of previousDescriptors) {
       if (previous) Object.defineProperty(globalThis, key, previous);
       else delete (globalThis as Record<string, unknown>)[key];
-    });
-  }
+    }
+  };
+  tCtx.after(cleanup);
 
   render(<App />, root as unknown as Element);
   const landingTab = doc.getElementById("landing-tab");
@@ -658,6 +732,7 @@ function appFixture(tCtx: TestContext, views: AppFixtureViews = { landing, trunk
 
   return {
     doc,
+    cleanup,
     get: (id: string) => doc.getElementById(id)!,
     skip: () => doc.querySelector(".skip")!,
     calls,
@@ -870,6 +945,81 @@ const textFile = (
   file_kind: "text",
   hunks: [{ header: "@@ -3 +5 @@", lines }],
   ...extra,
+});
+
+test("UTC toggle persists across reloads, handles storage errors, and emits view-aware Reviews announcements", async tCtx => {
+  const store = new Map<string, string>();
+  const localStorage: MockStorage = {
+    getItem: key => (store.has(key) ? (store.get(key) ?? null) : null),
+    setItem: (key, value) => {
+      store.set(key, String(value));
+    },
+  };
+
+  {
+    const { get, key, settle, cleanup } = appFixture(tCtx, { landing, trunk }, { localStorage });
+    await settle();
+    assert.equal(get("utc-toggle").getAttribute("aria-pressed"), "false");
+    assert.equal(withClass(get("landing-panel"), "utc").length, 0);
+    key(get("landing-tab"), "u");
+    await settle();
+    assert.equal(get("utc-toggle").getAttribute("aria-pressed"), "true");
+    assert.equal(get("live-announcer").textContent, "UTC time shown.");
+    assert.equal(store.get("supremal.showUtc"), "true");
+    assert.ok(withClass(get("landing-panel"), "utc").length > 0);
+    cleanup();
+  }
+
+  {
+    const { get, key, settle, cleanup } = appFixture(tCtx, { landing, trunk }, { localStorage });
+    await settle();
+    assert.equal(get("utc-toggle").getAttribute("aria-pressed"), "true");
+    assert.ok(withClass(get("landing-panel"), "utc").length > 0);
+
+    key(get("landing-tab"), "3");
+    await settle();
+    key(get("reviews-tab"), "u");
+    await settle();
+    assert.equal(get("utc-toggle").getAttribute("aria-pressed"), "false");
+    assert.equal(store.get("supremal.showUtc"), "false");
+    assert.equal(
+      get("live-announcer").textContent,
+      "UTC time disabled for views with timestamps.",
+    );
+
+    key(get("reviews-tab"), "u");
+    await settle();
+    assert.equal(get("utc-toggle").getAttribute("aria-pressed"), "true");
+    assert.equal(store.get("supremal.showUtc"), "true");
+    assert.equal(
+      get("live-announcer").textContent,
+      "UTC time enabled for views with timestamps.",
+    );
+    cleanup();
+  }
+
+  {
+    const brokenStorage: MockStorage = {
+      getItem() {
+        throw new Error("blocked");
+      },
+      setItem() {
+        throw new Error("blocked");
+      },
+    };
+    const { get, key, settle, cleanup } = appFixture(
+      tCtx,
+      { landing, trunk },
+      { localStorage: brokenStorage },
+    );
+    await settle();
+    assert.equal(get("utc-toggle").getAttribute("aria-pressed"), "false");
+    key(get("landing-tab"), "u");
+    await settle();
+    assert.equal(get("utc-toggle").getAttribute("aria-pressed"), "true");
+    assert.equal(get("live-announcer").textContent, "UTC time shown.");
+    cleanup();
+  }
 });
 
 test("Reviews is reachable with a keyboard shortcut and announces a missing diff", async tCtx => {

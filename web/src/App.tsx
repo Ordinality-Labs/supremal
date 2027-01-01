@@ -23,6 +23,16 @@ import { RepositoriesView } from "./views/RepositoriesView";
 import { ReviewsView } from "./views/ReviewsView";
 import { TrunkView } from "./views/TrunkView";
 
+const UTC_STORAGE_KEY = "supremal.showUtc";
+
+function readStoredShowUtc(): boolean {
+  try {
+    return globalThis.localStorage?.getItem(UTC_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
 interface ViewCache {
   landing?: LandingViewData;
   trunk?: TrunkViewData;
@@ -52,7 +62,7 @@ export function App() {
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator === "undefined" ? true : navigator.onLine !== false,
   );
-  const [showUtc, setShowUtc] = useState(false);
+  const [showUtc, setShowUtc] = useState<boolean>(readStoredShowUtc);
   const [shortcutsEnabled, setShortcutsEnabled] = useState(true);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [announcement, setAnnouncement] = useState("");
@@ -266,7 +276,16 @@ export function App() {
   const toggleUtc = useCallback(() => {
     setShowUtc(previous => {
       const next = !previous;
-      announce(next ? "utcOn" : "utcOff");
+      try {
+        globalThis.localStorage?.setItem(UTC_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore storage errors (e.g. restricted storage environments).
+      }
+      if (activeRef.current === "reviews") {
+        announce(next ? "utcSavedOn" : "utcSavedOff");
+      } else {
+        announce(next ? "utcOn" : "utcOff");
+      }
       return next;
     });
   }, [announce]);
