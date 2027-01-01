@@ -799,7 +799,7 @@ impl SqliteStore {
 
     /// Read the persisted sync watermark for a single object identity.
     ///
-    /// Returns `Ok(None)` when no watermark exists or when reading a pre-v24
+    /// Returns `Ok(None)` when no watermark exists or when reading a pre-v25
     /// database in read-only mode.
     pub fn get_sync_watermark(
         &self,
