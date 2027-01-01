@@ -754,6 +754,7 @@ mod hardening_tests {
         }
     }
 
+    #[cfg(unix)]
     fn git_ok(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
             .current_dir(dir)
