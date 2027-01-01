@@ -318,6 +318,7 @@ fn sup_mcp_without_actor_runs_read_only_without_creating_sqlite_store() {
             "forge_why",
             "forge_packet",
             "forge_rehearse",
+            "forge_derived_preview",
         ]
     );
     assert_eq!(lines[2]["result"]["isError"], false);
