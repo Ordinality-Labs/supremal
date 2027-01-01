@@ -658,6 +658,14 @@ pub fn merge_revisions(existing: &mut Vec<RevisionRecord>, incoming: RevisionRec
     existing.push(incoming);
 }
 
+/// Raw-preserving GitHub `mergeQueueEntry` snapshot attached to a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeQueueEntry {
+    pub position: Option<u32>,
+    /// Raw provider queue entry state string, preserved verbatim.
+    pub state: Option<String>,
+}
+
 /// Raw-preserving GitHub pull request / change proposal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProposalRecord {
@@ -668,8 +676,20 @@ pub struct ProposalRecord {
     pub state: String,
     pub url: String,
     pub head_oid: Option<String>,
+    pub head_ref: Option<String>,
     pub base_ref: String,
     pub updated_at: String,
+    pub is_draft: Option<bool>,
+    /// Raw provider review decision string, preserved verbatim.
+    pub review_decision: Option<String>,
+    /// Raw provider merge state status string, preserved verbatim.
+    pub merge_state_status: Option<String>,
+    /// Raw provider mergeable string, preserved verbatim.
+    pub mergeable: Option<String>,
+    pub labels: Vec<String>,
+    pub labels_complete: bool,
+    pub merge_queue_entry: Option<MergeQueueEntry>,
+    pub auto_merge_enabled_at: Option<String>,
     pub checks: Vec<CheckEntry>,
     pub checks_complete: bool,
     pub revisions: Vec<RevisionRecord>,

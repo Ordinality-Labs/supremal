@@ -23,8 +23,8 @@ use crate::contract::{
 };
 use crate::credentials::{CredentialStore, SystemSecretStore, transport_error};
 use crate::model::{
-    CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
-    RequestPriority, RevisionRecord, TransportError, TrunkTip,
+    CheckEntry, FetchOutcome, GraphQlTransport, MergeQueueEntry, ProposalRecord, RateBudget,
+    RateLimitSnapshot, RequestPriority, RevisionRecord, TransportError, TrunkTip,
 };
 
 /// Resolve a GitHub `pull_request` test merge from the run's checkout
@@ -2304,11 +2304,36 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord>
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let head_ref = node
+        .get("headRefName")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
     let updated_at = node
         .get("updatedAt")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let is_draft = node.get("isDraft").and_then(Value::as_bool);
+    let review_decision = node
+        .get("reviewDecision")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let merge_state_status = node
+        .get("mergeStateStatus")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let mergeable = node
+        .get("mergeable")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+
+    let (labels, labels_complete) = parse_labels(node.get("labels"));
+    let merge_queue_entry = parse_merge_queue_entry(node.get("mergeQueueEntry"));
+    let auto_merge_enabled_at = node
+        .get("autoMergeRequest")
+        .and_then(|req| req.get("enabledAt"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
 
     let commit = &node["commits"]["nodes"][0]["commit"];
     let head_oid = commit
@@ -2353,12 +2378,54 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord>
         state,
         url,
         head_oid,
+        head_ref,
         base_ref,
         updated_at,
+        is_draft,
+        review_decision,
+        merge_state_status,
+        mergeable,
+        labels,
+        labels_complete,
+        merge_queue_entry,
+        auto_merge_enabled_at,
         checks,
         checks_complete,
         revisions,
     })
+}
+
+fn parse_labels(labels_value: Option<&Value>) -> (Vec<String>, bool) {
+    let Some(labels_obj) = labels_value.filter(|v| v.is_object()) else {
+        return (Vec::new(), false);
+    };
+    let Some(nodes) = labels_obj.get("nodes").and_then(Value::as_array) else {
+        return (Vec::new(), false);
+    };
+    let names = nodes
+        .iter()
+        .filter_map(|node| node.get("name").and_then(Value::as_str))
+        .map(ToOwned::to_owned)
+        .collect();
+    let has_next_page = labels_obj
+        .get("pageInfo")
+        .and_then(|page_info| page_info.get("hasNextPage"))
+        .and_then(Value::as_bool);
+    let complete = matches!(has_next_page, Some(false));
+    (names, complete)
+}
+
+fn parse_merge_queue_entry(entry_value: Option<&Value>) -> Option<MergeQueueEntry> {
+    let entry = entry_value.filter(|v| v.is_object())?;
+    let position = entry
+        .get("position")
+        .and_then(Value::as_u64)
+        .and_then(|pos| u32::try_from(pos).ok());
+    let state = entry
+        .get("state")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    Some(MergeQueueEntry { position, state })
 }
 
 fn after_clause(cursor: Option<&str>) -> String {
@@ -2391,7 +2458,7 @@ fn prs_query(
     cursor: Option<&str>,
 ) -> String {
     format!(
-        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{pullRequests(first:{page_size},states:[{states}],orderBy:{{field:UPDATED_AT,direction:DESC}}{}){{pageInfo{{hasNextPage endCursor}} nodes{{id number title state url baseRefName updatedAt commits(last:1){{nodes{{commit{{oid committedDate statusCheckRollup{{contexts(first:100){{{CONTEXT_FIELDS}}}}}}}}}}}}}}}}}}}",
+        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{pullRequests(first:{page_size},states:[{states}],orderBy:{{field:UPDATED_AT,direction:DESC}}{}){{pageInfo{{hasNextPage endCursor}} nodes{{id number title state url baseRefName headRefName isDraft reviewDecision mergeStateStatus mergeable labels(first:20){{pageInfo{{hasNextPage}} nodes{{name}}}} mergeQueueEntry{{position state}} autoMergeRequest{{enabledAt}} updatedAt commits(last:1){{nodes{{commit{{oid committedDate statusCheckRollup{{contexts(first:100){{{CONTEXT_FIELDS}}}}}}}}}}}}}}}}}}}",
         escape_gql(owner),
         escape_gql(repo),
         after_clause(cursor),

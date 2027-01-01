@@ -3,12 +3,14 @@ use std::path::PathBuf;
 
 use forge_connect::{
     CheckEntry, DEFAULT_BACKGROUND_REMOTE_FLOOR, DEFAULT_FOREGROUND_REMOTE_FLOOR,
-    DEFAULT_HOURLY_BUDGET, FetchOutcome, GitHubConnector, GraphQlTransport,
-    OPEN_CHANGES_POLL_INTERVAL_MS, REMOTE_LOW_THRESHOLD, RateBudget, RateBudgetKey,
-    RateBudgetState, RateBudgetStore, RateLimitSnapshot, RequestPriority, RevisionRecord,
-    TRUNK_POLL_INTERVAL_MS, TransportError, merge_revisions, parse_rfc3339_ms, stale_from_cache,
-    with_offline_fallback,
+    DEFAULT_HOURLY_BUDGET, DEFAULT_MERGIFY_API_VERSION, FetchOutcome, GitHubConnector,
+    GraphQlTransport, MergeQueueEntry, OPEN_CHANGES_POLL_INTERVAL_MS, REMOTE_LOW_THRESHOLD,
+    RateBudget, RateBudgetKey, RateBudgetState, RateBudgetStore, RateLimitSnapshot,
+    RequestPriority, RevisionRecord, TRUNK_POLL_INTERVAL_MS, TransportError,
+    evaluate_proposal_imminence, merge_revisions, parse_live_status_json, parse_rfc3339_ms,
+    refresh_context_from_proposal, stale_from_cache, with_offline_fallback,
 };
+use forge_core::refresh::{ImminencePolicy, ImminenceReason, ImminenceSource, refresh_eligibility};
 
 struct MockTransport {
     responses: VecDeque<Result<String, TransportError>>,
@@ -1172,4 +1174,334 @@ fn steady_state_background_polling_stays_above_reserve_floors() {
     assert_eq!(budget.remaining_budget(), 640);
     assert!(budget.can_spend_for(1, RequestPriority::Background, 3_540_000));
     assert!(budget.can_spend_for(1, RequestPriority::History, 3_540_000));
+}
+
+#[test]
+fn prs_query_fetches_inline_readiness_labels_and_queue_fields_without_extra_round_trips() {
+    let labels_20: Vec<serde_json::Value> = (0..20)
+        .map(|i| serde_json::json!({"name": format!("label-{i}")}))
+        .collect();
+    let page = serde_json::json!({
+        "data": {
+            "rateLimit": rate_limit_json(1, 4_999),
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [
+                        {
+                            "id": "PR_101",
+                            "number": 101,
+                            "title": "Ready with queue entry",
+                            "state": "OPEN",
+                            "url": "https://github.com/Ordinality-Labs/supremal/pull/101",
+                            "baseRefName": "main",
+                            "headRefName": "feat/inline-imminence",
+                            "isDraft": false,
+                            "reviewDecision": "APPROVED",
+                            "mergeStateStatus": "DIRTY",
+                            "mergeable": "CONFLICTING",
+                            "labels": {
+                                "pageInfo": {"hasNextPage": false},
+                                "nodes": [{"name": "backend"}, {"name": "priority"}]
+                            },
+                            "mergeQueueEntry": {"position": 2, "state": "AWAITING_CHECKS"},
+                            "autoMergeRequest": {"enabledAt": "2026-12-30T12:00:00Z"},
+                            "updatedAt": "2026-12-30T12:05:00Z",
+                            "commits": {"nodes": [{"commit": {
+                                "oid": "aaa111",
+                                "committedDate": "2026-12-30T12:01:00Z",
+                                "statusCheckRollup": check_rollup("ci", None),
+                            }}]}
+                        },
+                        {
+                            "id": "PR_102",
+                            "number": 102,
+                            "title": "Truncated labels and unknown provider enums",
+                            "state": "OPEN",
+                            "url": "https://github.com/Ordinality-Labs/supremal/pull/102",
+                            "baseRefName": "main",
+                            "headRefName": "feat/many-labels",
+                            "isDraft": false,
+                            "reviewDecision": "FUTURE_REVIEW_DECISION",
+                            "mergeStateStatus": "FUTURE_MERGE_STATE",
+                            "mergeable": "FUTURE_MERGEABLE",
+                            "labels": {
+                                "pageInfo": {"hasNextPage": true},
+                                "nodes": labels_20
+                            },
+                            "mergeQueueEntry": {"position": 1, "state": "FUTURE_QUEUE_STATE"},
+                            "autoMergeRequest": null,
+                            "updatedAt": "2026-12-30T12:06:00Z",
+                            "commits": {"nodes": [{"commit": {
+                                "oid": "bbb222",
+                                "committedDate": "2026-12-30T12:02:00Z",
+                                "statusCheckRollup": check_rollup("ci", None),
+                            }}]}
+                        }
+                    ]
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(page)]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Complete { value, .. } =
+        connector.fetch_open_changes("Ordinality-Labs", "supremal", 1_000)
+    else {
+        panic!("expected Complete open changes");
+    };
+
+    // Exactly one GraphQL request: labels(first:20) with hasNextPage=true must NOT paginate.
+    let queries = connector.into_inner().queries;
+    assert_eq!(queries.len(), 1);
+    let query = &queries[0];
+    for expected in [
+        "headRefName",
+        "isDraft",
+        "reviewDecision",
+        "mergeStateStatus",
+        "mergeable",
+        "labels(first:20){pageInfo{hasNextPage} nodes{name}}",
+        "mergeQueueEntry{position state}",
+        "autoMergeRequest{enabledAt}",
+    ] {
+        assert!(
+            query.contains(expected),
+            "expected prs_query to contain `{expected}`, got: {query}"
+        );
+    }
+
+    assert_eq!(value.len(), 2);
+    let pr1 = &value[0];
+    assert_eq!(pr1.head_ref.as_deref(), Some("feat/inline-imminence"));
+    assert_eq!(pr1.is_draft, Some(false));
+    assert_eq!(pr1.review_decision.as_deref(), Some("APPROVED"));
+    assert_eq!(pr1.merge_state_status.as_deref(), Some("DIRTY"));
+    assert_eq!(pr1.mergeable.as_deref(), Some("CONFLICTING"));
+    assert_eq!(pr1.labels, vec!["backend", "priority"]);
+    assert!(pr1.labels_complete);
+    assert_eq!(
+        pr1.merge_queue_entry,
+        Some(MergeQueueEntry {
+            position: Some(2),
+            state: Some("AWAITING_CHECKS".to_owned()),
+        })
+    );
+    assert_eq!(
+        pr1.auto_merge_enabled_at.as_deref(),
+        Some("2026-12-30T12:00:00Z")
+    );
+
+    let pr2 = &value[1];
+    assert_eq!(pr2.head_ref.as_deref(), Some("feat/many-labels"));
+    assert_eq!(
+        pr2.review_decision.as_deref(),
+        Some("FUTURE_REVIEW_DECISION")
+    );
+    assert_eq!(
+        pr2.merge_state_status.as_deref(),
+        Some("FUTURE_MERGE_STATE")
+    );
+    assert_eq!(pr2.mergeable.as_deref(), Some("FUTURE_MERGEABLE"));
+    assert_eq!(pr2.labels.len(), 20);
+    assert!(!pr2.labels_complete);
+    assert_eq!(
+        pr2.merge_queue_entry,
+        Some(MergeQueueEntry {
+            position: Some(1),
+            state: Some("FUTURE_QUEUE_STATE".to_owned()),
+        })
+    );
+    assert_eq!(pr2.auto_merge_enabled_at, None);
+
+    // End-to-end imminence evaluation without Mergify (GitHub native queue + conservative fallback).
+    let policy = ImminencePolicy::default();
+    let (ctx1, verdict1) = refresh_context_from_proposal(pr1, None, &policy, false);
+    assert!(verdict1.near_landing);
+    assert_eq!(verdict1.reason, ImminenceReason::HostMergeQueueFront);
+    assert_eq!(verdict1.source, ImminenceSource::HostMergeQueue);
+    assert_eq!(refresh_eligibility(ctx1, Some(true)), Ok(()));
+
+    let verdict2 = evaluate_proposal_imminence(pr2, None, &policy);
+    assert!(!verdict2.near_landing);
+    assert_eq!(verdict2.reason, ImminenceReason::IncompleteLabels);
+}
+
+#[test]
+fn polling_200_open_prs_with_extended_query_uses_4_requests_and_stays_within_hourly_budget() {
+    let make_page = |start: u64, next_cursor: Option<&str>| {
+        let nodes: Vec<serde_json::Value> = (start..start + 50)
+            .map(|n| {
+                serde_json::json!({
+                    "id": format!("PR_{n}"),
+                    "number": n,
+                    "title": format!("PR #{n}"),
+                    "state": "OPEN",
+                    "url": format!("https://github.com/Ordinality-Labs/supremal/pull/{n}"),
+                    "baseRefName": "main",
+                    "headRefName": format!("branch-{n}"),
+                    "isDraft": false,
+                    "reviewDecision": "APPROVED",
+                    "mergeStateStatus": "CLEAN",
+                    "mergeable": "MERGEABLE",
+                    "labels": {
+                        "pageInfo": {"hasNextPage": true},
+                        "nodes": [{"name": "ci"}]
+                    },
+                    "mergeQueueEntry": null,
+                    "autoMergeRequest": {"enabledAt": "2026-12-30T12:00:00Z"},
+                    "updatedAt": "2026-12-30T12:05:00Z",
+                    "commits": {"nodes": [{"commit": {
+                        "oid": format!("oid-{n}"),
+                        "committedDate": "2026-12-30T12:01:00Z",
+                        "statusCheckRollup": check_rollup("ci", None),
+                    }}]}
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "data": {
+                "rateLimit": rate_limit_json(1, 4_800),
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": {"hasNextPage": next_cursor.is_some(), "endCursor": next_cursor},
+                        "nodes": nodes,
+                    }
+                }
+            }
+        })
+        .to_string()
+    };
+
+    let pages = [
+        make_page(1, Some("cur-1")),
+        make_page(51, Some("cur-2")),
+        make_page(101, Some("cur-3")),
+        make_page(151, None),
+    ];
+
+    // Simulate a full 60-minute hour of polling 200 open PRs once per minute.
+    let mut responses = Vec::with_capacity(60 * 4);
+    for _ in 0..60 {
+        for page in &pages {
+            responses.push(Ok(page.clone()));
+        }
+    }
+
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses(responses),
+        RateBudget::default_at(0),
+    );
+    for minute in 0..60_i64 {
+        let now_ms = minute * OPEN_CHANGES_POLL_INTERVAL_MS as i64;
+        let FetchOutcome::Complete { value, .. } =
+            connector.fetch_open_changes("Ordinality-Labs", "supremal", now_ms)
+        else {
+            panic!("expected Complete sweep at minute {minute}");
+        };
+        assert_eq!(value.len(), 200);
+        assert!(!value[0].labels_complete);
+    }
+
+    // 60 sweeps * 4 pages = 240 points/hour (well under DEFAULT_HOURLY_BUDGET = 1,000, leaving
+    // plenty of headroom for 120 trunk polls/hour = 360 total).
+    assert_eq!(connector.budget.spent(), 240);
+    assert!(connector.budget.spent() + 120 <= DEFAULT_HOURLY_BUDGET);
+    assert_eq!(connector.into_inner().queries.len(), 240);
+}
+
+#[test]
+fn proposal_imminence_combines_github_metadata_with_mergify_live_queue() {
+    let page = serde_json::json!({
+        "data": {
+            "rateLimit": rate_limit_json(1, 4_999),
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [
+                        {
+                            "id": "PR_4918",
+                            "number": 4918,
+                            "title": "Active batch PR",
+                            "state": "OPEN",
+                            "url": "https://github.com/Ordinality-Labs/ordinality/pull/4918",
+                            "baseRefName": "main",
+                            "headRefName": "fix/batch",
+                            "isDraft": false,
+                            "reviewDecision": "APPROVED",
+                            "mergeStateStatus": "DIRTY",
+                            "mergeable": "CONFLICTING",
+                            "labels": {"pageInfo": {"hasNextPage": false}, "nodes": []},
+                            "mergeQueueEntry": null,
+                            "autoMergeRequest": null,
+                            "updatedAt": "2026-12-30T12:05:00Z",
+                            "commits": {"nodes": [{"commit": {
+                                "oid": "oid-4918",
+                                "statusCheckRollup": check_rollup("ci", None),
+                            }}]}
+                        },
+                        {
+                            "id": "PR_5201",
+                            "number": 5201,
+                            "title": "Waiting far back in queue",
+                            "state": "OPEN",
+                            "url": "https://github.com/Ordinality-Labs/ordinality/pull/5201",
+                            "baseRefName": "main",
+                            "headRefName": "feat/far-back",
+                            "isDraft": false,
+                            "reviewDecision": "APPROVED",
+                            "mergeStateStatus": "DIRTY",
+                            "mergeable": "CONFLICTING",
+                            "labels": {"pageInfo": {"hasNextPage": false}, "nodes": []},
+                            "mergeQueueEntry": null,
+                            "autoMergeRequest": null,
+                            "updatedAt": "2026-12-30T12:05:00Z",
+                            "commits": {"nodes": [{"commit": {
+                                "oid": "oid-5201",
+                                "statusCheckRollup": check_rollup("ci", None),
+                            }}]}
+                        }
+                    ]
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(page)]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Complete { value: prs, .. } =
+        connector.fetch_open_changes("Ordinality-Labs", "ordinality", 1_000)
+    else {
+        panic!("expected Complete");
+    };
+
+    let mergify_raw = serde_json::json!({
+        "paused": false,
+        "batches": [
+            {"id": 5011, "status": "running", "pull_requests": [{"number": 4918}]}
+        ],
+        "waiting_pull_requests": [
+            {"number": 5201, "position": 5, "priority": "medium", "queue_name": "default", "status": "queued"}
+        ]
+    });
+    let live =
+        parse_live_status_json(&mergify_raw.to_string(), DEFAULT_MERGIFY_API_VERSION).unwrap();
+    let policy = ImminencePolicy::default();
+
+    let batch_verdict = evaluate_proposal_imminence(&prs[0], Some(&live), &policy);
+    assert!(batch_verdict.near_landing);
+    assert_eq!(batch_verdict.reason, ImminenceReason::ActiveBatchMember);
+    assert_eq!(batch_verdict.source, ImminenceSource::MergeQueue);
+
+    let far_verdict = evaluate_proposal_imminence(&prs[1], Some(&live), &policy);
+    assert!(!far_verdict.near_landing);
+    assert_eq!(far_verdict.reason, ImminenceReason::WaitingQueueTooFar);
+    assert_eq!(far_verdict.source, ImminenceSource::MergeQueue);
 }

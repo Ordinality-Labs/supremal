@@ -3,7 +3,7 @@
 //! Works without a Mergify API key by using draft PR / check history and
 //! explicitly reporting that live queue state is missing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -101,12 +101,27 @@ pub struct QueueAttemptRecord {
     pub batch_number: Option<u64>,
 }
 
+/// One waiting or queued pull request outside active Mergify batches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingPullRequestRecord {
+    pub pr_number: u64,
+    /// 1-based position in the waiting queue.
+    pub position: u32,
+    /// Raw priority string or numeric value from Mergify, preserved verbatim.
+    pub priority: Option<String>,
+    /// Queue name reported by Mergify, if present.
+    pub queue_name: Option<String>,
+    /// Raw status string from Mergify, preserved verbatim.
+    pub status: String,
+}
+
 /// Live state returned by `GET /v1/repos/{owner}/{repo}/merge-queue/status`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveQueueStatus {
     pub paused: bool,
     pub api_version: String,
     pub batches: Vec<QueueBatchRecord>,
+    pub waiting_pull_requests: Vec<WaitingPullRequestRecord>,
 }
 
 /// Combined live + history queue snapshot.
@@ -888,9 +903,146 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
         }
     }
 
+    let active_batch_prs: BTreeSet<u64> = batches
+        .iter()
+        .flat_map(|batch| batch.members.iter().copied())
+        .collect();
+    let waiting_pull_requests = parse_waiting_pull_requests(&root, &active_batch_prs);
+
     Ok(LiveQueueStatus {
         paused,
         api_version: api_version.to_owned(),
         batches,
+        waiting_pull_requests,
     })
+}
+
+fn parse_waiting_pull_requests(
+    root: &Value,
+    active_batch_prs: &BTreeSet<u64>,
+) -> Vec<WaitingPullRequestRecord> {
+    let mut waiting = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for key in [
+        "waiting_pull_requests",
+        "queued_pull_requests",
+        "pull_requests",
+    ] {
+        if let Some(items) = root.get(key).and_then(Value::as_array) {
+            collect_waiting_entries(items, None, active_batch_prs, &mut seen, &mut waiting);
+        }
+    }
+
+    if let Some(queues) = root.get("queues").and_then(Value::as_array) {
+        for queue in queues {
+            let default_queue_name = queue
+                .get("name")
+                .or_else(|| queue.get("queue_name"))
+                .and_then(Value::as_str);
+            for key in [
+                "waiting_pull_requests",
+                "queued_pull_requests",
+                "pull_requests",
+            ] {
+                if let Some(items) = queue.get(key).and_then(Value::as_array) {
+                    collect_waiting_entries(
+                        items,
+                        default_queue_name,
+                        active_batch_prs,
+                        &mut seen,
+                        &mut waiting,
+                    );
+                }
+            }
+        }
+    }
+
+    waiting
+}
+
+fn collect_waiting_entries(
+    items: &[Value],
+    default_queue_name: Option<&str>,
+    active_batch_prs: &BTreeSet<u64>,
+    seen: &mut BTreeSet<u64>,
+    out: &mut Vec<WaitingPullRequestRecord>,
+) {
+    let mut next_position = u32::try_from(out.len()).unwrap_or(u32::MAX);
+    for item in items {
+        let Some(pr_number) = item
+            .get("number")
+            .or_else(|| item.get("pr_number"))
+            .and_then(Value::as_u64)
+        else {
+            continue;
+        };
+        if active_batch_prs.contains(&pr_number) || !seen.insert(pr_number) {
+            continue;
+        }
+        next_position = next_position.saturating_add(1);
+        let position = item
+            .get("position")
+            .and_then(Value::as_u64)
+            .filter(|&pos| pos >= 1)
+            .and_then(|pos| u32::try_from(pos).ok())
+            .unwrap_or(next_position);
+        let priority = parse_raw_priority(item.get("priority"));
+        let queue_name =
+            parse_queue_name(item).or_else(|| default_queue_name.map(ToOwned::to_owned));
+        let status = item
+            .get("status")
+            .and_then(|s| s.as_str().or_else(|| s.get("code").and_then(Value::as_str)))
+            .unwrap_or("unknown")
+            .to_owned();
+        out.push(WaitingPullRequestRecord {
+            pr_number,
+            position,
+            priority,
+            queue_name,
+            status,
+        });
+    }
+}
+
+fn parse_raw_priority(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    if let Some(text) = value.as_str() {
+        return Some(text.to_owned());
+    }
+    if let Some(num) = value.as_i64() {
+        return Some(num.to_string());
+    }
+    if let Some(num) = value.as_u64() {
+        return Some(num.to_string());
+    }
+    if let Some(obj) = value.as_object() {
+        if let Some(alias) = obj.get("alias").and_then(Value::as_str) {
+            return Some(alias.to_owned());
+        }
+        if let Some(name) = obj.get("name").and_then(Value::as_str) {
+            return Some(name.to_owned());
+        }
+        if let Some(raw_val) = obj.get("value") {
+            return parse_raw_priority(Some(raw_val));
+        }
+    }
+    None
+}
+
+fn parse_queue_name(item: &Value) -> Option<String> {
+    if let Some(name) = item.get("queue_name").and_then(Value::as_str) {
+        return Some(name.to_owned());
+    }
+    for key in ["queue", "queue_rule"] {
+        if let Some(field) = item.get(key) {
+            if let Some(name) = field.as_str() {
+                return Some(name.to_owned());
+            }
+            if let Some(name) = field.get("name").and_then(Value::as_str) {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    None
 }

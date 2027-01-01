@@ -222,3 +222,105 @@ fn recorded_window_reference_has_941_batches_and_659_failed() {
     assert_eq!(expected["queue"]["batches"].as_u64(), Some(941));
     assert_eq!(expected["queue"]["failed"].as_u64(), Some(659));
 }
+
+#[test]
+fn parses_waiting_pull_requests_outside_active_batches_preserving_raw_values() {
+    let raw = serde_json::json!({
+        "paused": false,
+        "batches": [
+            {
+                "id": 5011,
+                "status": "running",
+                "pull_requests": [
+                    { "number": 4918 },
+                    { "number": 4884 }
+                ]
+            }
+        ],
+        "pull_requests": [
+            { "number": 4918, "priority": "high", "status": "embarked", "queue_name": "default" },
+            { "number": 5201, "priority": { "alias": "trunk-fix", "value": 4000 }, "status": "queued", "queue_name": "default" },
+            { "number": 5202, "position": 7, "priority": "future_priority_tier", "status": { "code": "future_waiting_state" }, "queue": { "name": "hotfix" } },
+            { "number": 5203, "priority": 2500 }
+        ]
+    });
+
+    let status = parse_live_status_json(&raw.to_string(), DEFAULT_MERGIFY_API_VERSION).unwrap();
+    assert!(!status.paused);
+    assert_eq!(status.batches.len(), 1);
+    assert_eq!(status.batches[0].members, vec![4918, 4884]);
+
+    // Active batch member #4918 is excluded from waiting_pull_requests.
+    assert_eq!(status.waiting_pull_requests.len(), 3);
+
+    assert_eq!(status.waiting_pull_requests[0].pr_number, 5201);
+    assert_eq!(status.waiting_pull_requests[0].position, 1);
+    assert_eq!(
+        status.waiting_pull_requests[0].priority.as_deref(),
+        Some("trunk-fix")
+    );
+    assert_eq!(
+        status.waiting_pull_requests[0].queue_name.as_deref(),
+        Some("default")
+    );
+    assert_eq!(status.waiting_pull_requests[0].status, "queued");
+
+    assert_eq!(status.waiting_pull_requests[1].pr_number, 5202);
+    assert_eq!(status.waiting_pull_requests[1].position, 7);
+    assert_eq!(
+        status.waiting_pull_requests[1].priority.as_deref(),
+        Some("future_priority_tier")
+    );
+    assert_eq!(
+        status.waiting_pull_requests[1].queue_name.as_deref(),
+        Some("hotfix")
+    );
+    assert_eq!(
+        status.waiting_pull_requests[1].status,
+        "future_waiting_state"
+    );
+
+    assert_eq!(status.waiting_pull_requests[2].pr_number, 5203);
+    assert_eq!(status.waiting_pull_requests[2].position, 3);
+    assert_eq!(
+        status.waiting_pull_requests[2].priority.as_deref(),
+        Some("2500")
+    );
+    assert_eq!(status.waiting_pull_requests[2].queue_name, None);
+    assert_eq!(status.waiting_pull_requests[2].status, "unknown");
+}
+
+#[test]
+fn parses_waiting_pull_requests_from_named_queues_array() {
+    let raw = serde_json::json!({
+        "pause": { "paused": true },
+        "batches": [],
+        "queues": [
+            {
+                "name": "release",
+                "waiting_pull_requests": [
+                    { "number": 6001, "priority": "high", "status": "waiting_for_checks" },
+                    { "number": 6002, "status": "queued" }
+                ]
+            }
+        ]
+    });
+
+    let status = parse_live_status_json(&raw.to_string(), DEFAULT_MERGIFY_API_VERSION).unwrap();
+    assert!(status.paused);
+    assert!(status.batches.is_empty());
+    assert_eq!(status.waiting_pull_requests.len(), 2);
+    assert_eq!(status.waiting_pull_requests[0].pr_number, 6001);
+    assert_eq!(status.waiting_pull_requests[0].position, 1);
+    assert_eq!(
+        status.waiting_pull_requests[0].queue_name.as_deref(),
+        Some("release")
+    );
+    assert_eq!(status.waiting_pull_requests[0].status, "waiting_for_checks");
+    assert_eq!(status.waiting_pull_requests[1].pr_number, 6002);
+    assert_eq!(status.waiting_pull_requests[1].position, 2);
+    assert_eq!(
+        status.waiting_pull_requests[1].queue_name.as_deref(),
+        Some("release")
+    );
+}
