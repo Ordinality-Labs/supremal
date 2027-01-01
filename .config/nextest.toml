@@ -55,3 +55,7 @@ slow-timeout = { period = "15s", terminate-after = 4, grace-period = "0s" }
 platform = 'cfg(windows)'
 filter = 'package(forge-server) & binary(incidents)'
 slow-timeout = { period = "5s", terminate-after = 6, grace-period = "0s" }
+
+[profile.ci-windows]
+inherits = "default"
+test-threads = 2
