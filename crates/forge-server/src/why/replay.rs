@@ -524,9 +524,13 @@ impl WhyReplay {
     }
 
     fn add_incidents(&self, end: u64, evidence: &mut ChangeEvidence<'_>) {
-        let Some(change_start) = evidence.opened_ms else {
-            return;
-        };
+        let change_start = evidence.opened_ms.or_else(|| {
+            evidence
+                .timeline
+                .iter()
+                .map(|entry| entry.timestamp_ms)
+                .min()
+        });
         let mut broken_since: Option<&Event> = None;
         for event in self.trunk.iter().map(|&index| &self.events[index]) {
             if event.timestamp_ms > end {
@@ -535,7 +539,7 @@ impl WhyReplay {
             match (event.ratchet_broken, broken_since) {
                 (Some(true), None) => broken_since = Some(event),
                 (Some(false), Some(start)) => {
-                    if event.timestamp_ms >= change_start {
+                    if change_start.is_some_and(|start_ms| event.timestamp_ms >= start_ms) {
                         incident(evidence, start, event.timestamp_ms);
                         evidence.timeline.push(event.entry(
                             TimelineKind::Incident,

@@ -149,15 +149,27 @@ fn dispatch_with_sources(
                 replay.map_or_else(|| unknown(change), |replay| replay.explain(change));
             Ok(render_change_json(&explanation))
         }
-        "forge_packet" => {
-            let data = mcp_packet_json_with_sources(request_json, store, replay)
-                .map_err(|error| error.data_json())?;
-            Ok(format!(
+        "forge_packet" => match mcp_packet_json_with_sources(request_json, store, replay) {
+            Ok(data) => Ok(format!(
                 r#"{{"schema":"{SCHEMA}","command":"packet","ok":true,"data":{data}}}"#
-            ))
-        }
+            )),
+            Err(error) => Err(format!(
+                r#"{{"schema":"{SCHEMA}","command":"packet","ok":false,"data":{}}}"#,
+                error.data_json()
+            )),
+        },
         "forge_rehearse" => dispatch_rehearse(request_json),
-        other => Err(format!("unknown or disallowed tool: {other}")),
+        other => Err(json!({
+            "schema": SCHEMA,
+            "command": "mcp",
+            "ok": false,
+            "data": {
+                "reason_code": "unknown_or_disallowed_tool",
+                "tool": other,
+                "message": format!("unknown or disallowed tool: {other}"),
+            }
+        })
+        .to_string()),
     }
 }
 
@@ -646,7 +658,54 @@ mod tests {
     #[test]
     fn rejects_unknown_or_write_tools() {
         let err = dispatch_tool("forge_request", "{}").unwrap_err();
-        assert!(err.contains("unknown or disallowed"));
+        let envelope: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(envelope["schema"], SCHEMA);
+        assert_eq!(envelope["command"], "mcp");
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(
+            envelope["data"]["reason_code"],
+            "unknown_or_disallowed_tool"
+        );
+        assert_eq!(envelope["data"]["tool"], "forge_request");
+        assert!(
+            envelope["data"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("unknown or disallowed")
+        );
+
+        let tricky_name = "bad\"tool\n\x07";
+        let tricky_err = dispatch_tool(tricky_name, "{}").unwrap_err();
+        let tricky_envelope: Value = serde_json::from_str(&tricky_err).unwrap();
+        assert_eq!(tricky_envelope["schema"], SCHEMA);
+        assert_eq!(tricky_envelope["command"], "mcp");
+        assert_eq!(tricky_envelope["ok"], false);
+        assert_eq!(
+            tricky_envelope["data"]["reason_code"],
+            "unknown_or_disallowed_tool"
+        );
+        assert_eq!(tricky_envelope["data"]["tool"], tricky_name);
+        assert_eq!(
+            tricky_envelope["data"]["message"],
+            format!("unknown or disallowed tool: {tricky_name}")
+        );
+
+        let rpc = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"bad\"tool\n","arguments":{}}}"#,
+        )
+        .unwrap();
+        let rpc_value: Value = serde_json::from_str(&rpc).unwrap();
+        assert_eq!(rpc_value["result"]["isError"], true);
+        let text = rpc_value["result"]["content"][0]["text"].as_str().unwrap();
+        let rpc_envelope: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(rpc_envelope["schema"], SCHEMA);
+        assert_eq!(rpc_envelope["command"], "mcp");
+        assert_eq!(rpc_envelope["ok"], false);
+        assert_eq!(
+            rpc_envelope["data"]["reason_code"],
+            "unknown_or_disallowed_tool"
+        );
+        assert_eq!(rpc_envelope["data"]["tool"], "bad\"tool\n");
     }
 
     #[test]
@@ -672,14 +731,16 @@ mod tests {
             "glpat-",
         ];
         for prefix in prefixes {
-            let request = format!(r#"{{"log_excerpt":"start {prefix}mockCredential end"}}"#);
+            let request =
+                format!(r#"{{"change":"pr-1","log_excerpt":"start {prefix}mockCredential end"}}"#);
             let response = dispatch_tool("forge_packet", &request).unwrap();
             assert!(response.contains(r#""text":"start [REDACTED] end""#));
         }
-        let request = r#"{"log_excerpt":"Authorization: BeArEr\tabc.X-Y+Z/=; end"}"#;
+        let request =
+            r#"{"change":"pr-1","log_excerpt":"Authorization: BeArEr\tabc.X-Y+Z/=; end"}"#;
         let response = dispatch_tool("forge_packet", request).unwrap();
         assert!(response.contains(r#""text":"Authorization: [REDACTED]; end""#));
-        let request = r#"{"log_excerpt":"untrusted Forgejo token eyJMockHeader.eyJMockPayload.fakeSignature; end"}"#;
+        let request = r#"{"change":"pr-1","log_excerpt":"untrusted Forgejo token eyJMockHeader.eyJMockPayload.fakeSignature; end"}"#;
         let response = dispatch_tool("forge_packet", request).unwrap();
         assert!(response.contains(r#""text":"untrusted Forgejo token [REDACTED]; end""#));
         assert_eq!(redact_log_secrets(""), "");
@@ -687,7 +748,7 @@ mod tests {
 
         let padding = "a".repeat(MAX_TEXT_BYTES - 7);
         let token_body = "x".repeat(100);
-        let request = format!(r#"{{"log_excerpt":"{padding}ghr_{token_body}!"}}"#);
+        let request = format!(r#"{{"change":"pr-1","log_excerpt":"{padding}ghr_{token_body}!"}}"#);
         let response = dispatch_tool("forge_packet", &request).unwrap();
         assert!(response.contains(r#""truncated":true"#));
         assert!(!response.contains("ghr_"));
@@ -739,8 +800,11 @@ mod tests {
             assert!(parse_json_str_body(malformed).is_none());
         }
 
-        let packet =
-            dispatch_tool("forge_packet", r#"{"log_excerpt":"\u0067hr_mockValue"}"#).unwrap();
+        let packet = dispatch_tool(
+            "forge_packet",
+            r#"{"change":"pr-1","log_excerpt":"\u0067hr_mockValue"}"#,
+        )
+        .unwrap();
         assert!(packet.contains(r#""text":"[REDACTED]""#));
     }
 
@@ -885,8 +949,65 @@ mod tests {
         let response = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
             "name":"forge_packet","arguments":{"change":"pr-42","revision":"old","current_revision":"new"}
         }}"#).unwrap();
-        assert!(response.contains(r#""isError":true"#));
-        assert!(response.contains("revision_replaced"));
+        let rpc: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(rpc["result"]["isError"], true);
+        let text = rpc["result"]["content"][0]["text"].as_str().unwrap();
+        let envelope: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(envelope["schema"], SCHEMA);
+        assert_eq!(envelope["command"], "packet");
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(envelope["data"]["reason_code"], "revision_replaced");
+        assert_eq!(envelope["data"]["requested"], "old");
+        assert_eq!(envelope["data"]["current"], "new");
+    }
+
+    #[test]
+    fn packet_errors_return_forge_envelopes_for_invalid_and_sensitive_inputs() {
+        let empty_response = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"forge_packet","arguments":{}}}"#,
+        )
+        .unwrap();
+        let empty_rpc: Value = serde_json::from_str(&empty_response).unwrap();
+        assert_eq!(empty_rpc["result"]["isError"], true);
+        let empty_envelope: Value =
+            serde_json::from_str(empty_rpc["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(empty_envelope["schema"], SCHEMA);
+        assert_eq!(empty_envelope["command"], "packet");
+        assert_eq!(empty_envelope["ok"], false);
+        assert_eq!(
+            empty_envelope["data"]["reason_code"],
+            "invalid_packet_input"
+        );
+
+        let sensitive_req = json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "forge_packet",
+                "arguments": {
+                    "change": "pr-42",
+                    "reproduction_command": format!("curl -H 'Authorization: Bearer {}'", "mockAuthValue"),
+                }
+            }
+        });
+        let sensitive_response = handle_jsonrpc_line(&sensitive_req.to_string()).unwrap();
+        let sensitive_rpc: Value = serde_json::from_str(&sensitive_response).unwrap();
+        assert_eq!(sensitive_rpc["result"]["isError"], true);
+        let sensitive_envelope: Value = serde_json::from_str(
+            sensitive_rpc["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sensitive_envelope["schema"], SCHEMA);
+        assert_eq!(sensitive_envelope["command"], "packet");
+        assert_eq!(sensitive_envelope["ok"], false);
+        assert_eq!(
+            sensitive_envelope["data"]["reason_code"],
+            "sensitive_reproduction_data"
+        );
     }
 
     #[test]
@@ -1027,9 +1148,12 @@ mod tests {
         let stale_err: Value =
             serde_json::from_str(stale_resp["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
-        assert_eq!(stale_err["reason_code"], "revision_replaced");
-        assert_eq!(stale_err["requested"], "rev-old");
-        assert_eq!(stale_err["current"], "rev-current");
+        assert_eq!(stale_err["schema"], SCHEMA);
+        assert_eq!(stale_err["command"], "packet");
+        assert_eq!(stale_err["ok"], false);
+        assert_eq!(stale_err["data"]["reason_code"], "revision_replaced");
+        assert_eq!(stale_err["data"]["requested"], "rev-old");
+        assert_eq!(stale_err["data"]["current"], "rev-current");
 
         drop(writer);
     }
