@@ -314,11 +314,66 @@ fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
 }
 
 fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
-    let response = views::next(limit);
+    let path = SqliteStore::configured_path()
+        .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_STORE_PATH));
+    let store = match path.try_exists() {
+        Ok(true) => match SqliteStore::open_readonly(&path) {
+            Ok(store) => Some(store),
+            Err(_) => {
+                if json {
+                    emit_json(
+                        "next",
+                        false,
+                        r#"{"error":"could not read local Supremal store"}"#,
+                    );
+                } else {
+                    eprintln!("could not read local Supremal store");
+                }
+                return ExitCode::from(EXIT_UNREADABLE);
+            }
+        },
+        Ok(false) => None,
+        Err(_) => {
+            if json {
+                emit_json(
+                    "next",
+                    false,
+                    r#"{"error":"could not read local Supremal store"}"#,
+                );
+            } else {
+                eprintln!("could not read local Supremal store");
+            }
+            return ExitCode::from(EXIT_UNREADABLE);
+        }
+    };
+    let response = match views::next(store.as_ref(), limit) {
+        Ok(response) => response,
+        Err(_) => {
+            if json {
+                emit_json(
+                    "next",
+                    false,
+                    r#"{"error":"could not read local Supremal store"}"#,
+                );
+            } else {
+                eprintln!("could not read local Supremal store");
+            }
+            return ExitCode::from(EXIT_UNREADABLE);
+        }
+    };
     let data = &response["data"];
     if json {
         println!("{response}");
     } else {
+        if let Some(items) = data["items"].as_array() {
+            for item in items {
+                if let (Some(change), Some(message)) =
+                    (item["change"].as_str(), item["message"].as_str())
+                {
+                    println!("{change}: {message}");
+                }
+            }
+        }
         println!(
             "Next steps: {} of {} open changes (partial: {}).",
             data["shown"], data["total"], data["partial"]

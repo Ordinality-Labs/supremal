@@ -884,6 +884,57 @@ impl RehearsalCache for PersistentCache {
             }))
     }
 
+    fn get_batch(
+        &self,
+        keys: &[CacheKey<'_>],
+    ) -> Result<Vec<Option<TrialMergeResult>>, Box<dyn std::error::Error>> {
+        type RehearsalSlice = HashMap<String, HashMap<String, TrialMergeResult>>;
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut slices: HashMap<(MergeKind, &str), RehearsalSlice> = HashMap::new();
+        for key in keys {
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                slices.entry((key.kind, key.attributes))
+            {
+                let kind = match key.kind {
+                    MergeKind::Trunk => RehearsalKind::Trunk,
+                    MergeKind::Pair => RehearsalKind::Pair,
+                };
+                let rows = self.store.list_rehearsals(kind, key.attributes)?;
+                let mut by_left: RehearsalSlice = HashMap::new();
+                for (left, right, entry) in rows {
+                    by_left.entry(left).or_default().insert(
+                        right,
+                        TrialMergeResult {
+                            clean: entry.clean,
+                            tree_oid: entry.tree_oid,
+                            conflict_paths: entry.conflict_paths,
+                        },
+                    );
+                }
+                slot.insert(by_left);
+            }
+        }
+        let mut results = Vec::with_capacity(keys.len());
+        for key in keys {
+            let (left, right) = match key.kind {
+                MergeKind::Trunk => (key.left_commit, key.right_commit),
+                MergeKind::Pair if key.left_commit > key.right_commit => {
+                    (key.right_commit, key.left_commit)
+                }
+                MergeKind::Pair => (key.left_commit, key.right_commit),
+            };
+            let found = slices
+                .get(&(key.kind, key.attributes))
+                .and_then(|by_left| by_left.get(left))
+                .and_then(|by_right| by_right.get(right))
+                .cloned();
+            results.push(found);
+        }
+        Ok(results)
+    }
+
     fn put(
         &mut self,
         key: CacheKey<'_>,
