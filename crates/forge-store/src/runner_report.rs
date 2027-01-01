@@ -51,6 +51,7 @@ impl SqliteStore {
         attempt: u32,
         payload_id: &str,
     ) -> Result<StartDelivery, StoreError> {
+        let _fence = self.require_automation_running()?;
         if let Some(latest) = self.latest_runner_delivery(stream_id)? {
             if latest.attempt > attempt {
                 return Ok(StartDelivery::Superseded);

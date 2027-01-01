@@ -3,28 +3,88 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 use std::process::{Command, ExitCode};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_connect::runner_report::{
-    Authorization, CurlTransport, Destination, Host, Outcome, publish,
+    Authorization, CurlTransport, Destination, Host, Outcome, PublishContext, publish,
 };
+use forge_core::action::ActionActors;
 use forge_core::routing::TrustClass;
 use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult};
 use forge_store::SqliteStore;
 use serde_json::{Value, json};
 
-use crate::runner::Options;
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json};
 
-const USAGE: &str = "Usage: sup runner report <target.json> <result.json> [--store PATH] [--json]";
+const USAGE: &str = "Usage: sup runner report <target.json> <result.json> [--store PATH] [--initiator ID] [--agent ID] [--executor ID] [--account ID] [--grant-id ID] [--json]";
 
-pub(crate) fn run(options: Option<Options<'_>>, json: bool) -> ExitCode {
-    let Some(Options { store, positional }) = options else {
+struct ReportOptions<'a> {
+    store: Option<&'a str>,
+    initiator: Option<&'a str>,
+    agent: Option<&'a str>,
+    executor: Option<&'a str>,
+    account: Option<&'a str>,
+    grant_id: Option<&'a str>,
+    positional: Vec<&'a str>,
+}
+
+fn next_flag_value<'a>(
+    slot: &mut Option<&'a str>,
+    args: &mut impl Iterator<Item = &'a str>,
+) -> Option<()> {
+    if slot.is_some() {
+        return None;
+    }
+    let value = args
+        .next()
+        .filter(|value| !value.is_empty() && !value.starts_with("--"))?;
+    *slot = Some(value);
+    Some(())
+}
+
+fn parse_options<'a>(args: &'a [String]) -> Option<ReportOptions<'a>> {
+    let mut store = None;
+    let mut initiator = None;
+    let mut agent = None;
+    let mut executor = None;
+    let mut account = None;
+    let mut grant_id = None;
+    let mut positional = Vec::new();
+    let mut flags = true;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--" if flags => flags = false,
+            "--json" if flags => {}
+            "--store" if flags => next_flag_value(&mut store, &mut args)?,
+            "--initiator" if flags => next_flag_value(&mut initiator, &mut args)?,
+            "--agent" if flags => next_flag_value(&mut agent, &mut args)?,
+            "--executor" if flags => next_flag_value(&mut executor, &mut args)?,
+            "--account" if flags => next_flag_value(&mut account, &mut args)?,
+            "--grant-id" if flags => next_flag_value(&mut grant_id, &mut args)?,
+            arg if flags && arg.starts_with("--") => return None,
+            value => positional.push(value),
+        }
+    }
+    Some(ReportOptions {
+        store,
+        initiator,
+        agent,
+        executor,
+        account,
+        grant_id,
+        positional,
+    })
+}
+
+pub(crate) fn run(args: &[String], json: bool) -> ExitCode {
+    let Some(options) = parse_options(args) else {
         return usage(json);
     };
-    let [target, result] = positional.as_slice() else {
+    let [target, result] = options.positional.as_slice() else {
         return usage(json);
     };
-    match report(Path::new(target), Path::new(result), store) {
+    match report(Path::new(target), Path::new(result), &options) {
         Ok(outcome) => {
             let (status, message) = match outcome {
                 Outcome::Delivered => ("delivered", "runner result delivered"),
@@ -66,7 +126,7 @@ fn usage(json: bool) -> ExitCode {
 fn report(
     target: &Path,
     result: &Path,
-    store_override: Option<&str>,
+    options: &ReportOptions<'_>,
 ) -> Result<Outcome, Box<dyn std::error::Error>> {
     let target = read(target, "reporting target")?;
     let result = read(result, "runner result")?;
@@ -126,6 +186,36 @@ fn report(
         },
         trust_class,
     )?;
+    let initiator = match options.initiator {
+        Some(value) => value.to_owned(),
+        None => field(&target, "initiator")?.to_owned(),
+    };
+    let agent = match options.agent {
+        Some(value) => Some(value.to_owned()),
+        None => optional_field(&target, "agent")?,
+    };
+    let executor = match options.executor {
+        Some(value) => value.to_owned(),
+        None => field(&target, "executor")?.to_owned(),
+    };
+    let account = match options.account {
+        Some(value) => value.to_owned(),
+        None => field(&target, "account")?.to_owned(),
+    };
+    let grant_id = match options.grant_id {
+        Some(value) => Some(value.to_owned()),
+        None => optional_field(&target, "grant_id")?,
+    };
+    let context = PublishContext {
+        actors: ActionActors {
+            initiator,
+            agent,
+            executor,
+            account,
+        },
+        grant_id,
+        now_ms: now_ms(),
+    };
     let token = env::var(match host {
         Host::GitHub => "SUP_GITHUB_APP_JWT",
         Host::GitLab => "SUP_GITLAB_REPORT_TOKEN",
@@ -140,7 +230,7 @@ fn report(
         Host::GitLab => Authorization::GitLabToken(&token),
         Host::Forgejo => Authorization::ForgejoToken(&token),
     };
-    let store = match store_override {
+    let store = match options.store {
         Some(path) => path,
         None => field(&target, "store")?,
     };
@@ -151,7 +241,30 @@ fn report(
         &destination,
         auth,
         &report,
+        &context,
     )?)
+}
+
+fn optional_field(data: &Value, name: &str) -> Result<Option<String>, String> {
+    match data.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| Some(s.to_owned()))
+            .ok_or_else(|| format!("invalid {name}")),
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Wall clock adapter for runner report action timestamps"
+)]
+fn now_ms() -> i64 {
+    let duration = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
 fn resolve(repository: &Path, revision: &str) -> Result<String, Box<dyn std::error::Error>> {

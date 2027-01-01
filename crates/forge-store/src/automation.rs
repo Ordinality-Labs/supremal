@@ -21,6 +21,8 @@ impl Drop for AutomationFence {
 pub struct StopStoreSummary {
     pub revoked_grants: usize,
     pub revoked_claims: usize,
+    pub revoked_runners: usize,
+    pub expired_runner_leases: usize,
 }
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
@@ -119,6 +121,25 @@ fn persist_stop(
             "UPDATE claims SET expires_at_ms = ?1 WHERE expires_at_ms > ?2",
             params![i64::MIN, at_ms],
         )?;
+    let (revoked_runners, expired_runner_leases) =
+        if crate::migrations::read_user_version(&tx)? >= crate::migrations::RUNNER_SCHEMA_VERSION {
+            let revoked_runners = tx.execute(
+                "UPDATE runners SET status = 'revoked' WHERE status != 'revoked'",
+                [],
+            )?;
+            let expired_runner_leases = tx.execute(
+                "UPDATE runner_jobs
+                    SET status = CASE WHEN publishes THEN 'uncertain' ELSE 'queued' END,
+                        runner_id = NULL,
+                        leased_at_ms = NULL,
+                        expires_at_ms = NULL
+                  WHERE status = 'leased'",
+                [],
+            )?;
+            (revoked_runners, expired_runner_leases)
+        } else {
+            (0, 0)
+        };
     tx.execute(
         "INSERT INTO action_log (action_id, idempotency_key, event_kind, state, initiator,
             agent, executor, account, grant_id, detail, created_at_ms)
@@ -144,6 +165,8 @@ fn persist_stop(
     Ok(StopStoreSummary {
         revoked_grants,
         revoked_claims,
+        revoked_runners,
+        expired_runner_leases,
     })
 }
 
@@ -199,6 +222,14 @@ impl SqliteStore {
             return Err(StoreError::AutomationStopped);
         }
         Ok(AutomationFence(file))
+    }
+
+    pub(crate) fn require_automation_running(&self) -> Result<AutomationFence, StoreError> {
+        if self.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped);
+        }
+        let generation = self.automation_generation()?;
+        self.automation_fence(generation)
     }
 
     /// Latch first, then synchronize with local dispatch. SQLite's own short
@@ -507,6 +538,27 @@ mod tests {
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].id, "new");
         drop(store);
+        let _ = fs::remove_file(sidecar(&db, ".dispatch.lock"));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn stop_succeeds_on_pre_runner_v17_store_with_zero_runner_counts() {
+        let db = crate::tests::temp_db("stop-v17");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..crate::migrations::RUNNER_SCHEMA_VERSION {
+            if version == 10 {
+                continue;
+            }
+            crate::migrations::apply_migration(&mut conn, version).unwrap();
+        }
+        drop(conn);
+
+        let summary = SqliteStore::stop_at_path(&db, 42, "operator", "legacy v17")
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.revoked_runners, 0);
+        assert_eq!(summary.expired_runner_leases, 0);
         let _ = fs::remove_file(sidecar(&db, ".dispatch.lock"));
         crate::tests::cleanup(&db);
     }

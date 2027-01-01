@@ -3,6 +3,8 @@
 mod blobs;
 pub mod wire;
 
+use std::path::Path;
+
 use forge_core::runner::{
     HashedBlobRef, JobLease, JobResultSubmission, JobSpec, JobStatus, LogChunk, RunnerError,
     RunnerRecord, RunnerStatus, expired_job_status, lease_deadline, lease_eligible, validate_lease,
@@ -83,6 +85,7 @@ type Result<T> = std::result::Result<T, RunnerStoreError>;
 
 impl SqliteStore {
     pub fn register_runner(&mut self, mut runner: RunnerRecord) -> Result<RunnerRecord> {
+        let _fence = self.require_automation_running()?;
         if runner.id.is_empty() || !valid_constraints(&runner.capabilities) {
             return Err(RunnerError::IneligibleRunner.into());
         }
@@ -104,6 +107,7 @@ impl SqliteStore {
     }
 
     pub fn approve_runner(&mut self, id: &str) -> Result<RunnerRecord> {
+        let _fence = self.require_automation_running()?;
         self.transition_runner(id, RunnerStatus::Approved)
     }
 
@@ -147,6 +151,7 @@ impl SqliteStore {
     }
 
     pub fn enqueue_runner_job(&mut self, spec: JobSpec) -> Result<RunnerJob> {
+        let _fence = self.require_automation_running()?;
         let policy = &spec.policy.effective;
         if spec.id.is_empty()
             || spec.repository.is_empty()
@@ -198,6 +203,7 @@ impl SqliteStore {
         now_ms: u64,
         duration_ms: u64,
     ) -> Result<Option<RunnerJob>> {
+        let _fence = self.require_automation_running()?;
         let tx = self.conn.transaction()?;
         let runner = get_runner(&tx, runner_id)?.ok_or(RunnerError::UnknownRunner)?;
         if runner.status != RunnerStatus::Approved {
@@ -262,8 +268,10 @@ impl SqliteStore {
         now_ms: u64,
         duration_ms: u64,
     ) -> Result<JobLease> {
+        let _fence = self.require_automation_running()?;
+        let path = self.path.clone();
         let tx = self.conn.transaction()?;
-        let (job, mut lease) = active_lease(&tx, claim, now_ms)?;
+        let (job, mut lease) = active_lease(&tx, &path, claim, now_ms)?;
         let expires = lease_deadline(
             lease.leased_at_ms,
             now_ms,
@@ -285,8 +293,10 @@ impl SqliteStore {
         now_ms: u64,
         chunk: &LogChunk,
     ) -> Result<()> {
+        let _fence = self.require_automation_running()?;
+        let path = self.path.clone();
         let tx = self.conn.transaction()?;
-        active_lease(&tx, claim, now_ms)?;
+        active_lease(&tx, &path, claim, now_ms)?;
         tx.execute(
             "INSERT INTO runner_job_logs (job_id, fence, stream, text) VALUES (?1, ?2, ?3, ?4)",
             params![
@@ -301,7 +311,7 @@ impl SqliteStore {
     }
 
     pub fn list_runner_logs(&self, claim: LeaseClaim<'_>, now_ms: u64) -> Result<Vec<LogChunk>> {
-        active_lease(&self.conn, claim, now_ms)?;
+        active_lease(&self.conn, &self.path, claim, now_ms)?;
         read_logs(&self.conn, claim.job_id, claim.fence)
     }
 
@@ -336,9 +346,11 @@ impl SqliteStore {
         result: JobResultSubmission,
     ) -> Result<RunnerJob> {
         use forge_core::runner::JobOutcome;
+        let _fence = self.require_automation_running()?;
         let root = self.runner_blob_root();
+        let path = self.path.clone();
         let tx = self.conn.transaction()?;
-        let (mut job, lease) = active_lease(&tx, claim, now_ms)?;
+        let (mut job, lease) = active_lease(&tx, &path, claim, now_ms)?;
         let blobs = IsolatedBlobStore::new(root, &job.spec, lease.fence);
         for artifact in &result.artifacts {
             blobs.read_artifact(artifact)?;
@@ -374,7 +386,8 @@ impl SqliteStore {
                 StoreError::InvalidInput("runner blobs require a writer store".into()).into(),
             );
         }
-        let (job, lease) = active_lease(&self.conn, claim, now_ms)?;
+        let _fence = self.require_automation_running()?;
+        let (job, lease) = active_lease(&self.conn, &self.path, claim, now_ms)?;
         Ok(IsolatedBlobStore::new(
             self.runner_blob_root(),
             &job.spec,
@@ -442,9 +455,13 @@ fn expire_leases(conn: &Connection, predicate: &str, args: impl rusqlite::Params
 
 fn active_lease(
     conn: &Connection,
+    path: &Path,
     claim: LeaseClaim<'_>,
     now_ms: u64,
 ) -> Result<(RunnerJob, JobLease)> {
+    if crate::automation::is_stopped(conn, path)? {
+        return Err(StoreError::AutomationStopped.into());
+    }
     let mut job = get_job(conn, claim.job_id)?.ok_or(RunnerError::UnknownJob)?;
     if claim.fence != job.current_fence {
         return Err(RunnerError::StaleFence.into());

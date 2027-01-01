@@ -106,6 +106,9 @@ fn read_configured_effect(
             let pause = read_configured_queue_pause(&preview.target.repository)?;
             read_queue_effect(preview.action_kind, &preview.effect, pause)
         }
+        ActionKind::ReportStatus => {
+            crate::runner_report::read_configured_status_applied(preview).and_then(observed_effect)
+        }
         _ => Err(unknown()),
     }
 }

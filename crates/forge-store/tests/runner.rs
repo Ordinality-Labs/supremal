@@ -505,3 +505,151 @@ fn corrupt_cache_is_removed_and_recomputation_produces_the_same_result() {
         Err(RunnerStoreError::Domain(RunnerError::InvalidBlob))
     ));
 }
+
+#[test]
+fn stop_revokes_all_non_revoked_runners_expires_leases_and_gates_runner_writes() {
+    let fixture = Fixture::new();
+    let db = fixture.0.join("store.db");
+    let mut store = fixture.store();
+
+    // Create runners in every status: pending, approved, draining, and already revoked.
+    store
+        .register_runner(RunnerRecord {
+            id: "pending".into(),
+            status: RunnerStatus::Pending,
+            trust_class: TrustClass::Untrusted,
+            capabilities: constraints(),
+        })
+        .unwrap();
+    runner(&mut store, "approved-build", TrustClass::Untrusted);
+    runner(&mut store, "approved-publish", TrustClass::Protected);
+    runner(&mut store, "draining", TrustClass::Untrusted);
+    store.drain_runner("draining").unwrap();
+    runner(&mut store, "already-revoked", TrustClass::Untrusted);
+    store.revoke_runner("already-revoked").unwrap();
+
+    // Enqueue and lease one non-publishing job and one publishing job.
+    store.enqueue_runner_job(job("build", false)).unwrap();
+    store.enqueue_runner_job(job("publish", true)).unwrap();
+    let build_lease = lease(&mut store, "approved-build", 0);
+    let publish_lease = lease(&mut store, "approved-publish", 0);
+
+    let summary = SqliteStore::stop_at_path(&db, 50, "operator", "incident")
+        .unwrap()
+        .unwrap();
+    assert_eq!(summary.revoked_runners, 4);
+    assert_eq!(summary.expired_runner_leases, 2);
+
+    // Every runner is revoked; leases are expired with publishing -> uncertain, non-publishing -> queued.
+    for id in [
+        "pending",
+        "approved-build",
+        "approved-publish",
+        "draining",
+        "already-revoked",
+    ] {
+        assert_eq!(
+            store.get_runner(id).unwrap().unwrap().status,
+            RunnerStatus::Revoked
+        );
+    }
+    let build_job = store.get_runner_job("build").unwrap().unwrap();
+    assert_eq!(build_job.status, JobStatus::Queued);
+    assert!(build_job.lease.is_none());
+    assert_eq!(build_job.current_fence, build_lease.fence);
+
+    let publish_job = store.get_runner_job("publish").unwrap().unwrap();
+    assert_eq!(publish_job.status, JobStatus::Uncertain);
+    assert!(publish_job.lease.is_none());
+    assert_eq!(publish_job.current_fence, publish_lease.fence);
+
+    // All gated runner mutations and start_runner_delivery fail closed with AutomationStopped.
+    assert!(matches!(
+        store.register_runner(RunnerRecord {
+            id: "new-runner".into(),
+            status: RunnerStatus::Pending,
+            trust_class: TrustClass::Untrusted,
+            capabilities: constraints(),
+        }),
+        Err(RunnerStoreError::Store(
+            forge_store::StoreError::AutomationStopped
+        ))
+    ));
+    assert!(matches!(
+        store.approve_runner("pending"),
+        Err(RunnerStoreError::Store(
+            forge_store::StoreError::AutomationStopped
+        ))
+    ));
+    assert!(matches!(
+        store.enqueue_runner_job(job("blocked", false)),
+        Err(RunnerStoreError::Store(
+            forge_store::StoreError::AutomationStopped
+        ))
+    ));
+    assert!(matches!(
+        store.lease_runner_job("approved-build", 51, 10),
+        Err(RunnerStoreError::Store(
+            forge_store::StoreError::AutomationStopped
+        ))
+    ));
+    assert!(matches!(
+        store.renew_runner_lease((&build_lease).into(), 51, 10),
+        Err(RunnerStoreError::Store(
+            forge_store::StoreError::AutomationStopped
+        ))
+    ));
+    assert!(matches!(
+        store.append_runner_log((&build_lease).into(), 51, &log("late")),
+        Err(RunnerStoreError::Store(
+            forge_store::StoreError::AutomationStopped
+        ))
+    ));
+    assert!(matches!(
+        store.submit_runner_result((&build_lease).into(), 51, pass(vec![])),
+        Err(RunnerStoreError::Store(
+            forge_store::StoreError::AutomationStopped
+        ))
+    ));
+    assert!(matches!(
+        store.runner_blobs((&build_lease).into(), 51),
+        Err(RunnerStoreError::Store(
+            forge_store::StoreError::AutomationStopped
+        ))
+    ));
+    assert!(matches!(
+        store.start_runner_delivery("stream", 1, "payload"),
+        Err(forge_store::StoreError::AutomationStopped)
+    ));
+
+    // drain_runner and revoke_runner remain usable during a stop (domain error, not AutomationStopped).
+    assert!(matches!(
+        store.drain_runner("pending"),
+        Err(RunnerStoreError::Domain(RunnerError::InvalidTransition))
+    ));
+    assert!(matches!(
+        store.revoke_runner("missing"),
+        Err(RunnerStoreError::Domain(RunnerError::UnknownRunner))
+    ));
+
+    // Resuming automation does not restore revoked runners or expired leases.
+    store
+        .resume_automation(forge_core::action::ActorRole::Human)
+        .unwrap();
+    assert_eq!(
+        store.get_runner("approved-build").unwrap().unwrap().status,
+        RunnerStatus::Revoked
+    );
+    assert_eq!(
+        store.get_runner_job("publish").unwrap().unwrap().status,
+        JobStatus::Uncertain
+    );
+    assert!(
+        store
+            .get_runner_job("build")
+            .unwrap()
+            .unwrap()
+            .lease
+            .is_none()
+    );
+}

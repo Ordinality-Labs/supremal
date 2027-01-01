@@ -186,3 +186,69 @@ fn invalid_usage_and_missing_trunk_input_have_structured_errors() {
     assert!(default.status.success());
     assert!(fixture.0.join(".supremal/supremal.db").exists());
 }
+
+#[test]
+fn stop_revokes_runners_expires_leases_and_blocks_runner_mutations() {
+    let fixture = Fixture::new();
+    let run = |args: &[&str]| fixture.run(args, 0);
+
+    for (id, trust, publishes) in [
+        ("build", "untrusted", false),
+        ("release", "protected", true),
+    ] {
+        run(&["register", id, trust, "linux", "x86_64"]);
+        run(&["approve", id]);
+        fixture.write_json(
+            "trunk.json",
+            json!({
+                "id": id, "repository": "owner/repo", "publishes": publishes, "protected_approved": publishes,
+                "policy": {
+                    "checks": ["build"], "trust_class": trust,
+                    "runner": {"platform": "linux", "arch": "x86_64"},
+                    "budget": {"max_duration_secs": 60, "max_cost_micro_usd": 4}
+                }
+            }),
+        );
+        run(&["enqueue", "trunk.json"]);
+        run(&["lease", id, "30000"]);
+    }
+
+    let stop_output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&fixture.0)
+        .env("SUP_STORE_PATH", fixture.0.join("runner.db"))
+        .args(["stop", "--json", "--reason", "emergency"])
+        .output()
+        .unwrap();
+    assert!(stop_output.status.success(), "{stop_output:?}");
+    let stop_json: Value = serde_json::from_slice(&stop_output.stdout).unwrap();
+    assert_eq!(stop_json["data"]["stopped"], true);
+    assert_eq!(stop_json["data"]["revoked_runners"], 2);
+    assert_eq!(stop_json["data"]["expired_runner_leases"], 2);
+
+    // Verify runner mutations fail closed after stop.
+    for blocked in [
+        &["register", "new", "untrusted", "linux", "x86_64"][..],
+        &["approve", "build"][..],
+        &["enqueue", "trunk.json"][..],
+        &["lease", "build", "10000"][..],
+        &["renew", "build", "build", "1", "10000"][..],
+        &["log", "build", "build", "1", "stdout", "late"][..],
+        &["result", "build", "build", "1", "passed"][..],
+    ] {
+        let data = fixture.run(blocked, 74);
+        assert!(
+            data["error"]
+                .as_str()
+                .unwrap()
+                .contains("automation is stopped"),
+            "{blocked:?}: {data}"
+        );
+    }
+
+    // Read-only runner inspection still works and reflects revoked runners and expired leases.
+    let runners = run(&["list"]);
+    assert_eq!(runners[0]["status"], "revoked");
+    assert_eq!(runners[1]["status"], "revoked");
+    assert_eq!(run(&["status", "build"])["status"], "queued");
+    assert_eq!(run(&["status", "release"])["status"], "uncertain");
+}

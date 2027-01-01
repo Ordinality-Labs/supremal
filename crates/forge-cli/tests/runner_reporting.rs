@@ -2,10 +2,32 @@ use std::path::Path;
 use std::process::Command;
 
 use forge_connect::runner_report::{Destination, Host};
+use forge_core::action::{ActionClass, ActionKind};
 use forge_core::routing::TrustClass;
 use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult};
-use forge_store::SqliteStore;
+use forge_store::{GrantRecord, SqliteStore};
 use serde_json::{Value, json};
+
+fn save_report_grant(store: &mut SqliteStore, id: &str, actor: &str, repository: &str) {
+    let generation = store.automation_generation().unwrap();
+    store
+        .save_grant_for_generation(
+            &GrantRecord {
+                id: id.into(),
+                actor: actor.into(),
+                repository: repository.into(),
+                max_class: ActionClass::A1.as_str().into(),
+                kinds: ActionKind::ReportStatus.as_str().into(),
+                expires_at_ms: i64::MAX,
+                rate_limit_count: 100,
+                rate_limit_window_ms: 60_000,
+                issued_by: "operator".into(),
+                created_at_ms: 1,
+            },
+            generation,
+        )
+        .unwrap();
+}
 
 #[test]
 fn report_requires_the_live_commit_and_tree_and_uses_controller_supplied_class() {
@@ -57,6 +79,8 @@ fn report_requires_the_live_commit_and_tree_and_uses_controller_supplied_class()
             "host": "forgejo", "repository": "owner/repo", "origin": "https://forge.example",
             "git_dir": mirror, "current_ref": reference, "store": db,
             "check": "build", "trust_class": "untrusted",
+            "initiator": "runner-controller", "executor": "sup-cli",
+            "account": "forgejo-bot", "grant_id": "grant-1",
         })
         .to_string(),
     )
@@ -72,6 +96,10 @@ fn report_requires_the_live_commit_and_tree_and_uses_controller_supplied_class()
     };
     let log = "https://logs.example/build";
     for (tested_commit, tested_tree) in [(&tree, &tree), (&commit, &commit), (&commit, &tree)] {
+        if (tested_commit, tested_tree) == (&commit, &tree) {
+            let mut store = SqliteStore::open(&db).unwrap();
+            save_report_grant(&mut store, "grant-1", "runner-controller", "owner/repo");
+        }
         std::fs::write(
             &result,
             json!({
@@ -118,7 +146,90 @@ fn report_requires_the_live_commit_and_tree_and_uses_controller_supplied_class()
         .unwrap();
     assert_eq!(state.tries, 1);
     assert!(!state.delivered);
+    let actions = store.list_actions().unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].grant_id.as_deref(), Some("grant-1"));
+    let action_log = store.list_action_log(&actions[0].id).unwrap();
+    assert!(
+        action_log
+            .iter()
+            .any(|entry| entry.entry.state == "approved")
+    );
+    assert_eq!(action_log[0].entry.initiator, "runner-controller");
+    assert_eq!(action_log[0].entry.executor, "sup-cli");
+    assert_eq!(action_log[0].entry.account, "forgejo-bot");
     drop(store);
+
+    // Without a matching grant, CLI flags are recorded in action_log and the action is refused.
+    let no_grant_db = dir.join("no-grant.db");
+    let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args([
+            "runner",
+            "report",
+            "--json",
+            "--initiator",
+            "cli-operator",
+            "--executor",
+            "cli-exec",
+            "--account",
+            "cli-account",
+            "--grant-id",
+            "missing-grant",
+        ])
+        .arg(&target)
+        .arg(&result)
+        .arg("--store")
+        .arg(&no_grant_db)
+        .env_remove("SUP_FORGEJO_REPORT_TOKEN")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let refused: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(refused["ok"], false);
+    assert!(
+        refused["data"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("no matching unexpired grant"),
+        "{refused}"
+    );
+    let refused_store = SqliteStore::open_readonly(&no_grant_db).unwrap();
+    let refused_actions = refused_store.list_actions().unwrap();
+    assert_eq!(refused_actions.len(), 1);
+    assert_eq!(refused_actions[0].state, "refused");
+    let refused_log = refused_store
+        .list_action_log(&refused_actions[0].id)
+        .unwrap();
+    assert_eq!(refused_log[0].entry.initiator, "cli-operator");
+    assert_eq!(refused_log[0].entry.executor, "cli-exec");
+    assert_eq!(refused_log[0].entry.account, "cli-account");
+    assert_eq!(
+        refused_log[0].entry.grant_id.as_deref(),
+        Some("missing-grant")
+    );
+    drop(refused_store);
+
+    // When automation is stopped, sup runner report fails closed with AutomationStopped.
+    SqliteStore::stop_at_path(&db, 999, "operator", "incident")
+        .unwrap()
+        .unwrap();
+    let stopped_output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args(["runner", "report", "--json"])
+        .arg(&target)
+        .arg(&result)
+        .env_remove("SUP_FORGEJO_REPORT_TOKEN")
+        .output()
+        .unwrap();
+    assert_eq!(stopped_output.status.code(), Some(1));
+    let stopped_body: Value = serde_json::from_slice(&stopped_output.stdout).unwrap();
+    assert_eq!(stopped_body["ok"], false);
+    assert!(
+        stopped_body["data"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("automation is stopped"),
+        "{stopped_body}"
+    );
 
     let alternate = dir.join("alternate store.db");
     let mut alternate_store = SqliteStore::open(&alternate).unwrap();
