@@ -25,7 +25,11 @@ const SECTIONS = [
   ["reviewFile", "outdatedComments"],
   [],
 ];
-const LOCAL_TIME = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const LOCAL_TIME = new Intl.DateTimeFormat(undefined, {
+  year: "numeric", month: "short", day: "numeric",
+  hour: "numeric", minute: "2-digit", timeZoneName: "short",
+});
+const UTC_STORAGE_KEY = "supremal.showUtc";
 const BIDI = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
 const BIDI_PARTS = new RegExp(`(${BIDI.source})`);
 const BIDI_NAMES = {
@@ -67,23 +71,35 @@ function ageParts(timestamp, now = Date.now()) {
   if (!Number.isFinite(timestamp)) return null;
   const date = new Date(timestamp);
   if (!Number.isFinite(date.getTime())) return null;
-  const seconds = Math.max(0, Math.floor((now - timestamp) / 1000));
+  const deltaMs = now - timestamp;
   let age = t("justNow");
-  if (seconds >= 86400) age = t("daysAgo", { count: Math.floor(seconds / 86400) });
-  else if (seconds >= 3600) age = t("hoursAgo", { count: Math.floor(seconds / 3600) });
-  else if (seconds >= 60) age = t("minutesAgo", { count: Math.floor(seconds / 60) });
+  if (deltaMs < 0) {
+    const seconds = Math.max(1, Math.floor((timestamp - now) / 1000));
+    if (seconds >= 86400) age = t("inDays", { count: Math.floor(seconds / 86400) });
+    else if (seconds >= 3600) age = t("inHours", { count: Math.floor(seconds / 3600) });
+    else if (seconds >= 60) age = t("inMinutes", { count: Math.floor(seconds / 60) });
+    else age = t("inSeconds", { count: seconds });
+  } else {
+    const seconds = Math.floor(deltaMs / 1000);
+    if (seconds >= 86400) age = t("daysAgo", { count: Math.floor(seconds / 86400) });
+    else if (seconds >= 3600) age = t("hoursAgo", { count: Math.floor(seconds / 3600) });
+    else if (seconds >= 60) age = t("minutesAgo", { count: Math.floor(seconds / 60) });
+  }
   const utc = date.toISOString();
+  const year = date.getUTCFullYear();
+  const datetime = year >= 1 && year <= 9999 ? utc : null;
   const detail = t("utcTime", { time: utc });
   const local = t("localAge", { age, time: LOCAL_TIME.format(date) });
-  return { timestamp, utc, detail, local };
+  return { timestamp, utc, datetime, detail, local };
 }
 
 function formatAge(timestamp, now = Date.now(), { showUtc = false } = {}) {
   const parts = ageParts(timestamp, now);
   if (!parts) return t("timeUnknown");
+  const datetime = parts.datetime ? ` datetime="${parts.datetime}"` : "";
   const detail = escapeHtml(parts.detail);
   const local = escapeHtml(parts.local);
-  return `<time datetime="${parts.utc}" data-timestamp="${parts.timestamp}" title="${detail}"><span class="age-local">${local}</span><span class="sr-only">${t("timeDetail", { utc: detail })}</span>${showUtc ? `<span class="utc" aria-hidden="true"> · ${detail}</span>` : ""}</time>`;
+  return `<time${datetime} data-timestamp="${parts.timestamp}" title="${detail}"><span class="age-local">${local}</span><span class="sr-only">${t("timeDetail", { utc: detail })}</span>${showUtc ? `<span class="utc" aria-hidden="true"> · ${detail}</span>` : ""}</time>`;
 }
 
 function formatAgePlain(timestamp, now = Date.now(), { showUtc = false } = {}) {
@@ -96,7 +112,7 @@ function appendAge(parent, timestamp, now = Date.now(), { showUtc = false } = {}
   const parts = ageParts(timestamp, now);
   if (!parts) return node(parent, "span", "", t("timeUnknown"));
   const time = node(parent, "time", "");
-  time.setAttribute("datetime", parts.utc);
+  if (parts.datetime) time.setAttribute("datetime", parts.datetime);
   time.setAttribute("data-timestamp", String(parts.timestamp));
   time.setAttribute("title", parts.detail);
   node(time, "span", "age-local", parts.local);
@@ -716,7 +732,13 @@ function start() {
   let cachedReviewSnapshot;
   let active = 0;
   let showUtc = false;
-  const reviewOptions = { showUtc: false };
+  try {
+    showUtc = globalThis.localStorage?.getItem(UTC_STORAGE_KEY) === "true";
+  } catch {
+    showUtc = false;
+  }
+  utcButton.setAttribute("aria-pressed", String(showUtc));
+  const reviewOptions = { showUtc };
   let tickerId = null;
   let returnFocus;
   let returnFocusId;
@@ -917,9 +939,18 @@ function start() {
 
   function toggleUtc() {
     showUtc = !showUtc;
+    try {
+      globalThis.localStorage?.setItem(UTC_STORAGE_KEY, String(showUtc));
+    } catch {}
     utcButton.setAttribute("aria-pressed", String(showUtc));
     paint();
-    announce(showUtc ? "utcOn" : "utcOff");
+    const hasTimestamps = typeof panels[active].querySelectorAll === "function" &&
+      panels[active].querySelectorAll("time[data-timestamp]").length > 0;
+    if (tabs[active].dataset.view === "reviews" && !hasTimestamps) {
+      announce(showUtc ? "utcSavedOn" : "utcSavedOff");
+    } else {
+      announce(showUtc ? "utcOn" : "utcOff");
+    }
   }
 
   function commands() {
