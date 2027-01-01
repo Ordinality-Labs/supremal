@@ -1,7 +1,7 @@
 //! JSON responses shared by the CLI and the local API.
 
 use forge_store::backup::{BackupState, format_interval, format_utc_timestamp};
-use forge_store::{StorageConfig, StoreError};
+use forge_store::{DerivedRecord, StorageConfig, StoreError};
 use serde_json::{Value, json};
 
 use crate::SCHEMA;
@@ -51,6 +51,42 @@ pub fn incidents() -> Value {
         true,
         json!({
             "open_incidents": [], "items": [], "next_cursor": null, "has_more": false
+        }),
+    )
+}
+
+pub fn stack_record_json(record: &DerivedRecord) -> Value {
+    match serde_json::from_str::<Value>(&record.payload) {
+        Ok(Value::Object(mut map)) => {
+            map.entry("id".to_owned())
+                .or_insert_with(|| json!(record.id));
+            map.entry("source_seq".to_owned())
+                .or_insert_with(|| json!(record.source_seq));
+            Value::Object(map)
+        }
+        Ok(other) => json!({
+            "id": record.id,
+            "source_seq": record.source_seq,
+            "payload": other,
+        }),
+        Err(_) => json!({
+            "id": record.id,
+            "source_seq": record.source_seq,
+            "payload": redact_secrets(&record.payload),
+        }),
+    }
+}
+
+pub fn stacks(records: &[DerivedRecord]) -> Value {
+    let items: Vec<Value> = records.iter().map(stack_record_json).collect();
+    envelope(
+        "stacks",
+        true,
+        json!({
+            "items": items,
+            "total": records.len(),
+            "next_cursor": null,
+            "has_more": false,
         }),
     )
 }

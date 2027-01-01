@@ -946,6 +946,7 @@ fn proposal(v: &Value) -> Option<ProposalRecord> {
         state,
         url: field(v, "html_url")?,
         head_oid: field(&v["head"], "sha").filter(|s| !s.is_empty()),
+        head_ref: field(&v["head"], "ref").filter(|s| !s.is_empty()),
         base_ref: field(&v["base"], "ref")?,
         updated_at: field(v, "updated_at")?,
         checks: Vec::new(),

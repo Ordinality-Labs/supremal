@@ -6,7 +6,9 @@
 
 extern crate alloc;
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::check_class::CheckClass;
@@ -20,6 +22,8 @@ pub struct QueueMember {
     /// True if this change edits a checker script/tool, which prevents running
     /// the checker outside a sandbox (Design §4).
     pub edits_checker: bool,
+    /// Optional parent change ID when this change is stacked on another queued change.
+    pub parent_change_id: Option<u64>,
 }
 
 /// Specification of a check considered during batch rehearsal.
@@ -152,14 +156,41 @@ where
         .filter(|c| c.fast && c.class.must_run_on_every_candidate())
         .collect();
 
+    let mut index_by_change = BTreeMap::new();
+    for (idx, member) in queue.iter().enumerate() {
+        index_by_change.entry(member.change_id).or_insert(idx);
+    }
+    let mut children_by_idx: Vec<Vec<usize>> = vec![Vec::new(); queue.len()];
+    let mut in_degree: Vec<usize> = vec![0; queue.len()];
+    for (idx, member) in queue.iter().enumerate() {
+        if let Some(parent_id) = member.parent_change_id
+            && let Some(&parent_idx) = index_by_change.get(&parent_id)
+        {
+            children_by_idx[parent_idx].push(idx);
+            in_degree[idx] += 1;
+        }
+    }
+    let mut ready: BTreeSet<usize> = (0..queue.len()).filter(|&i| in_degree[i] == 0).collect();
+    let mut ordered_indices = Vec::with_capacity(queue.len());
+    while let Some(idx) = ready.pop_first() {
+        ordered_indices.push(idx);
+        for &child_idx in &children_by_idx[idx] {
+            in_degree[child_idx] -= 1;
+            if in_degree[child_idx] == 0 {
+                ready.insert(child_idx);
+            }
+        }
+    }
+
     let mut current_base = String::from(trunk_commit);
-    let mut included_changes = Vec::with_capacity(queue.len());
-    let mut steps = Vec::with_capacity(queue.len());
+    let mut included_changes = Vec::with_capacity(ordered_indices.len());
+    let mut steps = Vec::with_capacity(ordered_indices.len());
     let mut first_breakage: Option<FirstBreakage> = None;
     let mut any_member_edits_checker = false;
-    let mut complete = true;
+    let mut complete = ordered_indices.len() == queue.len();
 
-    for (position, member) in queue.iter().enumerate() {
+    for (position, &idx) in ordered_indices.iter().enumerate() {
+        let member = &queue[idx];
         included_changes.push(member.change_id);
         any_member_edits_checker |= member.edits_checker;
 
@@ -184,7 +215,7 @@ where
                     status: CandidateStatus::MergeConflict,
                 });
                 // Remaining members cannot be merged onto a conflicting candidate.
-                if position + 1 < queue.len() {
+                if position + 1 < ordered_indices.len() {
                     complete = false;
                 }
                 break;
@@ -292,6 +323,7 @@ mod tests {
             change_id: id,
             revision: format!("rev-{id}"),
             edits_checker: false,
+            parent_change_id: None,
         }
     }
 
@@ -562,5 +594,64 @@ mod tests {
             Some(NotEvaluatedReason::SandboxUnavailable)
         );
         assert!(!report.complete);
+    }
+
+    #[test]
+    fn rehearses_stack_parent_before_child_regardless_of_queue_order() {
+        let mut child = member(202);
+        child.parent_change_id = Some(201);
+        let mut grandchild = member(203);
+        grandchild.parent_change_id = Some(202);
+        let parent = member(201);
+        let queue = [child, grandchild, parent];
+
+        let mut merged_bases = Vec::new();
+        let report = rehearse_next_batch(
+            "trunk",
+            &queue,
+            &[],
+            |base, m| {
+                merged_bases.push((String::from(base), m.change_id));
+                CandidateMergeOutcome::CleanTextMerge {
+                    tree_oid: format!("{base}+{}", m.change_id),
+                }
+            },
+            |_tree, _spec, _| unreachable!(),
+        );
+
+        assert!(report.complete);
+        assert_eq!(report.covered_members, 3);
+        assert_eq!(
+            merged_bases,
+            vec![
+                (String::from("trunk"), 201),
+                (String::from("trunk+201"), 202),
+                (String::from("trunk+201+202"), 203),
+            ]
+        );
+    }
+
+    #[test]
+    fn marks_report_incomplete_when_stack_dependency_cycle_exists() {
+        let mut a = member(1);
+        a.parent_change_id = Some(2);
+        let mut b = member(2);
+        b.parent_change_id = Some(1);
+        let ok = member(3);
+
+        let report = rehearse_next_batch(
+            "trunk",
+            &[a, b, ok],
+            &[],
+            |base, m| CandidateMergeOutcome::CleanTextMerge {
+                tree_oid: format!("{base}+{}", m.change_id),
+            },
+            |_tree, _spec, _| unreachable!(),
+        );
+
+        assert!(!report.complete);
+        assert_eq!(report.covered_members, 1);
+        assert_eq!(report.total_members, 3);
+        assert_eq!(report.steps[0].added_change, 3);
     }
 }

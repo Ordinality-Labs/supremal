@@ -872,3 +872,21 @@ fn fixture_post(
     );
     serde_json::from_str(&response.body).expect("fixture JSON")
 }
+
+#[test]
+fn pull_request_populates_head_ref_from_head_ref_field_without_extra_requests() {
+    let mut http = MockTransport::default();
+    let mut pr = pull_json("sha-child", "open", false);
+    pr["head"]["ref"] = json!("feat/child");
+    pr["base"]["ref"] = json!("feat/base");
+    http.get(
+        format!("{REPO}/pulls?state=open&page=1&limit=50"),
+        json!([pr]),
+        Some(1),
+    );
+    let mut connector = connect(http, false);
+    let pulls = complete(connector.list_pull_requests(OWNER, NAME, "open", 1, 50, NOW));
+    assert_eq!(pulls.len(), 1);
+    assert_eq!(pulls[0].base_ref, "feat/base");
+    assert_eq!(pulls[0].head_ref.as_deref(), Some("feat/child"));
+}

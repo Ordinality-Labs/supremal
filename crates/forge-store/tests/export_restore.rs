@@ -75,6 +75,16 @@ fn seed_reference_workload(root: &Path) -> (String, String) {
                 .into(),
         })
         .unwrap();
+    store
+        .upsert_view(&DerivedRecord {
+            kind: RecordKind::Stack,
+            id: "stack:pr-42".into(),
+            source_seq: seq1,
+            payload:
+                r#"{"id":"stack:pr-42","root_id":"42","base_ref":"main","members":["42","43"]}"#
+                    .into(),
+        })
+        .unwrap();
 
     // 2. Recorded action + action log (must NOT be replayed on restore)
     store
@@ -300,12 +310,17 @@ fn full_export_and_offline_restore_preserves_inventory_and_invariants() {
     assert_eq!(stopped, 1);
     assert_eq!(stopped_by.as_deref(), Some("human:daniel"));
 
-    // 3. Closed incident remains closed (never reopened).
+    // 3. Closed incident remains closed (never reopened) and stack view record is preserved.
     let inc = restored_store
         .get_derived(RecordKind::Incident, "inc-closed-1")
         .unwrap()
         .expect("closed incident present");
     assert!(inc.payload.contains(r#""status":"closed""#));
+    let stack = restored_store
+        .get_derived(RecordKind::Stack, "stack:pr-42")
+        .unwrap()
+        .expect("stack record present");
+    assert!(stack.payload.contains(r#""members":["42","43"]"#));
 
     // 4. Restored credential_ref is marked Missing, never Active.
     let creds = restored_store.credential_refs().unwrap();

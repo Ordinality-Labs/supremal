@@ -24,6 +24,7 @@ const SECTIONS = [
   ["verdicts", "breakages", "exposure"],
   ["reviewFile", "outdatedComments"],
   [],
+  [],
 ];
 const LOCAL_TIME = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 const BIDI = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
@@ -229,7 +230,7 @@ function globalShortcut(event) {
   if (key === "k" && (event.ctrlKey !== event.metaKey)) return "palette";
   if (event.ctrlKey || event.metaKey || event.target?.isContentEditable ||
       event.target?.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return;
-  return ({ "1": "landing", "2": "trunk", "3": "reviews", "4": "repositories", r: "refresh", u: "utc" })[key];
+  return ({ "1": "landing", "2": "trunk", "3": "reviews", "4": "repositories", "5": "stacks", r: "refresh", u: "utc" })[key];
 }
 
 function filterCommands(commands, value) {
@@ -295,6 +296,31 @@ function renderReviews(root, diff) {
   if (!diff) {
     node(root, "p", "muted", t("noReviewDiff"));
     return;
+  }
+  const reviewStacks = list(diff.stacks);
+  if (reviewStacks.length) {
+    const inbox = node(root, "section", "card stack-review-inbox");
+    for (const group of reviewStacks) {
+      const groupSection = node(inbox, "div", "stack-review-group");
+      appendMessage(node(groupSection, "h2", "stack-review-title"), "stackReviewGroup", {
+        stack: group.stack_id ?? group.id ?? t("unknown"),
+      });
+      const items = list(group.items);
+      const ordered = node(groupSection, "ol", "rows stack-review-list");
+      ordered.setAttribute("role", "list");
+      items.forEach((item, idx) => {
+        const li = node(ordered, "li", "stack-review-item");
+        const change = item.target?.change ?? item.change ?? item.id ?? t("unknown");
+        const pos = (item.stack?.position ?? idx) + 1;
+        const total = item.stack?.total ?? items.length;
+        appendMessage(node(li, "strong", ""), "stackReviewStep", { position: pos, total, change });
+        if (item.title) isolated(item.title)(node(li, "p", ""));
+        if (item.next_action || item.status) {
+          isolated(item.next_action ?? item.status)(node(li, "span", "meta stack-badge"));
+        }
+      });
+    }
+    if (!diff.base_rev && !diff.head_rev && !list(diff.files).length) return;
   }
   appendMessage(node(root, "p", "review-revisions"), "revisions", { base: diff.base_rev, head: diff.head_rev });
   const sinceReview = diff.trunk_changes_removed || diff.compared_against_rev;
@@ -542,6 +568,66 @@ function repoSettings(repo) {
   };
 }
 
+function renderStacks(data) {
+  if (!data) return "";
+  const stacks = list(data.stacks ?? data.items);
+  const standalone = list(data.standalone);
+  const ambiguous = list(data.ambiguous);
+  const cycles = list(data.cycles);
+  const banner = `<div class="notice state-neutral"><p>${t("stackAdvisoryNotice")}</p></div>`;
+  const stackCards = stacks.length ? stacks.map(stack => {
+    const id = stack.id ?? stack.stack_id ?? t("unknown");
+    const base = stack.base_ref ?? t("unknown");
+    const nodes = list(stack.nodes);
+    const total = nodes.length;
+    const rows = nodes.map((entry, idx) => {
+      const nodeId = entry.id ?? entry.proposal_id ?? t("unknown");
+      const depth = Number.isFinite(entry.depth) ? Math.min(Math.max(entry.depth, 0), 6) : 0;
+      const pos = (Number.isFinite(entry.position) ? entry.position : idx) + 1;
+      const parentLine = entry.parent_id
+        ? t("stackParentLabel", { parent: code(entry.parent_id) })
+        : t("stackRootLabel");
+      const evidenceLine = entry.evidence
+        ? `<span class="meta">${t("stackEvidence", { evidence: safeText(entry.evidence) })}</span>`
+        : "";
+      const titleLine = entry.title ? `<span class="stack-node-title">${safeText(entry.title)}</span>` : "";
+      const stepBadge = entry.next_step
+        ? `<span class="meta stack-badge">${safeText(entry.next_step)}</span>`
+        : "";
+      return `<li class="stack-node stack-depth-${depth}">
+        <div class="stack-node-head">
+          <span class="meta stack-pos">${t("stackNodePosition", { position: pos, total })}</span>
+          <strong>${code(nodeId)}</strong>
+          ${titleLine}
+          ${stepBadge}
+        </div>
+        <div class="stack-node-meta"><span class="meta">${parentLine}</span>${evidenceLine}</div>
+      </li>`;
+    }).join("");
+    return `<section class="card stack-card">
+      <h2>${t("stackHeading", { id: safeText(id), base: code(base) })}</h2>
+      <ol class="rows stack-nodes" role="list">${rows}</ol>
+    </section>`;
+  }).join("") : `<section class="card"><p class="muted">${t("noStacks")}</p></section>`;
+
+  const cycleCard = cycles.length ? `<section class="notice state-negative">
+    <h2>${t("stackCycles")}</h2>
+    <ul class="rows" role="list">${cycles.map(c => `<li>${list(c).map(code).join(" → ")}</li>`).join("")}</ul>
+  </section>` : "";
+
+  const ambiguousCard = ambiguous.length ? `<section class="notice state-caution">
+    <h2>${t("stackAmbiguous")}</h2>
+    <ul class="rows" role="list">${ambiguous.map(item => `<li>${code(item.child_id ?? item.proposal_id)} (${code(item.base_ref)}): ${list(item.candidates).map(code).join(", ")}</li>`).join("")}</ul>
+  </section>` : "";
+
+  const standaloneCard = standalone.length ? `<section class="card">
+    <h2>${t("stackStandalone")}</h2>
+    <ul class="rows" role="list">${standalone.map(id => `<li>${code(id)}</li>`).join("")}</ul>
+  </section>` : "";
+
+  return `${banner}<div class="sections">${stackCards}${cycleCard}${ambiguousCard}${standaloneCard}</div>`;
+}
+
 function renderRepositories(data) {
   if (!data) return "";
   if (!data.items.length) return `<p>${t("repoEmpty")}</p>`;
@@ -627,8 +713,9 @@ function start() {
     const oldRetry = status.querySelector(".retry");
     const retryWasFocused = oldRetry && document.activeElement === oldRetry;
     const reviews = tabs[active].dataset.view === "reviews";
+    const stacks = tabs[active].dataset.view === "stacks";
     const repositories = active === repoIndex;
-    const markup = renderStatus((reviews || repositories) && data ? { data_status: "ready" } : data, {
+    const markup = renderStatus((reviews || repositories || (stacks && !data?.data_status)) && data ? { data_status: "ready" } : data, {
       offline: !navigator.onLine || failures.has(active),
       loading: pending.has(active),
     });
@@ -645,7 +732,9 @@ function start() {
         if (focused) (document.getElementById(focused.id) ?? panel).focus();
       }
     } else {
-      const markupView = repositories ? renderRepositories(data) : renderers[active](data, Date.now(), { showUtc });
+      const markupView = repositories ? renderRepositories(data)
+        : stacks ? renderStacks(data)
+        : renderers[active](data, Date.now(), { showUtc });
       if (content.innerHTML !== markupView) {
         const focused = content.contains(document.activeElement) ? document.activeElement : null;
         content.innerHTML = markupView;
@@ -923,5 +1012,5 @@ function start() {
   fromHash();
 }
 
-if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
+if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, renderStacks, repositoryRequest, start };
 else start();

@@ -86,6 +86,9 @@ impl RecordsStore for SqliteStore {
         if kind == RecordKind::Claim && self.is_automation_stopped()? {
             return Ok(None);
         }
+        if kind == RecordKind::Stack && !self.has_table("view_stacks")? {
+            return Ok(None);
+        }
         let sql = format!(
             "SELECT source_seq, payload FROM {} WHERE id = ?1",
             kind.table_name()

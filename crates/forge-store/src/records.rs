@@ -7,6 +7,7 @@ pub enum RecordKind {
     Change,
     Revision,
     Proposal,
+    Stack,
     Candidate,
     Check,
     Verdict,
@@ -18,11 +19,12 @@ pub enum RecordKind {
 }
 
 impl RecordKind {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Repository,
         Self::Change,
         Self::Revision,
         Self::Proposal,
+        Self::Stack,
         Self::Candidate,
         Self::Check,
         Self::Verdict,
@@ -39,6 +41,7 @@ impl RecordKind {
             Self::Change => "change",
             Self::Revision => "revision",
             Self::Proposal => "proposal",
+            Self::Stack => "stack",
             Self::Candidate => "candidate",
             Self::Check => "check",
             Self::Verdict => "verdict",
@@ -57,6 +60,7 @@ impl RecordKind {
             "change" => Some(Self::Change),
             "revision" => Some(Self::Revision),
             "proposal" => Some(Self::Proposal),
+            "stack" => Some(Self::Stack),
             "candidate" => Some(Self::Candidate),
             "check" => Some(Self::Check),
             "verdict" => Some(Self::Verdict),
@@ -76,6 +80,7 @@ impl RecordKind {
             Self::Change => "view_changes",
             Self::Revision => "view_revisions",
             Self::Proposal => "view_proposals",
+            Self::Stack => "view_stacks",
             Self::Candidate => "view_candidates",
             Self::Check => "view_checks",
             Self::Verdict => "view_verdicts",

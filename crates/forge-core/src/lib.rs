@@ -39,6 +39,7 @@ pub mod routing;
 pub mod runner;
 pub mod runner_report;
 pub mod sim;
+pub mod stack;
 pub mod trunk;
 pub mod vcs;
 pub mod why;

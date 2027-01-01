@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = STACKS_SCHEMA_VERSION;
 
+pub const STACKS_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -496,6 +497,19 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 CREATE INDEX IF NOT EXISTS hosted_repo_redirect_targets ON hosted_repo_redirects (repo_id);
                 INSERT OR IGNORE INTO schema_migrations (version) VALUES (23);
                 PRAGMA user_version = 23;",
+            )?;
+            tx.commit()
+        }
+        STACKS_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS view_stacks (
+                    id TEXT PRIMARY KEY,
+                    source_seq INTEGER NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                PRAGMA user_version = 24;",
             )?;
             tx.commit()
         }
@@ -1211,6 +1225,48 @@ mod tests {
             );
         }
         drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_four_creates_view_stacks_and_pre_v24_readonly_reads_empty() {
+        let db = crate::tests::temp_db("migration-twenty-four-stacks");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=HOSTED_REPOS_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch("DROP TABLE IF EXISTS view_stacks;")
+            .unwrap();
+        drop(conn);
+
+        let ro = crate::SqliteStore::open_readonly(&db).unwrap();
+        assert_eq!(ro.schema_version().unwrap(), HOSTED_REPOS_SCHEMA_VERSION);
+        assert!(ro.list_view_records(RecordKind::Stack).unwrap().is_empty());
+        drop(ro);
+
+        use crate::roles::RecordsStore;
+
+        let mut store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), STACKS_SCHEMA_VERSION);
+        assert!(RecordKind::ALL.contains(&RecordKind::Stack));
+        assert_eq!(RecordKind::parse("stack"), Some(RecordKind::Stack));
+        assert_eq!(RecordKind::Stack.as_str(), "stack");
+        store
+            .upsert_view(&crate::DerivedRecord {
+                kind: RecordKind::Stack,
+                id: "stack:1".into(),
+                source_seq: 1,
+                payload: r#"{"members":["1","2"]}"#.into(),
+            })
+            .unwrap();
+        let rows = store.list_view_records(RecordKind::Stack).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "stack:1");
+        drop(store);
         crate::tests::cleanup(&db);
     }
 }

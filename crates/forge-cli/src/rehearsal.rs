@@ -678,6 +678,30 @@ fn evidence_json(evidence: NextStepEvidence<'_>) -> Value {
             "queue_position": queue_position,
             "normal_duration_ms": normal_duration_ms,
         }),
+        NextStepEvidence::ParentCheckFailed {
+            parent_change,
+            failing_job,
+        } => json!({
+            "kind": "stack_parent_check_failed",
+            "parent_change": parent_change,
+            "failing_job": failing_job,
+        }),
+        NextStepEvidence::ParentNeedsDecision {
+            parent_change,
+            decision_owner,
+        } => json!({
+            "kind": "stack_parent_needs_decision",
+            "parent_change": parent_change,
+            "decision_owner": decision_owner,
+        }),
+        NextStepEvidence::ParentAheadInQueue {
+            parent_change,
+            queue_position,
+        } => json!({
+            "kind": "stack_parent_ahead_in_queue",
+            "parent_change": parent_change,
+            "queue_position": queue_position,
+        }),
     }
 }
 

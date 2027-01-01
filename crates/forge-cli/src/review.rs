@@ -1,9 +1,10 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use forge_core::review::{DraftRevisionStatus, check_draft_revision};
 use forge_store::review::{parse_review_draft, review_draft_json, review_item_json};
-use forge_store::{SqliteStore, StoreError};
+use forge_store::{DerivedRecord, RecordKind, SqliteStore, StoreError};
 use serde_json::{Map, Value, json};
 
 use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
@@ -108,7 +109,51 @@ impl Options {
         let id = || self.values["id"].as_str().expect("parsed id");
         let result = match self.command {
             Command::Inbox => {
-                json!({"items": store.list_review_items()?.iter().map(review_item_json).collect::<Vec<_>>()})
+                let raw_items = store.list_review_items()?;
+                let stack_records = store.list_view_records(RecordKind::Stack)?;
+                let stack_index = index_stored_stacks(&stack_records);
+                let mut grouped_stacks: BTreeMap<String, Vec<(usize, Value)>> = BTreeMap::new();
+                let mut items = Vec::with_capacity(raw_items.len());
+                for item in &raw_items {
+                    let mut value = review_item_json(item);
+                    let membership = stack_index
+                        .get(item.target.change.as_str())
+                        .or_else(|| stack_index.get(item.id.as_str()));
+                    if let Some(m) = membership {
+                        if let Some(obj) = value.as_object_mut() {
+                            obj.insert(
+                                "stack".to_owned(),
+                                json!({
+                                    "stack_id": m.stack_id,
+                                    "position": m.position,
+                                    "total": m.total,
+                                    "parent_change": m.parent_change,
+                                }),
+                            );
+                        }
+                        grouped_stacks
+                            .entry(m.stack_id.clone())
+                            .or_default()
+                            .push((m.position, value.clone()));
+                    }
+                    items.push(value);
+                }
+                if grouped_stacks.is_empty() {
+                    json!({"items": items})
+                } else {
+                    let stacks: Vec<Value> = grouped_stacks
+                        .into_iter()
+                        .map(|(stack_id, mut entries)| {
+                            entries.sort_by_key(|(pos, _)| *pos);
+                            let ordered: Vec<Value> = entries.into_iter().map(|(_, v)| v).collect();
+                            json!({
+                                "stack_id": stack_id,
+                                "items": ordered,
+                            })
+                        })
+                        .collect();
+                    json!({"items": items, "stacks": stacks})
+                }
             }
             Command::List => {
                 json!({"items": store.list_review_drafts()?.iter().map(review_draft_json).collect::<Vec<_>>()})
@@ -179,4 +224,58 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         eprintln!("{command}: {error}");
     }
     ExitCode::from(exit)
+}
+
+struct StoredStackMembership {
+    stack_id: String,
+    position: usize,
+    total: usize,
+    parent_change: Option<String>,
+}
+
+fn index_stored_stacks(records: &[DerivedRecord]) -> BTreeMap<String, StoredStackMembership> {
+    let mut index = BTreeMap::new();
+    for record in records {
+        let Ok(value) = serde_json::from_str::<Value>(&record.payload) else {
+            continue;
+        };
+        let stack_id = value
+            .get("stack_id")
+            .or_else(|| value.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or(&record.id)
+            .to_owned();
+        let Some(nodes) = value.get("nodes").and_then(Value::as_array) else {
+            continue;
+        };
+        let total = nodes.len();
+        for (idx, node) in nodes.iter().enumerate() {
+            let Some(proposal_id) = node
+                .get("id")
+                .or_else(|| node.get("proposal_id"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let position = node
+                .get("position")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(idx);
+            let parent_change = node
+                .get("parent_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            index.insert(
+                proposal_id.to_owned(),
+                StoredStackMembership {
+                    stack_id: stack_id.clone(),
+                    position,
+                    total,
+                    parent_change,
+                },
+            );
+        }
+    }
+    index
 }

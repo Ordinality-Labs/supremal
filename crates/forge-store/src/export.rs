@@ -142,6 +142,12 @@ const EXPORT_TABLES: &[TableSpec] = &[
         autoincrement_col: None,
     },
     TableSpec {
+        name: "view_stacks",
+        columns: &["id", "source_seq", "payload"],
+        order_by: "id",
+        autoincrement_col: None,
+    },
+    TableSpec {
         name: "view_candidates",
         columns: &["id", "source_seq", "payload"],
         order_by: "id",

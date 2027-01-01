@@ -14,6 +14,7 @@ use forge_core::rehearsal::{
     DEFAULT_TIMEOUT_SECS, DerivedFileRuleEntry, RehearsalChange, RehearsalConfig, RehearsalStatus,
     UnrehearsedReason, advise_rehearsal,
 };
+use forge_core::stack::{StackProposalInput, build_stack_graph};
 use forge_store::claim::ClaimStore;
 use serde_json::{Value, json};
 
@@ -26,12 +27,13 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_TEXT_BYTES: usize = 4_096;
 
 /// Read-only MCP tool names exposed in F1/F2.
-pub const READ_ONLY_TOOLS: [&str; 5] = [
+pub const READ_ONLY_TOOLS: [&str; 6] = [
     "forge_trunk",
     "forge_next",
     "forge_why",
     "forge_packet",
     "forge_rehearse",
+    "forge_stacks",
 ];
 
 /// Bounded text wrapper for output cut to a maximum byte size.
@@ -89,7 +91,7 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
         "notifications/initialized" => return None,
         "ping" => format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#),
         "tools/list" => format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"forge_trunk","description":"Read-only: report whether the trunk is working, broken, or unknown.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_next","description":"Read-only: return the next step for open changes.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_why","description":"Read-only: explain why one change has not landed.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}}}},"required":["change"]}}}},{{"name":"forge_packet","description":"Read-only: return exact repair work for a change or incident.","inputSchema":{MCP_INPUT_SCHEMA}}},{{"name":"forge_rehearse","description":"Read-only A0: advise deterministic conflict-graph landing order, derived-file rules, and combining suggestions with untrusted IDs and paths isolated.","inputSchema":{{"type":"object","properties":{{"changes":{{"type":"array"}},"conflicts":{{"type":"array"}},"derived_files":{{"type":"array"}},"small_change_threshold":{{"type":"integer"}}}}}}}}]}}}}"#
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"forge_trunk","description":"Read-only: report whether the trunk is working, broken, or unknown.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_next","description":"Read-only: return the next step for open changes.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_why","description":"Read-only: explain why one change has not landed.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}}}},"required":["change"]}}}},{{"name":"forge_packet","description":"Read-only: return exact repair work for a change or incident.","inputSchema":{MCP_INPUT_SCHEMA}}},{{"name":"forge_rehearse","description":"Read-only A0: advise deterministic conflict-graph landing order, derived-file rules, and combining suggestions with untrusted IDs and paths isolated.","inputSchema":{{"type":"object","properties":{{"changes":{{"type":"array"}},"conflicts":{{"type":"array"}},"derived_files":{{"type":"array"}},"small_change_threshold":{{"type":"integer"}}}}}}}},{{"name":"forge_stacks","description":"Read-only: passively reconstruct change stacks in bottom-to-top dependency order from proposal branch refs and local revision parent OIDs.","inputSchema":{{"type":"object","properties":{{"proposals":{{"type":"array"}}}}}}}}]}}}}"#
         ),
         "tools/call" => {
             let name = mcp_tool_name(trimmed).unwrap_or_default();
@@ -146,6 +148,7 @@ fn dispatch_with_replay(
             ))
         }
         "forge_rehearse" => dispatch_rehearse(request_json),
+        "forge_stacks" => dispatch_stacks(request_json),
         other => Err(format!("unknown or disallowed tool: {other}")),
     }
 }
@@ -293,6 +296,139 @@ fn untrusted_value(source: &str, raw_text: &str) -> Value {
     let redacted = redact_secrets(raw_text);
     let wrapped = untrusted_json(source, &redacted, MAX_TEXT_BYTES);
     serde_json::from_str(&wrapped).expect("untrusted_json always produces valid JSON")
+}
+
+fn dispatch_stacks(request_json: &str) -> Result<String, String> {
+    let parsed: Value =
+        serde_json::from_str(request_json).map_err(|_| "invalid JSON arguments".to_owned())?;
+    let args = parsed
+        .get("params")
+        .and_then(|p| p.get("arguments"))
+        .unwrap_or(&parsed);
+
+    let mut proposals = Vec::new();
+    if let Some(arr) = args.get("proposals").and_then(Value::as_array) {
+        for row in arr {
+            let id = row
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "proposal missing string id".to_owned())?
+                .to_owned();
+            let base_ref = row
+                .get("base_ref")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let head_ref = row
+                .get("head_ref")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let head_oid = row
+                .get("head_oid")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let state = row
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("open")
+                .to_owned();
+            let title = row
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let parent_oids = row
+                .get("parent_oids")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            proposals.push(StackProposalInput {
+                id,
+                base_ref,
+                head_ref,
+                head_oid,
+                parent_oids,
+                state,
+                title,
+            });
+        }
+    }
+
+    let graph = build_stack_graph(&proposals);
+    let stacks: Vec<Value> = graph
+        .stacks
+        .iter()
+        .map(|stack| {
+            let nodes: Vec<Value> = stack
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(position, node)| {
+                    json!({
+                        "id": untrusted_value("proposal_id", &node.id),
+                        "parent_id": node.parent_id.as_deref().map(|p| untrusted_value("proposal_id", p)),
+                        "children": node.children.iter().map(|c| untrusted_value("proposal_id", c)).collect::<Vec<_>>(),
+                        "depth": node.depth,
+                        "position": position,
+                        "evidence": node.evidence.map(|e| e.as_str()),
+                    })
+                })
+                .collect();
+            json!({
+                "id": stack.id,
+                "root_id": untrusted_value("proposal_id", &stack.root_id),
+                "base_ref": untrusted_value("branch_ref", &stack.base_ref),
+                "members": stack.members.iter().map(|m| untrusted_value("proposal_id", m)).collect::<Vec<_>>(),
+                "nodes": nodes,
+            })
+        })
+        .collect();
+    let standalone: Vec<Value> = graph
+        .standalone
+        .iter()
+        .map(|id| untrusted_value("proposal_id", id))
+        .collect();
+    let ambiguous: Vec<Value> = graph
+        .ambiguous
+        .iter()
+        .map(|item| {
+            json!({
+                "child_id": untrusted_value("proposal_id", &item.child_id),
+                "base_ref": untrusted_value("branch_ref", &item.base_ref),
+                "candidates": item.candidates.iter().map(|c| untrusted_value("proposal_id", c)).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let cycles: Vec<Vec<Value>> = graph
+        .cycles
+        .iter()
+        .map(|cycle| {
+            cycle
+                .iter()
+                .map(|id| untrusted_value("proposal_id", id))
+                .collect()
+        })
+        .collect();
+
+    Ok(json!({
+        "schema": SCHEMA,
+        "command": "stacks",
+        "ok": true,
+        "data": {
+            "advisory": true,
+            "stacks": stacks,
+            "standalone": standalone,
+            "ambiguous": ambiguous,
+            "cycles": cycles,
+        }
+    })
+    .to_string())
 }
 
 fn dispatch_rehearse(request_json: &str) -> Result<String, String> {

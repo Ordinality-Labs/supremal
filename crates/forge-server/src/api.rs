@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use ctutils::CtEq;
 use forge_store::review::{parse_review_draft, review_draft_json, review_item_json};
-use forge_store::{SqliteStore, StorageConfig};
+use forge_store::{DerivedRecord, RecordKind, SqliteStore, StorageConfig};
 use serde_json::{Value, json};
 
 use crate::{claims, views};
@@ -300,7 +300,9 @@ fn reply(
         });
     }
     let page = match route {
-        Next | Incidents | Claims | Actions | Reviews | ReviewDrafts => Some(Page::parse(&params)?),
+        Next | Incidents | Claims | Stacks | Actions | Reviews | ReviewDrafts => {
+            Some(Page::parse(&params)?)
+        }
         DeleteReviewDraft => {
             params.only(&["id"])?;
             None
@@ -332,20 +334,62 @@ fn reply(
                 .map(|item| (format!("{:019}", item.id), claims::claim_json(item)));
             views::envelope("claims", true, page.expect("claims page").apply(items))
         }
+        Stacks => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            let records = store
+                .list_view_records(RecordKind::Stack)
+                .map_err(Fault::store)?;
+            let items = records
+                .into_iter()
+                .map(|record| (record.id.clone(), views::stack_record_json(&record)));
+            views::envelope("stacks", true, page.expect("stacks page").apply(items))
+        }
         Reviews => {
             let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
             let items = store.list_review_items().map_err(Fault::store)?;
+            let stack_records = store
+                .list_view_records(RecordKind::Stack)
+                .map_err(Fault::store)?;
+            let stack_index = index_stored_stacks(&stack_records);
             let items = items.into_iter().map(|item| {
                 let source = &item.target.source;
-                let key = json!([
-                    item.kind.next_action() as u8,
-                    source.provider,
-                    source.instance,
-                    source.account,
-                    item.id,
-                ])
-                .to_string();
-                (key, review_item_json(&item))
+                let mut value = review_item_json(&item);
+                let membership = stack_index
+                    .get(item.target.change.as_str())
+                    .or_else(|| stack_index.get(item.id.as_str()));
+                let key = if let Some(m) = membership {
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert(
+                            "stack".to_owned(),
+                            json!({
+                                "stack_id": m.stack_id,
+                                "position": m.position,
+                                "total": m.total,
+                                "parent_change": m.parent_change,
+                            }),
+                        );
+                    }
+                    json!([
+                        item.kind.next_action() as u8,
+                        source.provider,
+                        source.instance,
+                        source.account,
+                        m.stack_id,
+                        format!("{:06}", m.position),
+                        item.id,
+                    ])
+                    .to_string()
+                } else {
+                    json!([
+                        item.kind.next_action() as u8,
+                        source.provider,
+                        source.instance,
+                        source.account,
+                        item.id,
+                    ])
+                    .to_string()
+                };
+                (key, value)
             });
             views::envelope("reviews", true, page.expect("reviews page").apply(items))
         }
@@ -395,6 +439,59 @@ fn reply(
         Events | Repos(_) => unreachable!(),
     };
     Ok((200, value))
+}
+
+struct StoredStackMembership {
+    stack_id: String,
+    position: usize,
+    total: usize,
+    parent_change: Option<String>,
+}
+
+fn index_stored_stacks(
+    records: &[DerivedRecord],
+) -> std::collections::BTreeMap<String, StoredStackMembership> {
+    let mut index = std::collections::BTreeMap::new();
+    for record in records {
+        let Ok(value) = serde_json::from_str::<Value>(&record.payload) else {
+            continue;
+        };
+        let stack_id = value
+            .get("stack_id")
+            .and_then(Value::as_str)
+            .unwrap_or(&record.id)
+            .to_owned();
+        let Some(nodes) = value.get("nodes").and_then(Value::as_array) else {
+            continue;
+        };
+        let total = nodes.len();
+        for (idx, node) in nodes.iter().enumerate() {
+            let Some(proposal_id) = node
+                .get("id")
+                .or_else(|| node.get("proposal_id"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let position = node
+                .get("position")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(idx);
+            let parent_change = node
+                .get("parent_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let entry = StoredStackMembership {
+                stack_id: stack_id.clone(),
+                position,
+                total,
+                parent_change,
+            };
+            index.insert(proposal_id.to_owned(), entry);
+        }
+    }
+    index
 }
 
 struct Page {

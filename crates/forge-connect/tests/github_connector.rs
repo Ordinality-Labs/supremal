@@ -1173,3 +1173,56 @@ fn steady_state_background_polling_stays_above_reserve_floors() {
     assert!(budget.can_spend_for(1, RequestPriority::Background, 3_540_000));
     assert!(budget.can_spend_for(1, RequestPriority::History, 3_540_000));
 }
+
+#[test]
+fn open_changes_populates_head_ref_without_extra_requests() {
+    let payload = serde_json::json!({
+        "data": {
+            "rateLimit": { "cost": 1, "remaining": 4999, "limit": 5000, "resetAt": "2026-12-31T04:00:00Z" },
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": [
+                        {
+                            "id": "PR_base",
+                            "number": 10,
+                            "title": "Base change",
+                            "state": "OPEN",
+                            "url": "https://github.com/o/r/pull/10",
+                            "baseRefName": "main",
+                            "headRefName": "feat/base",
+                            "updatedAt": "2026-12-30T01:00:00Z",
+                            "commits": { "nodes": [{ "commit": { "oid": "aaa", "committedDate": "2026-12-30T01:00:00Z", "statusCheckRollup": null } }] }
+                        },
+                        {
+                            "id": "PR_child",
+                            "number": 11,
+                            "title": "Child change",
+                            "state": "OPEN",
+                            "url": "https://github.com/o/r/pull/11",
+                            "baseRefName": "feat/base",
+                            "headRefName": "feat/child",
+                            "updatedAt": "2026-12-30T02:00:00Z",
+                            "commits": { "nodes": [{ "commit": { "oid": "bbb", "committedDate": "2026-12-30T02:00:00Z", "statusCheckRollup": null } }] }
+                        }
+                    ]
+                }
+            }
+        }
+    });
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(payload.to_string())]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Complete { value, .. } = connector.fetch_open_changes("o", "r", 0) else {
+        panic!("expected complete open changes");
+    };
+    assert_eq!(value.len(), 2);
+    assert_eq!(value[0].base_ref, "main");
+    assert_eq!(value[0].head_ref.as_deref(), Some("feat/base"));
+    assert_eq!(value[1].base_ref, "feat/base");
+    assert_eq!(value[1].head_ref.as_deref(), Some("feat/child"));
+    let queries = connector.into_inner().queries;
+    assert_eq!(queries.len(), 1);
+    assert!(queries[0].contains("headRefName"));
+}

@@ -1035,6 +1035,30 @@ fn decision_to_json(
             "queue_position": queue_position,
             "normal_duration_ms": normal_duration_ms,
         }),
+        NextStepEvidence::ParentCheckFailed {
+            parent_change,
+            failing_job,
+        } => serde_json::json!({
+            "kind": "stack_parent_check_failed",
+            "parent_change": parent_change,
+            "failing_job": failing_job,
+        }),
+        NextStepEvidence::ParentNeedsDecision {
+            parent_change,
+            decision_owner,
+        } => serde_json::json!({
+            "kind": "stack_parent_needs_decision",
+            "parent_change": parent_change,
+            "decision_owner": decision_owner,
+        }),
+        NextStepEvidence::ParentAheadInQueue {
+            parent_change,
+            queue_position,
+        } => serde_json::json!({
+            "kind": "stack_parent_ahead_in_queue",
+            "parent_change": parent_change,
+            "queue_position": queue_position,
+        }),
     };
 
     serde_json::json!({

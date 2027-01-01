@@ -78,6 +78,14 @@
         "responses": { "200": { "$ref": "#/components/responses/Page" }, "default": { "$ref": "#/components/responses/Error" } }
       }
     },
+    "/api/v1/stacks": {
+      "get": {
+        "operationId": "stacks",
+        "description": "Passively reconstructed change stacks in bottom-to-top dependency order. Read-only and advisory.",
+        "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Cursor" }],
+        "responses": { "200": { "$ref": "#/components/responses/Page" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
     "/api/v1/reviews": {
       "get": {
         "operationId": "reviews",

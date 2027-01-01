@@ -23,6 +23,7 @@ pub struct ChangeInput {
     pub changed_lines: usize,
     pub queue_position: usize,
     pub rehearsal: RehearsalState,
+    pub parent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,16 +120,124 @@ pub fn suggest_landing_order(changes: &[ChangeInput], graph: &ConflictGraph) -> 
     };
     let mut slots = Vec::new();
     let mut rehearsed = BTreeMap::new();
+    let mut unrehearsed_ids = BTreeSet::new();
     for change in changes {
         match &change.rehearsal {
             RehearsalState::Rehearsed => {
                 slots.push(change.id.as_str());
                 rehearsed.insert(change.id.as_str(), change);
             }
-            RehearsalState::NotRehearsed { reason } => advice.unrehearsed.push(UnrehearsedChange {
-                id: change.id.clone(),
-                reason: reason.clone(),
-            }),
+            RehearsalState::NotRehearsed { reason } => {
+                unrehearsed_ids.insert(change.id.as_str());
+                advice.unrehearsed.push(UnrehearsedChange {
+                    id: change.id.clone(),
+                    reason: reason.clone(),
+                });
+            }
+        }
+    }
+
+    // Build parent -> children edges among rehearsed changes and detect unrehearsed parents / cycles.
+    let mut stack_parent = BTreeMap::<&str, &str>::new();
+    let mut stack_children = BTreeMap::<&str, Vec<&str>>::new();
+    let mut in_degree = BTreeMap::<&str, usize>::new();
+    let mut removed_for_unrehearsed_parent = BTreeMap::<&str, String>::new();
+
+    for &id in &slots {
+        in_degree.insert(id, 0);
+    }
+
+    // First pass: mark any rehearsed change whose parent_id points to an already-unrehearsed change,
+    // propagating down the chain so descendants of unrehearsed changes are also marked unrehearsed.
+    loop {
+        let mut newly_removed = Vec::new();
+        for &id in &slots {
+            if removed_for_unrehearsed_parent.contains_key(id) {
+                continue;
+            }
+            if let Some(parent) = rehearsed[id].parent_id.as_deref()
+                && (unrehearsed_ids.contains(parent)
+                    || removed_for_unrehearsed_parent.contains_key(parent))
+            {
+                newly_removed.push((id, format!("Parent change {parent} is not rehearsed.")));
+            }
+        }
+        if newly_removed.is_empty() {
+            break;
+        }
+        for (id, reason) in newly_removed {
+            removed_for_unrehearsed_parent.insert(id, reason);
+        }
+    }
+
+    let mut active_slots = Vec::new();
+    for &id in &slots {
+        if let Some(reason) = removed_for_unrehearsed_parent.remove(id) {
+            rehearsed.remove(id);
+            in_degree.remove(id);
+            advice.unrehearsed.push(UnrehearsedChange {
+                id: id.into(),
+                reason,
+            });
+        } else {
+            active_slots.push(id);
+        }
+    }
+
+    let mut has_stack_edges = false;
+    for &id in &active_slots {
+        if let Some(parent) = rehearsed[id].parent_id.as_deref()
+            && rehearsed.contains_key(parent)
+        {
+            has_stack_edges = true;
+            stack_parent.insert(id, parent);
+            stack_children.entry(parent).or_default().push(id);
+            *in_degree.entry(id).or_insert(0) += 1;
+        }
+    }
+
+    // Detect cycles among active_slots using Kahn's algorithm.
+    if has_stack_edges {
+        let mut test_in_degree = in_degree.clone();
+        let mut ready: Vec<&str> = active_slots
+            .iter()
+            .copied()
+            .filter(|id| test_in_degree.get(id).copied().unwrap_or(0) == 0)
+            .collect();
+        let mut acyclic = BTreeSet::new();
+        while let Some(id) = ready.pop() {
+            acyclic.insert(id);
+            if let Some(children) = stack_children.get(id) {
+                for &child in children {
+                    if let Some(deg) = test_in_degree.get_mut(child) {
+                        *deg -= 1;
+                        if *deg == 0 {
+                            ready.push(child);
+                        }
+                    }
+                }
+            }
+        }
+        if acyclic.len() < active_slots.len() {
+            let mut next_active = Vec::new();
+            for id in active_slots {
+                if acyclic.contains(id) {
+                    next_active.push(id);
+                } else {
+                    rehearsed.remove(id);
+                    in_degree.remove(id);
+                    stack_parent.remove(id);
+                    advice.unrehearsed.push(UnrehearsedChange {
+                        id: id.into(),
+                        reason: "Stack dependency cycle detected; cannot determine landing order."
+                            .into(),
+                    });
+                }
+            }
+            active_slots = next_active;
+            for children in stack_children.values_mut() {
+                children.retain(|child| rehearsed.contains_key(child));
+            }
         }
     }
 
@@ -162,48 +271,123 @@ pub fn suggest_landing_order(changes: &[ChangeInput], graph: &ConflictGraph) -> 
         .iter()
         .map(|(&id, adjacent)| (id, adjacent.len()))
         .collect();
-    for slot in slots {
-        let (id, reason) = if neighbors.contains_key(slot) {
-            let (&id, &degree) = remaining
+
+    if !has_stack_edges {
+        for slot in active_slots {
+            let (id, reason) = if neighbors.contains_key(slot) {
+                let (&id, &degree) = remaining
+                    .iter()
+                    .min_by_key(|&(&id, &degree)| {
+                        (
+                            degree,
+                            neighbors[id].len(),
+                            rehearsed[id].queue_position,
+                            id,
+                        )
+                    })
+                    .expect("one conflicting change per conflicting slot");
+                remaining.remove(id);
+                let evidence = neighbors[id]
+                    .values()
+                    .map(|evidence| describe(evidence))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                for neighbor in neighbors[id].keys() {
+                    if let Some(degree) = remaining.get_mut(neighbor) {
+                        *degree -= 1;
+                    }
+                }
+                let reason = if degree == 0 {
+                    format!("No remaining changes blocked; rehearsed conflicts: {evidence}.")
+                } else {
+                    format!("Blocks {degree} remaining change(s); rehearsed conflicts: {evidence}.")
+                };
+                (id, reason)
+            } else {
+                (
+                    slot,
+                    "No conflicts with other rehearsed changes; keep queue position.".into(),
+                )
+            };
+            advice.ordered.push(OrderedChange {
+                id: id.into(),
+                reason,
+            });
+        }
+    } else {
+        let mut ready: BTreeSet<&str> = active_slots
+            .iter()
+            .copied()
+            .filter(|id| in_degree.get(id).copied().unwrap_or(0) == 0)
+            .collect();
+        while !ready.is_empty() {
+            let id = *ready
                 .iter()
-                .min_by_key(|&(&id, &degree)| {
-                    (
-                        degree,
-                        neighbors[id].len(),
-                        rehearsed[id].queue_position,
-                        id,
-                    )
+                .min_by_key(|&&id| {
+                    let rem_degree = remaining.get(id).copied().unwrap_or(0);
+                    let total_degree = neighbors.get(id).map_or(0, BTreeMap::len);
+                    (rem_degree, total_degree, rehearsed[id].queue_position, id)
                 })
-                .expect("one conflicting change per conflicting slot");
-            remaining.remove(id);
-            let evidence = neighbors[id]
-                .values()
-                .map(|evidence| describe(evidence))
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>()
-                .join("; ");
-            for neighbor in neighbors[id].keys() {
-                if let Some(degree) = remaining.get_mut(neighbor) {
-                    *degree -= 1;
+                .expect("ready set is non-empty");
+            ready.remove(id);
+            let parent = stack_parent.get(id).copied();
+            let has_children = stack_children
+                .get(id)
+                .is_some_and(|children| !children.is_empty());
+
+            let reason = if let Some(adjacent) = neighbors.get(id) {
+                let degree = remaining.remove(id).unwrap_or(0);
+                let evidence = adjacent
+                    .values()
+                    .map(|evidence| describe(evidence))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                for neighbor in adjacent.keys() {
+                    if let Some(deg) = remaining.get_mut(neighbor) {
+                        *deg -= 1;
+                    }
+                }
+                let base = if degree == 0 {
+                    format!("No remaining changes blocked; rehearsed conflicts: {evidence}.")
+                } else {
+                    format!("Blocks {degree} remaining change(s); rehearsed conflicts: {evidence}.")
+                };
+                if let Some(parent_id) = parent {
+                    format!("{base} Ordered after stack parent {parent_id}.")
+                } else {
+                    base
+                }
+            } else if let Some(parent_id) = parent {
+                format!(
+                    "Ordered after stack parent {parent_id}; no conflicts with other rehearsed changes."
+                )
+            } else if has_children {
+                "Stack parent ordered before dependent child changes; no conflicts with other rehearsed changes."
+                    .into()
+            } else {
+                "No conflicts with other rehearsed changes; keep queue position.".into()
+            };
+
+            advice.ordered.push(OrderedChange {
+                id: id.into(),
+                reason,
+            });
+
+            if let Some(children) = stack_children.get(id) {
+                for &child in children {
+                    if let Some(deg) = in_degree.get_mut(child) {
+                        *deg -= 1;
+                        if *deg == 0 {
+                            ready.insert(child);
+                        }
+                    }
                 }
             }
-            let reason = if degree == 0 {
-                format!("No remaining changes blocked; rehearsed conflicts: {evidence}.")
-            } else {
-                format!("Blocks {degree} remaining change(s); rehearsed conflicts: {evidence}.")
-            };
-            (id, reason)
-        } else {
-            (
-                slot,
-                "No conflicts with other rehearsed changes; keep queue position.".into(),
-            )
-        };
-        advice.ordered.push(OrderedChange {
-            id: id.into(),
-            reason,
-        });
+        }
     }
     advice
 }
@@ -291,6 +475,7 @@ mod tests {
             changed_lines: 42,
             queue_position,
             rehearsal: RehearsalState::Rehearsed,
+            parent_id: None,
         }
     }
 
@@ -467,5 +652,85 @@ mod tests {
             advice.ordered.is_empty() && advice.combine.is_empty() && advice.unrehearsed.is_empty()
         );
         assert_eq!(count_repairs([], &graph), RepairCounts::default());
+    }
+
+    #[test]
+    fn orders_linear_stack_parent_before_child_even_when_child_is_earlier_in_queue() {
+        let mut child = change("pr-2", 0);
+        child.parent_id = Some("pr-1".into());
+        let mut grandchild = change("pr-3", 1);
+        grandchild.parent_id = Some("pr-2".into());
+        let parent = change("pr-1", 2);
+
+        let advice = suggest_landing_order(&[child, grandchild, parent], &ConflictGraph::default());
+        let ordered: Vec<_> = advice.ordered.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ordered, ["pr-1", "pr-2", "pr-3"]);
+        assert!(advice.ordered[1].reason.contains("stack parent pr-1"));
+        assert!(advice.ordered[2].reason.contains("stack parent pr-2"));
+        assert!(advice.unrehearsed.is_empty());
+    }
+
+    #[test]
+    fn orders_branching_stack_parent_before_all_children() {
+        let mut child_a = change("pr-a", 0);
+        child_a.parent_id = Some("pr-root".into());
+        let mut child_b = change("pr-b", 1);
+        child_b.parent_id = Some("pr-root".into());
+        let root = change("pr-root", 2);
+
+        let advice = suggest_landing_order(&[child_a, child_b, root], &ConflictGraph::default());
+        let ordered: Vec<_> = advice.ordered.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ordered, ["pr-root", "pr-a", "pr-b"]);
+        assert!(advice.unrehearsed.is_empty());
+    }
+
+    #[test]
+    fn marks_stack_dependency_cycle_and_descendants_as_unrehearsed() {
+        let mut a = change("pr-a", 0);
+        a.parent_id = Some("pr-b".into());
+        let mut b = change("pr-b", 1);
+        b.parent_id = Some("pr-a".into());
+        let mut c = change("pr-c", 2);
+        c.parent_id = Some("pr-b".into());
+        let independent = change("pr-ok", 3);
+
+        let advice = suggest_landing_order(&[a, b, c, independent], &ConflictGraph::default());
+        let ordered: Vec<_> = advice.ordered.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ordered, ["pr-ok"]);
+        let unrehearsed: Vec<_> = advice
+            .unrehearsed
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect();
+        assert_eq!(unrehearsed, ["pr-a", "pr-b", "pr-c"]);
+        assert!(
+            advice
+                .unrehearsed
+                .iter()
+                .all(|row| row.reason.contains("cycle"))
+        );
+    }
+
+    #[test]
+    fn marks_child_of_unrehearsed_parent_as_unrehearsed() {
+        let parent = ChangeInput {
+            rehearsal: RehearsalState::NotRehearsed {
+                reason: "timed out".into(),
+            },
+            ..change("pr-1", 0)
+        };
+        let mut child = change("pr-2", 1);
+        child.parent_id = Some("pr-1".into());
+
+        let advice = suggest_landing_order(&[parent, child], &ConflictGraph::default());
+        assert!(advice.ordered.is_empty());
+        assert_eq!(advice.unrehearsed.len(), 2);
+        assert_eq!(advice.unrehearsed[0].id, "pr-1");
+        assert_eq!(advice.unrehearsed[1].id, "pr-2");
+        assert!(
+            advice.unrehearsed[1]
+                .reason
+                .contains("Parent change pr-1 is not rehearsed")
+        );
     }
 }

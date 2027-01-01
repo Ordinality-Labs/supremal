@@ -119,6 +119,25 @@ dd { margin: 0; }
 #command-options [role="option"] { padding: var(--space-2); min-height: 2.75rem; border: 2px solid transparent; cursor: pointer; }
 #command-options [aria-selected="true"] { border-color: var(--accent); background: var(--inset); font-weight: 700; }
 
+.stack-card h2, .stack-review-title { margin-block-end: var(--space-3); }
+.stack-node { display: grid; gap: var(--space-1); }
+.stack-node-head, .stack-node-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2) var(--space-3); }
+.stack-pos, .stack-badge {
+  padding: 0.1rem var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--corner);
+  background: var(--inset);
+  color: var(--text);
+}
+.stack-depth-1 { padding-inline-start: calc(var(--space-4) + 1rem); }
+.stack-depth-2 { padding-inline-start: calc(var(--space-4) + 2rem); }
+.stack-depth-3 { padding-inline-start: calc(var(--space-4) + 3rem); }
+.stack-depth-4 { padding-inline-start: calc(var(--space-4) + 4rem); }
+.stack-depth-5 { padding-inline-start: calc(var(--space-4) + 5rem); }
+.stack-depth-6 { padding-inline-start: calc(var(--space-4) + 6rem); }
+.stack-review-inbox { display: grid; gap: var(--space-4); margin-block-end: var(--space-4); }
+.stack-review-item { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2) var(--space-3); }
+
 .diff h3, .diff > .diff-lines { margin-block-start: var(--space-2); }
 .diff > .diff-lines { padding: 0; list-style: none; }
 .diff-line {

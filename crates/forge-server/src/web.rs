@@ -164,6 +164,7 @@ pub struct Views {
     pub landing: LandingView,
     pub trunk: TrunkView,
     pub diff: Option<Value>,
+    pub stacks: Option<Value>,
 }
 
 impl LandingView {
@@ -246,6 +247,9 @@ impl Views {
         if let Some(diff) = &self.diff {
             value["diff"] = diff.clone();
         }
+        if let Some(stacks) = &self.stacks {
+            value["stacks"] = stacks.clone();
+        }
         redaction::redacted(value)
     }
 }
@@ -261,6 +265,7 @@ pub struct WebServer {
     landing: String,
     trunk: String,
     diff: String,
+    stacks: String,
     views: String,
 }
 
@@ -292,6 +297,7 @@ impl WebServer {
             landing: payload["landing"].to_string(),
             trunk: payload["trunk"].to_string(),
             diff: payload["diff"].to_string(),
+            stacks: payload["stacks"].to_string(),
             views: payload.to_string(),
         })
     }
@@ -447,6 +453,7 @@ impl WebServer {
             "/api/v1/views/landing" => ("application/json", self.landing.as_str()),
             "/api/v1/views/trunk" => ("application/json", self.trunk.as_str()),
             "/api/v1/views/reviews" | "/api/diff" => ("application/json", self.diff.as_str()),
+            "/api/v1/views/stacks" => ("application/json", self.stacks.as_str()),
             "/api/views" => ("application/json", self.views.as_str()),
             _ => return ("404 Not Found", TEXT, "Not found.", false),
         };

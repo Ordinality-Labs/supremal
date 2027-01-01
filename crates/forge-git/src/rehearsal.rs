@@ -93,6 +93,7 @@ impl ManagedMirror {
                 change_id: *change_id,
                 revision: oid.clone(),
                 edits_checker,
+                parent_change_id: None,
             });
         }
 

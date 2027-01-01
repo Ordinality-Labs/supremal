@@ -28,8 +28,9 @@ pub struct DecisionRule {
     pub do_not_push: bool,
 }
 
-/// Single authoritative table matching Design §6 in strict priority order.
-pub const NEXT_STEP_TABLE: [DecisionRule; 8] = [
+/// Single authoritative table matching Design §6 in strict priority order,
+/// plus stack parent blocking rules (orders 9..=11).
+pub const NEXT_STEP_TABLE: [DecisionRule; 11] = [
     DecisionRule {
         order: 1,
         step: NextStep::Unknown,
@@ -94,6 +95,30 @@ pub const NEXT_STEP_TABLE: [DecisionRule; 8] = [
         actor: Actor::None,
         do_not_push: true,
     },
+    DecisionRule {
+        order: 9,
+        step: NextStep::Wait,
+        reason_code: "stack_parent_check_failed",
+        message: "Stack parent is failing checks. Wait for the parent to be repaired; do not push.",
+        actor: Actor::None,
+        do_not_push: true,
+    },
+    DecisionRule {
+        order: 10,
+        step: NextStep::Wait,
+        reason_code: "stack_parent_needs_decision",
+        message: "Stack parent needs a review or policy decision before this change can land. Do not push.",
+        actor: Actor::None,
+        do_not_push: true,
+    },
+    DecisionRule {
+        order: 11,
+        step: NextStep::Wait,
+        reason_code: "stack_parent_ahead_in_queue",
+        message: "Stack parent is ahead in the landing queue. Wait for the parent to land; do not push.",
+        actor: Actor::None,
+        do_not_push: true,
+    },
 ];
 
 /// Structured proof for the selected [`NextStepDecision`] (Design §6).
@@ -132,6 +157,21 @@ pub enum NextStepEvidence<'a> {
         queue_position: Option<u32>,
         normal_duration_ms: Option<u64>,
     },
+    /// Rule 9 (`stack_parent_check_failed`): parent change and its failing job.
+    ParentCheckFailed {
+        parent_change: Option<&'a str>,
+        failing_job: Option<&'a str>,
+    },
+    /// Rule 10 (`stack_parent_needs_decision`): parent change and who can decide on it.
+    ParentNeedsDecision {
+        parent_change: Option<&'a str>,
+        decision_owner: Option<&'a str>,
+    },
+    /// Rule 11 (`stack_parent_ahead_in_queue`): parent change ahead in the landing queue.
+    ParentAheadInQueue {
+        parent_change: Option<&'a str>,
+        queue_position: Option<u32>,
+    },
 }
 
 /// Current state of an open change evaluated against [`NEXT_STEP_TABLE`].
@@ -160,6 +200,12 @@ pub struct ChangeState<'a> {
     pub queue_position: Option<u32>,
     pub normal_duration_ms: Option<u64>,
     pub evidence_age_ms: u64,
+    pub parent_change: Option<&'a str>,
+    pub parent_check_failed: bool,
+    pub parent_failing_job: Option<&'a str>,
+    pub parent_needs_decision: bool,
+    pub parent_decision_owner: Option<&'a str>,
+    pub parent_ahead_in_queue: bool,
 }
 
 impl ChangeState<'_> {
@@ -188,6 +234,12 @@ impl ChangeState<'_> {
         queue_position: None,
         normal_duration_ms: None,
         evidence_age_ms: 0,
+        parent_change: None,
+        parent_check_failed: false,
+        parent_failing_job: None,
+        parent_needs_decision: false,
+        parent_decision_owner: None,
+        parent_ahead_in_queue: false,
     };
 }
 
@@ -267,6 +319,30 @@ pub const fn decide_next_step<'a>(state: &ChangeState<'a>) -> NextStepDecision<'
             4,
             NextStepEvidence::OpenIncident {
                 incident_id: state.incident_id,
+            },
+        )
+    } else if state.parent_check_failed {
+        (
+            8,
+            NextStepEvidence::ParentCheckFailed {
+                parent_change: state.parent_change,
+                failing_job: state.parent_failing_job,
+            },
+        )
+    } else if state.parent_needs_decision {
+        (
+            9,
+            NextStepEvidence::ParentNeedsDecision {
+                parent_change: state.parent_change,
+                decision_owner: state.parent_decision_owner,
+            },
+        )
+    } else if state.parent_ahead_in_queue {
+        (
+            10,
+            NextStepEvidence::ParentAheadInQueue {
+                parent_change: state.parent_change,
+                queue_position: state.queue_position,
             },
         )
     } else if state.needs_decision {
@@ -522,5 +598,75 @@ mod tests {
         );
         assert_eq!(DECISION.evidence_age_ms, 500);
         const { assert!(DECISION.do_not_push) };
+    }
+
+    #[test]
+    fn stack_parent_rules_advise_wait_with_do_not_push() {
+        let failing_parent = decide_next_step(&ChangeState {
+            parent_change: Some("pr-10"),
+            parent_check_failed: true,
+            parent_failing_job: Some("unit-tests"),
+            needs_decision: true,
+            ..base_state()
+        });
+        assert_eq!(failing_parent.rule_order, 9);
+        assert_eq!(failing_parent.step, NextStep::Wait);
+        assert_eq!(failing_parent.reason_code, "stack_parent_check_failed");
+        assert!(failing_parent.do_not_push);
+        assert_eq!(
+            failing_parent.evidence,
+            NextStepEvidence::ParentCheckFailed {
+                parent_change: Some("pr-10"),
+                failing_job: Some("unit-tests"),
+            }
+        );
+
+        let unapproved_parent = decide_next_step(&ChangeState {
+            parent_change: Some("pr-10"),
+            parent_needs_decision: true,
+            parent_decision_owner: Some("@reviewers"),
+            ..base_state()
+        });
+        assert_eq!(unapproved_parent.rule_order, 10);
+        assert_eq!(unapproved_parent.step, NextStep::Wait);
+        assert_eq!(unapproved_parent.reason_code, "stack_parent_needs_decision");
+        assert!(unapproved_parent.do_not_push);
+        assert_eq!(
+            unapproved_parent.evidence,
+            NextStepEvidence::ParentNeedsDecision {
+                parent_change: Some("pr-10"),
+                decision_owner: Some("@reviewers"),
+            }
+        );
+
+        let queued_parent = decide_next_step(&ChangeState {
+            parent_change: Some("pr-10"),
+            parent_ahead_in_queue: true,
+            queue_position: Some(2),
+            ..base_state()
+        });
+        assert_eq!(queued_parent.rule_order, 11);
+        assert_eq!(queued_parent.step, NextStep::Wait);
+        assert_eq!(queued_parent.reason_code, "stack_parent_ahead_in_queue");
+        assert!(queued_parent.do_not_push);
+        assert_eq!(
+            queued_parent.evidence,
+            NextStepEvidence::ParentAheadInQueue {
+                parent_change: Some("pr-10"),
+                queue_position: Some(2),
+            }
+        );
+
+        // Own check failure still takes precedence over parent waiting rules.
+        let own_failure = decide_next_step(&ChangeState {
+            own_check_failed_while_trunk_passes: true,
+            failing_job: Some("lint"),
+            parent_change: Some("pr-10"),
+            parent_check_failed: true,
+            ..base_state()
+        });
+        assert_eq!(own_failure.step, NextStep::Repair);
+        assert_eq!(own_failure.reason_code, "own_check_failed");
+        assert!(!own_failure.do_not_push);
     }
 }

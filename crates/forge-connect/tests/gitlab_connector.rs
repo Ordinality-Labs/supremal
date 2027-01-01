@@ -574,3 +574,31 @@ fn canonical_project_casing_does_not_indicate_a_move() {
         assert_eq!(record.transferred_from.as_deref(), transferred);
     }
 }
+
+#[test]
+fn merge_request_populates_head_ref_from_source_branch_without_extra_requests() {
+    let mut script = Script::new(HOSTED);
+    script.project(None);
+    script.ok(
+        "/merge_requests/15",
+        json!({
+            "iid": 15,
+            "title": "Stacked child",
+            "state": "opened",
+            "web_url": "https://gitlab.com/org/team/sub/repo/-/merge_requests/15",
+            "source_branch": "feat/child",
+            "target_branch": "feat/base",
+            "updated_at": "2026-12-30T01:02:00Z",
+            "sha": "child-sha",
+            "head_pipeline": null
+        }),
+    );
+    script.page("/merge_requests/15/versions", json!([]));
+    script.page("/merge_requests/15/discussions", json!([]));
+    script.ok("/merge_requests/15/approvals", json!({"approvals_left": 0}));
+    script.page("/merge_requests/15/pipelines", json!([]));
+    let mut connector = script.connector();
+    let mr = complete(connector.read_merge_request(&scope(HOSTED), 15, NOW));
+    assert_eq!(mr.proposal.base_ref, "feat/base");
+    assert_eq!(mr.proposal.head_ref.as_deref(), Some("feat/child"));
+}

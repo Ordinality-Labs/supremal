@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -122,6 +122,8 @@ pub struct Rehearsal {
     pub trunk: Vec<Comparison>,
     pub pairs: Vec<Comparison>,
     pub landing_order: Option<LandingComparison>,
+    /// Detected `(child_commit, parent_commit)` stack relationships among rehearsed heads.
+    pub stack_parents: Vec<(String, String)>,
 }
 
 fn is_oid(value: &[u8]) -> bool {
@@ -269,21 +271,131 @@ pub fn rehearse(
     } else {
         String::new()
     };
-    let trunk_keys = selected.iter().map(|head| CacheKey {
-        kind: MergeKind::Trunk,
-        left_commit: trunk,
-        right_commit: head,
-        attributes: &attributes,
-    });
-    let (results, timed_out) = compare(&scratch, trunk, trunk_keys, &budget, &mut cache)?;
-    report.coverage.hit_time_limit = timed_out;
-    report.coverage.heads_checked = results.len();
-    let eligible: Vec<_> = results
-        .iter()
-        .filter(|(_, result)| result.clean)
-        .map(|(key, _)| key.right_commit)
-        .collect();
-    report.trunk = comparisons(results);
+    let stack_parent_map = scratch.detect_stack_parents(trunk, selected)?;
+    let (timed_out, eligible) = if stack_parent_map.is_empty() {
+        let trunk_keys = selected.iter().map(|head| CacheKey {
+            kind: MergeKind::Trunk,
+            left_commit: trunk,
+            right_commit: head,
+            attributes: &attributes,
+        });
+        let (results, timed_out) = compare(&scratch, trunk, trunk_keys, &budget, &mut cache)?;
+        report.coverage.hit_time_limit = timed_out;
+        report.coverage.heads_checked = results.len();
+        let eligible: Vec<_> = results
+            .iter()
+            .filter(|(_, result)| result.clean)
+            .map(|(key, _)| key.right_commit)
+            .collect();
+        report.trunk = comparisons(results);
+        (timed_out, eligible)
+    } else {
+        let mut stack_children: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (&child, &parent) in &stack_parent_map {
+            stack_children.entry(parent).or_default().push(child);
+            report
+                .stack_parents
+                .push((child.to_owned(), parent.to_owned()));
+        }
+        report.stack_parents.sort();
+
+        // Topologically order selected heads so stack parents are rehearsed before children,
+        // preserving input order among ready heads.
+        let ordered = topo_order_heads(selected, &stack_parent_map);
+        let roots: Vec<&str> = ordered
+            .iter()
+            .copied()
+            .filter(|head| !stack_parent_map.contains_key(head))
+            .collect();
+        let root_keys = roots.iter().map(|head| CacheKey {
+            kind: MergeKind::Trunk,
+            left_commit: trunk,
+            right_commit: head,
+            attributes: &attributes,
+        });
+        let (root_results, mut timed_out) =
+            compare(&scratch, trunk, root_keys, &budget, &mut cache)?;
+        let mut stack_tips: HashMap<&str, String> = HashMap::new();
+        let mut conflict_paths_by_head: HashMap<&str, Vec<String>> = HashMap::new();
+        let mut eligible = Vec::new();
+        for (key, result) in root_results {
+            let head = key.right_commit;
+            if result.clean {
+                eligible.push(head);
+                if stack_children.contains_key(head)
+                    && let Some(tree) = result.tree_oid.as_deref()
+                {
+                    let tip = scratch.commit(tree, trunk, head)?;
+                    stack_tips.insert(head, tip);
+                }
+            } else {
+                conflict_paths_by_head.insert(head, result.conflict_paths.clone());
+            }
+            report.trunk.push(Comparison {
+                left_commit: key.left_commit.to_owned(),
+                right_commit: head.to_owned(),
+                result,
+            });
+        }
+
+        if !timed_out {
+            for &head in &ordered {
+                let Some(&parent) = stack_parent_map.get(head) else {
+                    continue;
+                };
+                if budget.remaining().is_none() {
+                    timed_out = true;
+                    break;
+                }
+                if let Some(parent_tip) = stack_tips.get(parent).cloned() {
+                    let (mut merged, merge_timed_out) = scratch.merge(
+                        std::iter::once((parent_tip.as_str(), head)),
+                        trunk,
+                        &budget,
+                    )?;
+                    if merge_timed_out {
+                        timed_out = true;
+                        break;
+                    }
+                    let result = merged.pop().expect("one stack merge result");
+                    if result.clean {
+                        eligible.push(head);
+                        if stack_children.contains_key(head)
+                            && let Some(tree) = result.tree_oid.as_deref()
+                        {
+                            let tip = scratch.commit(tree, &parent_tip, head)?;
+                            stack_tips.insert(head, tip);
+                        }
+                    } else {
+                        conflict_paths_by_head.insert(head, result.conflict_paths.clone());
+                    }
+                    report.trunk.push(Comparison {
+                        left_commit: parent.to_owned(),
+                        right_commit: head.to_owned(),
+                        result,
+                    });
+                } else {
+                    let conflict_paths = conflict_paths_by_head
+                        .get(parent)
+                        .cloned()
+                        .unwrap_or_default();
+                    conflict_paths_by_head.insert(head, conflict_paths.clone());
+                    report.trunk.push(Comparison {
+                        left_commit: parent.to_owned(),
+                        right_commit: head.to_owned(),
+                        result: TrialMergeResult {
+                            clean: false,
+                            tree_oid: None,
+                            conflict_paths,
+                        },
+                    });
+                }
+            }
+        }
+        report.coverage.hit_time_limit = timed_out;
+        report.coverage.heads_checked = report.trunk.len();
+        (timed_out, eligible)
+    };
     report.coverage.pairs_total = eligible
         .len()
         .saturating_mul(eligible.len().saturating_sub(1))
@@ -582,6 +694,108 @@ impl Repository {
         }
         Ok(oid)
     }
+
+    fn detect_stack_parents<'a>(
+        &self,
+        trunk: &str,
+        selected: &[&'a str],
+    ) -> Result<HashMap<&'a str, &'a str>, GitError> {
+        if selected.len() < 2 {
+            return Ok(HashMap::new());
+        }
+        let mut args: Vec<&str> = Vec::with_capacity(selected.len() + 4);
+        args.push("rev-list");
+        args.push("--parents");
+        args.extend(selected.iter().copied());
+        args.push("--not");
+        args.push(trunk);
+        let out = checked_output(&args, self.command(&args).output()?)?;
+        let text = String::from_utf8_lossy(&out);
+        let mut parents_map: HashMap<String, Vec<String>> = HashMap::new();
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(commit) = parts.next() else {
+                continue;
+            };
+            parents_map.insert(
+                commit.to_owned(),
+                parts.map(str::to_owned).collect::<Vec<_>>(),
+            );
+        }
+
+        let selected_by_oid: HashMap<&str, &'a str> =
+            selected.iter().copied().map(|oid| (oid, oid)).collect();
+        let mut result = HashMap::new();
+
+        for &head in selected {
+            let mut queue = VecDeque::new();
+            let mut visited = HashSet::new();
+            if let Some(parents) = parents_map.get(head) {
+                for parent in parents {
+                    if visited.insert(parent.as_str()) {
+                        queue.push_back(parent.as_str());
+                    }
+                }
+            }
+            let mut candidates: Vec<&'a str> = Vec::new();
+            while let Some(oid) = queue.pop_front() {
+                if let Some(&selected_oid) = selected_by_oid.get(oid) {
+                    if selected_oid != head && !candidates.contains(&selected_oid) {
+                        candidates.push(selected_oid);
+                    }
+                    // Do not traverse past a selected ancestor so we only keep nearest ancestors.
+                    continue;
+                }
+                if let Some(parents) = parents_map.get(oid) {
+                    for parent in parents {
+                        if visited.insert(parent.as_str()) {
+                            queue.push_back(parent.as_str());
+                        }
+                    }
+                }
+            }
+            if candidates.len() == 1 {
+                result.insert(head, candidates[0]);
+            }
+        }
+        Ok(result)
+    }
+}
+
+fn topo_order_heads<'a>(
+    selected: &[&'a str],
+    stack_parent_map: &HashMap<&'a str, &'a str>,
+) -> Vec<&'a str> {
+    let index_by_head: HashMap<&str, usize> = selected
+        .iter()
+        .enumerate()
+        .map(|(i, &head)| (head, i))
+        .collect();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); selected.len()];
+    let mut in_degree: Vec<usize> = vec![0; selected.len()];
+    for (idx, &head) in selected.iter().enumerate() {
+        if let Some(&parent) = stack_parent_map.get(head)
+            && let Some(&parent_idx) = index_by_head.get(parent)
+        {
+            children[parent_idx].push(idx);
+            in_degree[idx] += 1;
+        }
+    }
+    let mut ready: BTreeMap<usize, ()> = (0..selected.len())
+        .filter(|&i| in_degree[i] == 0)
+        .map(|i| (i, ()))
+        .collect();
+    let mut ordered = Vec::with_capacity(selected.len());
+    while let Some((idx, ())) = ready.pop_first() {
+        ordered.push(selected[idx]);
+        for &child_idx in &children[idx] {
+            in_degree[child_idx] -= 1;
+            if in_degree[child_idx] == 0 {
+                ready.insert(child_idx, ());
+            }
+        }
+    }
+    ordered
 }
 
 fn create_private_dir(path: &Path) -> std::io::Result<()> {

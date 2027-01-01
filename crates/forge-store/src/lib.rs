@@ -424,6 +424,9 @@ impl SqliteStore {
         if kind == RecordKind::Claim && self.is_automation_stopped()? {
             return Ok(Vec::new());
         }
+        if kind == RecordKind::Stack && !self.has_table("view_stacks")? {
+            return Ok(Vec::new());
+        }
         let sql = format!(
             "SELECT id, source_seq, payload FROM {} ORDER BY id ASC",
             kind.table_name()
@@ -439,6 +442,15 @@ impl SqliteStore {
         })?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
+    }
+
+    pub(crate) fn has_table(&self, name: &str) -> Result<bool, StoreError> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+            [name],
+            |row| row.get(0),
+        )?;
+        Ok(exists)
     }
 
     /// Record an action in the separate `actions` ledger.

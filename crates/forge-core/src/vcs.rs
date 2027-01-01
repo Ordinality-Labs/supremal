@@ -33,6 +33,7 @@ pub struct TrackedChange {
     pub has_conflicts: bool,
     pub revisions: Vec<RevisionRecord>,
     pub agent_run_ids: Vec<String>,
+    pub parent_changes: Vec<String>,
 }
 
 /// Records are supplied newest first. Prefer a revision that has not been rewritten by
@@ -82,7 +83,7 @@ pub fn track_changes(revisions: &[RevisionRecord]) -> Vec<TrackedChange> {
             }
         }
     }
-    groups
+    let mut tracked: Vec<TrackedChange> = groups
         .into_iter()
         .map(|revisions| {
             let predecessors: BTreeSet<_> =
@@ -109,9 +110,43 @@ pub fn track_changes(revisions: &[RevisionRecord]) -> Vec<TrackedChange> {
                 heads,
                 revisions,
                 agent_run_ids,
+                parent_changes: Vec::new(),
             }
         })
-        .collect()
+        .collect();
+
+    let mut rev_to_change: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    for (idx, change) in tracked.iter().enumerate() {
+        let canonical = change
+            .change_id
+            .clone()
+            .unwrap_or_else(|| change.head.clone());
+        for rev in &change.revisions {
+            rev_to_change
+                .entry(rev.revision.clone())
+                .or_insert_with(|| (idx, canonical.clone()));
+        }
+    }
+
+    for (idx, item) in tracked.iter_mut().enumerate() {
+        let head_set: BTreeSet<String> = item.heads.iter().cloned().collect();
+        let mut parents = BTreeSet::new();
+        for rev in &item.revisions {
+            if !head_set.contains(&rev.revision) {
+                continue;
+            }
+            for parent_oid in &rev.parents {
+                if let Some((parent_idx, parent_key)) = rev_to_change.get(parent_oid)
+                    && *parent_idx != idx
+                {
+                    parents.insert(parent_key.clone());
+                }
+            }
+        }
+        item.parent_changes = parents.into_iter().collect();
+    }
+
+    tracked
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -663,5 +698,42 @@ mod tests {
                 .not_reversible_published
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn track_changes_preserves_parent_child_dependency_edges() {
+        let base = RevisionRecord {
+            revision: "rev-1".into(),
+            change_id: Some("chg-1".into()),
+            parents: vec!["trunk".into()],
+            ..RevisionRecord::default()
+        };
+        let mid = RevisionRecord {
+            revision: "rev-2".into(),
+            change_id: Some("chg-2".into()),
+            parents: vec!["rev-1".into()],
+            ..RevisionRecord::default()
+        };
+        let tip_a = RevisionRecord {
+            revision: "rev-3a".into(),
+            change_id: Some("chg-3a".into()),
+            parents: vec!["rev-2".into()],
+            ..RevisionRecord::default()
+        };
+        let tip_b = RevisionRecord {
+            revision: "rev-3b".into(),
+            change_id: None,
+            parents: vec!["rev-2".into()],
+            ..RevisionRecord::default()
+        };
+        let tracked = track_changes(&[tip_b, tip_a, mid, base]);
+        assert_eq!(tracked[0].head, "rev-3b");
+        assert_eq!(tracked[0].parent_changes, ["chg-2"]);
+        assert_eq!(tracked[1].change_id.as_deref(), Some("chg-3a"));
+        assert_eq!(tracked[1].parent_changes, ["chg-2"]);
+        assert_eq!(tracked[2].change_id.as_deref(), Some("chg-2"));
+        assert_eq!(tracked[2].parent_changes, ["chg-1"]);
+        assert_eq!(tracked[3].change_id.as_deref(), Some("chg-1"));
+        assert!(tracked[3].parent_changes.is_empty());
     }
 }

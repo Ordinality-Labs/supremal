@@ -974,6 +974,7 @@ fn proposal(raw: &Value) -> Option<ProposalRecord> {
         title: field(raw, "title")?.into(),
         state: field(raw, "state")?.into(),
         url: field(raw, "web_url")?.into(),
+        head_ref: owned_field(raw, "source_branch"),
         base_ref: field(raw, "target_branch")?.into(),
         updated_at: field(raw, "updated_at")?.into(),
         head_oid: owned_field(raw, "sha").or_else(|| owned_field(&raw["diff_refs"], "head_sha")),

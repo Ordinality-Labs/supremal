@@ -1760,8 +1760,7 @@ const OFFLINE_PREFIX: &str = "offline: ";
 
 const CONTRACT_RATE_FIELDS: &str = "rateLimit { cost remaining limit resetAt }";
 const CONTRACT_VIEWER_FIELDS: &str = "viewer { id databaseId login }";
-const CONTRACT_PR_FIELDS: &str =
-    "id number title state url baseRefName headRefOid updatedAt repository { id nameWithOwner }";
+const CONTRACT_PR_FIELDS: &str = "id number title state url baseRefName headRefName headRefOid updatedAt repository { id nameWithOwner }";
 
 impl<T: GraphQlTransport> Connector for GitHubConnector<T> {
     fn id(&self) -> &str {
@@ -2304,6 +2303,11 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord>
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let head_ref = node
+        .get("headRefName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     let updated_at = node
         .get("updatedAt")
         .and_then(Value::as_str)
@@ -2353,6 +2357,7 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ProposalRecord>
         state,
         url,
         head_oid,
+        head_ref,
         base_ref,
         updated_at,
         checks,
@@ -2391,7 +2396,7 @@ fn prs_query(
     cursor: Option<&str>,
 ) -> String {
     format!(
-        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{pullRequests(first:{page_size},states:[{states}],orderBy:{{field:UPDATED_AT,direction:DESC}}{}){{pageInfo{{hasNextPage endCursor}} nodes{{id number title state url baseRefName updatedAt commits(last:1){{nodes{{commit{{oid committedDate statusCheckRollup{{contexts(first:100){{{CONTEXT_FIELDS}}}}}}}}}}}}}}}}}}}",
+        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{pullRequests(first:{page_size},states:[{states}],orderBy:{{field:UPDATED_AT,direction:DESC}}{}){{pageInfo{{hasNextPage endCursor}} nodes{{id number title state url baseRefName headRefName updatedAt commits(last:1){{nodes{{commit{{oid committedDate statusCheckRollup{{contexts(first:100){{{CONTEXT_FIELDS}}}}}}}}}}}}}}}}}}}",
         escape_gql(owner),
         escape_gql(repo),
         after_clause(cursor),

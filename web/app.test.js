@@ -7,7 +7,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { landing, trunk } = require("../fixtures/ui-view.json");
 const messages = require("./messages.js");
-const { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
+const { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, renderStacks, repositoryRequest, safeText, start, t } = require("./app.js");
 
 const read = path => readFileSync(require.resolve(path), "utf8");
 const index = read("./index.html");
@@ -763,4 +763,47 @@ test("500 files and 10,000 lines mount bounded windows in under one second p95",
     t.diagnostic(`${name} DOM projection p95: ${p95.toFixed(1)} ms`);
     assert.ok(p95 < 1000);
   }
+});
+
+test("Stacks view renders bottom-to-top nodes, cycles, ambiguous links, and escapes untrusted text", () => {
+  assert.match(index, /id="stacks-tab" aria-controls="stacks-panel"/);
+  assert.match(index, /id="stacks-panel" role="tabpanel" aria-labelledby="stacks-tab"/);
+  assert.equal(renderStacks(undefined), "");
+  assert.match(renderStacks({ stacks: [] }), /No stacks reconstructed yet/);
+  const html = renderStacks({
+    stacks: [{
+      id: "stack:pr-10",
+      base_ref: "main",
+      nodes: [
+        { id: "pr-10", parent_id: null, depth: 0, position: 0, title: "Base refactor", next_step: "decide" },
+        { id: "pr-11", parent_id: "pr-10", depth: 1, position: 1, title: "<script>alert(1)</script>", evidence: "branch_ref_and_local_parent", next_step: "wait" },
+      ],
+    }],
+    cycles: [["pr-a", "pr-b"]],
+    ambiguous: [{ child_id: "pr-x", base_ref: "shared", candidates: ["pr-1", "pr-2"] }],
+    standalone: ["pr-solo"],
+  });
+  assert.match(html, /Read-only advisory stack view/);
+  assert.match(html, /#1 of 2.*pr-10.*Base of stack/s);
+  assert.match(html, /#2 of 2.*pr-11.*Parent: .*pr-10.*branch_ref_and_local_parent/s);
+  assert.match(html, /Dependency cycles/);
+  assert.match(html, /Ambiguous links/);
+  assert.match(html, /Standalone changes.*pr-solo/s);
+  assert.doesNotMatch(html, /<script>alert\(1\)<\/script>/);
+  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+});
+
+test("Reviews renders stack-grouped items in bottom-to-top order", () => {
+  const root = dom.createElement("main");
+  renderReviews(root, {
+    stacks: [{
+      stack_id: "stack:pr-10",
+      items: [
+        { target: { change: "pr-10" }, title: "Add schema", next_action: "decide", stack: { position: 0, total: 2 } },
+        { target: { change: "pr-11" }, title: "Wire API", next_action: "wait", stack: { position: 1, total: 2 } },
+      ],
+    }],
+  });
+  assert.match(root.textContent, /Stack stack:pr-10 \(bottom to top\)/);
+  assert.match(root.textContent, /Step 1\/2 · pr-10.*Add schema.*Step 2\/2 · pr-11.*Wire API/s);
 });

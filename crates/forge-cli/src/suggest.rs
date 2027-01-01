@@ -70,6 +70,7 @@ fn parse_change(row: &Value) -> Result<ChangeInput, &'static str> {
         changed_lines: parse_count(&row["changed_lines"])?,
         queue_position: parse_count(&row["queue_position"])?,
         rehearsal,
+        parent_id: optional_string(&row["parent_id"])?,
     })
 }
 

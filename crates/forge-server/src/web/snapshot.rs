@@ -13,8 +13,16 @@ impl Views {
             landing: parse_landing(&value["landing"])?,
             trunk: parse_trunk(&value["trunk"])?,
             diff: optional(&value["diff"], parse_diff)?,
+            stacks: optional(&value["stacks"], parse_stacks)?,
         })
     }
+}
+
+fn parse_stacks(value: &Value) -> Parsed<Value> {
+    if !value.is_object() {
+        return Err("expected a stacks view object");
+    }
+    Ok(value.clone())
 }
 
 fn parse_diff(value: &Value) -> Parsed<Value> {

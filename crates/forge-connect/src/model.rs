@@ -668,6 +668,7 @@ pub struct ProposalRecord {
     pub state: String,
     pub url: String,
     pub head_oid: Option<String>,
+    pub head_ref: Option<String>,
     pub base_ref: String,
     pub updated_at: String,
     pub checks: Vec<CheckEntry>,
