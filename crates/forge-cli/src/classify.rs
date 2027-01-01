@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::process::ExitCode;
 
+use forge_core::ci_evidence::ReporterTrust;
 use forge_core::failure_class::{Attempt, ExitReason, Report, Scope, classify};
 use serde_json::{Value, json};
 
@@ -107,13 +108,24 @@ impl<'a> AttemptData<'a> {
         let scope = if scope.is_null() {
             None
         } else {
+            let reporter_trust = match scope.get("reporter_trust") {
+                None | Some(Value::Null) => ReporterTrust::Unknown,
+                Some(value) => match value.as_str() {
+                    Some("trusted") => ReporterTrust::Trusted,
+                    Some("untrusted") => ReporterTrust::Untrusted,
+                    Some("unknown") => ReporterTrust::Unknown,
+                    _ => return Err("scope reporter_trust must be trusted, untrusted, or unknown"),
+                },
+            };
             Some(Scope {
                 tree: string(&scope["tree"]).ok_or("scope must name a tree")?,
+                commit: string(&scope["commit"]).ok_or("scope must name a commit")?,
                 base: string(&scope["base"]).ok_or("scope must name a base")?,
                 workflow: string(&scope["workflow"]).ok_or("scope must name a workflow digest")?,
                 environment: string(&scope["environment"])
                     .ok_or("scope must name an environment")?,
-                reporter: string(&scope["reporter"]).ok_or("scope must name a trusted reporter")?,
+                reporter: string(&scope["reporter"]).ok_or("scope must name a reporter")?,
+                reporter_trust,
             })
         };
         Ok(Self {
