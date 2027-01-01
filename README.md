@@ -364,3 +364,10 @@ The response's conflict fields reference the matching sources in
 Targets, logs, and other untrusted context are redacted before being cut to
 the byte limit (4,096 by default). Supremal does not run the reproduction
 command or change any branch. See the [output schema](docs/schemas/packet.schema.json).
+
+## Browse a local repository
+
+`sup browse tree --repo . --rev HEAD --json` lists a pinned committed tree.
+Use `file`, `history`, or `blame` for bounded object reads without a checkout.
+See [local repository browsing](docs/browse.md) for byte paths, pagination,
+raw downloads, limits, and remaining hosted-browser scope.
