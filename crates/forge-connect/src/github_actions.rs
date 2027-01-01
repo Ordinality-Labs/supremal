@@ -6,13 +6,16 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::process::Stdio;
 
-use forge_core::action::{ActionActors, ActionKind, ActionPreview, ActionState, ActionTarget};
+use forge_core::action::{
+    ActionActors, ActionClass, ActionKind, ActionPreview, ActionState, ActionTarget, ActorRole,
+};
 use forge_core::ci_evidence::{CiResult, ReporterTrust};
 use forge_core::routing::{
     DispatchRunState, EligibleRunner, JobRequirements, RejectedDestination, RequiredCheckAudit,
     RunnerDestination, TrackedDispatch, billable_usage_from_ms, plan_fallback_order,
     plan_superseded_cancellations, verify_required_checks_unchanged,
 };
+use forge_store::budget::{Job, JobRequest, JobState};
 use forge_store::ci_evidence::CiScope;
 use forge_store::dispatch::DispatchedRunRecord;
 use forge_store::{ActionRecord, SqliteStore, StoreError};
@@ -416,6 +419,9 @@ pub struct WorkflowDispatchRequest {
     pub grant_id: Option<String>,
     pub now_ms: i64,
     pub policy_allowed: bool,
+    pub estimated_minutes: Option<u64>,
+    pub list_money_micro_usd: Option<u64>,
+    pub quota_minutes: Option<u64>,
 }
 
 /// Result of dispatching a workflow through the action pipeline.
@@ -472,6 +478,18 @@ pub enum DispatchError {
         attempted: Vec<String>,
         rejected: Vec<RejectedDestination>,
     },
+    BudgetApprovalRequired {
+        job_id: String,
+        reason: String,
+    },
+    BudgetRejected {
+        job_id: String,
+        state: String,
+    },
+    UnverifiedBudgetApproval {
+        job_id: String,
+        detail: String,
+    },
     Action(ActionError),
     Transport(TransportError),
     Store(StoreError),
@@ -522,6 +540,9 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             return Err(DispatchError::InvalidInput(
                 "target_ref and expected_revision must be non-empty".into(),
             ));
+        }
+        if self.store.is_automation_stopped()? {
+            return Err(DispatchError::Store(StoreError::AutomationStopped));
         }
 
         let preferred: Vec<&str> = request.preferred_order.iter().map(String::as_str).collect();
@@ -660,6 +681,10 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 }
             }
         };
+
+        // Reserve a budget entry before dispatching and verify any manual approval
+        // links to a Confirmed ActionKind::Spend (A3) record in `actions`.
+        self.ensure_budget_authorized(request, &chosen)?;
 
         // Snapshot existing workflow_dispatch run IDs only on a fresh first attempt.
         // On recovery/replay of an existing action, keep baseline empty so the run
@@ -805,6 +830,111 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             run_id,
             record,
         })
+    }
+
+    fn ensure_budget_authorized(
+        &mut self,
+        request: &WorkflowDispatchRequest,
+        chosen: &EligibleRunner,
+    ) -> Result<(), DispatchError> {
+        let budget_job: Job = if let Some(existing) = self.store.budget_job(&request.action_id)? {
+            if existing.repository != request.repository {
+                return Err(DispatchError::InvalidInput(
+                    "budget job ID belongs to a different repository".into(),
+                ));
+            }
+            existing
+        } else {
+            let list_money = request.list_money_micro_usd.or_else(|| {
+                request
+                    .estimated_minutes
+                    .and_then(|minutes| minutes.checked_mul(chosen.price_per_min_micro_usd))
+            });
+            self.store.reserve_budget_job(
+                JobRequest {
+                    id: &request.action_id,
+                    repository: &request.repository,
+                    provider: "github_actions",
+                    agent: request.actors.requesting_actor(),
+                    account: self.transport.account(),
+                    list_money,
+                    minutes: request.estimated_minutes,
+                    quota_minutes: request.quota_minutes,
+                },
+                || Ok(request.now_ms),
+            )?
+        };
+
+        match budget_job.state {
+            JobState::PendingApproval => Err(DispatchError::BudgetApprovalRequired {
+                job_id: budget_job.id,
+                reason: budget_job
+                    .reason
+                    .unwrap_or_else(|| "budget approval required".to_owned()),
+            }),
+            JobState::Denied | JobState::Canceled | JobState::Settled => {
+                Err(DispatchError::BudgetRejected {
+                    job_id: budget_job.id,
+                    state: budget_job.state.as_str().to_owned(),
+                })
+            }
+            JobState::Reserved => {
+                let requires_spend_verification = budget_job.reason.is_some()
+                    || budget_job.action_id.is_some()
+                    || budget_job.approver.is_some()
+                    || budget_job.approver_role.is_some();
+                if !requires_spend_verification {
+                    return Ok(());
+                }
+                let Some(spend_action_id) = budget_job.action_id.as_deref() else {
+                    return Err(DispatchError::UnverifiedBudgetApproval {
+                        job_id: budget_job.id,
+                        detail: "manual budget reservation is missing a linked spend action_id"
+                            .to_owned(),
+                    });
+                };
+                if budget_job.approver_role != Some(ActorRole::Human)
+                    || budget_job
+                        .approver
+                        .as_deref()
+                        .is_none_or(|approver| approver.trim().is_empty())
+                {
+                    return Err(DispatchError::UnverifiedBudgetApproval {
+                        job_id: budget_job.id,
+                        detail: "manual budget reservation requires ActorRole::Human metadata"
+                            .to_owned(),
+                    });
+                }
+                let Some(spend_action) = self.store.get_action(spend_action_id)? else {
+                    return Err(DispatchError::UnverifiedBudgetApproval {
+                        job_id: budget_job.id,
+                        detail: format!("linked spend action {spend_action_id} not found"),
+                    });
+                };
+                let kind_is_spend = serde_json::from_str::<Value>(&spend_action.payload)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .map(|kind| kind == ActionKind::Spend.as_str())
+                    })
+                    .unwrap_or(false);
+                if spend_action.action_class != ActionClass::A3.as_str()
+                    || ActionState::parse(&spend_action.state) != Some(ActionState::Confirmed)
+                    || !kind_is_spend
+                {
+                    return Err(DispatchError::UnverifiedBudgetApproval {
+                        job_id: budget_job.id,
+                        detail: format!(
+                            "linked action {spend_action_id} must be a confirmed A3 spend action (found class={}, state={})",
+                            spend_action.action_class, spend_action.state
+                        ),
+                    });
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Follow a dispatched run until it reaches a terminal state, verify runner

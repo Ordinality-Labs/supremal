@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use forge_connect::TransportError;
 use forge_connect::action::Dispatch;
+use forge_connect::budget::{SpendApprovalRequest, approve_budget_job_via_pipeline};
 use forge_connect::ci_evidence::CommitObject;
 use forge_connect::github_actions::{
     DispatchError, EvidenceBindingPolicy, GITHUB_ACTIONS_REPORTER, GitHubActionsDispatcher,
@@ -13,12 +14,14 @@ use forge_connect::github_actions::{
     parse_iso8601_ms,
 };
 use forge_core::action::{ActionActors, ActionClass, ActionKind, ActionState, ActorRole, Grant};
+use forge_core::budget::{Credit, Limits, Period, Scope};
 use forge_core::ci_evidence::{CheckBinding, ReporterTrust};
 use forge_core::routing::{
     Destination, HardLimitViolation, JobRequirements, Network, RunnerDestination, TrustClass,
 };
-use forge_store::SqliteStore;
+use forge_store::budget::JobState;
 use forge_store::ci_evidence::CiScope;
+use forge_store::{NewAction, SqliteStore, StoreError};
 
 const REPO: &str = "Ordinality-Labs/ordinality";
 const WORKFLOW: &str = "check.yml";
@@ -44,7 +47,32 @@ impl TempStore {
             "supremal-gh-dispatch-{name}-{}-{id}.sqlite",
             std::process::id()
         ));
-        let store = SqliteStore::open(&path).unwrap();
+        let mut store = SqliteStore::open(&path).unwrap();
+        store
+            .set_budget(
+                Scope {
+                    period: Period::Daily,
+                    repository: Some(REPO),
+                    provider: Some("github_actions"),
+                    agent: None,
+                },
+                Limits {
+                    money: Some(1_000_000),
+                    minutes: Some(1_000),
+                },
+            )
+            .unwrap();
+        store
+            .set_credit(
+                "github_actions",
+                "github:github.com:42",
+                Credit {
+                    balance: 0,
+                    expires_at_ms: NOW + 86_400_000,
+                },
+                &[],
+            )
+            .unwrap();
         Self { path, store }
     }
 }
@@ -54,6 +82,8 @@ impl Drop for TempStore {
         let _ = std::fs::remove_file(&self.path);
         let _ = std::fs::remove_file(format!("{}-wal", self.path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", self.path.display()));
+        let _ = std::fs::remove_file(format!("{}.stopped", self.path.display()));
+        let _ = std::fs::remove_file(format!("{}.dispatch.lock", self.path.display()));
         let _ = std::fs::remove_file(self.path.with_file_name(format!(
             "{}.writer.lock",
             self.path.file_name().unwrap().to_string_lossy()
@@ -430,6 +460,9 @@ fn sample_request(action_id: &str, grant_id: Option<&str>) -> WorkflowDispatchRe
         grant_id: grant_id.map(str::to_owned),
         now_ms: NOW,
         policy_allowed: true,
+        estimated_minutes: Some(5),
+        list_money_micro_usd: None,
+        quota_minutes: Some(1_000),
     }
 }
 
@@ -1024,4 +1057,275 @@ fn follow_and_bind_correlates_delayed_run_id_after_204_dispatch() {
         assert_eq!(followed.record.github_run_id, Some(9001));
         assert_eq!(followed.bound_results.len(), 1);
     }
+}
+
+fn create_spend_grant(store: &mut SqliteStore, id: &str, actor: &str) {
+    store
+        .save_grant(&forge_store::GrantRecord {
+            id: id.into(),
+            actor: actor.into(),
+            repository: REPO.into(),
+            max_class: ActionClass::A3.as_str().into(),
+            kinds: ActionKind::Spend.as_str().into(),
+            expires_at_ms: NOW + 3_600_000,
+            rate_limit_count: 10,
+            rate_limit_window_ms: 60_000,
+            issued_by: "human:daniel".into(),
+            created_at_ms: NOW,
+        })
+        .unwrap();
+}
+
+#[test]
+fn over_budget_dispatch_blocks_until_confirmed_human_spend_action_links_reservation() {
+    let mut temp = TempStore::new("over-budget");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+    create_spend_grant(&mut temp.store, "grant-spend", "human:daniel");
+    // Tighten daily money budget so a 5 min * 6_000 = 30_000 micro-USD job exceeds it.
+    temp.store
+        .set_budget(
+            Scope {
+                period: Period::Daily,
+                repository: Some(REPO),
+                provider: Some("github_actions"),
+                agent: None,
+            },
+            Limits {
+                money: Some(10_000),
+                minutes: Some(1_000),
+            },
+        )
+        .unwrap();
+
+    let transport = FakeGitHubActions::new();
+    let req = sample_request("dispatch-over-budget", Some("grant-dispatch"));
+    let err = {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        dispatcher.dispatch(&req).unwrap_err()
+    };
+    match err {
+        DispatchError::BudgetApprovalRequired { job_id, reason } => {
+            assert_eq!(job_id, "dispatch-over-budget");
+            assert!(reason.contains("exceeded"), "{reason}");
+        }
+        other => panic!("expected BudgetApprovalRequired, got {other:?}"),
+    }
+    assert!(
+        transport.dispatched_calls.lock().unwrap().is_empty(),
+        "no workflow dispatch may run while pending_approval"
+    );
+    assert_eq!(
+        temp.store
+            .budget_job("dispatch-over-budget")
+            .unwrap()
+            .unwrap()
+            .state,
+        JobState::PendingApproval
+    );
+
+    // Human approves via ActionPipeline as ActionKind::Spend (A3).
+    let approved = approve_budget_job_via_pipeline(
+        &mut temp.store,
+        &SpendApprovalRequest {
+            action_id: Some("spend-over-budget-1".into()),
+            job_id: "dispatch-over-budget".into(),
+            ceilings: Limits::default(),
+            approver: "human:daniel".into(),
+            approver_role: ActorRole::Human,
+            grant_id: "grant-spend".into(),
+            now_ms: NOW,
+        },
+    )
+    .unwrap();
+    assert_eq!(approved.action.action_class, ActionClass::A3.as_str());
+    assert_eq!(approved.action.state, ActionState::Confirmed.as_str());
+    assert_eq!(approved.job.state, JobState::Reserved);
+    assert_eq!(
+        approved.job.action_id.as_deref(),
+        Some("spend-over-budget-1")
+    );
+
+    // Retrying dispatch verifies the Confirmed ActionKind::Spend record and dispatches as A1.
+    let outcome = {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        dispatcher.dispatch(&req).unwrap()
+    };
+    assert_eq!(outcome.action.action_class, ActionClass::A1.as_str());
+    assert_eq!(outcome.action.state, ActionState::Confirmed.as_str());
+    assert_eq!(transport.dispatched_calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn unknown_price_dispatch_blocks_until_approved_with_explicit_ceilings() {
+    let mut temp = TempStore::new("unknown-price");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+    create_spend_grant(&mut temp.store, "grant-spend", "human:daniel");
+
+    let transport = FakeGitHubActions::new();
+    let mut req = sample_request("dispatch-unknown-price", Some("grant-dispatch"));
+    req.estimated_minutes = None;
+    req.list_money_micro_usd = None;
+
+    let err = {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        dispatcher.dispatch(&req).unwrap_err()
+    };
+    match err {
+        DispatchError::BudgetApprovalRequired { job_id, reason } => {
+            assert_eq!(job_id, "dispatch-unknown-price");
+            assert!(reason.contains("list price is unknown"), "{reason}");
+        }
+        other => panic!("expected BudgetApprovalRequired, got {other:?}"),
+    }
+    assert!(transport.dispatched_calls.lock().unwrap().is_empty());
+
+    // Approving without ceilings fails and keeps job pending.
+    assert!(
+        approve_budget_job_via_pipeline(
+            &mut temp.store,
+            &SpendApprovalRequest {
+                action_id: None,
+                job_id: "dispatch-unknown-price".into(),
+                ceilings: Limits::default(),
+                approver: "human:daniel".into(),
+                approver_role: ActorRole::Human,
+                grant_id: "grant-spend".into(),
+                now_ms: NOW,
+            },
+        )
+        .is_err()
+    );
+
+    // Approving with explicit ceilings succeeds and unblocks dispatch.
+    approve_budget_job_via_pipeline(
+        &mut temp.store,
+        &SpendApprovalRequest {
+            action_id: Some("spend-unknown-1".into()),
+            job_id: "dispatch-unknown-price".into(),
+            ceilings: Limits {
+                money: Some(50_000),
+                minutes: Some(10),
+            },
+            approver: "human:daniel".into(),
+            approver_role: ActorRole::Human,
+            grant_id: "grant-spend".into(),
+            now_ms: NOW,
+        },
+    )
+    .unwrap();
+
+    let outcome = {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        dispatcher.dispatch(&req).unwrap()
+    };
+    assert_eq!(outcome.action.state, ActionState::Confirmed.as_str());
+    assert_eq!(transport.dispatched_calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn dispatch_refuses_manual_reservation_whose_spend_action_is_not_confirmed() {
+    let mut temp = TempStore::new("unconfirmed-spend");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+    temp.store
+        .set_budget(
+            Scope {
+                period: Period::Daily,
+                repository: Some(REPO),
+                provider: Some("github_actions"),
+                agent: None,
+            },
+            Limits {
+                money: Some(1_000),
+                minutes: Some(1_000),
+            },
+        )
+        .unwrap();
+
+    let transport = FakeGitHubActions::new();
+    let req = sample_request("dispatch-unconfirmed-spend", Some("grant-dispatch"));
+    let err = {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        dispatcher.dispatch(&req).unwrap_err()
+    };
+    assert!(matches!(err, DispatchError::BudgetApprovalRequired { .. }));
+
+    // Record a `sending` (not yet `confirmed`) Spend action and approve the reservation.
+    temp.store
+        .record_action(&NewAction {
+            id: "spend-still-sending".into(),
+            idempotency_key: "spend-still-sending-key".into(),
+            action_class: ActionClass::A3.as_str().into(),
+            state: ActionState::Sending.as_str().into(),
+            actor: "human:daniel".into(),
+            account: "github:github.com:42".into(),
+            grant_id: Some("grant-spend".into()),
+            payload: serde_json::json!({"kind": "spend", "class": "A3"}).to_string(),
+            outcome: None,
+            created_at_ms: NOW,
+            updated_at_ms: NOW,
+        })
+        .unwrap();
+    temp.store
+        .approve_budget_job(
+            "dispatch-unconfirmed-spend",
+            Limits::default(),
+            &forge_store::budget::BudgetApproval {
+                action_id: "spend-still-sending",
+                approver: "human:daniel",
+                approver_role: ActorRole::Human,
+                approved_at_ms: NOW,
+            },
+            || Ok(NOW),
+        )
+        .unwrap();
+
+    // Dispatcher must refuse because the linked Spend action is `sending`, not `confirmed`.
+    let err = {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        dispatcher.dispatch(&req).unwrap_err()
+    };
+    assert!(
+        matches!(err, DispatchError::UnverifiedBudgetApproval { ref job_id, .. } if job_id == "dispatch-unconfirmed-spend"),
+        "expected UnverifiedBudgetApproval, got {err:?}"
+    );
+    assert!(transport.dispatched_calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn emergency_stop_blocks_dispatch_before_reserving_budget() {
+    let mut temp = TempStore::new("stop-blocks-dispatch");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+    let _ = SqliteStore::stop_at_path(&temp.path, NOW, "human:daniel", "emergency halt").unwrap();
+
+    let transport = FakeGitHubActions::new();
+    let req = sample_request("dispatch-stopped", Some("grant-dispatch"));
+    let err = {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        dispatcher.dispatch(&req).unwrap_err()
+    };
+    assert!(matches!(
+        err,
+        DispatchError::Store(StoreError::AutomationStopped)
+    ));
+    assert!(transport.dispatched_calls.lock().unwrap().is_empty());
+    assert!(
+        temp.store.budget_job("dispatch-stopped").unwrap().is_none(),
+        "emergency stop must not create a spending_jobs row"
+    );
 }

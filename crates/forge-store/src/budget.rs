@@ -4,12 +4,14 @@ use std::cell::Cell;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use forge_core::action::{ActionClass, ActionKind, ActionState, ActorRole};
 use forge_core::budget::{
     Comparison, Cost, Credit, DAY_MS, Estimate, Limits, Reason, Scope, Usage, approval_reasons,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use crate::{SqliteStore, StoreError};
+use crate::automation::is_stopped;
+use crate::{NewActionLogEntry, SqliteStore, StoreError, insert_action_log};
 
 pub use forge_core::budget::Period;
 
@@ -46,7 +48,15 @@ fn retry_contention_until(attempt: i32, budget: Duration) -> bool {
     })
 }
 
-pub struct BudgetStore(Connection);
+pub struct BudgetStore(SqliteStore);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BudgetApproval<'a> {
+    pub action_id: &'a str,
+    pub approver: &'a str,
+    pub approver_role: ActorRole,
+    pub approved_at_ms: i64,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Budget {
@@ -92,6 +102,10 @@ pub struct Job {
     pub authorization: Option<Cost>,
     pub actual: Option<Cost>,
     pub actual_net_money: Option<u64>,
+    pub action_id: Option<String>,
+    pub approver: Option<String>,
+    pub approver_role: Option<ActorRole>,
+    pub approved_at_ms: Option<i64>,
 }
 
 impl Job {
@@ -123,14 +137,99 @@ impl JobState {
 
 impl BudgetStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let mut connection = SqliteStore::open_transactional(path.as_ref())?;
-        connection.busy_handler(Some(retry_budget_contention))?;
-        Ok(Self(connection))
+        let mut store = SqliteStore::open_waiting(path.as_ref(), BUSY_BUDGET)?;
+        store.conn.busy_handler(Some(retry_budget_contention))?;
+        Ok(Self(store))
     }
 
-    fn write(&mut self) -> Result<Transaction<'_>, StoreError> {
+    pub fn from_store(mut store: SqliteStore) -> Result<Self, StoreError> {
+        store.conn.busy_handler(Some(retry_budget_contention))?;
+        Ok(Self(store))
+    }
+
+    pub fn into_store(self) -> SqliteStore {
+        self.0
+    }
+
+    pub fn store(&self) -> &SqliteStore {
+        &self.0
+    }
+
+    pub fn store_mut(&mut self) -> &mut SqliteStore {
+        &mut self.0
+    }
+
+    pub fn set_budget(&mut self, scope: Scope<'_>, limits: Limits) -> Result<i64, StoreError> {
+        self.0.set_budget(scope, limits)
+    }
+
+    pub fn list(&mut self, day: i64) -> Result<Vec<BudgetUsage>, StoreError> {
+        self.0.list_budgets(day)
+    }
+
+    /// Replace the balance and identify any active jobs whose debits it already includes.
+    pub fn set_credit(
+        &mut self,
+        provider: &str,
+        account: &str,
+        credit: Credit,
+        billed_jobs: &[&str],
+    ) -> Result<(), StoreError> {
+        self.0.set_credit(provider, account, credit, billed_jobs)
+    }
+
+    pub fn credit(&self, provider: &str, account: &str) -> Result<Option<Credit>, StoreError> {
+        self.0.credit(provider, account)
+    }
+
+    pub fn status(&self, id: &str) -> Result<Option<Job>, StoreError> {
+        self.0.budget_job(id)
+    }
+
+    /// Read the clock only after acquiring the write transaction.
+    pub fn reserve(
+        &mut self,
+        job: JobRequest<'_>,
+        now: impl FnOnce() -> Result<i64, StoreError>,
+    ) -> Result<Job, StoreError> {
+        self.0.reserve_budget_job(job, now)
+    }
+
+    /// Approve this job only with a verified `ActionKind::Spend` action and `ActorRole::Human` metadata.
+    /// Unknown estimates require explicit ceilings.
+    pub fn approve(
+        &mut self,
+        id: &str,
+        ceilings: Limits,
+        approval: &BudgetApproval<'_>,
+        now: impl FnOnce() -> Result<i64, StoreError>,
+    ) -> Result<Job, StoreError> {
+        self.0.approve_budget_job(id, ceilings, approval, now)
+    }
+
+    pub fn deny(
+        &mut self,
+        id: &str,
+        actor: &str,
+        actor_role: ActorRole,
+        now_ms: i64,
+    ) -> Result<Job, StoreError> {
+        self.0.deny_budget_job(id, actor, actor_role, now_ms)
+    }
+
+    pub fn cancel(&mut self, id: &str) -> Result<Job, StoreError> {
+        self.0.cancel_budget_job(id)
+    }
+
+    pub fn settle(&mut self, id: &str, actual: Cost, net_money: u64) -> Result<Job, StoreError> {
+        self.0.settle_budget_job(id, actual, net_money)
+    }
+}
+
+impl SqliteStore {
+    fn budget_write(&mut self) -> Result<Transaction<'_>, StoreError> {
         Ok(self
-            .0
+            .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?)
     }
 
@@ -150,7 +249,7 @@ impl BudgetStore {
         {
             validate_name(value)?;
         }
-        Ok(self.0.query_row(
+        Ok(self.conn.query_row(
             "INSERT INTO spending_budgets (period, repository, provider, agent, money, minutes)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(period, repository, provider, agent) DO UPDATE
@@ -167,9 +266,9 @@ impl BudgetStore {
         )?)
     }
 
-    pub fn list(&mut self, day: i64) -> Result<Vec<BudgetUsage>, StoreError> {
+    pub fn list_budgets(&mut self, day: i64) -> Result<Vec<BudgetUsage>, StoreError> {
         day_for_storage(day)?;
-        let tx = self.0.transaction()?;
+        let tx = self.conn.transaction()?;
         let results = budgets(&tx)?
             .into_iter()
             .map(|budget| budget_usage(&tx, budget, day))
@@ -190,7 +289,7 @@ impl BudgetStore {
         validate_name(account)?;
         let balance = sql_amount(credit.balance)?;
         day_at(credit.expires_at_ms)?;
-        let tx = self.write()?;
+        let tx = self.budget_write()?;
         for id in billed_jobs {
             let updated = tx.execute(
                 "UPDATE spending_jobs SET credit_billed = 1
@@ -213,19 +312,22 @@ impl BudgetStore {
     }
 
     pub fn credit(&self, provider: &str, account: &str) -> Result<Option<Credit>, StoreError> {
-        read_credit(&self.0, provider, account)
+        read_credit(&self.conn, provider, account)
     }
 
-    pub fn status(&self, id: &str) -> Result<Option<Job>, StoreError> {
-        read_job(&self.0, id)
+    pub fn budget_job(&self, id: &str) -> Result<Option<Job>, StoreError> {
+        read_job(&self.conn, id)
     }
 
     /// Read the clock only after acquiring the write transaction.
-    pub fn reserve(
+    pub fn reserve_budget_job(
         &mut self,
         job: JobRequest<'_>,
         now: impl FnOnce() -> Result<i64, StoreError>,
     ) -> Result<Job, StoreError> {
+        if self.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped);
+        }
         for value in [job.id, job.repository, job.provider, job.agent, job.account] {
             validate_name(value)?;
         }
@@ -233,7 +335,11 @@ impl BudgetStore {
             money: job.list_money,
             minutes: job.minutes,
         })?;
-        let tx = self.write()?;
+        let path = self.path.clone();
+        let tx = self.budget_write()?;
+        if is_stopped(&tx, &path)? {
+            return Err(StoreError::AutomationStopped);
+        }
         let now_ms = now()?;
         let day = day_at(now_ms)?;
         if read_job(&tx, job.id)?.is_some() {
@@ -298,36 +404,112 @@ impl BudgetStore {
         finish(tx, job.id)
     }
 
-    /// Approve this job only. Unknown estimates require explicit ceilings.
-    pub fn approve(
+    /// Approve this job only with a verified `ActionKind::Spend` action and `ActorRole::Human` metadata.
+    /// Unknown estimates require explicit ceilings.
+    pub fn approve_budget_job(
         &mut self,
         id: &str,
         ceilings: Limits,
+        approval: &BudgetApproval<'_>,
         now: impl FnOnce() -> Result<i64, StoreError>,
     ) -> Result<Job, StoreError> {
-        let tx = self.write()?;
+        if self.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped);
+        }
+        if approval.approver_role != ActorRole::Human {
+            return Err(invalid("budget approval requires ActorRole::Human"));
+        }
+        validate_name(approval.action_id)?;
+        validate_name(approval.approver)?;
+        let path = self.path.clone();
+        let tx = self.budget_write()?;
+        if is_stopped(&tx, &path)? {
+            return Err(StoreError::AutomationStopped);
+        }
+        verify_spend_action(&tx, approval.action_id, false)?;
         let day = day_at(now()?)?;
         let job = require_state(&tx, id, JobState::PendingApproval)?;
         let money = approved_limit(ceilings.money, job.estimate.list_money, "money")?;
         let minutes = approved_limit(ceilings.minutes, job.estimate.minutes, "minutes")?;
         tx.execute(
-            "UPDATE spending_jobs SET state = 'reserved', day = ?2,
-                 reserved_money = ?3, reserved_minutes = ?4 WHERE id = ?1",
-            params![id, day, sql_amount(money)?, sql_amount(minutes)?],
+            "UPDATE spending_jobs
+                SET state = 'reserved',
+                    day = ?2,
+                    reserved_money = ?3,
+                    reserved_minutes = ?4,
+                    action_id = ?5,
+                    approver = ?6,
+                    approver_role = ?7,
+                    approved_at_ms = ?8
+              WHERE id = ?1",
+            params![
+                id,
+                day,
+                sql_amount(money)?,
+                sql_amount(minutes)?,
+                approval.action_id,
+                approval.approver,
+                approval.approver_role.as_str(),
+                approval.approved_at_ms,
+            ],
         )?;
         finish(tx, id)
     }
 
-    pub fn deny(&mut self, id: &str) -> Result<Job, StoreError> {
-        self.close(id, JobState::PendingApproval, JobState::Denied)
+    pub fn deny_budget_job(
+        &mut self,
+        id: &str,
+        actor: &str,
+        actor_role: ActorRole,
+        now_ms: i64,
+    ) -> Result<Job, StoreError> {
+        if self.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped);
+        }
+        validate_name(actor)?;
+        let path = self.path.clone();
+        let tx = self.budget_write()?;
+        if is_stopped(&tx, &path)? {
+            return Err(StoreError::AutomationStopped);
+        }
+        let job = require_state(&tx, id, JobState::PendingApproval)?;
+        tx.execute(
+            "UPDATE spending_jobs SET state = ?2 WHERE id = ?1",
+            params![id, JobState::Denied.as_str()],
+        )?;
+        let entry = NewActionLogEntry {
+            action_id: format!("budget-deny:{}", job.id),
+            idempotency_key: format!("budget-deny:{}:{}", job.repository, job.id),
+            event_kind: "budget_denied".to_owned(),
+            state: ActionState::Refused.as_str().to_owned(),
+            initiator: actor.to_owned(),
+            agent: (actor_role == ActorRole::Agent).then(|| actor.to_owned()),
+            executor: actor.to_owned(),
+            account: job.account.clone(),
+            grant_id: None,
+            detail: format!(
+                "budget job {} denied by {} ({})",
+                job.id,
+                actor,
+                actor_role.as_str()
+            ),
+            created_at_ms: now_ms,
+        };
+        insert_action_log(&tx, &entry)?;
+        finish(tx, id)
     }
 
-    pub fn cancel(&mut self, id: &str) -> Result<Job, StoreError> {
-        self.close(id, JobState::Reserved, JobState::Canceled)
+    pub fn cancel_budget_job(&mut self, id: &str) -> Result<Job, StoreError> {
+        self.close_budget_job(id, JobState::Reserved, JobState::Canceled)
     }
 
-    fn close(&mut self, id: &str, from: JobState, to: JobState) -> Result<Job, StoreError> {
-        let tx = self.write()?;
+    fn close_budget_job(
+        &mut self,
+        id: &str,
+        from: JobState,
+        to: JobState,
+    ) -> Result<Job, StoreError> {
+        let tx = self.budget_write()?;
         require_state(&tx, id, from)?;
         tx.execute(
             "UPDATE spending_jobs SET state = ?2 WHERE id = ?1",
@@ -336,13 +518,18 @@ impl BudgetStore {
         finish(tx, id)
     }
 
-    pub fn settle(&mut self, id: &str, actual: Cost, net_money: u64) -> Result<Job, StoreError> {
+    pub fn settle_budget_job(
+        &mut self,
+        id: &str,
+        actual: Cost,
+        net_money: u64,
+    ) -> Result<Job, StoreError> {
         let money = sql_amount(actual.money)?;
         let minutes = sql_amount(actual.minutes)?;
         if net_money > actual.money {
             return Err(invalid("net money cannot exceed the actual list price"));
         }
-        let tx = self.write()?;
+        let tx = self.budget_write()?;
         let job = require_state(&tx, id, JobState::Reserved)?;
         tx.execute(
             "UPDATE spending_jobs SET state = 'settled', actual_money = ?2,
@@ -362,6 +549,56 @@ impl BudgetStore {
         )?;
         finish(tx, id)
     }
+}
+
+fn verify_spend_action(
+    conn: &Connection,
+    action_id: &str,
+    require_confirmed: bool,
+) -> Result<(), StoreError> {
+    let action: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT action_class, state, payload FROM actions WHERE id = ?1",
+            [action_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((action_class, action_state, action_payload)) = action else {
+        return Err(invalid(
+            "budget approval requires an existing action_id in actions",
+        ));
+    };
+    if action_class != ActionClass::A3.as_str() {
+        return Err(invalid("budget approval action must be ActionClass::A3"));
+    }
+    let state_valid = if require_confirmed {
+        action_state == ActionState::Confirmed.as_str()
+    } else {
+        matches!(action_state.as_str(), "sending" | "confirmed")
+    };
+    if !state_valid {
+        return Err(invalid(format!(
+            "budget approval action is {action_state}; expected {}",
+            if require_confirmed {
+                "confirmed"
+            } else {
+                "sending or confirmed"
+            }
+        )));
+    }
+    let kind_is_spend = serde_json::from_str::<serde_json::Value>(&action_payload)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("kind")
+                .and_then(|kind| kind.as_str())
+                .map(|kind| kind == ActionKind::Spend.as_str())
+        })
+        .unwrap_or(false);
+    if !kind_is_spend {
+        return Err(invalid("budget approval action must be ActionKind::Spend"));
+    }
+    Ok(())
 }
 
 impl Budget {
@@ -475,7 +712,7 @@ fn read_job(conn: &Connection, id: &str) -> Result<Option<Job>, StoreError> {
     Ok(conn.query_row(
         "SELECT id, day, repository, provider, agent, account, state, estimate_money,
                 estimate_minutes, estimate_net, credit_expiry, reason, reserved_money, reserved_minutes,
-                actual_money, actual_minutes, actual_net
+                actual_money, actual_minutes, actual_net, action_id, approver, approver_role, approved_at_ms
          FROM spending_jobs WHERE id = ?1",
         [id],
         |row| {
@@ -487,6 +724,10 @@ fn read_job(conn: &Connection, id: &str) -> Result<Option<Job>, StoreError> {
                 "settled" => JobState::Settled,
                 _ => return Err(rusqlite::Error::InvalidQuery),
             };
+            let approver_role = row
+                .get::<_, Option<String>>(19)?
+                .map(|role| ActorRole::parse(&role).ok_or(rusqlite::Error::InvalidQuery))
+                .transpose()?;
             Ok(Job {
                 id: row.get(0)?,
                 day: row.get(1)?,
@@ -505,6 +746,10 @@ fn read_job(conn: &Connection, id: &str) -> Result<Option<Job>, StoreError> {
                 authorization: read_cost(row, 12)?,
                 actual: read_cost(row, 14)?,
                 actual_net_money: optional_amount(row, 16)?,
+                action_id: row.get(17)?,
+                approver: row.get(18)?,
+                approver_role,
+                approved_at_ms: row.get(20)?,
             })
         },
     ).optional()?)
@@ -625,7 +870,36 @@ mod tests {
     use std::sync::Barrier;
 
     use super::*;
+    use crate::NewAction;
     use crate::tests::{cleanup, temp_db};
+
+    fn seed_spend_action(store: &mut BudgetStore, action_id: &str, state: &str) {
+        store
+            .store_mut()
+            .record_action(&NewAction {
+                id: action_id.to_owned(),
+                idempotency_key: format!("spend-key-{action_id}"),
+                action_class: ActionClass::A3.as_str().to_owned(),
+                state: state.to_owned(),
+                actor: "human:alice".to_owned(),
+                account: "account".to_owned(),
+                grant_id: Some("grant-spend".to_owned()),
+                payload: serde_json::json!({"kind": "spend", "class": "A3"}).to_string(),
+                outcome: None,
+                created_at_ms: NOW,
+                updated_at_ms: NOW,
+            })
+            .unwrap();
+    }
+
+    fn human_approval(action_id: &str) -> BudgetApproval<'_> {
+        BudgetApproval {
+            action_id,
+            approver: "human:alice",
+            approver_role: ActorRole::Human,
+            approved_at_ms: NOW,
+        }
+    }
 
     const NOW: i64 = DAY_MS + 20;
     const LIMITS: Limits = Limits {
@@ -684,9 +958,21 @@ mod tests {
         assert_eq!(pending.estimate.net_money, Some(10));
 
         store.cancel("first").unwrap();
-        let approved = store.approve("pending", Limits::default(), now).unwrap();
+        seed_spend_action(&mut store, "spend-pending", "sending");
+        let approved = store
+            .approve(
+                "pending",
+                Limits::default(),
+                &human_approval("spend-pending"),
+                now,
+            )
+            .unwrap();
         assert_eq!(approved.state, JobState::Reserved);
         assert_eq!(approved.estimate, pending.estimate);
+        assert_eq!(approved.action_id.as_deref(), Some("spend-pending"));
+        assert_eq!(approved.approver.as_deref(), Some("human:alice"));
+        assert_eq!(approved.approver_role, Some(ActorRole::Human));
+        assert_eq!(approved.approved_at_ms, Some(NOW));
         store.set_budget(DAILY, LIMITS).unwrap();
         let later = store.reserve(job("later"), now).unwrap();
         assert_eq!(later.state, JobState::Reserved);
@@ -709,9 +995,8 @@ mod tests {
     fn admission_reads_the_new_day_while_holding_the_write_transaction() {
         let db = temp_db("budget-midnight");
         let mut store = BudgetStore::open(&db).unwrap();
-        let mut competing_writer = BudgetStore::open(&db).unwrap();
+        let mut competing_writer = Connection::open(&db).unwrap();
         competing_writer
-            .0
             .busy_timeout(std::time::Duration::ZERO)
             .unwrap();
         store.set_budget(DAILY, LIMITS).unwrap();
@@ -738,9 +1023,7 @@ mod tests {
 
         let after_waiting = || {
             assert!(matches!(
-                competing_writer
-                    .0
-                    .transaction_with_behavior(TransactionBehavior::Immediate),
+                competing_writer.transaction_with_behavior(TransactionBehavior::Immediate),
                 Err(rusqlite::Error::SqliteFailure(error, _))
                     if error.code == rusqlite::ErrorCode::DatabaseBusy
             ));
@@ -882,9 +1165,11 @@ mod tests {
         store
             .set_credit("ci", "account", credit(10, NOW + DAY_MS), &[])
             .unwrap();
-        let mut competing = BudgetStore::open(&db).unwrap();
-        let held = competing.write().unwrap();
-        store.0.busy_handler(Some(short_retry)).unwrap();
+        let mut competing = Connection::open(&db).unwrap();
+        let held = competing
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        store.0.conn.busy_handler(Some(short_retry)).unwrap();
         let clock_read = Cell::new(false);
         let started = Instant::now();
         let result = store.reserve(job("blocked"), || {
@@ -916,18 +1201,16 @@ mod tests {
             .set_credit("ci", "account", credit(0, NOW), &[])
             .unwrap();
         let barrier = Barrier::new(50);
+        drop(store);
         let results = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..50)
                 .map(|id| {
                     let db = &db;
                     let barrier = &barrier;
                     scope.spawn(move || {
-                        let store = BudgetStore::open(db);
                         barrier.wait();
-                        store
-                            .unwrap()
-                            .reserve(job(&id.to_string()), || Ok(NOW))
-                            .unwrap()
+                        let mut store = BudgetStore::open(db).unwrap();
+                        store.reserve(job(&id.to_string()), || Ok(NOW)).unwrap()
                     })
                 })
                 .collect();
@@ -936,6 +1219,7 @@ mod tests {
                 .map(|handle| handle.join().unwrap())
                 .collect::<Vec<_>>()
         });
+        let mut store = BudgetStore::open(&db).unwrap();
         assert_eq!(
             results
                 .iter()
@@ -1001,9 +1285,15 @@ mod tests {
         assert_eq!(pending.estimate, Estimate::new(Some(10), Some(7), Some(0)));
         assert!(store.settle("second", Cost::default(), 0).is_err());
         assert_eq!(store.cancel("first").unwrap().state, JobState::Canceled);
+        seed_spend_action(&mut store, "spend-second", "sending");
         assert_eq!(
             store
-                .approve("second", Limits::default(), || Ok(NOW))
+                .approve(
+                    "second",
+                    Limits::default(),
+                    &human_approval("spend-second"),
+                    || Ok(NOW)
+                )
                 .unwrap()
                 .estimate,
             pending.estimate
@@ -1073,9 +1363,15 @@ mod tests {
         }
         assert_eq!(pending.estimate.minutes, Some(7));
         assert_eq!(pending.estimate.net_money, None);
+        seed_spend_action(&mut store, "spend-unknown", "sending");
         assert!(
             store
-                .approve("unknown", Limits::default(), || Ok(NOW))
+                .approve(
+                    "unknown",
+                    Limits::default(),
+                    &human_approval("spend-unknown"),
+                    || Ok(NOW)
+                )
                 .is_err()
         );
         assert_eq!(
@@ -1090,6 +1386,7 @@ mod tests {
                         money: Some(15),
                         minutes: None
                     },
+                    &human_approval("spend-unknown"),
                     || Ok(2 * DAY_MS)
                 )
                 .unwrap()
@@ -1110,8 +1407,22 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rejected.state, JobState::PendingApproval);
-        assert_eq!(store.deny("deny").unwrap().state, JobState::Denied);
-        assert!(store.approve("deny", LIMITS, || Ok(NOW)).is_err());
+        assert_eq!(
+            store
+                .deny("deny", "human:alice", ActorRole::Human, NOW)
+                .unwrap()
+                .state,
+            JobState::Denied
+        );
+        let deny_log = store.store().list_action_log("budget-deny:deny").unwrap();
+        assert_eq!(deny_log.len(), 1);
+        assert_eq!(deny_log[0].entry.event_kind, "budget_denied");
+        assert_eq!(deny_log[0].entry.initiator, "human:alice");
+        assert!(
+            store
+                .approve("deny", LIMITS, &human_approval("spend-unknown"), || Ok(NOW))
+                .is_err()
+        );
         drop(store);
         cleanup(&db);
     }
@@ -1173,6 +1484,82 @@ mod tests {
                 .state,
             JobState::PendingApproval
         );
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn approve_requires_human_role_verified_spend_action_and_active_automation() {
+        let db = temp_db("budget-approval-guard");
+        let mut store = BudgetStore::open(&db).unwrap();
+        let pending = store.reserve(job("pending"), || Ok(NOW)).unwrap();
+        assert_eq!(pending.state, JobState::PendingApproval);
+
+        // Missing action_id in actions table is rejected.
+        assert!(matches!(
+            store.approve("pending", LIMITS, &human_approval("missing-action"), || Ok(
+                NOW
+            )),
+            Err(StoreError::InvalidInput(_))
+        ));
+
+        // Agent role is rejected even with a valid spend action.
+        seed_spend_action(&mut store, "spend-1", "sending");
+        let agent_approval = BudgetApproval {
+            action_id: "spend-1",
+            approver: "agent:bot",
+            approver_role: ActorRole::Agent,
+            approved_at_ms: NOW,
+        };
+        assert!(matches!(
+            store.approve("pending", LIMITS, &agent_approval, || Ok(NOW)),
+            Err(StoreError::InvalidInput(_))
+        ));
+
+        // Non-Spend / A1 action is rejected.
+        store
+            .store_mut()
+            .record_action(&NewAction {
+                id: "dispatch-a1".into(),
+                idempotency_key: "dispatch-key".into(),
+                action_class: ActionClass::A1.as_str().into(),
+                state: "sending".into(),
+                actor: "agent:bot".into(),
+                account: "account".into(),
+                grant_id: None,
+                payload: serde_json::json!({"kind": "dispatch_job", "class": "A1"}).to_string(),
+                outcome: None,
+                created_at_ms: NOW,
+                updated_at_ms: NOW,
+            })
+            .unwrap();
+        assert!(matches!(
+            store.approve("pending", LIMITS, &human_approval("dispatch-a1"), || Ok(
+                NOW
+            )),
+            Err(StoreError::InvalidInput(_))
+        ));
+
+        // Stopped automation blocks approve, deny, and reserve without mutating state.
+        let _ = SqliteStore::stop_at_path(&db, NOW, "human:alice", "incident").unwrap();
+        assert!(matches!(
+            store.approve("pending", LIMITS, &human_approval("spend-1"), || Ok(NOW)),
+            Err(StoreError::AutomationStopped)
+        ));
+        assert!(matches!(
+            store.deny("pending", "human:alice", ActorRole::Human, NOW),
+            Err(StoreError::AutomationStopped)
+        ));
+        assert!(matches!(
+            store.reserve(job("blocked-while-stopped"), || Ok(NOW)),
+            Err(StoreError::AutomationStopped)
+        ));
+        assert_eq!(
+            store.status("pending").unwrap().unwrap().state,
+            JobState::PendingApproval
+        );
+        assert!(store.status("blocked-while-stopped").unwrap().is_none());
+
         drop(store);
         cleanup(&db);
     }

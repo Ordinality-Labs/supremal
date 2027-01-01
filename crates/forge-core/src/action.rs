@@ -69,11 +69,13 @@ impl ActionKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActorRole {
-    Human,
-    Agent,
-    RepositoryText,
+named_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ActorRole {
+        Human => "human",
+        Agent => "agent",
+        RepositoryText => "repository_text",
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

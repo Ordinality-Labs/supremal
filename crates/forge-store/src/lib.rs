@@ -193,6 +193,22 @@ impl SqliteStore {
         Ok(store)
     }
 
+    /// Open the store for reading and writing, waiting up to `timeout` if another
+    /// writer currently holds the single-writer lock.
+    pub fn open_waiting(path: impl AsRef<Path>, timeout: Duration) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        let started = Instant::now();
+        loop {
+            match Self::open(path) {
+                Ok(store) => return Ok(store),
+                Err(StoreError::WriterLocked { .. }) if started.elapsed() < timeout => {
+                    std::thread::park_timeout(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// Open the store read-only without acquiring the writer lock.
     ///
     /// Reading continues to work even if another process holds the writer lock
@@ -836,7 +852,10 @@ fn update_action_with_log(
     insert_action_log(conn, entry)
 }
 
-fn insert_action_log(conn: &Connection, entry: &NewActionLogEntry) -> Result<(), StoreError> {
+pub(crate) fn insert_action_log(
+    conn: &Connection,
+    entry: &NewActionLogEntry,
+) -> Result<(), StoreError> {
     conn.execute(
         "INSERT INTO action_log
             (action_id, idempotency_key, event_kind, state, initiator, agent, executor,

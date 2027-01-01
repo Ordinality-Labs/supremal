@@ -16,9 +16,10 @@ fn stop_fences_ten_in_flight_dispatches_even_with_the_service_writer_open() {
     std::thread::scope(|scope| {
         for _ in 0..10 {
             scope.spawn(|| {
-                let store = SqliteStore::open_readonly(&path).unwrap();
-                let dispatch = Dispatch::new(&store, store.automation_generation().unwrap());
+                let mut store = SqliteStore::open_readonly(&path).unwrap();
+                let generation = store.automation_generation().unwrap();
                 assert!(!store.is_automation_stopped().unwrap());
+                let dispatch = Dispatch::new(&mut store, generation);
                 prepared.wait();
                 stopped.wait();
                 assert!(

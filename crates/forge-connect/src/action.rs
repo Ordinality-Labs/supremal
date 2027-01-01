@@ -26,12 +26,12 @@ mod stop_tests;
 /// A transport must use this at the actual local handoff, not during preparation
 /// or while waiting for the response.
 pub struct Dispatch<'a> {
-    store: &'a SqliteStore,
+    store: &'a mut SqliteStore,
     generation: i64,
 }
 
 impl<'a> Dispatch<'a> {
-    pub(crate) fn new(store: &'a SqliteStore, generation: i64) -> Self {
+    pub(crate) fn new(store: &'a mut SqliteStore, generation: i64) -> Self {
         Self { store, generation }
     }
 
@@ -44,6 +44,17 @@ impl<'a> Dispatch<'a> {
             .automation_fence(self.generation)
             .map_err(|error| TransportError::Failed(error.to_string()))?;
         initiate()
+    }
+
+    pub fn start_with_store<T>(
+        &mut self,
+        initiate: impl FnOnce(&mut SqliteStore) -> Result<T, TransportError>,
+    ) -> Result<T, TransportError> {
+        let _fence = self
+            .store
+            .automation_fence(self.generation)
+            .map_err(|error| TransportError::Failed(error.to_string()))?;
+        initiate(self.store)
     }
 
     #[allow(clippy::disallowed_methods)]

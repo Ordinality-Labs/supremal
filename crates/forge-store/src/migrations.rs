@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = BUDGET_APPROVAL_SCHEMA_VERSION;
 
+pub(crate) const BUDGET_APPROVAL_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -499,6 +500,26 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        BUDGET_APPROVAL_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            for (column, definition) in [
+                ("action_id", "TEXT"),
+                ("approver", "TEXT"),
+                ("approver_role", "TEXT"),
+                ("approved_at_ms", "INTEGER"),
+            ] {
+                if !table_has_column(&tx, "spending_jobs", column)? {
+                    tx.execute_batch(&format!(
+                        "ALTER TABLE spending_jobs ADD COLUMN {column} {definition};"
+                    ))?;
+                }
+            }
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                 PRAGMA user_version = 24;",
+            )?;
+            tx.commit()
+        }
         BUDGET_SCHEMA_VERSION => {
             let tx = conn.transaction()?;
             tx.execute_batch(
@@ -715,6 +736,17 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             "unknown migration version {other}"
         ))),
     }
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn create_api_events(conn: &Connection) -> rusqlite::Result<()> {
@@ -1211,6 +1243,40 @@ mod tests {
             );
         }
         drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_four_adds_spending_job_approval_columns() {
+        let db = crate::tests::temp_db("migration-24-budget-approval");
+        let store = crate::SqliteStore::open(&db).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "ALTER TABLE spending_jobs DROP COLUMN action_id;
+                 ALTER TABLE spending_jobs DROP COLUMN approver;
+                 ALTER TABLE spending_jobs DROP COLUMN approver_role;
+                 ALTER TABLE spending_jobs DROP COLUMN approved_at_ms;
+                 DELETE FROM schema_migrations WHERE version > 23;
+                 PRAGMA user_version = 23;
+                 INSERT INTO spending_jobs (
+                    id, day, repository, provider, agent, account, state, estimate_money,
+                    estimate_minutes, estimate_net, credit_expiry, reason, reserved_money, reserved_minutes
+                 ) VALUES ('job-v23', 1, 'org/repo', 'ci', 'bot', 'acct', 'pending_approval',
+                    10, 5, 10, NULL, 'over budget', NULL, NULL);",
+            )
+            .unwrap();
+        drop(store);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let job = store.budget_job("job-v23").unwrap().unwrap();
+        assert_eq!(job.state, crate::budget::JobState::PendingApproval);
+        assert_eq!(job.action_id, None);
+        assert_eq!(job.approver, None);
+        assert_eq!(job.approver_role, None);
+        assert_eq!(job.approved_at_ms, None);
+        drop(store);
         crate::tests::cleanup(&db);
     }
 }

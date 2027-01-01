@@ -2,6 +2,9 @@ use std::collections::BTreeMap;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use forge_connect::action::ActionError;
+use forge_connect::budget::{SpendApprovalRequest, approve_budget_job_via_pipeline};
+use forge_core::action::ActorRole;
 use forge_core::budget::{Cost, Credit, DAY_MS, Limits, Period, Scope, Usage};
 use forge_store::{
     StoreError,
@@ -22,8 +25,9 @@ const USAGE: &str = "Usage: sup budget <command> [--store PATH] [--json]
       [--balance USD_MICROS --expires-at-ms UNIX_MS [--billed-job JOB]...]
   reserve --id JOB --repository REPO --provider PROVIDER --account ACCOUNT --agent AGENT
       [--money USD_MICROS] [--minutes MINUTES] [--quota-minutes MINUTES]
-  status|deny|cancel --id JOB
-  approve --id JOB [--money USD_MICROS] [--minutes MINUTES]
+  status|cancel --id JOB
+  deny --id JOB [--human ACTOR | --actor ACTOR]
+  approve --id JOB --human APPROVER --grant GRANT [--money USD_MICROS] [--minutes MINUTES]
   settle --id JOB --money USD_MICROS --minutes MINUTES --net-money USD_MICROS";
 
 enum Request<'a> {
@@ -32,8 +36,8 @@ enum Request<'a> {
     Credit(&'a str, &'a str, Option<Credit>, Vec<&'a str>),
     Reserve(JobRequest<'a>),
     Status(&'a str),
-    Approve(&'a str, Limits),
-    Deny(&'a str),
+    Approve(&'a str, &'a str, &'a str, Limits),
+    Deny(&'a str, &'a str, ActorRole),
     Cancel(&'a str),
     Settle(&'a str, Cost, u64),
 }
@@ -52,7 +56,12 @@ pub fn run(args: &[String]) -> ExitCode {
         Some((request, path)) => match execute(request, path) {
             Ok(value) => (EXIT_OK, value),
             Err(error) => (
-                if matches!(error, StoreError::InvalidInput(_)) {
+                if matches!(
+                    error,
+                    ActionError::Store(StoreError::InvalidInput(_) | StoreError::AutomationStopped)
+                        | ActionError::Invalid(_)
+                        | ActionError::Grant(_)
+                ) {
                     EXIT_FAILED
                 } else {
                     EXIT_UNREADABLE
@@ -140,8 +149,22 @@ fn parse<'a>(command: &str, flags: &'a [String]) -> Option<(Request<'a>, &'a str
             quota_minutes: number(&mut opts, "quota-minutes")?,
         }),
         "status" => Request::Status(opts.remove("id")?),
-        "approve" => Request::Approve(opts.remove("id")?, limits(&mut opts)?),
-        "deny" => Request::Deny(opts.remove("id")?),
+        "approve" => Request::Approve(
+            opts.remove("id")?,
+            opts.remove("human")?,
+            opts.remove("grant")?,
+            limits(&mut opts)?,
+        ),
+        "deny" => {
+            let id = opts.remove("id")?;
+            let (actor, role) = match (opts.remove("human"), opts.remove("actor")) {
+                (Some(human), None) => (human, ActorRole::Human),
+                (None, Some(agent)) => (agent, ActorRole::Agent),
+                (None, None) => ("local operator", ActorRole::Human),
+                (Some(_), Some(_)) => return None,
+            };
+            Request::Deny(id, actor, role)
+        }
         "cancel" => Request::Cancel(opts.remove("id")?),
         "settle" => Request::Settle(
             opts.remove("id")?,
@@ -213,7 +236,7 @@ fn now_ms() -> Result<i64, StoreError> {
         .ok_or_else(|| StoreError::InvalidInput("system time is out of range".into()))
 }
 
-fn execute(request: Request<'_>, path: &str) -> Result<Value, StoreError> {
+fn execute(request: Request<'_>, path: &str) -> Result<Value, ActionError> {
     let mut store = BudgetStore::open(path)?;
     Ok(match request {
         Request::Set(scope, limits) => json!({ "id": store.set_budget(scope, limits)? }),
@@ -257,8 +280,22 @@ fn execute(request: Request<'_>, path: &str) -> Result<Value, StoreError> {
                 .status(id)?
                 .ok_or_else(|| StoreError::InvalidInput("unknown job ID".into()))?,
         ),
-        Request::Approve(id, limits) => job_json(store.approve(id, limits, now_ms)?),
-        Request::Deny(id) => job_json(store.deny(id)?),
+        Request::Approve(id, approver, grant_id, limits) => {
+            let outcome = approve_budget_job_via_pipeline(
+                store.store_mut(),
+                &SpendApprovalRequest {
+                    action_id: None,
+                    job_id: id.to_owned(),
+                    ceilings: limits,
+                    approver: approver.to_owned(),
+                    approver_role: ActorRole::Human,
+                    grant_id: grant_id.to_owned(),
+                    now_ms: now_ms()?,
+                },
+            )?;
+            job_json(outcome.job)
+        }
+        Request::Deny(id, actor, role) => job_json(store.deny(id, actor, role, now_ms()?)?),
         Request::Cancel(id) => job_json(store.cancel(id)?),
         Request::Settle(id, cost, net) => job_json(store.settle(id, cost, net)?),
     })
@@ -278,6 +315,10 @@ fn job_json(job: Job) -> Value {
         "account": redact_secrets(&job.account),
         "state": job.state.as_str(),
         "reason": job.reason,
+        "action_id": job.action_id.as_deref().map(redact_secrets),
+        "approver": job.approver.as_deref().map(redact_secrets),
+        "approver_role": job.approver_role.map(ActorRole::as_str),
+        "approved_at_ms": job.approved_at_ms,
         "estimate": {
             "list_usd_micros": job.estimate.list_money,
             "net_usd_micros": job.estimate.net_money,

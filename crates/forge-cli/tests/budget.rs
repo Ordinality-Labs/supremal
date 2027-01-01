@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+use forge_core::action::{ActionClass, ActionKind, ActionState};
+use forge_store::{GrantRecord, SqliteStore};
 use serde_json::{Value, json};
 
 struct BudgetCli(PathBuf);
@@ -43,6 +45,24 @@ impl BudgetCli {
         ];
         args.extend_from_slice(flags);
         self.run(&args, 0)
+    }
+
+    fn seed_spend_grant(&self, id: &str, actor: &str, kinds: &str) {
+        let mut store = SqliteStore::open(self.0.join("budget.db")).unwrap();
+        store
+            .save_grant(&GrantRecord {
+                id: id.into(),
+                actor: actor.into(),
+                repository: "org/repo".into(),
+                max_class: ActionClass::A3.as_str().into(),
+                kinds: kinds.into(),
+                expires_at_ms: 253_402_300_799_999,
+                rate_limit_count: 100,
+                rate_limit_window_ms: 60_000,
+                issued_by: "human:admin".into(),
+                created_at_ms: 1,
+            })
+            .unwrap();
     }
 }
 
@@ -95,7 +115,32 @@ fn reserve_waits_for_approval_then_compares_costs_and_records_spend() {
     );
     assert_eq!(pending["reason"], "budget 1 exceeded by 3 USD microdollars");
     assert_eq!(cli.run(&["status", "--id", "job"], 0), pending);
-    assert_eq!(cli.run(&["approve", "--id", "job"], 0)["state"], "reserved");
+    cli.seed_spend_grant("grant-spend", "human:alice", ActionKind::Spend.as_str());
+    let approved = cli.run(
+        &[
+            "approve",
+            "--id",
+            "job",
+            "--human",
+            "human:alice",
+            "--grant",
+            "grant-spend",
+        ],
+        0,
+    );
+    assert_eq!(approved["state"], "reserved");
+    assert_eq!(approved["approver"], "human:alice");
+    assert_eq!(approved["approver_role"], "human");
+    let action_id = approved["action_id"].as_str().unwrap();
+    {
+        let store = SqliteStore::open_readonly(cli.0.join("budget.db")).unwrap();
+        let action = store.get_action(action_id).unwrap().unwrap();
+        assert_eq!(action.action_class, ActionClass::A3.as_str());
+        assert_eq!(action.state, ActionState::Confirmed.as_str());
+        let log = store.list_action_log(action_id).unwrap();
+        assert!(log.iter().any(|e| e.entry.state == "confirmed"));
+        assert!(log.iter().all(|e| e.entry.initiator == "human:alice"));
+    }
     let result = cli.run(
         &[
             "settle",
@@ -185,14 +230,73 @@ fn unknown_input_and_invalid_transitions_are_reported_and_cancel_releases_reserv
     let pending = cli.reserve("unknown", &[]);
     assert_eq!(pending["state"], "pending_approval");
     assert_eq!(pending["estimate"]["list_usd_micros"], Value::Null);
-    cli.run(&["approve", "--id", "unknown"], 1);
-    cli.run(&["cancel", "--id", "unknown"], 1);
-    assert_eq!(cli.run(&["deny", "--id", "unknown"], 0)["state"], "denied");
+    cli.seed_spend_grant("grant-spend", "human:alice", ActionKind::Spend.as_str());
+    cli.seed_spend_grant(
+        "grant-dispatch",
+        "human:alice",
+        ActionKind::DispatchJob.as_str(),
+    );
+    // Missing --human and --grant flags fail with usage error (64) and leave job unchanged.
+    cli.run(&["approve", "--id", "unknown"], 64);
+    cli.run(
+        &["approve", "--id", "unknown", "--human", "human:alice"],
+        64,
+    );
+    // Missing ceilings for unknown price fails (1) and leaves job pending.
     cli.run(
         &[
             "approve",
             "--id",
             "unknown",
+            "--human",
+            "human:alice",
+            "--grant",
+            "grant-spend",
+        ],
+        1,
+    );
+    // Non-Spend grant fails (1) and leaves job pending.
+    cli.run(
+        &[
+            "approve",
+            "--id",
+            "unknown",
+            "--human",
+            "human:alice",
+            "--grant",
+            "grant-dispatch",
+            "--money",
+            "1",
+            "--minutes",
+            "1",
+        ],
+        1,
+    );
+    assert_eq!(
+        cli.run(&["status", "--id", "unknown"], 0)["state"],
+        "pending_approval"
+    );
+    cli.run(&["cancel", "--id", "unknown"], 1);
+    assert_eq!(
+        cli.run(&["deny", "--id", "unknown", "--human", "human:alice"], 0)["state"],
+        "denied"
+    );
+    {
+        let store = SqliteStore::open_readonly(cli.0.join("budget.db")).unwrap();
+        let deny_log = store.list_action_log("budget-deny:unknown").unwrap();
+        assert_eq!(deny_log.len(), 1);
+        assert_eq!(deny_log[0].entry.event_kind, "budget_denied");
+        assert_eq!(deny_log[0].entry.initiator, "human:alice");
+    }
+    cli.run(
+        &[
+            "approve",
+            "--id",
+            "unknown",
+            "--human",
+            "human:alice",
+            "--grant",
+            "grant-spend",
             "--money",
             "1",
             "--minutes",
@@ -207,6 +311,10 @@ fn unknown_input_and_invalid_transitions_are_reported_and_cancel_releases_reserv
                 "approve",
                 "--id",
                 "approved",
+                "--human",
+                "human:alice",
+                "--grant",
+                "grant-spend",
                 "--money",
                 "1",
                 "--minutes",
@@ -290,4 +398,54 @@ fn concurrent_cli_processes_keep_one_shared_budget_without_overbooking() {
     );
     let list = cli.run(&["list"], 0);
     assert_eq!(list["budgets"][0]["reserved"]["usd_micros"], "30");
+}
+
+#[test]
+fn emergency_stop_blocks_budget_approve_and_deny_without_mutating_pending_jobs() {
+    let cli = BudgetCli::new("stop-fence");
+    let pending = cli.reserve("stopped-job", &[]);
+    assert_eq!(pending["state"], "pending_approval");
+    cli.seed_spend_grant("grant-spend", "human:alice", ActionKind::Spend.as_str());
+
+    let db = cli.0.join("budget.db");
+    let _ = SqliteStore::stop_at_path(&db, 100, "human:ops", "incident").unwrap();
+
+    let approve_err = cli.run(
+        &[
+            "approve",
+            "--id",
+            "stopped-job",
+            "--human",
+            "human:alice",
+            "--grant",
+            "grant-spend",
+            "--money",
+            "10",
+            "--minutes",
+            "5",
+        ],
+        1,
+    );
+    assert!(
+        approve_err["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("automation is stopped"),
+        "{approve_err}"
+    );
+    let deny_err = cli.run(
+        &["deny", "--id", "stopped-job", "--human", "human:alice"],
+        1,
+    );
+    assert!(
+        deny_err["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("automation is stopped"),
+        "{deny_err}"
+    );
+    assert_eq!(
+        cli.run(&["status", "--id", "stopped-job"], 0)["state"],
+        "pending_approval"
+    );
 }
