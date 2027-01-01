@@ -165,6 +165,8 @@ dd { margin: 0; }
 }
 #command-palette::backdrop { background: rgb(0 0 0 / 65%); }
 #command-palette label { display: block; margin-block: var(--space-2); }
+#command-palette label.command-toggle { display: flex; align-items: center; gap: var(--space-2); min-height: 2.75rem; cursor: pointer; }
+#character-shortcuts { width: 1.5rem; height: 1.5rem; flex-shrink: 0; margin: 0; cursor: pointer; }
 #command-search {
   width: 100%;
   min-width: 0;
@@ -196,7 +198,7 @@ dd { margin: 0; }
 
 .review-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
 .review-controls label, .review-controls select { max-inline-size: 100%; min-inline-size: 0; }
-.review-controls select { font: inherit; }
+.review-controls select { font: inherit; min-height: 2.75rem; padding: var(--space-1) var(--space-3); border: 1px solid var(--border); border-radius: var(--corner); color: var(--text); background: var(--surface); }
 .review-controls button, .review-file button { border: 1px solid currentColor; border-radius: var(--corner); color: var(--accent); background: var(--surface); padding: var(--space-1) var(--space-3); min-height: 2.75rem; cursor: pointer; }
 .review-controls [aria-pressed="true"] { background: var(--inset); font-weight: 700; }
 .review-file { min-width: 0; display: grid; justify-items: start; gap: var(--space-2); }
@@ -236,7 +238,7 @@ dd { margin: 0; }
 }
 
 @media (prefers-contrast: more) {
-  .card, .repo-list > li, [role="option"], .bidi-mark, #command-search, #command-palette,
+  .card, .repo-list > li, [role="option"], .bidi-mark, #command-search, #command-palette, .review-controls select,
   #repositories-panel input:not([type="checkbox"]), #repositories-panel button, .repo-result:not(:empty) { border-width: 2px; }
   :focus-visible { outline-width: 4px; }
 }
@@ -244,7 +246,7 @@ dd { margin: 0; }
 @media (forced-colors: active) {
   :focus-visible { outline-color: Highlight; }
   .skip { color: LinkText; }
-  .card, .repo-list > li, #command-search, #command-palette,
+  .card, .repo-list > li, #command-search, #command-palette, .review-controls select,
   #repositories-panel input:not([type="checkbox"]), .repo-header .status { background: Canvas; color: CanvasText; border-color: ButtonBorder; }
   button, #repositories-panel button, #repositories-panel form[data-repo-action="delete"] button,
   .status, .meta, .bidi-mark, .history-mark, .notice, .repo-result:not(:empty), .diff-line { color: CanvasText; border-color: ButtonBorder; }
