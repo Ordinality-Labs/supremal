@@ -4,6 +4,7 @@
 //! Every piece of repository, PR, branch, or log text is explicitly tagged as
 //! untrusted and kept separate from Supremal's own answer.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
 
@@ -11,8 +12,8 @@ use forge_core::claim::Actor;
 use forge_core::packet::redact_secrets;
 use forge_core::rehearsal::{
     ConflictEdge, ConflictGraph, DEFAULT_HEAD_LIMIT, DEFAULT_SMALL_CHANGE_THRESHOLD,
-    DEFAULT_TIMEOUT_SECS, DerivedFileRuleEntry, RehearsalChange, RehearsalConfig, RehearsalStatus,
-    UnrehearsedReason, advise_rehearsal,
+    DEFAULT_TIMEOUT_SECS, DerivedFileRuleEntry, RehearsalAdvice, RehearsalChange, RehearsalConfig,
+    RehearsalStatus, UnrehearsedReason, advise_rehearsal,
 };
 use forge_store::claim::ClaimStore;
 use serde_json::{Value, json};
@@ -320,15 +321,157 @@ fn serve_lines<R: BufRead, W: Write>(
     Ok(())
 }
 
-fn untrusted_value(source: &str, raw_text: &str) -> Value {
-    let redacted = redact_secrets(raw_text);
-    let wrapped = untrusted_json(source, &redacted, MAX_TEXT_BYTES);
-    serde_json::from_str(&wrapped).expect("untrusted_json always produces valid JSON")
+fn rehearse_error_envelope(reason_code: &str, message: &str) -> String {
+    json!({
+        "schema": SCHEMA,
+        "command": "rehearse",
+        "ok": false,
+        "data": {
+            "error": message,
+            "reason_code": reason_code,
+            "message": message,
+        }
+    })
+    .to_string()
+}
+
+/// Serialize conflict-graph rehearsal advice into the shared `data` payload
+/// emitted by both `sup rehearse --json` and MCP `forge_rehearse`.
+///
+/// Every untrusted identifier, path, check, derived rule, agent ID, and reason
+/// string is secret-redacted, bounded to `MAX_TEXT_BYTES`, and isolated in the
+/// top-level `untrusted_context` array.
+pub fn rehearse_advice_data_json(advice: &RehearsalAdvice) -> Value {
+    let mut untrusted_context = Vec::new();
+    let mut seen_untrusted = BTreeSet::new();
+    let mut record = |source: &'static str, raw: &str| -> String {
+        let redacted = redact_secrets(raw);
+        let bounded = bound_text(&redacted, MAX_TEXT_BYTES);
+        if seen_untrusted.insert((source, bounded.text.clone(), bounded.truncated)) {
+            untrusted_context.push(json!({
+                "trust": "untrusted",
+                "source": source,
+                "truncated": bounded.truncated,
+                "text": bounded.text,
+            }));
+        }
+        bounded.text
+    };
+
+    let independent: Vec<Value> = advice
+        .independent
+        .iter()
+        .map(|row| {
+            json!({
+                "id": record("change_id", &row.id),
+                "delay": row.delay,
+                "reason": redact_secrets(&row.reason),
+                "advisory": row.advisory,
+            })
+        })
+        .collect();
+
+    let ordered: Vec<Value> = advice
+        .ordered
+        .iter()
+        .map(|row| {
+            json!({
+                "id": record("change_id", &row.id),
+                "active_blocks": row.active_blocks,
+                "avoided_paths": row
+                    .avoided_paths
+                    .iter()
+                    .map(|p| record("file_path", p))
+                    .collect::<Vec<_>>(),
+                "avoided_checks": row
+                    .avoided_checks
+                    .iter()
+                    .map(|c| record("check_name", c))
+                    .collect::<Vec<_>>(),
+                "reason": record("advice_reason", &row.reason),
+                "advisory": row.advisory,
+            })
+        })
+        .collect();
+
+    let derived_file_suggestions: Vec<Value> = advice
+        .derived_file_suggestions
+        .iter()
+        .map(|row| {
+            json!({
+                "change_a": record("change_id", &row.change_a),
+                "change_b": record("change_id", &row.change_b),
+                "paths": row
+                    .paths
+                    .iter()
+                    .map(|p| record("file_path", p))
+                    .collect::<Vec<_>>(),
+                "rules": row
+                    .rules
+                    .iter()
+                    .map(|r| record("derived_rule", r))
+                    .collect::<Vec<_>>(),
+                "reason": record("advice_reason", &row.reason),
+                "advisory": row.advisory,
+            })
+        })
+        .collect();
+
+    let combine_suggestions: Vec<Value> = advice
+        .combine_suggestions
+        .iter()
+        .map(|row| {
+            json!({
+                "change_a": record("change_id", &row.change_a),
+                "change_b": record("change_id", &row.change_b),
+                "agent": record("agent_id", &row.agent),
+                "combined_diff_size": row.combined_diff_size,
+                "shared_paths": row
+                    .shared_paths
+                    .iter()
+                    .map(|p| record("file_path", p))
+                    .collect::<Vec<_>>(),
+                "shared_checks": row
+                    .shared_checks
+                    .iter()
+                    .map(|c| record("check_name", c))
+                    .collect::<Vec<_>>(),
+                "reason": record("advice_reason", &row.reason),
+                "advisory": row.advisory,
+            })
+        })
+        .collect();
+
+    let unrehearsed: Vec<Value> = advice
+        .unrehearsed
+        .iter()
+        .map(|row| {
+            json!({
+                "id": record("change_id", &row.id),
+                "reason_code": row.reason.code(),
+                "reason": record("unrehearsed_reason", &row.reason_text),
+            })
+        })
+        .collect();
+
+    json!({
+        "mode": "read_only",
+        "action_class": "A0",
+        "advisory": advice.advisory,
+        "notice": advice.notice,
+        "incomplete": advice.incomplete,
+        "independent": independent,
+        "ordered": ordered,
+        "derived_file_suggestions": derived_file_suggestions,
+        "combine_suggestions": combine_suggestions,
+        "unrehearsed": unrehearsed,
+        "untrusted_context": untrusted_context,
+    })
 }
 
 fn dispatch_rehearse(request_json: &str) -> Result<String, String> {
-    let parsed: Value =
-        serde_json::from_str(request_json).map_err(|_| "invalid JSON arguments".to_owned())?;
+    let parsed: Value = serde_json::from_str(request_json)
+        .map_err(|_| rehearse_error_envelope("invalid_json_arguments", "invalid JSON arguments"))?;
     let args = parsed
         .get("params")
         .and_then(|p| p.get("arguments"))
@@ -340,7 +483,9 @@ fn dispatch_rehearse(request_json: &str) -> Result<String, String> {
             let id = row
                 .get("id")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "change missing string id".to_owned())?
+                .ok_or_else(|| {
+                    rehearse_error_envelope("missing_change_id", "change missing string id")
+                })?
                 .to_owned();
             let agent = row.get("agent").and_then(Value::as_str).map(str::to_owned);
             let diff_size = row
@@ -397,7 +542,12 @@ fn dispatch_rehearse(request_json: &str) -> Result<String, String> {
                     };
                     RehearsalStatus::Unrehearsed(reason)
                 }
-                Some(_) => return Err("invalid rehearsal state".to_owned()),
+                Some(_) => {
+                    return Err(rehearse_error_envelope(
+                        "invalid_rehearsal_state",
+                        "invalid rehearsal state",
+                    ));
+                }
             };
             changes.push(RehearsalChange {
                 id,
@@ -414,12 +564,22 @@ fn dispatch_rehearse(request_json: &str) -> Result<String, String> {
             let change_a = edge
                 .get("change_a")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "conflict missing change_a".to_owned())?
+                .ok_or_else(|| {
+                    rehearse_error_envelope(
+                        "missing_conflict_change_a",
+                        "conflict missing change_a",
+                    )
+                })?
                 .to_owned();
             let change_b = edge
                 .get("change_b")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "conflict missing change_b".to_owned())?
+                .ok_or_else(|| {
+                    rehearse_error_envelope(
+                        "missing_conflict_change_b",
+                        "conflict missing change_b",
+                    )
+                })?
                 .to_owned();
             let paths = edge
                 .get("paths")
@@ -483,50 +643,7 @@ fn dispatch_rehearse(request_json: &str) -> Result<String, String> {
         "schema": SCHEMA,
         "command": "rehearse",
         "ok": !advice.incomplete,
-        "data": {
-            "mode": "read_only",
-            "action_class": "A0",
-            "advisory": advice.advisory,
-            "notice": advice.notice,
-            "incomplete": advice.incomplete,
-            "independent": advice.independent.iter().map(|row| json!({
-                "change_id": untrusted_value("change_id", &row.id),
-                "delay": row.delay,
-                "reason": row.reason,
-                "advisory": row.advisory,
-            })).collect::<Vec<_>>(),
-            "ordered": advice.ordered.iter().map(|row| json!({
-                "change_id": untrusted_value("change_id", &row.id),
-                "active_blocks": row.active_blocks,
-                "avoided_paths": row.avoided_paths.iter().map(|p| untrusted_value("file_path", p)).collect::<Vec<_>>(),
-                "avoided_checks": row.avoided_checks.iter().map(|c| untrusted_value("check_name", c)).collect::<Vec<_>>(),
-                "reason": untrusted_value("advice_reason", &row.reason),
-                "advisory": row.advisory,
-            })).collect::<Vec<_>>(),
-            "derived_file_suggestions": advice.derived_file_suggestions.iter().map(|row| json!({
-                "change_a": untrusted_value("change_id", &row.change_a),
-                "change_b": untrusted_value("change_id", &row.change_b),
-                "paths": row.paths.iter().map(|p| untrusted_value("file_path", p)).collect::<Vec<_>>(),
-                "rules": row.rules.iter().map(|r| untrusted_value("derived_rule", r)).collect::<Vec<_>>(),
-                "reason": untrusted_value("advice_reason", &row.reason),
-                "advisory": row.advisory,
-            })).collect::<Vec<_>>(),
-            "combine_suggestions": advice.combine_suggestions.iter().map(|row| json!({
-                "change_a": untrusted_value("change_id", &row.change_a),
-                "change_b": untrusted_value("change_id", &row.change_b),
-                "agent": untrusted_value("agent_id", &row.agent),
-                "combined_diff_size": row.combined_diff_size,
-                "shared_paths": row.shared_paths.iter().map(|p| untrusted_value("file_path", p)).collect::<Vec<_>>(),
-                "shared_checks": row.shared_checks.iter().map(|c| untrusted_value("check_name", c)).collect::<Vec<_>>(),
-                "reason": untrusted_value("advice_reason", &row.reason),
-                "advisory": row.advisory,
-            })).collect::<Vec<_>>(),
-            "unrehearsed": advice.unrehearsed.iter().map(|row| json!({
-                "change_id": untrusted_value("change_id", &row.id),
-                "reason_code": row.reason.code(),
-                "reason": untrusted_value("unrehearsed_reason", &row.reason_text),
-            })).collect::<Vec<_>>(),
-        }
+        "data": rehearse_advice_data_json(&advice),
     });
 
     Ok(envelope.to_string())
@@ -885,42 +1002,179 @@ mod tests {
         assert_eq!(data["advisory"], true);
         assert_eq!(data["incomplete"], true);
 
-        // Untrusted change IDs and file paths are isolated via untrusted_json.
-        assert_eq!(data["independent"][0]["change_id"]["trust"], "untrusted");
-        assert_eq!(data["independent"][0]["change_id"]["source"], "change_id");
-        assert_eq!(data["independent"][0]["change_id"]["text"], "free-pr");
+        // Row fields use unified plain redacted strings while untrusted text is
+        // isolated in the top-level `untrusted_context` array.
+        assert_eq!(data["independent"][0]["id"], "free-pr");
         assert_eq!(data["independent"][0]["delay"], 0);
+        assert!(data["independent"][0].get("change_id").is_none());
 
-        assert_eq!(data["ordered"][0]["change_id"]["trust"], "untrusted");
-        assert_eq!(data["ordered"][0]["avoided_paths"][0]["trust"], "untrusted");
-        assert_eq!(
-            data["ordered"][0]["avoided_paths"][0]["source"],
-            "file_path"
-        );
+        assert!(data["ordered"][0]["id"].is_string());
+        assert!(data["ordered"][0].get("change_id").is_none());
         assert_eq!(data["ordered"][0]["advisory"], true);
 
         assert_eq!(
-            data["derived_file_suggestions"][0]["paths"][0]["trust"],
-            "untrusted"
+            data["derived_file_suggestions"][0]["paths"][0],
+            "scripts/file-size-ratchet-baseline.json"
         );
         assert_eq!(
-            data["derived_file_suggestions"][0]["paths"][0]["source"],
-            "file_path"
-        );
-        assert_eq!(
-            data["derived_file_suggestions"][0]["rules"][0]["text"],
+            data["derived_file_suggestions"][0]["rules"][0],
             "add_differences"
         );
 
         assert_eq!(data["combine_suggestions"].as_array().unwrap().len(), 1);
         assert_eq!(
-            data["combine_suggestions"][0]["shared_paths"][0]["text"],
+            data["combine_suggestions"][0]["shared_paths"][0],
             "scripts/ci-scope.sh"
         );
+        assert_eq!(data["combine_suggestions"][0]["agent"], "agent-x");
         assert_eq!(data["combine_suggestions"][0]["advisory"], true);
 
-        assert_eq!(data["unrehearsed"][0]["change_id"]["trust"], "untrusted");
+        assert_eq!(data["unrehearsed"][0]["id"], "pr-4");
         assert_eq!(data["unrehearsed"][0]["reason_code"], "head_limit_reached");
+
+        let context = data["untrusted_context"].as_array().unwrap();
+        assert!(context.iter().all(|item| item["trust"] == "untrusted"));
+        assert!(
+            context
+                .iter()
+                .any(|item| item["source"] == "change_id" && item["text"] == "free-pr")
+        );
+        assert!(
+            context
+                .iter()
+                .any(|item| item["source"] == "change_id" && item["text"] == "pr-1-[REDACTED]")
+        );
+        assert!(
+            context
+                .iter()
+                .any(|item| item["source"] == "file_path" && item["text"] == "scripts/ci-scope.sh")
+        );
+        assert!(context.iter().any(|item| {
+            item["source"] == "file_path"
+                && item["text"] == "scripts/file-size-ratchet-baseline.json"
+        }));
+        assert!(
+            context
+                .iter()
+                .any(|item| item["source"] == "derived_rule" && item["text"] == "add_differences")
+        );
+        assert!(
+            context
+                .iter()
+                .any(|item| item["source"] == "agent_id" && item["text"] == "agent-x")
+        );
+        assert!(context.iter().any(|item| item["source"] == "advice_reason"));
+        assert!(
+            context
+                .iter()
+                .any(|item| item["source"] == "unrehearsed_reason")
+        );
+    }
+
+    #[test]
+    fn forge_rehearse_bounds_oversized_untrusted_context_entries() {
+        let oversized_id = "x".repeat(MAX_TEXT_BYTES + 128);
+        let req = json!({
+            "changes": [
+                {"id": oversized_id, "diff_size": 1, "rehearsal": {"state": "rehearsed"}}
+            ]
+        });
+        let raw = dispatch_tool("forge_rehearse", &req.to_string()).unwrap();
+        let envelope: Value = serde_json::from_str(&raw).unwrap();
+        let data = &envelope["data"];
+        assert_eq!(
+            data["independent"][0]["id"].as_str().unwrap().len(),
+            MAX_TEXT_BYTES
+        );
+        let entry = data["untrusted_context"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["source"] == "change_id")
+            .unwrap();
+        assert_eq!(entry["trust"], "untrusted");
+        assert_eq!(entry["truncated"], true);
+        assert_eq!(entry["text"].as_str().unwrap().len(), MAX_TEXT_BYTES);
+    }
+
+    #[test]
+    fn forge_rehearse_errors_return_v1_envelopes_with_is_error_true() {
+        // 1. Invalid JSON arguments (direct dispatch_tool)
+        let bad_json_err = dispatch_tool("forge_rehearse", "{not valid json").unwrap_err();
+        let bad_json_env: Value = serde_json::from_str(&bad_json_err).unwrap();
+        assert_eq!(bad_json_env["schema"], SCHEMA);
+        assert_eq!(bad_json_env["command"], "rehearse");
+        assert_eq!(bad_json_env["ok"], false);
+        assert_eq!(bad_json_env["data"]["error"], "invalid JSON arguments");
+        assert_eq!(
+            bad_json_env["data"]["reason_code"],
+            "invalid_json_arguments"
+        );
+        assert_eq!(bad_json_env["data"]["message"], "invalid JSON arguments");
+
+        // 2-5. Structured argument validation errors via JSON-RPC and ClaimSession
+        let cases = [
+            (
+                json!({"changes": [{"diff_size": 5}]}),
+                "missing_change_id",
+                "change missing string id",
+            ),
+            (
+                json!({"changes": [{"id": "pr-1", "rehearsal": {"state": "bogus"}}]}),
+                "invalid_rehearsal_state",
+                "invalid rehearsal state",
+            ),
+            (
+                json!({"changes": [], "conflicts": [{"change_b": "pr-2"}]}),
+                "missing_conflict_change_a",
+                "conflict missing change_a",
+            ),
+            (
+                json!({"changes": [], "conflicts": [{"change_a": "pr-1"}]}),
+                "missing_conflict_change_b",
+                "conflict missing change_b",
+            ),
+        ];
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("rehearse-errors.db");
+        drop(forge_store::SqliteStore::open(&db_path).unwrap());
+        let mut session = ClaimSession::new(
+            forge_store::SqliteStore::open_claims(&db_path).unwrap(),
+            Actor {
+                name: "agent-a",
+                role: forge_core::action::ActorRole::Agent,
+            },
+        );
+
+        for (idx, (arguments, expected_code, expected_msg)) in cases.iter().enumerate() {
+            let line = json!({
+                "jsonrpc": "2.0",
+                "id": 100 + idx,
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_rehearse",
+                    "arguments": arguments,
+                }
+            })
+            .to_string();
+
+            for rpc_raw in [
+                handle_jsonrpc_line(&line).unwrap(),
+                session.handle_jsonrpc_line(&line).unwrap(),
+            ] {
+                let rpc: Value = serde_json::from_str(&rpc_raw).unwrap();
+                assert_eq!(rpc["result"]["isError"], true);
+                let text = rpc["result"]["content"][0]["text"].as_str().unwrap();
+                let env: Value = serde_json::from_str(text).unwrap();
+                assert_eq!(env["schema"], SCHEMA);
+                assert_eq!(env["command"], "rehearse");
+                assert_eq!(env["ok"], false);
+                assert_eq!(env["data"]["error"], *expected_msg);
+                assert_eq!(env["data"]["reason_code"], *expected_code);
+                assert_eq!(env["data"]["message"], *expected_msg);
+            }
+        }
     }
 
     #[test]

@@ -44,8 +44,56 @@
         },
         {
           "type": "object",
+          "required": [
+            "advisory",
+            "mode",
+            "action_class",
+            "notice",
+            "incomplete",
+            "independent",
+            "ordered",
+            "derived_file_suggestions",
+            "combine_suggestions",
+            "unrehearsed",
+            "untrusted_context"
+          ],
+          "properties": {
+            "advisory": { "type": "boolean" },
+            "mode": { "const": "read_only" },
+            "action_class": { "const": "A0" },
+            "notice": { "type": "string" },
+            "incomplete": { "type": "boolean" },
+            "independent": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/independentChange" }
+            },
+            "ordered": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/orderedChange" }
+            },
+            "derived_file_suggestions": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/derivedFileSuggestion" }
+            },
+            "combine_suggestions": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/combineSuggestion" }
+            },
+            "unrehearsed": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/unrehearsedChange" }
+            },
+            "untrusted_context": { "$ref": "#/$defs/untrustedContext" }
+          }
+        },
+        {
+          "type": "object",
           "required": ["error"],
-          "properties": { "error": { "type": "string" } }
+          "properties": {
+            "error": { "type": "string" },
+            "reason_code": { "type": "string" },
+            "message": { "type": "string" }
+          }
         }
       ]
     }
@@ -53,6 +101,7 @@
   "$defs": {
     "count": { "type": "integer", "minimum": 0 },
     "oid": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+    "textList": { "type": "array", "items": { "type": "string" } },
     "comparison": {
       "type": "object",
       "required": ["left_commit", "right_commit", "left", "right", "clean", "tree_oid", "conflict_paths"],
@@ -63,7 +112,86 @@
         "right": { "type": "string" },
         "clean": { "type": "boolean" },
         "tree_oid": { "anyOf": [{ "$ref": "#/$defs/oid" }, { "type": "null" }] },
-        "conflict_paths": { "type": "array", "items": { "type": "string" } }
+        "conflict_paths": { "$ref": "#/$defs/textList" }
+      }
+    },
+    "independentChange": {
+      "type": "object",
+      "required": ["id", "delay", "reason", "advisory"],
+      "properties": {
+        "id": { "type": "string" },
+        "delay": { "$ref": "#/$defs/count" },
+        "reason": { "type": "string" },
+        "advisory": { "type": "boolean" }
+      }
+    },
+    "orderedChange": {
+      "type": "object",
+      "required": ["id", "active_blocks", "avoided_paths", "avoided_checks", "reason", "advisory"],
+      "properties": {
+        "id": { "type": "string" },
+        "active_blocks": { "$ref": "#/$defs/count" },
+        "avoided_paths": { "$ref": "#/$defs/textList" },
+        "avoided_checks": { "$ref": "#/$defs/textList" },
+        "reason": { "type": "string" },
+        "advisory": { "type": "boolean" }
+      }
+    },
+    "derivedFileSuggestion": {
+      "type": "object",
+      "required": ["change_a", "change_b", "paths", "rules", "reason", "advisory"],
+      "properties": {
+        "change_a": { "type": "string" },
+        "change_b": { "type": "string" },
+        "paths": { "$ref": "#/$defs/textList" },
+        "rules": { "$ref": "#/$defs/textList" },
+        "reason": { "type": "string" },
+        "advisory": { "type": "boolean" }
+      }
+    },
+    "combineSuggestion": {
+      "type": "object",
+      "required": [
+        "change_a",
+        "change_b",
+        "agent",
+        "combined_diff_size",
+        "shared_paths",
+        "shared_checks",
+        "reason",
+        "advisory"
+      ],
+      "properties": {
+        "change_a": { "type": "string" },
+        "change_b": { "type": "string" },
+        "agent": { "type": "string" },
+        "combined_diff_size": { "$ref": "#/$defs/count" },
+        "shared_paths": { "$ref": "#/$defs/textList" },
+        "shared_checks": { "$ref": "#/$defs/textList" },
+        "reason": { "type": "string" },
+        "advisory": { "type": "boolean" }
+      }
+    },
+    "unrehearsedChange": {
+      "type": "object",
+      "required": ["id", "reason_code", "reason"],
+      "properties": {
+        "id": { "type": "string" },
+        "reason_code": { "enum": ["trunk_conflict", "head_limit_reached", "timeout", "other"] },
+        "reason": { "type": "string" }
+      }
+    },
+    "untrustedContext": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["trust", "source", "truncated", "text"],
+        "properties": {
+          "trust": { "const": "untrusted" },
+          "source": { "type": "string" },
+          "truncated": { "type": "boolean" },
+          "text": { "type": "string" }
+        }
       }
     }
   }

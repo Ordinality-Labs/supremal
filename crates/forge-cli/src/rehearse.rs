@@ -230,48 +230,7 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
     };
 
     if json {
-        let data = json!({
-            "advisory": advice.advisory,
-            "notice": advice.notice,
-            "incomplete": advice.incomplete,
-            "independent": advice.independent.iter().map(|row| json!({
-                "id": redact_secrets(&row.id),
-                "delay": row.delay,
-                "reason": redact_secrets(&row.reason),
-                "advisory": row.advisory,
-            })).collect::<Vec<_>>(),
-            "ordered": advice.ordered.iter().map(|row| json!({
-                "id": redact_secrets(&row.id),
-                "active_blocks": row.active_blocks,
-                "avoided_paths": row.avoided_paths.iter().map(|p| redact_secrets(p)).collect::<Vec<_>>(),
-                "avoided_checks": row.avoided_checks.iter().map(|c| redact_secrets(c)).collect::<Vec<_>>(),
-                "reason": redact_secrets(&row.reason),
-                "advisory": row.advisory,
-            })).collect::<Vec<_>>(),
-            "derived_file_suggestions": advice.derived_file_suggestions.iter().map(|row| json!({
-                "change_a": redact_secrets(&row.change_a),
-                "change_b": redact_secrets(&row.change_b),
-                "paths": row.paths.iter().map(|p| redact_secrets(p)).collect::<Vec<_>>(),
-                "rules": row.rules.iter().map(|r| redact_secrets(r)).collect::<Vec<_>>(),
-                "reason": redact_secrets(&row.reason),
-                "advisory": row.advisory,
-            })).collect::<Vec<_>>(),
-            "combine_suggestions": advice.combine_suggestions.iter().map(|row| json!({
-                "change_a": redact_secrets(&row.change_a),
-                "change_b": redact_secrets(&row.change_b),
-                "agent": redact_secrets(&row.agent),
-                "combined_diff_size": row.combined_diff_size,
-                "shared_paths": row.shared_paths.iter().map(|p| redact_secrets(p)).collect::<Vec<_>>(),
-                "shared_checks": row.shared_checks.iter().map(|c| redact_secrets(c)).collect::<Vec<_>>(),
-                "reason": redact_secrets(&row.reason),
-                "advisory": row.advisory,
-            })).collect::<Vec<_>>(),
-            "unrehearsed": advice.unrehearsed.iter().map(|row| json!({
-                "id": redact_secrets(&row.id),
-                "reason_code": row.reason.code(),
-                "reason": redact_secrets(&row.reason_text),
-            })).collect::<Vec<_>>(),
-        });
+        let data = forge_server::mcp::rehearse_advice_data_json(&advice);
         emit_json("rehearse", !advice.incomplete, &data.to_string());
     } else {
         println!("{}", advice.notice);

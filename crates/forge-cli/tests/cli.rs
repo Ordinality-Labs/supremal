@@ -823,9 +823,14 @@ fn next_json_completes_under_200ms() {
 }
 
 const NEXT_SCHEMA_JSON: &str = include_str!("../../../docs/schemas/next.schema.json");
+const REHEARSE_SCHEMA_JSON: &str = include_str!("../../../docs/schemas/rehearse.schema.json");
 
 fn load_next_schema() -> serde_json::Value {
     serde_json::from_str(NEXT_SCHEMA_JSON).expect("parse docs/schemas/next.schema.json")
+}
+
+fn load_rehearse_schema() -> serde_json::Value {
+    serde_json::from_str(REHEARSE_SCHEMA_JSON).expect("parse docs/schemas/rehearse.schema.json")
 }
 
 fn resolve_ref<'a>(root: &'a serde_json::Value, reference: &str) -> &'a serde_json::Value {
@@ -960,6 +965,25 @@ fn validate_against_schema(
         if matches != 1 {
             return Err(format!(
                 "{path}: expected exactly 1 oneOf branch to match, got {matches} (errors: {errors:?})"
+            ));
+        }
+    }
+
+    if let Some(branches) = obj.get("anyOf").and_then(serde_json::Value::as_array) {
+        let mut matched = false;
+        let mut errors = Vec::new();
+        for branch in branches {
+            match validate_against_schema(root, branch, value, path) {
+                Ok(()) => {
+                    matched = true;
+                    break;
+                }
+                Err(err) => errors.push(err),
+            }
+        }
+        if !matched {
+            return Err(format!(
+                "{path}: expected at least 1 anyOf branch to match (errors: {errors:?})"
             ));
         }
     }
@@ -1303,14 +1327,20 @@ fn rehearse_without_observations_emits_v1_envelope_and_exits_0() {
     let json = run(&["rehearse", "--json"]);
     assert_eq!(json.status.code(), Some(0));
     let body: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    let schema = load_rehearse_schema();
+    validate_against_schema(&schema, &schema, &body, "$")
+        .expect("empty CLI advisory output must satisfy rehearse.schema.json");
     assert_eq!(body["schema"], "ordinality.forge.v1");
     assert_eq!(body["command"], "rehearse");
     assert_eq!(body["ok"], true);
+    assert_eq!(body["data"]["mode"], "read_only");
+    assert_eq!(body["data"]["action_class"], "A0");
     assert_eq!(body["data"]["advisory"], true);
     assert_eq!(body["data"]["incomplete"], false);
     assert_eq!(body["data"]["independent"], serde_json::json!([]));
     assert_eq!(body["data"]["ordered"], serde_json::json!([]));
     assert_eq!(body["data"]["unrehearsed"], serde_json::json!([]));
+    assert_eq!(body["data"]["untrusted_context"], serde_json::json!([]));
 }
 
 #[test]
@@ -1349,9 +1379,14 @@ fn rehearse_exits_2_when_unrehearsed_changes_exist_and_redacts_secrets() {
     assert!(raw_json.contains("[REDACTED]"));
 
     let body: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+    let schema = load_rehearse_schema();
+    validate_against_schema(&schema, &schema, &body, "$")
+        .expect("CLI advisory output must satisfy rehearse.schema.json");
     assert_eq!(body["schema"], "ordinality.forge.v1");
     assert_eq!(body["command"], "rehearse");
     assert_eq!(body["ok"], false);
+    assert_eq!(body["data"]["mode"], "read_only");
+    assert_eq!(body["data"]["action_class"], "A0");
     assert_eq!(body["data"]["advisory"], true);
     assert_eq!(body["data"]["incomplete"], true);
     assert_eq!(body["data"]["independent"][0]["id"], "indep-1");
@@ -1374,6 +1409,20 @@ fn rehearse_exits_2_when_unrehearsed_changes_exist_and_redacts_secrets() {
         1
     );
     assert_eq!(body["data"]["unrehearsed"][0]["reason_code"], "timeout");
+    assert!(
+        body["data"]["untrusted_context"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["trust"] == "untrusted")
+    );
+
+    // MCP forge_rehearse must produce the exact same envelope and satisfy the same schema.
+    let mcp_raw = forge_server::dispatch_tool("forge_rehearse", &snapshot.to_string()).unwrap();
+    let mcp_body: serde_json::Value = serde_json::from_str(&mcp_raw).unwrap();
+    validate_against_schema(&schema, &schema, &mcp_body, "$")
+        .expect("MCP forge_rehearse output must satisfy rehearse.schema.json");
+    assert_eq!(mcp_body, body);
 }
 
 #[test]
@@ -1395,5 +1444,80 @@ fn rehearse_rejects_bad_arguments_and_unreadable_input() {
     let out = run(&["rehearse", "--input", missing, "--json"]);
     assert_eq!(out.status.code(), Some(74));
     let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let schema = load_rehearse_schema();
+    validate_against_schema(&schema, &schema, &body, "$")
+        .expect("CLI rehearse error envelope must satisfy rehearse.schema.json");
     assert_eq!(body["ok"], false);
+}
+
+#[test]
+fn rehearse_schema_validates_git_rehearsal_and_mcp_errors() {
+    let schema = load_rehearse_schema();
+
+    // 1. Git merge-tree rehearsal output against rehearse.schema.json
+    let repo_dir =
+        std::env::temp_dir().join(format!("sup-rehearse-schema-git-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo_dir);
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo_dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Test User"]);
+    git(&["config", "user.email", "test@example.com"]);
+    std::fs::write(repo_dir.join("base.txt"), "base\n").unwrap();
+    git(&["add", "base.txt"]);
+    git(&["commit", "-m", "base"]);
+    git(&["checkout", "-b", "feat-a"]);
+    std::fs::write(repo_dir.join("a.txt"), "a\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-m", "feat a"]);
+    git(&["checkout", "main"]);
+    git(&["checkout", "-b", "feat-b"]);
+    std::fs::write(repo_dir.join("b.txt"), "b\n").unwrap();
+    git(&["add", "b.txt"]);
+    git(&["commit", "-m", "feat b"]);
+    git(&["checkout", "main"]);
+
+    let repo_str = repo_dir.to_str().unwrap();
+    let git_out = run(&["rehearse", "--repo", repo_str, "--json"]);
+    let _ = std::fs::remove_dir_all(&repo_dir);
+    assert_eq!(git_out.status.code(), Some(0));
+    let git_body: serde_json::Value = serde_json::from_slice(&git_out.stdout).unwrap();
+    validate_against_schema(&schema, &schema, &git_body, "$")
+        .expect("Git merge-tree rehearsal output must satisfy rehearse.schema.json");
+    assert_eq!(git_body["ok"], true);
+    assert_eq!(git_body["data"]["status"], "clean_text_merge");
+
+    // 2. MCP forge_rehearse error envelopes against rehearse.schema.json
+    let bad_requests = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"forge_rehearse","arguments":{"changes":[{"diff_size":1}]}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"forge_rehearse","arguments":{"changes":[{"id":"c1","rehearsal":{"state":"bad"}}]}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"forge_rehearse","arguments":{"changes":[],"conflicts":[{"change_b":"c2"}]}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"forge_rehearse","arguments":{"changes":[],"conflicts":[{"change_a":"c1"}]}}}"#,
+    ];
+    for req in bad_requests {
+        let rpc_raw = forge_server::handle_jsonrpc_line(req).unwrap();
+        let rpc: serde_json::Value = serde_json::from_str(&rpc_raw).unwrap();
+        assert_eq!(rpc["result"]["isError"], true);
+        let text = rpc["result"]["content"][0]["text"].as_str().unwrap();
+        let env: serde_json::Value = serde_json::from_str(text).unwrap();
+        validate_against_schema(&schema, &schema, &env, "$")
+            .expect("MCP forge_rehearse error envelope must satisfy rehearse.schema.json");
+    }
+
+    let bad_json_err = forge_server::dispatch_tool("forge_rehearse", "{not json").unwrap_err();
+    let bad_json_env: serde_json::Value = serde_json::from_str(&bad_json_err).unwrap();
+    validate_against_schema(&schema, &schema, &bad_json_env, "$")
+        .expect("MCP forge_rehearse invalid JSON error must satisfy rehearse.schema.json");
 }
