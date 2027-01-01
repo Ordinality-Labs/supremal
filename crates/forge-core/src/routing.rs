@@ -14,6 +14,25 @@ pub enum TrustClass {
     Protected,
 }
 
+impl TrustClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Untrusted => "untrusted",
+            Self::Trusted => "trusted",
+            Self::Protected => "protected",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "untrusted" => Some(Self::Untrusted),
+            "trusted" => Some(Self::Trusted),
+            "protected" => Some(Self::Protected),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Network {
     Offline,

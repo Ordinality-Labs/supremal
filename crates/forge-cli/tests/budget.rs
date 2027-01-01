@@ -291,3 +291,121 @@ fn concurrent_cli_processes_keep_one_shared_budget_without_overbooking() {
     let list = cli.run(&["list"], 0);
     assert_eq!(list["budgets"][0]["reserved"]["usd_micros"], "30");
 }
+
+#[test]
+fn trust_class_flag_separates_untrusted_and_trusted_caps_in_cli() {
+    let cli = BudgetCli::new("trust-class");
+    cli.run(
+        &[
+            "set",
+            "--day",
+            "daily",
+            "--repository",
+            "org/repo",
+            "--trust-class",
+            "invalid",
+            "--money",
+            "10",
+        ],
+        64,
+    );
+    cli.run(
+        &[
+            "set",
+            "--day",
+            "daily",
+            "--repository",
+            "org/repo",
+            "--trust-class",
+            "untrusted",
+            "--money",
+            "10",
+            "--minutes",
+            "10",
+        ],
+        0,
+    );
+    cli.run(
+        &[
+            "set",
+            "--day",
+            "daily",
+            "--repository",
+            "org/repo",
+            "--trust-class",
+            "trusted",
+            "--money",
+            "50",
+            "--minutes",
+            "50",
+        ],
+        0,
+    );
+    cli.run(
+        &[
+            "credit",
+            "--provider",
+            "ci",
+            "--account",
+            "shared",
+            "--balance",
+            "0",
+            "--expires-at-ms",
+            "253402300799999",
+        ],
+        0,
+    );
+
+    let fork_ok = cli.reserve(
+        "fork-1",
+        &[
+            "--trust-class",
+            "untrusted",
+            "--money",
+            "10",
+            "--minutes",
+            "5",
+            "--quota-minutes",
+            "100",
+        ],
+    );
+    assert_eq!(fork_ok["state"], "reserved");
+    assert_eq!(fork_ok["trust_class"], "untrusted");
+
+    let fork_held = cli.reserve(
+        "fork-2",
+        &[
+            "--trust-class",
+            "untrusted",
+            "--money",
+            "5",
+            "--minutes",
+            "2",
+            "--quota-minutes",
+            "100",
+        ],
+    );
+    assert_eq!(fork_held["state"], "pending_approval");
+
+    let trunk_ok = cli.reserve(
+        "trunk-1",
+        &[
+            "--trust-class",
+            "trusted",
+            "--money",
+            "20",
+            "--minutes",
+            "10",
+            "--quota-minutes",
+            "100",
+        ],
+    );
+    assert_eq!(trunk_ok["state"], "reserved");
+    assert_eq!(trunk_ok["trust_class"], "trusted");
+
+    let list = cli.run(&["list"], 0);
+    assert_eq!(list["budgets"][0]["trust_class"], "untrusted");
+    assert_eq!(list["budgets"][0]["reserved"]["usd_micros"], "10");
+    assert_eq!(list["budgets"][1]["trust_class"], "trusted");
+    assert_eq!(list["budgets"][1]["reserved"]["usd_micros"], "20");
+}

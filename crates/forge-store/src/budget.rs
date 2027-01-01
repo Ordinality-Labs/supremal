@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use forge_core::budget::{
     Comparison, Cost, Credit, DAY_MS, Estimate, Limits, Reason, Scope, Usage, approval_reasons,
 };
+use forge_core::routing::TrustClass;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::{SqliteStore, StoreError};
@@ -48,17 +49,18 @@ fn retry_contention_until(attempt: i32, budget: Duration) -> bool {
 
 pub struct BudgetStore(Connection);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Budget {
     pub id: i64,
     pub period: Period,
     pub repository: Option<String>,
     pub provider: Option<String>,
     pub agent: Option<String>,
+    pub trust_class: Option<TrustClass>,
     pub limits: Limits,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BudgetUsage {
     pub budget: Budget,
     pub spent: Usage,
@@ -72,12 +74,13 @@ pub struct JobRequest<'a> {
     pub provider: &'a str,
     pub agent: &'a str,
     pub account: &'a str,
+    pub trust_class: Option<TrustClass>,
     pub list_money: Option<u64>,
     pub minutes: Option<u64>,
     pub quota_minutes: Option<u64>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Job {
     pub id: String,
     pub day: i64,
@@ -85,6 +88,7 @@ pub struct Job {
     pub provider: String,
     pub agent: String,
     pub account: String,
+    pub trust_class: Option<TrustClass>,
     pub state: JobState,
     pub estimate: Estimate,
     pub credit_expires_at_ms: Option<i64>,
@@ -151,15 +155,16 @@ impl BudgetStore {
             validate_name(value)?;
         }
         Ok(self.0.query_row(
-            "INSERT INTO spending_budgets (period, repository, provider, agent, money, minutes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(period, repository, provider, agent) DO UPDATE
+            "INSERT INTO spending_budgets (period, repository, provider, agent, trust_class, money, minutes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(period, repository, provider, agent, trust_class) DO UPDATE
              SET money = excluded.money, minutes = excluded.minutes RETURNING id",
             params![
                 period,
                 scope.repository.unwrap_or_default(),
                 scope.provider.unwrap_or_default(),
                 scope.agent.unwrap_or_default(),
+                scope.trust_class.map_or("", TrustClass::as_str),
                 money,
                 minutes
             ],
@@ -254,6 +259,7 @@ impl BudgetStore {
                     repository: job.repository,
                     provider: job.provider,
                     agent: job.agent,
+                    trust_class: job.trust_class,
                 })
             })
             .map(|budget| {
@@ -288,12 +294,26 @@ impl BudgetStore {
         };
         tx.execute(
             "INSERT INTO spending_jobs (
-                id, day, repository, provider, agent, account, state, estimate_money,
+                id, day, repository, provider, agent, account, trust_class, state, estimate_money,
                 estimate_minutes, estimate_net, credit_expiry, reason, reserved_money, reserved_minutes
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![job.id, day, job.repository, job.provider, job.agent, job.account,
-                    state.as_str(), estimate_money, estimate_minutes, estimate.net_money.map(sql_amount).transpose()?,
-                    credit.map(|credit| credit.expires_at_ms), reason, money, minutes],
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                job.id,
+                day,
+                job.repository,
+                job.provider,
+                job.agent,
+                job.account,
+                job.trust_class.map_or("", TrustClass::as_str),
+                state.as_str(),
+                estimate_money,
+                estimate_minutes,
+                estimate.net_money.map(sql_amount).transpose()?,
+                credit.map(|credit| credit.expires_at_ms),
+                reason,
+                money,
+                minutes
+            ],
         )?;
         finish(tx, job.id)
     }
@@ -371,6 +391,7 @@ impl Budget {
             repository: self.repository.as_deref(),
             provider: self.provider.as_deref(),
             agent: self.agent.as_deref(),
+            trust_class: self.trust_class,
         }
     }
 }
@@ -378,7 +399,7 @@ impl Budget {
 fn budgets(conn: &Connection) -> Result<Vec<Budget>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT id, period, NULLIF(repository, ''), NULLIF(provider, ''), NULLIF(agent, ''),
-                money, minutes FROM spending_budgets ORDER BY id",
+                NULLIF(trust_class, ''), money, minutes FROM spending_budgets ORDER BY id",
     )?;
     Ok(stmt
         .query_map([], |row| {
@@ -387,15 +408,20 @@ fn budgets(conn: &Connection) -> Result<Vec<Budget>, StoreError> {
                 -1 => Period::Daily,
                 day => Period::Day(day),
             };
+            let trust_class = row
+                .get::<_, Option<String>>(5)?
+                .map(|raw| TrustClass::parse(&raw).ok_or(rusqlite::Error::InvalidQuery))
+                .transpose()?;
             Ok(Budget {
                 id: row.get(0)?,
                 period,
                 repository: row.get(2)?,
                 provider: row.get(3)?,
                 agent: row.get(4)?,
+                trust_class,
                 limits: Limits {
-                    money: optional_amount(row, 5)?,
-                    minutes: optional_amount(row, 6)?,
+                    money: optional_amount(row, 6)?,
+                    minutes: optional_amount(row, 7)?,
                 },
             })
         })?
@@ -415,13 +441,15 @@ fn budget_usage(conn: &Connection, budget: Budget, day: i64) -> Result<BudgetUsa
            AND (?1 IS NULL OR day = ?1)
            AND (?2 IS NULL OR repository = ?2)
            AND (?3 IS NULL OR provider = ?3)
-           AND (?4 IS NULL OR agent = ?4)",
+           AND (?4 IS NULL OR agent = ?4)
+           AND (?5 IS NULL OR trust_class = ?5)",
     )?;
     let mut rows = stmt.query(params![
         day,
         budget.repository,
         budget.provider,
-        budget.agent
+        budget.agent,
+        budget.trust_class.map(TrustClass::as_str),
     ])?;
     let (mut spent, mut reserved) = (Usage::default(), Usage::default());
     while let Some(row) = rows.next()? {
@@ -472,42 +500,49 @@ fn account_holds(conn: &Connection, provider: &str, account: &str) -> Result<Usa
 }
 
 fn read_job(conn: &Connection, id: &str) -> Result<Option<Job>, StoreError> {
-    Ok(conn.query_row(
-        "SELECT id, day, repository, provider, agent, account, state, estimate_money,
-                estimate_minutes, estimate_net, credit_expiry, reason, reserved_money, reserved_minutes,
-                actual_money, actual_minutes, actual_net
+    Ok(conn
+        .query_row(
+            "SELECT id, day, repository, provider, agent, account, NULLIF(trust_class, ''), state,
+                estimate_money, estimate_minutes, estimate_net, credit_expiry, reason,
+                reserved_money, reserved_minutes, actual_money, actual_minutes, actual_net
          FROM spending_jobs WHERE id = ?1",
-        [id],
-        |row| {
-            let state = match row.get_ref(6)?.as_str()? {
-                "pending_approval" => JobState::PendingApproval,
-                "reserved" => JobState::Reserved,
-                "denied" => JobState::Denied,
-                "canceled" => JobState::Canceled,
-                "settled" => JobState::Settled,
-                _ => return Err(rusqlite::Error::InvalidQuery),
-            };
-            Ok(Job {
-                id: row.get(0)?,
-                day: row.get(1)?,
-                repository: row.get(2)?,
-                provider: row.get(3)?,
-                agent: row.get(4)?,
-                account: row.get(5)?,
-                state,
-                estimate: Estimate {
-                    list_money: optional_amount(row, 7)?,
-                    minutes: optional_amount(row, 8)?,
-                    net_money: optional_amount(row, 9)?,
-                },
-                credit_expires_at_ms: row.get(10)?,
-                reason: row.get(11)?,
-                authorization: read_cost(row, 12)?,
-                actual: read_cost(row, 14)?,
-                actual_net_money: optional_amount(row, 16)?,
-            })
-        },
-    ).optional()?)
+            [id],
+            |row| {
+                let trust_class = row
+                    .get::<_, Option<String>>(6)?
+                    .map(|raw| TrustClass::parse(&raw).ok_or(rusqlite::Error::InvalidQuery))
+                    .transpose()?;
+                let state = match row.get_ref(7)?.as_str()? {
+                    "pending_approval" => JobState::PendingApproval,
+                    "reserved" => JobState::Reserved,
+                    "denied" => JobState::Denied,
+                    "canceled" => JobState::Canceled,
+                    "settled" => JobState::Settled,
+                    _ => return Err(rusqlite::Error::InvalidQuery),
+                };
+                Ok(Job {
+                    id: row.get(0)?,
+                    day: row.get(1)?,
+                    repository: row.get(2)?,
+                    provider: row.get(3)?,
+                    agent: row.get(4)?,
+                    account: row.get(5)?,
+                    trust_class,
+                    state,
+                    estimate: Estimate {
+                        list_money: optional_amount(row, 8)?,
+                        minutes: optional_amount(row, 9)?,
+                        net_money: optional_amount(row, 10)?,
+                    },
+                    credit_expires_at_ms: row.get(11)?,
+                    reason: row.get(12)?,
+                    authorization: read_cost(row, 13)?,
+                    actual: read_cost(row, 15)?,
+                    actual_net_money: optional_amount(row, 17)?,
+                })
+            },
+        )
+        .optional()?)
 }
 
 fn read_cost(row: &Row<'_>, start: usize) -> rusqlite::Result<Option<Cost>> {
@@ -637,6 +672,7 @@ mod tests {
         repository: Some("org/repo"),
         provider: None,
         agent: None,
+        trust_class: None,
     };
 
     fn job(id: &str) -> JobRequest<'_> {
@@ -646,6 +682,7 @@ mod tests {
             provider: "ci",
             agent: "bot",
             account: "account",
+            trust_class: None,
             list_money: Some(10),
             minutes: Some(7),
             quota_minutes: Some(1000),
@@ -1125,6 +1162,7 @@ mod tests {
             repository: Some("org/repo"),
             provider: Some("ci"),
             agent: Some("bot"),
+            trust_class: None,
         };
         store.set_budget(scope, LIMITS).unwrap();
         store
@@ -1173,6 +1211,128 @@ mod tests {
                 .state,
             JobState::PendingApproval
         );
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn trust_class_budgets_isolate_untrusted_spend_from_trusted_and_keep_wildcards() {
+        let db = temp_db("budget-trust-class");
+        let mut store = BudgetStore::open(&db).unwrap();
+        store
+            .set_credit("ci", "account", credit(0, NOW + DAY_MS), &[])
+            .unwrap();
+        let untrusted_id = store
+            .set_budget(
+                Scope {
+                    trust_class: Some(TrustClass::Untrusted),
+                    ..DAILY
+                },
+                Limits {
+                    money: Some(10),
+                    minutes: Some(10),
+                },
+            )
+            .unwrap();
+        let trusted_id = store
+            .set_budget(
+                Scope {
+                    trust_class: Some(TrustClass::Trusted),
+                    ..DAILY
+                },
+                Limits {
+                    money: Some(50),
+                    minutes: Some(50),
+                },
+            )
+            .unwrap();
+        assert_ne!(untrusted_id, trusted_id);
+
+        // First untrusted job consumes the entire untrusted cap.
+        let fork_1 = store
+            .reserve(
+                JobRequest {
+                    trust_class: Some(TrustClass::Untrusted),
+                    ..job("fork-1")
+                },
+                || Ok(NOW),
+            )
+            .unwrap();
+        assert_eq!(fork_1.state, JobState::Reserved);
+        assert_eq!(fork_1.trust_class, Some(TrustClass::Untrusted));
+
+        // Second untrusted job is held at PendingApproval.
+        let fork_2 = store
+            .reserve(
+                JobRequest {
+                    trust_class: Some(TrustClass::Untrusted),
+                    ..job("fork-2")
+                },
+                || Ok(NOW),
+            )
+            .unwrap();
+        assert_eq!(fork_2.state, JobState::PendingApproval);
+        assert!(
+            fork_2
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains(&format!("budget {untrusted_id} exceeded"))
+        );
+
+        // Trusted job on the same repo still succeeds within its separate cap.
+        let trunk = store
+            .reserve(
+                JobRequest {
+                    trust_class: Some(TrustClass::Trusted),
+                    ..job("trunk-1")
+                },
+                || Ok(NOW),
+            )
+            .unwrap();
+        assert_eq!(trunk.state, JobState::Reserved);
+        assert_eq!(trunk.trust_class, Some(TrustClass::Trusted));
+
+        // Wildcard budget applies across all trust classes and aggregates both.
+        let wildcard_id = store
+            .set_budget(
+                DAILY,
+                Limits {
+                    money: Some(25),
+                    minutes: Some(25),
+                },
+            )
+            .unwrap();
+        let list = store.list(1).unwrap();
+        let wildcard = list.iter().find(|u| u.budget.id == wildcard_id).unwrap();
+        assert_eq!(wildcard.budget.trust_class, None);
+        assert_eq!(
+            wildcard.reserved,
+            Usage {
+                money: 20,
+                minutes: 14,
+            }
+        );
+
+        // Next trusted job fits trusted cap (50) but exceeds wildcard cap (25).
+        let trunk_2 = store
+            .reserve(
+                JobRequest {
+                    trust_class: Some(TrustClass::Trusted),
+                    ..job("trunk-2")
+                },
+                || Ok(NOW),
+            )
+            .unwrap();
+        assert_eq!(trunk_2.state, JobState::PendingApproval);
+        assert!(
+            trunk_2
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains(&format!("budget {wildcard_id} exceeded"))
+        );
+
         drop(store);
         cleanup(&db);
     }

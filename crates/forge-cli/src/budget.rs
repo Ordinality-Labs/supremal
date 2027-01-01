@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_core::budget::{Cost, Credit, DAY_MS, Limits, Period, Scope, Usage};
+use forge_core::routing::TrustClass;
 use forge_store::{
     StoreError,
     budget::{BudgetStore, Job, JobRequest},
@@ -16,11 +17,12 @@ use crate::{
 
 const USAGE: &str = "Usage: sup budget <command> [--store PATH] [--json]
   set [--day daily|YYYY-MM-DD] [--repository REPO] [--provider PROVIDER] [--agent AGENT]
-      [--money USD_MICROS] [--minutes MINUTES]
+      [--trust-class untrusted|trusted|protected] [--money USD_MICROS] [--minutes MINUTES]
   list [--day YYYY-MM-DD]
   credit --provider PROVIDER --account ACCOUNT
       [--balance USD_MICROS --expires-at-ms UNIX_MS [--billed-job JOB]...]
   reserve --id JOB --repository REPO --provider PROVIDER --account ACCOUNT --agent AGENT
+      [--trust-class untrusted|trusted|protected]
       [--money USD_MICROS] [--minutes MINUTES] [--quota-minutes MINUTES]
   status|deny|cancel --id JOB
   approve --id JOB [--money USD_MICROS] [--minutes MINUTES]
@@ -109,6 +111,7 @@ fn parse<'a>(command: &str, flags: &'a [String]) -> Option<(Request<'a>, &'a str
                 repository: opts.remove("repository"),
                 provider: opts.remove("provider"),
                 agent: opts.remove("agent"),
+                trust_class: parse_trust_class(&mut opts)?,
             },
             limits(&mut opts)?,
         ),
@@ -135,6 +138,7 @@ fn parse<'a>(command: &str, flags: &'a [String]) -> Option<(Request<'a>, &'a str
             provider: opts.remove("provider")?,
             account: opts.remove("account")?,
             agent: opts.remove("agent")?,
+            trust_class: parse_trust_class(&mut opts)?,
             list_money: number(&mut opts, "money")?,
             minutes: number(&mut opts, "minutes")?,
             quota_minutes: number(&mut opts, "quota-minutes")?,
@@ -159,6 +163,13 @@ fn parse<'a>(command: &str, flags: &'a [String]) -> Option<(Request<'a>, &'a str
 fn number(opts: &mut BTreeMap<&str, &str>, flag: &str) -> Option<Option<u64>> {
     match opts.remove(flag) {
         Some(value) => Some(Some(value.parse().ok()?)),
+        None => Some(None),
+    }
+}
+
+fn parse_trust_class(opts: &mut BTreeMap<&str, &str>) -> Option<Option<TrustClass>> {
+    match opts.remove("trust-class") {
+        Some(value) => Some(Some(TrustClass::parse(value)?)),
         None => Some(None),
     }
 }
@@ -234,6 +245,7 @@ fn execute(request: Request<'_>, path: &str) -> Result<Value, StoreError> {
                     "repository": budget.repository.as_deref().map(redact_secrets),
                     "provider": budget.provider.as_deref().map(redact_secrets),
                     "agent": budget.agent.as_deref().map(redact_secrets),
+                    "trust_class": budget.trust_class.map(TrustClass::as_str),
                     "limits": { "usd_micros": budget.limits.money, "minutes": budget.limits.minutes },
                     "spent": usage_json(record.spent), "reserved": usage_json(record.reserved),
                 })
@@ -276,6 +288,7 @@ fn job_json(job: Job) -> Value {
         "provider": redact_secrets(&job.provider),
         "agent": redact_secrets(&job.agent),
         "account": redact_secrets(&job.account),
+        "trust_class": job.trust_class.map(TrustClass::as_str),
         "state": job.state.as_str(),
         "reason": job.reason,
         "estimate": {

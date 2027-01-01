@@ -2,6 +2,8 @@
 
 use alloc::vec::Vec;
 
+use crate::routing::TrustClass;
+
 pub const DAY_MS: i64 = 86_400_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -18,6 +20,7 @@ pub struct Scope<'a> {
     pub repository: Option<&'a str>,
     pub provider: Option<&'a str>,
     pub agent: Option<&'a str>,
+    pub trust_class: Option<TrustClass>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +29,7 @@ pub struct JobScope<'a> {
     pub repository: &'a str,
     pub provider: &'a str,
     pub agent: &'a str,
+    pub trust_class: Option<TrustClass>,
 }
 
 impl Scope<'_> {
@@ -34,6 +38,9 @@ impl Scope<'_> {
             && self.repository.is_none_or(|value| value == job.repository)
             && self.provider.is_none_or(|value| value == job.provider)
             && self.agent.is_none_or(|value| value == job.agent)
+            && self
+                .trust_class
+                .is_none_or(|value| Some(value) == job.trust_class)
     }
 }
 
@@ -198,14 +205,16 @@ mod tests {
             repository: "org/project",
             provider: "ci",
             agent: "bot",
+            trust_class: Some(TrustClass::Untrusted),
         };
         for period in [Period::AllTime, Period::Daily, Period::Day(2)] {
-            for mask in 0..8 {
+            for mask in 0..16 {
                 let scope = Scope {
                     period,
                     repository: (mask & 1 != 0).then_some(job.repository),
                     provider: (mask & 2 != 0).then_some(job.provider),
                     agent: (mask & 4 != 0).then_some(job.agent),
+                    trust_class: (mask & 8 != 0).then_some(TrustClass::Untrusted),
                 };
                 assert!(scope.matches(job));
                 assert_eq!(
@@ -232,6 +241,20 @@ mod tests {
                         ..job
                     }),
                     mask & 4 == 0
+                );
+                assert_eq!(
+                    scope.matches(JobScope {
+                        trust_class: Some(TrustClass::Trusted),
+                        ..job
+                    }),
+                    mask & 8 == 0
+                );
+                assert_eq!(
+                    scope.matches(JobScope {
+                        trust_class: None,
+                        ..job
+                    }),
+                    mask & 8 == 0
                 );
             }
         }

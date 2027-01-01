@@ -2,7 +2,7 @@
 
 use rusqlite::{OptionalExtension, params};
 
-use crate::migrations::DISPATCH_RUNS_SCHEMA_VERSION;
+use crate::migrations::{BUDGET_TRUST_CLASS_SCHEMA_VERSION, DISPATCH_RUNS_SCHEMA_VERSION};
 use crate::{SqliteStore, StoreError};
 
 /// Durable record of a workflow run dispatched by Supremal.
@@ -22,6 +22,7 @@ pub struct DispatchedRunRecord {
     pub superseded_by: Option<String>,
     pub duration_secs: u64,
     pub minutes_used: u64,
+    pub price_per_min_micro_usd: u64,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -50,13 +51,16 @@ impl SqliteStore {
             .map_err(|_| StoreError::InvalidInput("duration_secs overflow".into()))?;
         let minutes_used = i64::try_from(record.minutes_used)
             .map_err(|_| StoreError::InvalidInput("minutes_used overflow".into()))?;
+        let price_per_min = i64::try_from(record.price_per_min_micro_usd)
+            .map_err(|_| StoreError::InvalidInput("price_per_min_micro_usd overflow".into()))?;
 
         self.conn.execute(
             "INSERT INTO dispatched_runs
              (id, idempotency_key, repository, workflow, target_ref, head_sha,
               runner_label, destination_id, github_run_id, status, conclusion,
-              superseded_by, duration_secs, minutes_used, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+              superseded_by, duration_secs, minutes_used, price_per_min_micro_usd,
+              created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(id) DO UPDATE SET
               github_run_id = COALESCE(excluded.github_run_id, dispatched_runs.github_run_id),
               status = excluded.status,
@@ -64,6 +68,7 @@ impl SqliteStore {
               superseded_by = COALESCE(excluded.superseded_by, dispatched_runs.superseded_by),
               duration_secs = excluded.duration_secs,
               minutes_used = excluded.minutes_used,
+              price_per_min_micro_usd = excluded.price_per_min_micro_usd,
               updated_at_ms = excluded.updated_at_ms",
             params![
                 record.id,
@@ -80,6 +85,7 @@ impl SqliteStore {
                 record.superseded_by,
                 duration_secs,
                 minutes_used,
+                price_per_min,
                 record.created_at_ms,
                 record.updated_at_ms,
             ],
@@ -89,18 +95,25 @@ impl SqliteStore {
 
     /// Look up a dispatched run by its Supremal dispatch/action ID.
     pub fn get_dispatched_run(&self, id: &str) -> Result<Option<DispatchedRunRecord>, StoreError> {
-        if self.schema_version()? < DISPATCH_RUNS_SCHEMA_VERSION {
+        let version = self.schema_version()?;
+        if version < DISPATCH_RUNS_SCHEMA_VERSION {
             return Ok(None);
         }
+        let sql = if version >= BUDGET_TRUST_CLASS_SCHEMA_VERSION {
+            "SELECT id, idempotency_key, repository, workflow, target_ref, head_sha,
+                    runner_label, destination_id, github_run_id, status, conclusion,
+                    superseded_by, duration_secs, minutes_used, price_per_min_micro_usd,
+                    created_at_ms, updated_at_ms
+             FROM dispatched_runs WHERE id = ?1"
+        } else {
+            "SELECT id, idempotency_key, repository, workflow, target_ref, head_sha,
+                    runner_label, destination_id, github_run_id, status, conclusion,
+                    superseded_by, duration_secs, minutes_used, 0,
+                    created_at_ms, updated_at_ms
+             FROM dispatched_runs WHERE id = ?1"
+        };
         self.conn
-            .query_row(
-                "SELECT id, idempotency_key, repository, workflow, target_ref, head_sha,
-                        runner_label, destination_id, github_run_id, status, conclusion,
-                        superseded_by, duration_secs, minutes_used, created_at_ms, updated_at_ms
-                 FROM dispatched_runs WHERE id = ?1",
-                [id],
-                row_to_record,
-            )
+            .query_row(sql, [id], row_to_record)
             .optional()
             .map_err(StoreError::from)
     }
@@ -110,17 +123,28 @@ impl SqliteStore {
         &self,
         repository: &str,
     ) -> Result<Vec<DispatchedRunRecord>, StoreError> {
-        if self.schema_version()? < DISPATCH_RUNS_SCHEMA_VERSION {
+        let version = self.schema_version()?;
+        if version < DISPATCH_RUNS_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
-        let mut stmt = self.conn.prepare(
+        let sql = if version >= BUDGET_TRUST_CLASS_SCHEMA_VERSION {
             "SELECT id, idempotency_key, repository, workflow, target_ref, head_sha,
                     runner_label, destination_id, github_run_id, status, conclusion,
-                    superseded_by, duration_secs, minutes_used, created_at_ms, updated_at_ms
+                    superseded_by, duration_secs, minutes_used, price_per_min_micro_usd,
+                    created_at_ms, updated_at_ms
              FROM dispatched_runs
              WHERE repository = ?1
-             ORDER BY created_at_ms, id",
-        )?;
+             ORDER BY created_at_ms, id"
+        } else {
+            "SELECT id, idempotency_key, repository, workflow, target_ref, head_sha,
+                    runner_label, destination_id, github_run_id, status, conclusion,
+                    superseded_by, duration_secs, minutes_used, 0,
+                    created_at_ms, updated_at_ms
+             FROM dispatched_runs
+             WHERE repository = ?1
+             ORDER BY created_at_ms, id"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map([repository], row_to_record)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -131,18 +155,30 @@ impl SqliteStore {
         repository: &str,
         target_ref: &str,
     ) -> Result<Vec<DispatchedRunRecord>, StoreError> {
-        if self.schema_version()? < DISPATCH_RUNS_SCHEMA_VERSION {
+        let version = self.schema_version()?;
+        if version < DISPATCH_RUNS_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
-        let mut stmt = self.conn.prepare(
+        let sql = if version >= BUDGET_TRUST_CLASS_SCHEMA_VERSION {
             "SELECT id, idempotency_key, repository, workflow, target_ref, head_sha,
                     runner_label, destination_id, github_run_id, status, conclusion,
-                    superseded_by, duration_secs, minutes_used, created_at_ms, updated_at_ms
+                    superseded_by, duration_secs, minutes_used, price_per_min_micro_usd,
+                    created_at_ms, updated_at_ms
              FROM dispatched_runs
              WHERE repository = ?1 AND target_ref = ?2
                AND status NOT IN ('completed', 'cancelled', 'failed', 'superseded')
-             ORDER BY created_at_ms, id",
-        )?;
+             ORDER BY created_at_ms, id"
+        } else {
+            "SELECT id, idempotency_key, repository, workflow, target_ref, head_sha,
+                    runner_label, destination_id, github_run_id, status, conclusion,
+                    superseded_by, duration_secs, minutes_used, 0,
+                    created_at_ms, updated_at_ms
+             FROM dispatched_runs
+             WHERE repository = ?1 AND target_ref = ?2
+               AND status NOT IN ('completed', 'cancelled', 'failed', 'superseded')
+             ORDER BY created_at_ms, id"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(params![repository, target_ref], row_to_record)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -181,6 +217,7 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchedRunRecor
     let github_run_id: Option<i64> = row.get(8)?;
     let duration_secs: i64 = row.get(12)?;
     let minutes_used: i64 = row.get(13)?;
+    let price_per_min: i64 = row.get(14)?;
     Ok(DispatchedRunRecord {
         id: row.get(0)?,
         idempotency_key: row.get(1)?,
@@ -196,8 +233,9 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchedRunRecor
         superseded_by: row.get(11)?,
         duration_secs: u64::try_from(duration_secs).unwrap_or(0),
         minutes_used: u64::try_from(minutes_used).unwrap_or(0),
-        created_at_ms: row.get(14)?,
-        updated_at_ms: row.get(15)?,
+        price_per_min_micro_usd: u64::try_from(price_per_min).unwrap_or(0),
+        created_at_ms: row.get(15)?,
+        updated_at_ms: row.get(16)?,
     })
 }
 
@@ -224,6 +262,7 @@ mod tests {
             superseded_by: None,
             duration_secs: 0,
             minutes_used: 0,
+            price_per_min_micro_usd: 6_000,
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
         }

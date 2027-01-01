@@ -7,12 +7,14 @@ use std::io::Write;
 use std::process::Stdio;
 
 use forge_core::action::{ActionActors, ActionKind, ActionPreview, ActionState, ActionTarget};
+use forge_core::budget::Cost;
 use forge_core::ci_evidence::{CiResult, ReporterTrust};
 use forge_core::routing::{
     DispatchRunState, EligibleRunner, JobRequirements, RejectedDestination, RequiredCheckAudit,
     RunnerDestination, TrackedDispatch, billable_usage_from_ms, plan_fallback_order,
     plan_superseded_cancellations, verify_required_checks_unchanged,
 };
+use forge_store::budget::{BudgetStore, Job as BudgetJob, JobRequest, JobState};
 use forge_store::ci_evidence::CiScope;
 use forge_store::dispatch::DispatchedRunRecord;
 use forge_store::{ActionRecord, SqliteStore, StoreError};
@@ -416,6 +418,15 @@ pub struct WorkflowDispatchRequest {
     pub grant_id: Option<String>,
     pub now_ms: i64,
     pub policy_allowed: bool,
+    /// Estimated billable runner minutes for budget reservation.
+    /// `None` marks the duration as unknown and triggers `PendingApproval` (R10.4).
+    pub estimated_minutes: Option<u64>,
+    /// Remaining provider account minute quota for budget reservation.
+    /// `None` marks the quota as unknown and triggers `PendingApproval` (R10.4).
+    pub quota_minutes: Option<u64>,
+    /// Whether the chosen runner's `price_per_min_micro_usd` is known.
+    /// When `false`, the list price is treated as unknown (`None`) and triggers `PendingApproval` (R10.4).
+    pub runner_price_known: bool,
 }
 
 /// Result of dispatching a workflow through the action pipeline.
@@ -470,6 +481,11 @@ pub enum DispatchError {
     },
     AllEligibleUnavailable {
         attempted: Vec<String>,
+        rejected: Vec<RejectedDestination>,
+    },
+    BudgetHold {
+        job: Box<BudgetJob>,
+        chosen: EligibleRunner,
         rejected: Vec<RejectedDestination>,
     },
     Action(ActionError),
@@ -661,6 +677,78 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             }
         };
 
+        // Reserve estimated spend in BudgetStore before any GitHub API write,
+        // deriving trust_class strictly from trunk policy / request.requirements.trust_class.
+        let mut budget_store = BudgetStore::open(self.store.path())?;
+        match budget_store.status(&request.action_id)? {
+            Some(existing_job) => match existing_job.state {
+                JobState::Reserved => {}
+                JobState::PendingApproval | JobState::Denied => {
+                    return Err(DispatchError::BudgetHold {
+                        job: Box::new(existing_job),
+                        chosen,
+                        rejected: plan.rejected,
+                    });
+                }
+                JobState::Settled if existing_action.is_some() => {}
+                JobState::Canceled
+                    if existing_action.as_ref().is_some_and(|act| {
+                        matches!(
+                            ActionState::parse(&act.state),
+                            Some(
+                                ActionState::Refused
+                                    | ActionState::Superseded
+                                    | ActionState::NotSent
+                            )
+                        )
+                    }) => {}
+                other => {
+                    return Err(DispatchError::InvalidInput(format!(
+                        "budget job {} is already {}",
+                        request.action_id,
+                        other.as_str()
+                    )));
+                }
+            },
+            None => {
+                let list_money = if request.runner_price_known {
+                    request
+                        .estimated_minutes
+                        .and_then(|mins| mins.checked_mul(chosen.price_per_min_micro_usd))
+                } else {
+                    None
+                };
+                let agent = request
+                    .actors
+                    .agent
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or(&request.actors.initiator);
+                let job = budget_store.reserve(
+                    JobRequest {
+                        id: &request.action_id,
+                        repository: &request.repository,
+                        provider: "github",
+                        agent,
+                        account: self.transport.account(),
+                        trust_class: Some(request.requirements.trust_class),
+                        list_money,
+                        minutes: request.estimated_minutes,
+                        quota_minutes: request.quota_minutes,
+                    },
+                    || Ok(request.now_ms),
+                )?;
+                if job.state != JobState::Reserved {
+                    return Err(DispatchError::BudgetHold {
+                        job: Box::new(job),
+                        chosen,
+                        rejected: plan.rejected,
+                    });
+                }
+            }
+        }
+        drop(budget_store);
+
         // Snapshot existing workflow_dispatch run IDs only on a fresh first attempt.
         // On recovery/replay of an existing action, keep baseline empty so the run
         // started by the original attempt is never excluded from read-back.
@@ -726,15 +814,44 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
 
         let policy_allowed = request.policy_allowed;
         let now_ms = request.now_ms;
-        let action = ActionPipeline::new(self.store, &adapter).execute(&action_request, |_| {
-            Ok(ActionConditions {
-                now_ms,
-                policy_allowed,
-                permission_allowed: true,
-            })
-        })?;
+        let action =
+            match ActionPipeline::new(self.store, &adapter).execute(&action_request, |_| {
+                Ok(ActionConditions {
+                    now_ms,
+                    policy_allowed,
+                    permission_allowed: true,
+                })
+            }) {
+                Ok(action) => action,
+                Err(err) => {
+                    let maybe_sent = self
+                        .store
+                        .get_action(&request.action_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|act| ActionState::parse(&act.state))
+                        .is_some_and(|state| {
+                            matches!(
+                                state,
+                                ActionState::Sending
+                                    | ActionState::Unconfirmed
+                                    | ActionState::Confirmed
+                            )
+                        });
+                    if !maybe_sent {
+                        let _ = cancel_reserved_budget(self.store.path(), &request.action_id);
+                    }
+                    return Err(err.into());
+                }
+            };
 
         let parsed_state = ActionState::parse(&action.state);
+        if matches!(
+            parsed_state,
+            Some(ActionState::Refused | ActionState::Superseded | ActionState::NotSent)
+        ) {
+            cancel_reserved_budget(self.store.path(), &request.action_id)?;
+        }
         let mut run_id = existing_record
             .as_ref()
             .and_then(|rec| rec.github_run_id)
@@ -786,6 +903,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 superseded_by: None,
                 duration_secs: 0,
                 minutes_used: 0,
+                price_per_min_micro_usd: chosen.price_per_min_micro_usd,
                 created_at_ms: dispatch_window_start_ms,
                 updated_at_ms: request.now_ms,
             }
@@ -934,6 +1052,13 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         record.minutes_used = minutes_used;
         record.updated_at_ms = now_ms;
         self.store.upsert_dispatched_run(&record)?;
+        settle_dispatched_run_budget(
+            self.store.path(),
+            &record.id,
+            minutes_used,
+            record.price_per_min_micro_usd,
+            now_ms,
+        )?;
 
         Ok(FollowedRunOutcome {
             run: latest_run,
@@ -1033,12 +1158,25 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                             mins,
                             now_ms,
                         )?;
+                        if let Some(rec) = active_records
+                            .iter()
+                            .find(|r| r.github_run_id == Some(run_id))
+                        {
+                            settle_dispatched_run_budget(
+                                self.store.path(),
+                                &rec.id,
+                                mins,
+                                rec.price_per_min_micro_usd,
+                                now_ms,
+                            )?;
+                        }
                     } else if let Some(mut rec) = active_records
                         .iter()
                         .find(|r| r.github_run_id == Some(run_id))
                         .cloned()
                     {
-                        if run.status == "completed" {
+                        let completed = run.status == "completed";
+                        if completed {
                             rec.status = "completed".to_owned();
                             rec.conclusion = run.conclusion.clone();
                         } else {
@@ -1049,6 +1187,15 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                         rec.minutes_used = mins;
                         rec.updated_at_ms = now_ms;
                         self.store.upsert_dispatched_run(&rec)?;
+                        if completed {
+                            settle_dispatched_run_budget(
+                                self.store.path(),
+                                &rec.id,
+                                mins,
+                                rec.price_per_min_micro_usd,
+                                now_ms,
+                            )?;
+                        }
                     }
                     (secs, mins)
                 } else if let Ok(run) = self.transport.get_workflow_run(repository, run_id) {
@@ -1071,6 +1218,13 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                             rec.minutes_used = mins;
                             rec.updated_at_ms = now_ms;
                             self.store.upsert_dispatched_run(&rec)?;
+                            settle_dispatched_run_budget(
+                                self.store.path(),
+                                &rec.id,
+                                mins,
+                                rec.price_per_min_micro_usd,
+                                now_ms,
+                            )?;
                         }
                         (secs, mins)
                     } else {
@@ -1090,6 +1244,49 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
 
         Ok(outcomes)
     }
+}
+
+fn cancel_reserved_budget(store_path: &std::path::Path, job_id: &str) -> Result<(), DispatchError> {
+    let mut budget_store = BudgetStore::open(store_path)?;
+    if budget_store
+        .status(job_id)?
+        .is_some_and(|job| job.state == JobState::Reserved)
+    {
+        budget_store.cancel(job_id)?;
+    }
+    Ok(())
+}
+
+fn settle_dispatched_run_budget(
+    store_path: &std::path::Path,
+    job_id: &str,
+    minutes_used: u64,
+    price_per_min_micro_usd: u64,
+    now_ms: i64,
+) -> Result<(), DispatchError> {
+    let mut budget_store = BudgetStore::open(store_path)?;
+    let Some(job) = budget_store.status(job_id)? else {
+        return Ok(());
+    };
+    if job.state != JobState::Reserved {
+        return Ok(());
+    }
+    let actual_money = minutes_used.saturating_mul(price_per_min_micro_usd);
+    let net_money = match budget_store.credit(&job.provider, &job.account)? {
+        Some(credit) if now_ms < credit.expires_at_ms => {
+            actual_money.saturating_sub(credit.balance)
+        }
+        _ => actual_money,
+    };
+    budget_store.settle(
+        job_id,
+        Cost {
+            money: actual_money,
+            minutes: minutes_used,
+        },
+        net_money,
+    )?;
+    Ok(())
 }
 
 struct WorkflowDispatchActionAdapter<'a, T: GitHubActionsTransport> {

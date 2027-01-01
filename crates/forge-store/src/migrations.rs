@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = BUDGET_TRUST_CLASS_SCHEMA_VERSION;
 
+pub const BUDGET_TRUST_CLASS_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -711,10 +712,64 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        BUDGET_TRUST_CLASS_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            if !table_has_column(&tx, "spending_budgets", "trust_class")? {
+                tx.execute_batch(
+                    "CREATE TABLE spending_budgets_new (
+                        id INTEGER PRIMARY KEY,
+                        period INTEGER NOT NULL,
+                        repository TEXT NOT NULL,
+                        provider TEXT NOT NULL,
+                        agent TEXT NOT NULL,
+                        trust_class TEXT NOT NULL DEFAULT '' CHECK (trust_class IN ('', 'untrusted', 'trusted', 'protected')),
+                        money INTEGER CHECK (money >= 0),
+                        minutes INTEGER CHECK (minutes >= 0),
+                        CHECK (money IS NOT NULL OR minutes IS NOT NULL),
+                        UNIQUE (period, repository, provider, agent, trust_class)
+                    );
+                    INSERT INTO spending_budgets_new (id, period, repository, provider, agent, trust_class, money, minutes)
+                        SELECT id, period, repository, provider, agent, '', money, minutes
+                        FROM spending_budgets;
+                    DROP TABLE spending_budgets;
+                    ALTER TABLE spending_budgets_new RENAME TO spending_budgets;",
+                )?;
+            }
+            if !table_has_column(&tx, "spending_jobs", "trust_class")? {
+                tx.execute_batch(
+                    "ALTER TABLE spending_jobs
+                     ADD COLUMN trust_class TEXT NOT NULL DEFAULT ''
+                         CHECK (trust_class IN ('', 'untrusted', 'trusted', 'protected'));",
+                )?;
+            }
+            if !table_has_column(&tx, "dispatched_runs", "price_per_min_micro_usd")? {
+                tx.execute_batch(
+                    "ALTER TABLE dispatched_runs
+                     ADD COLUMN price_per_min_micro_usd INTEGER NOT NULL DEFAULT 0
+                         CHECK (price_per_min_micro_usd >= 0);",
+                )?;
+            }
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                 PRAGMA user_version = 24;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
     }
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn create_api_events(conn: &Connection) -> rusqlite::Result<()> {
@@ -1211,6 +1266,75 @@ mod tests {
             );
         }
         drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_four_upgrades_v17_budgets_and_jobs_without_data_loss() {
+        use forge_core::budget::{Limits, Period, Scope};
+        use forge_core::routing::TrustClass;
+
+        let db = crate::tests::temp_db("migration-budget-trust-class");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=BUDGET_SCHEMA_VERSION {
+            if version == 10 {
+                let canonical = std::fs::canonicalize(&db).unwrap();
+                migrate_credential_keys(&mut conn, &canonical).unwrap();
+            } else {
+                apply_migration(&mut conn, version).unwrap();
+            }
+        }
+        conn.execute_batch(
+            "INSERT INTO spending_budgets (id, period, repository, provider, agent, money, minutes)
+             VALUES (1, -1, 'org/repo', 'github', '', 50000, 60);
+             INSERT INTO spending_jobs (
+                 id, day, repository, provider, agent, account, state,
+                 estimate_money, estimate_minutes, estimate_net, reserved_money, reserved_minutes
+             ) VALUES (
+                 'legacy-job', 1, 'org/repo', 'github', 'bot', 'acct', 'reserved',
+                 10000, 5, 10000, 10000, 5
+             );",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db, BUDGET_SCHEMA_VERSION).exists());
+        drop(store);
+
+        let mut budget_store = crate::budget::BudgetStore::open(&db).unwrap();
+        let listed = budget_store.list(1).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].budget.id, 1);
+        assert_eq!(listed[0].budget.trust_class, None);
+        assert_eq!(listed[0].reserved.money, 10_000);
+        assert_eq!(listed[0].reserved.minutes, 5);
+
+        let legacy_job = budget_store.status("legacy-job").unwrap().unwrap();
+        assert_eq!(legacy_job.trust_class, None);
+        assert_eq!(legacy_job.state, crate::budget::JobState::Reserved);
+
+        // New uniqueness key allows a trust_class-scoped budget alongside the wildcard budget.
+        let untrusted_id = budget_store
+            .set_budget(
+                Scope {
+                    period: Period::Daily,
+                    repository: Some("org/repo"),
+                    provider: Some("github"),
+                    agent: None,
+                    trust_class: Some(TrustClass::Untrusted),
+                },
+                Limits {
+                    money: Some(12_000),
+                    minutes: Some(10),
+                },
+            )
+            .unwrap();
+        assert_ne!(untrusted_id, 1);
+        assert_eq!(budget_store.list(1).unwrap().len(), 2);
+
+        drop(budget_store);
         crate::tests::cleanup(&db);
     }
 }
