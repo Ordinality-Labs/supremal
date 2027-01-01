@@ -239,6 +239,40 @@ impl<T: AzureHttpTransport> Connector for AzureDevOpsConnector<T> {
     }
 }
 
+pub(crate) fn fixture_list_url(
+    scope: &ConnectorScope,
+    request: &ListChangedRequest,
+) -> Result<String, &'static str> {
+    let locator = Locator::parse(scope)
+        .ok_or("expected an Azure DevOps Services scope with repository org/project/repo")?;
+    if scope.repository.is_none() {
+        let mut url = format!(
+            "{}/_apis/projects?api-version=7.1&$top={PAGE_SIZE}",
+            locator.org_url()
+        );
+        if let Some(cursor) = &request.cursor {
+            if !valid_identifier(cursor) {
+                return Err("invalid Azure DevOps project cursor");
+            }
+            let _ = write!(url, "&continuationToken={}", encode(cursor));
+        }
+        return Ok(url);
+    }
+    let repo_url = locator
+        .repo_url()
+        .ok_or("expected an Azure DevOps Services scope with repository org/project/repo")?;
+    let offset = match request.cursor.as_deref() {
+        None => 0,
+        Some(cursor) => match cursor.parse::<usize>() {
+            Ok(offset) if offset > 0 && offset.to_string() == cursor => offset,
+            _ => return Err("invalid Azure DevOps pull request cursor"),
+        },
+    };
+    Ok(format!(
+        "{repo_url}/pullrequests?api-version=7.1&searchCriteria.status=all&$top={PAGE_SIZE}&$skip={offset}"
+    ))
+}
+
 struct Locator<'a> {
     org: &'a str,
     project: Option<&'a str>,

@@ -2,9 +2,9 @@ use std::collections::VecDeque;
 use std::fmt::Debug;
 
 use forge_connect::{
-    CapabilitySupport, CommentSide, CurlForgejoTransport, FetchOutcome, ForgeFlavor,
-    ForgejoConnector, ForgejoHttpResponse, ForgejoHttpTransport, RevisionRecord, TransportError,
-    detect_flavor, with_offline_fallback,
+    CapabilitySupport, CommentSide, FetchOutcome, ForgeFlavor, ForgejoConnector,
+    ForgejoHttpResponse, ForgejoHttpTransport, RevisionRecord, TransportError, detect_flavor,
+    with_offline_fallback,
 };
 use serde_json::{Value, json};
 
@@ -697,8 +697,8 @@ fn live_lifecycle(prefix: &str, flavor: ForgeFlavor) {
         .expect("run with scripts/forgejo_gitea_test_env.sh");
     let token = std::env::var(format!("{prefix}_TEST_TOKEN")).expect("missing fixture token");
     let url = url.trim_end_matches('/');
-    let mut raw = CurlForgejoTransport::new(Some(token.clone())).expect("valid fixture credential");
-    let transport = CurlForgejoTransport::new(Some(token)).expect("valid fixture credential");
+    let mut raw = LoopbackFixtureTransport::new(token.clone());
+    let transport = LoopbackFixtureTransport::new(token);
     let mut connector =
         ForgejoConnector::new(transport, url, ForgeFlavor::Gitea, true).expect("valid fixture URL");
     let identity = complete(connector.identify(NOW));
@@ -829,7 +829,7 @@ fn live_lifecycle(prefix: &str, flavor: ForgeFlavor) {
     reason = "wait for the disposable forge's background PR check"
 )]
 fn wait_for_fixture_mergeable(
-    transport: &mut CurlForgejoTransport,
+    transport: &mut impl ForgejoHttpTransport,
     url: &str,
     number: u64,
     sha: &str,
@@ -856,7 +856,7 @@ fn wait_for_fixture_mergeable(
 }
 
 fn fixture_post(
-    transport: &mut CurlForgejoTransport,
+    transport: &mut impl ForgejoHttpTransport,
     url: &str,
     path: &str,
     body: &Value,
@@ -871,4 +871,121 @@ fn fixture_post(
         response.body
     );
     serde_json::from_str(&response.body).expect("fixture JSON")
+}
+
+struct LoopbackFixtureTransport {
+    token: String,
+}
+
+impl LoopbackFixtureTransport {
+    fn new(token: String) -> Self {
+        assert!(
+            !token.is_empty()
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'"')),
+            "invalid fixture credential"
+        );
+        Self { token }
+    }
+}
+
+impl ForgejoHttpTransport for LoopbackFixtureTransport {
+    fn request(
+        &mut self,
+        method: &str,
+        url: &str,
+        body: Option<&Value>,
+    ) -> Result<ForgejoHttpResponse, TransportError> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        assert!(
+            url.starts_with("http://127.0.0.1:") || url.starts_with("https://"),
+            "live fixture transport only accepts loopback HTTP or HTTPS URLs: {url}"
+        );
+        let mut child = Command::new("curl")
+            .args([
+                "--disable",
+                "--silent",
+                "--globoff",
+                "--proto",
+                "=http,https",
+                "--connect-timeout",
+                "5",
+                "--max-time",
+                "30",
+                "--max-filesize",
+                "16777216",
+                "--include",
+                "--suppress-connect-headers",
+                "-K",
+                "-",
+                "--header",
+                "Accept: application/json",
+                "--request",
+                method,
+                "--url",
+                url,
+            ])
+            .env_remove("SSLKEYLOGFILE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| TransportError::Failed("could not start curl".to_owned()))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| TransportError::Failed("missing curl stdin".to_owned()))?;
+        writeln!(stdin, "header = \"Authorization: token {}\"", self.token)
+            .map_err(|_| TransportError::Failed("could not configure curl".to_owned()))?;
+        if let Some(body) = body {
+            let escaped = body.to_string().replace('\\', "\\\\").replace('"', "\\\"");
+            writeln!(
+                stdin,
+                "header = \"Content-Type: application/json\"\ndata-binary = \"{escaped}\""
+            )
+            .map_err(|_| TransportError::Failed("could not configure curl body".to_owned()))?;
+        }
+        drop(stdin);
+        let output = child
+            .wait_with_output()
+            .map_err(|_| TransportError::Failed("could not wait for curl".to_owned()))?;
+        if !output.status.success() {
+            return Err(TransportError::Failed(format!(
+                "curl exit {:?}",
+                output.status.code()
+            )));
+        }
+        let mut response = std::str::from_utf8(&output.stdout)
+            .map_err(|_| TransportError::Failed("non-UTF-8 HTTP response".to_owned()))?;
+        while let Some((header, body)) = response.split_once("\r\n\r\n") {
+            let mut lines = header.split("\r\n");
+            let status = lines
+                .next()
+                .and_then(|line| {
+                    let mut parts = line.split_ascii_whitespace();
+                    parts.next()?.starts_with("HTTP/").then_some(())?;
+                    parts.next()?.parse::<u16>().ok()
+                })
+                .ok_or_else(|| TransportError::Failed("missing HTTP status".to_owned()))?;
+            if status < 200 {
+                response = body;
+                continue;
+            }
+            let total_count = lines
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("x-total-count"))
+                .and_then(|(_, count)| count.trim().parse().ok());
+            return Ok(ForgejoHttpResponse {
+                status,
+                body: body.to_owned(),
+                total_count,
+            });
+        }
+        Err(TransportError::Failed(
+            "missing HTTP response headers".to_owned(),
+        ))
+    }
 }

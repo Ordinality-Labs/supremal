@@ -36,17 +36,20 @@ impl CurlGitLabTransport {
 
 impl GitLabHttpTransport for CurlGitLabTransport {
     fn get(&mut self, url: &str) -> Result<GitLabHttpResponse, TransportError> {
+        let proto = validated_proto(url, self.token.is_some())?;
         let mut child = Command::new("curl")
             .args([
                 "--disable",
                 "--silent",
                 "--globoff",
                 "--proto",
-                "=http,https",
+                proto,
                 "--connect-timeout",
                 "5",
                 "--max-time",
                 "30",
+                "--max-filesize",
+                "16777216",
                 "--include",
                 "--suppress-connect-headers",
                 "-K",
@@ -56,6 +59,7 @@ impl GitLabHttpTransport for CurlGitLabTransport {
                 "--url",
             ])
             .arg(url)
+            .env_remove("SSLKEYLOGFILE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -85,8 +89,45 @@ impl GitLabHttpTransport for CurlGitLabTransport {
             });
         }
         config?;
-        parse_response(&output.stdout)
+        let response = parse_response(&output.stdout)?;
+        reject_echoed_token(&response, self.token.as_deref())?;
+        Ok(response)
     }
+}
+
+fn validated_proto(url: &str, authenticated: bool) -> Result<&'static str, TransportError> {
+    if authenticated {
+        if !url.starts_with("https://") {
+            return Err(failed(
+                "authenticated GitLab requests require an https:// URL",
+            ));
+        }
+        Ok("=https")
+    } else if url.starts_with("https://") || url.starts_with("http://") {
+        Ok("=http,https")
+    } else {
+        Err(failed("expected an http:// or https:// GitLab URL"))
+    }
+}
+
+fn reject_echoed_token(
+    response: &GitLabHttpResponse,
+    token: Option<&str>,
+) -> Result<(), TransportError> {
+    if let Some(token) = token
+        && (response.body.contains(token)
+            || response
+                .next_page
+                .as_deref()
+                .is_some_and(|value| value.contains(token))
+            || response
+                .location
+                .as_deref()
+                .is_some_and(|value| value.contains(token)))
+    {
+        return Err(failed("GitLab response contained the request credential"));
+    }
+    Ok(())
 }
 
 fn parse_response(bytes: &[u8]) -> Result<GitLabHttpResponse, TransportError> {
@@ -174,5 +215,61 @@ mod tests {
         assert_eq!(linked.next_page.as_deref(), Some("2"));
         assert!(parse_response(b"unframed body").is_err());
         assert!(CurlGitLabTransport::new(Some("token\nurl = bad".into())).is_err());
+    }
+
+    #[test]
+    fn enforces_https_for_authenticated_requests_and_rejects_echoed_tokens() {
+        let mut authed = CurlGitLabTransport::new(Some(format!("sample-{}", "cred-42"))).unwrap();
+        assert!(authed.get("http://gitlab.example/api/v4/projects").is_err());
+        assert_eq!(
+            validated_proto("https://gitlab.example/api/v4/projects", true).unwrap(),
+            "=https"
+        );
+        assert_eq!(
+            validated_proto("http://gitlab.local/api/v4/projects", false).unwrap(),
+            "=http,https"
+        );
+        assert!(validated_proto("file:///etc/passwd", false).is_err());
+
+        let echoed = GitLabHttpResponse {
+            status: 200,
+            body: format!("echoed sample-{}", "cred-42"),
+            next_page: None,
+            location: None,
+        };
+        assert!(reject_echoed_token(&echoed, Some(&format!("sample-{}", "cred-42"))).is_err());
+        let echoed_header = GitLabHttpResponse {
+            status: 302,
+            body: "{}".to_owned(),
+            next_page: None,
+            location: Some(format!("https://gitlab.example/?t=sample-{}", "cred-42")),
+        };
+        assert!(
+            reject_echoed_token(&echoed_header, Some(&format!("sample-{}", "cred-42"))).is_err()
+        );
+    }
+
+    #[test]
+    fn allows_unauthenticated_local_http_reads() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+            );
+        });
+        let mut transport = CurlGitLabTransport::new(None).unwrap();
+        let response = transport
+            .get(&format!("http://{addr}/api/v4/projects"))
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, "[]");
     }
 }

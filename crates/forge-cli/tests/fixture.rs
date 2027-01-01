@@ -65,5 +65,28 @@ fn fixture_clean_handles_stdout_output_path_and_invalid_json() {
     ]);
     assert!(!missing_profile.status.success());
     assert!(missing_profile.stdout.is_empty());
+
+    assert_eq!(
+        run(&["fixture", "record", "forgejo", "example/repo"])
+            .status
+            .code(),
+        Some(64)
+    );
+    let bad_gitlab = run(&["fixture", "record", "gitlab", "example/.."]);
+    assert!(!bad_gitlab.status.success());
+    assert!(bad_gitlab.stdout.is_empty());
+    let bad_azure = run(&["fixture", "record", "azure-devops", "only/two"]);
+    assert!(!bad_azure.status.success());
+    assert!(bad_azure.stdout.is_empty());
+    let bad_forgejo = run(&[
+        "fixture",
+        "record",
+        "forgejo",
+        "example/..",
+        "--host",
+        "codeberg.example",
+    ]);
+    assert!(!bad_forgejo.status.success());
+    assert!(bad_forgejo.stdout.is_empty());
     fs::remove_dir_all(root).unwrap();
 }

@@ -6,9 +6,12 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
+use crate::azure_devops::{AzureHttpTransport, fixture_list_url as azure_fixture_list_url};
+use crate::forgejo::{ForgejoHttpTransport, fixture_list_url as forgejo_fixture_list_url};
 use crate::github::{
     contract_list_query, execute_scoped_graphql, valid_github_host, viewer_matches_account,
 };
+use crate::gitlab::{GitLabHttpTransport, fixture_list_url as gitlab_fixture_list_url};
 use crate::mergify::{live_status_url, mergify_repository, record_live_status};
 use crate::{
     ConnectorScope, DEFAULT_MERGIFY_API_VERSION, GraphQlTransport, ListChangedRequest,
@@ -16,7 +19,14 @@ use crate::{
 };
 
 const REDACTED: &str = "[REDACTED]";
-const SENSITIVE_HEADERS: [&str; 4] = ["authorization", "cookie", "set-cookie", "x-api-key"];
+const SENSITIVE_HEADERS: [&str; 6] = [
+    "authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "private-token",
+    "job-token",
+];
 
 static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -26,14 +36,17 @@ static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
 });
 static HEADER_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?im)(^[ \t]*(?:authorization|cookie|set-cookie|x-api-key)[ \t]*:[ \t]*)[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*",
+        r"(?im)(^[ \t]*(?:authorization|cookie|set-cookie|x-api-key|private-token|job-token)[ \t]*:[ \t]*)[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*",
     )
     .expect("valid header pattern")
 });
 static EXPOSED_VALUE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"\b(?:gh[pousr]_|github_pat_|glpat-)[A-Za-z0-9_-]+",
+        r"\b(?:gh[pousr]_|github_pat_|gl(?:pat|rt|oas|ptt|cbt|dt)-)[A-Za-z0-9_-]+",
         r"|(?i:\bbearer[ \t]+)[A-Za-z0-9._~+/=-]+",
+        r"|(?i:\btoken[ \t]+)(?:[A-Za-z0-9._~+/=-]{16,}|[0-9a-fA-F]{12,}|[A-Za-z0-9._~+/=-]*[0-9_+/=][A-Za-z0-9._~+/=-]{7,}|[A-Za-z0-9._~+/=-]{7,}[0-9_+/=][A-Za-z0-9._~+/=-]*|[A-Za-z0-9._~+/=-]{4,}[0-9_+/=][A-Za-z0-9._~+/=-]{3,})",
+        r"|(?i:\bbasic[ \t]+)(?:[A-Za-z0-9+/]{6,}={1,2}|[A-Za-z0-9+/]+[A-Z0-9+/][A-Za-z0-9+/]{6,}={0,2}|[A-Za-z0-9+/]{6,}[A-Z0-9+/][A-Za-z0-9+/]*={0,2}|[A-Za-z0-9+/]{20,}={0,2})",
+        r"|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
         r"|[A-Za-z0-9.!#$%&'*+/=?^_{}|~\x60-]+@",
         r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"
     ))
@@ -200,6 +213,72 @@ fn fixture_mergify_repository(scope: &ConnectorScope) -> Result<(&str, &str), Fi
     ))
 }
 
+/// Record a single GitLab merge request list page as an unchanged JSON array
+/// apart from redaction.
+pub fn record_gitlab_fixture(
+    transport: &mut impl GitLabHttpTransport,
+    scope: &ConnectorScope,
+    request: &ListChangedRequest,
+) -> Result<Value, FixtureError> {
+    let url = gitlab_fixture_list_url(scope, request).map_err(FixtureError::InvalidScope)?;
+    let response = transport
+        .get(&url)
+        .map_err(|_| FixtureError::Transport("GitLab"))?;
+    if !(200..300).contains(&response.status) {
+        return Err(FixtureError::Transport("GitLab"));
+    }
+    let mut value = parse(&response.body)?;
+    if !value.is_array() {
+        return Err(FixtureError::InvalidResponse);
+    }
+    clean_fixture_value(&mut value);
+    Ok(value)
+}
+
+/// Record a single Azure DevOps list page as an unchanged JSON object apart
+/// from redaction.
+pub fn record_azure_devops_fixture(
+    transport: &mut impl AzureHttpTransport,
+    scope: &ConnectorScope,
+    request: &ListChangedRequest,
+) -> Result<Value, FixtureError> {
+    let url = azure_fixture_list_url(scope, request).map_err(FixtureError::InvalidScope)?;
+    let response = transport
+        .get(&url)
+        .map_err(|_| FixtureError::Transport("Azure DevOps"))?;
+    if !(200..300).contains(&response.status) {
+        return Err(FixtureError::Transport("Azure DevOps"));
+    }
+    let mut value = parse(&response.body)?;
+    if !value.is_object() {
+        return Err(FixtureError::InvalidResponse);
+    }
+    clean_fixture_value(&mut value);
+    Ok(value)
+}
+
+/// Record a single Forgejo/Gitea pull request list page as an unchanged JSON
+/// array apart from redaction.
+pub fn record_forgejo_fixture(
+    transport: &mut impl ForgejoHttpTransport,
+    scope: &ConnectorScope,
+    request: &ListChangedRequest,
+) -> Result<Value, FixtureError> {
+    let url = forgejo_fixture_list_url(scope, request).map_err(FixtureError::InvalidScope)?;
+    let response = transport
+        .request("GET", &url, None)
+        .map_err(|_| FixtureError::Transport("Forgejo"))?;
+    if !(200..300).contains(&response.status) {
+        return Err(FixtureError::Transport("Forgejo"));
+    }
+    let mut value = parse(&response.body)?;
+    if !value.is_array() {
+        return Err(FixtureError::InvalidResponse);
+    }
+    clean_fixture_value(&mut value);
+    Ok(value)
+}
+
 fn clean_mergify_response(raw: &str, credential: Option<&str>) -> Result<Value, FixtureError> {
     let mut value = parse(raw)?;
     if !value.is_object() {
@@ -331,5 +410,129 @@ mod tests {
         )
         .unwrap();
         assert_eq!(value["message"], "known [REDACTED] in a response");
+    }
+
+    #[test]
+    fn redacts_gitlab_headers_and_secondary_forge_tokens_and_jwts() {
+        let gl_tokens: Vec<String> = ["glpat-", "glrt-", "gloas-", "glptt-", "glcbt-", "gldt-"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, prefix)| format!("{prefix}sample{i}value"))
+            .collect();
+        let forgejo_hex = format!("{}{}", "0123456789abcdef", "fedcba9876543210a1b2c3d4");
+        let basic_pat = format!("Basic {}{}", "OmV4YW1wbGUtcGF0", "MTIzNA==");
+        let basic_unpadded = format!("Basic {}{}", "dXNlcjp", "wYXNz");
+        let jwt = format!(
+            "{}.{}.{}",
+            "eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "sigValue_123-abc"
+        );
+        let mut value = json!({
+            "headers": {
+                "PRIVATE-TOKEN": "gl-private-value",
+                "Job-Token": "gl-job-value",
+                "Content-Type": "application/json"
+            },
+            "capture": {
+                "headers": [
+                    {"name": "private-token", "value": "nested-private"},
+                    ["JOB-TOKEN", "nested-job"]
+                ]
+            },
+            "raw_http": "GET /api/v4/projects HTTP/1.1\r\nPRIVATE-TOKEN: raw-private\r\nJOB-TOKEN: raw-job\r\n\tcontinued\r\nAccept: application/json",
+            "gitlab": gl_tokens.join(", "),
+            "forgejo": format!("token {forgejo_hex} and token tok_12345678"),
+            "azure": format!("{basic_pat} and {basic_unpadded}"),
+            "jwt": format!("assertion {jwt} end"),
+            "benign": "token expired, token authentication, token read-only, token v2, basic authentication, Basic Example, basic check"
+        });
+        clean_fixture_value(&mut value);
+        assert_eq!(value["headers"]["PRIVATE-TOKEN"], REDACTED);
+        assert_eq!(value["headers"]["Job-Token"], REDACTED);
+        assert_eq!(value["headers"]["Content-Type"], "application/json");
+        assert_eq!(
+            value["capture"]["headers"],
+            json!([
+                {"name": "private-token", "value": REDACTED},
+                ["JOB-TOKEN", REDACTED]
+            ])
+        );
+        assert_eq!(
+            value["raw_http"],
+            "GET /api/v4/projects HTTP/1.1\r\nPRIVATE-TOKEN: [REDACTED]\r\nJOB-TOKEN: [REDACTED]\r\nAccept: application/json"
+        );
+        assert_eq!(
+            value["gitlab"],
+            "[REDACTED], [REDACTED], [REDACTED], [REDACTED], [REDACTED], [REDACTED]"
+        );
+        assert_eq!(value["forgejo"], "[REDACTED] and [REDACTED]");
+        assert_eq!(value["azure"], "[REDACTED] and [REDACTED]");
+        assert_eq!(value["jwt"], "assertion [REDACTED] end");
+        assert_eq!(
+            value["benign"],
+            "token expired, token authentication, token read-only, token v2, basic authentication, Basic Example, basic check"
+        );
+    }
+
+    #[test]
+    fn records_forgejo_fixture_array_and_rejects_non_array_or_invalid_scope() {
+        struct StubForgejo(Vec<crate::ForgejoHttpResponse>);
+        impl ForgejoHttpTransport for StubForgejo {
+            fn request(
+                &mut self,
+                method: &str,
+                url: &str,
+                body: Option<&Value>,
+            ) -> Result<crate::ForgejoHttpResponse, crate::TransportError> {
+                assert_eq!(method, "GET");
+                assert!(body.is_none());
+                assert_eq!(
+                    url,
+                    "https://codeberg.example/api/v1/repos/acme/app/pulls?state=all&page=1&limit=50"
+                );
+                Ok(self.0.remove(0))
+            }
+        }
+
+        let scope = ConnectorScope {
+            host: "codeberg.example".to_owned(),
+            account: None,
+            repository: Some("acme/app".to_owned()),
+        };
+        let invalid_scope = ConnectorScope {
+            host: "codeberg.example".to_owned(),
+            account: None,
+            repository: Some("acme/..".to_owned()),
+        };
+        let mut transport = StubForgejo(vec![
+            crate::ForgejoHttpResponse {
+                status: 200,
+                body: json!([{"id": 1, "private-token": "leaked", "email": "dev@example.test"}])
+                    .to_string(),
+                total_count: Some(1),
+            },
+            crate::ForgejoHttpResponse {
+                status: 200,
+                body: json!({"not": "an array"}).to_string(),
+                total_count: None,
+            },
+        ]);
+        assert!(matches!(
+            record_forgejo_fixture(
+                &mut transport,
+                &invalid_scope,
+                &ListChangedRequest::default()
+            ),
+            Err(FixtureError::InvalidScope(_))
+        ));
+        let cleaned =
+            record_forgejo_fixture(&mut transport, &scope, &ListChangedRequest::default()).unwrap();
+        assert_eq!(
+            cleaned,
+            json!([{"id": 1, "private-token": REDACTED, "email": REDACTED}])
+        );
+        assert_eq!(
+            record_forgejo_fixture(&mut transport, &scope, &ListChangedRequest::default()),
+            Err(FixtureError::InvalidResponse)
+        );
     }
 }

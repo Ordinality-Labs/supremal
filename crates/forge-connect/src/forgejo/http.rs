@@ -64,17 +64,20 @@ pub(crate) fn request(
     }) {
         return Err(failed("invalid authorization header"));
     }
+    let proto = validated_proto(url, authorization.is_some())?;
     let mut child = Command::new("curl")
         .args([
             "--disable",
             "--silent",
             "--globoff",
             "--proto",
-            "=http,https",
+            proto,
             "--connect-timeout",
             "5",
             "--max-time",
             "30",
+            "--max-filesize",
+            "16777216",
             "--include",
             "--suppress-connect-headers",
             "-K",
@@ -86,6 +89,7 @@ pub(crate) fn request(
         .arg(method)
         .arg("--url")
         .arg(url)
+        .env_remove("SSLKEYLOGFILE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -124,7 +128,45 @@ pub(crate) fn request(
         });
     }
     config_result?;
-    parse_response(&output.stdout)
+    let response = parse_response(&output.stdout)?;
+    reject_echoed_credential(&response, authorization)?;
+    Ok(response)
+}
+
+fn validated_proto(url: &str, authenticated: bool) -> Result<&'static str, TransportError> {
+    if authenticated {
+        if !url.starts_with("https://") {
+            return Err(failed(
+                "authenticated Forgejo/Gitea requests require an https:// URL",
+            ));
+        }
+        Ok("=https")
+    } else if url.starts_with("https://") || url.starts_with("http://") {
+        Ok("=http,https")
+    } else {
+        Err(failed("expected an http:// or https:// Forgejo/Gitea URL"))
+    }
+}
+
+fn credential_secret(authorization: &str) -> Option<&str> {
+    let secret = authorization
+        .split_once(|c: char| c.is_ascii_whitespace())
+        .map_or(authorization, |(_, rest)| rest.trim());
+    (!secret.is_empty()).then_some(secret)
+}
+
+fn reject_echoed_credential(
+    response: &ForgejoHttpResponse,
+    authorization: Option<&str>,
+) -> Result<(), TransportError> {
+    if let Some(secret) = authorization.and_then(credential_secret)
+        && response.body.contains(secret)
+    {
+        return Err(failed(
+            "Forgejo/Gitea response contained the request credential",
+        ));
+    }
+    Ok(())
 }
 
 fn parse_response(bytes: &[u8]) -> Result<ForgejoHttpResponse, TransportError> {
@@ -189,5 +231,57 @@ mod tests {
         for token in ["", "abc\nxyz", "abc\"xyz", "abc\\xyz", "abc xyz"] {
             assert!(CurlForgejoTransport::new(Some(token.to_owned())).is_err());
         }
+    }
+
+    #[test]
+    fn enforces_https_for_authenticated_requests_and_rejects_echoed_tokens() {
+        let cred = format!("sample-{}", "forgejo-99");
+        let mut authed = CurlForgejoTransport::new(Some(cred.clone())).unwrap();
+        assert!(
+            authed
+                .request("GET", "http://forgejo.example/api/v1/version", None)
+                .is_err()
+        );
+        assert_eq!(
+            validated_proto("https://forgejo.example/api/v1/version", true).unwrap(),
+            "=https"
+        );
+        assert_eq!(
+            validated_proto("http://forgejo.local/api/v1/version", false).unwrap(),
+            "=http,https"
+        );
+        assert!(validated_proto("file:///etc/passwd", false).is_err());
+
+        let echoed = ForgejoHttpResponse {
+            status: 200,
+            body: format!("leaked {cred} in response"),
+            total_count: None,
+        };
+        assert!(reject_echoed_credential(&echoed, Some(&format!("token {cred}"))).is_err());
+        assert!(reject_echoed_credential(&echoed, None).is_ok());
+    }
+
+    #[test]
+    fn allows_unauthenticated_local_http_reads() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+            );
+        });
+        let mut transport = CurlForgejoTransport::new(None).unwrap();
+        let response = transport
+            .request("GET", &format!("http://{addr}/api/v1/version"), None)
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, "[]");
     }
 }

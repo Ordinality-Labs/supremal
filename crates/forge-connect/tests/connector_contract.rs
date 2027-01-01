@@ -4,7 +4,10 @@ use std::rc::Rc;
 
 use forge_connect::azure_devops::{AzureDevOpsConnector, AzureHttpResponse, AzureHttpTransport};
 use forge_connect::contract::{CapabilityEntry, CapabilitySupport};
-use forge_connect::fixture::{FixtureError, record_github_fixture, record_mergify_fixture};
+use forge_connect::fixture::{
+    FixtureError, record_azure_devops_fixture, record_github_fixture, record_gitlab_fixture,
+    record_mergify_fixture,
+};
 use forge_connect::{
     ActionResult, CapabilityKind, CapabilityReport, ChangedPage, Connector, ConnectorAction,
     ConnectorError, ConnectorIdentity, ConnectorRecord, ConnectorRegistry, ConnectorScope,
@@ -490,11 +493,17 @@ fn gitlab_contract() {
 }
 
 #[test]
-fn recorded_fixtures_are_cleaned_and_replayable_by_both_providers() {
-    for provider in [Provider::GitHub, Provider::Mergify] {
+fn recorded_fixtures_are_cleaned_and_replayable_by_all_providers() {
+    for provider in [
+        Provider::GitHub,
+        Provider::Mergify,
+        Provider::AzureDevOps,
+        Provider::GitLab,
+    ] {
         let mut record = provider.record();
         record["private"] = json!({
             "Authorization":"Bearer synthetic",
+            "PRIVATE-TOKEN":"gl-synthetic",
             "email":"example@example.test",
         });
         let mut script = Script {
@@ -510,8 +519,8 @@ fn recorded_fixtures_are_cleaned_and_replayable_by_both_providers() {
         let cleaned = match provider {
             Provider::GitHub => record_github_fixture(&mut script, &scope, &request),
             Provider::Mergify => record_mergify_fixture(&mut script, &scope),
-            Provider::AzureDevOps => unreachable!("Azure DevOps uses REST response fixtures"),
-            Provider::GitLab => unreachable!("no GitLab fixture recorder"),
+            Provider::AzureDevOps => record_azure_devops_fixture(&mut script, &scope, &request),
+            Provider::GitLab => record_gitlab_fixture(&mut script, &scope, &request),
         }
         .unwrap();
         let mut registry = ConnectorRegistry::default();
@@ -521,7 +530,11 @@ fn recorded_fixtures_are_cleaned_and_replayable_by_both_providers() {
                 .list_changed(provider.id(), &scope, &request, NOW)
                 .unwrap(),
         );
-        record["private"] = json!({"Authorization":"[REDACTED]","email":"[REDACTED]"});
+        record["private"] = json!({
+            "Authorization":"[REDACTED]",
+            "PRIVATE-TOKEN":"[REDACTED]",
+            "email":"[REDACTED]",
+        });
         assert_eq!(page.records[0].to_export_json()["raw_provider"], record);
     }
 }
@@ -566,20 +579,29 @@ fn github_fixture_replays_under_its_numeric_profile_account() {
 
 #[test]
 fn fixture_recording_rejects_invalid_scopes_and_invalid_provider_responses() {
-    for provider in [Provider::GitHub, Provider::Mergify] {
+    for provider in [
+        Provider::GitHub,
+        Provider::Mergify,
+        Provider::AzureDevOps,
+        Provider::GitLab,
+    ] {
         let mut script = Script {
             steps: [(provider.list_request(), Value::Null)].into(),
             calls: Rc::new(Cell::new(0)),
         };
         let mut scope = provider.scope();
-        scope.repository = Some("example/invalid/repository".to_owned());
+        scope.repository = Some("example/..".to_owned());
         let record = |script: &mut Script, scope: &ConnectorScope| match provider {
             Provider::GitHub => {
                 record_github_fixture(script, scope, &ListChangedRequest::default())
             }
             Provider::Mergify => record_mergify_fixture(script, scope),
-            Provider::AzureDevOps => unreachable!("Azure DevOps uses REST response fixtures"),
-            Provider::GitLab => unreachable!("no GitLab fixture recorder"),
+            Provider::AzureDevOps => {
+                record_azure_devops_fixture(script, scope, &ListChangedRequest::default())
+            }
+            Provider::GitLab => {
+                record_gitlab_fixture(script, scope, &ListChangedRequest::default())
+            }
         };
         assert!(matches!(
             record(&mut script, &scope),

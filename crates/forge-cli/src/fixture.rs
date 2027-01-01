@@ -2,10 +2,15 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use forge_connect::auth::SecretString;
+use forge_connect::azure_devops::{AzureCredential, CurlAzureTransport};
 use forge_connect::fixture::{
-    clean_fixture_json, record_github_fixture, record_mergify_fixture_with_key,
+    clean_fixture_json, record_azure_devops_fixture, record_forgejo_fixture, record_github_fixture,
+    record_gitlab_fixture, record_mergify_fixture_with_key,
 };
-use forge_connect::{ConnectorScope, GhCliTransport, ListChangedRequest};
+use forge_connect::{
+    ConnectorScope, CurlForgejoTransport, CurlGitLabTransport, GhCliTransport, ListChangedRequest,
+};
 use forge_core::account::AccountId;
 use forge_store::SqliteStore;
 use forge_store::profile::Profile;
@@ -17,6 +22,9 @@ fn usage() -> ExitCode {
     eprintln!("Usage: sup fixture clean <input> [--output <path>]");
     eprintln!("       sup fixture record github <owner/repo> --profile <name> [--output <path>]");
     eprintln!("       sup fixture record mergify <owner/repo> [--output <path>]");
+    eprintln!("       sup fixture record gitlab <project> [--host <host>] [--output <path>]");
+    eprintln!("       sup fixture record azure-devops <org/project/repo> [--output <path>]");
+    eprintln!("       sup fixture record forgejo <owner/repo> --host <host> [--output <path>]");
     ExitCode::from(EXIT_USAGE)
 }
 
@@ -50,6 +58,30 @@ pub fn run(args: &[String]) -> ExitCode {
                 return ExitCode::from(EXIT_FAILED);
             };
             record_mergify_fixture_with_key(&key, &scope).map_err(Into::into)
+        }
+        ["record", "gitlab", project] if !project.is_empty() && !project.starts_with('-') => {
+            record_gitlab("gitlab.com", project)
+        }
+        ["record", "gitlab", project, "--host", host]
+            if !project.is_empty()
+                && !project.starts_with('-')
+                && !host.is_empty()
+                && !host.starts_with('-') =>
+        {
+            record_gitlab(host, project)
+        }
+        ["record", "azure-devops", repository]
+            if !repository.is_empty() && !repository.starts_with('-') =>
+        {
+            record_azure_devops(repository)
+        }
+        ["record", "forgejo", repository, "--host", host]
+            if !repository.is_empty()
+                && !repository.starts_with('-')
+                && !host.is_empty()
+                && !host.starts_with('-') =>
+        {
+            record_forgejo(host, repository)
         }
         _ => return usage(),
     };
@@ -87,6 +119,62 @@ fn record_github(profile: &str, repository: &str) -> Result<Value, Box<dyn std::
     };
     let mut transport = GhCliTransport::new(profile, account)?;
     Ok(record_github_fixture(
+        &mut transport,
+        &scope,
+        &ListChangedRequest::default(),
+    )?)
+}
+
+fn optional_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+fn record_gitlab(host: &str, project: &str) -> Result<Value, Box<dyn std::error::Error>> {
+    let scope = ConnectorScope {
+        host: host.to_owned(),
+        account: None,
+        repository: Some(project.to_owned()),
+    };
+    let mut transport = CurlGitLabTransport::new(optional_env("SUP_GITLAB_TOKEN"))?;
+    Ok(record_gitlab_fixture(
+        &mut transport,
+        &scope,
+        &ListChangedRequest::default(),
+    )?)
+}
+
+fn record_azure_devops(repository: &str) -> Result<Value, Box<dyn std::error::Error>> {
+    let scope = ConnectorScope {
+        host: "dev.azure.com".to_owned(),
+        account: None,
+        repository: Some(repository.to_owned()),
+    };
+    let request = ListChangedRequest::default();
+    if let Some(pat) = optional_env("SUP_AZURE_DEVOPS_PAT") {
+        let mut transport = CurlAzureTransport::new(AzureCredential::Pat(SecretString::new(pat)));
+        Ok(record_azure_devops_fixture(
+            &mut transport,
+            &scope,
+            &request,
+        )?)
+    } else {
+        let mut transport = CurlAzureTransport::default();
+        Ok(record_azure_devops_fixture(
+            &mut transport,
+            &scope,
+            &request,
+        )?)
+    }
+}
+
+fn record_forgejo(host: &str, repository: &str) -> Result<Value, Box<dyn std::error::Error>> {
+    let scope = ConnectorScope {
+        host: host.to_owned(),
+        account: None,
+        repository: Some(repository.to_owned()),
+    };
+    let mut transport = CurlForgejoTransport::new(optional_env("SUP_FORGEJO_TOKEN"))?;
+    Ok(record_forgejo_fixture(
         &mut transport,
         &scope,
         &ListChangedRequest::default(),

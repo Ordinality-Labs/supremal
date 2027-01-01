@@ -901,6 +901,46 @@ fn segment(value: &str) -> String {
     encoded
 }
 
+pub(crate) fn fixture_list_url(
+    scope: &crate::contract::ConnectorScope,
+    request: &crate::contract::ListChangedRequest,
+) -> Result<String, &'static str> {
+    let host = scope.host.trim_end_matches('/');
+    let base_url = if host.contains("://") {
+        host.to_owned()
+    } else {
+        format!("https://{host}")
+    };
+    let valid_authority = base_url.split_once("://").is_some_and(|(scheme, rest)| {
+        matches!(scheme, "http" | "https")
+            && rest
+                .split('/')
+                .next()
+                .is_some_and(|authority| !authority.is_empty() && !authority.contains('@'))
+    });
+    if !valid_authority
+        || base_url.contains(['?', '#', '\\'])
+        || base_url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("invalid Forgejo/Gitea host");
+    }
+    let (owner, repo) = crate::contract::repository_parts(scope)
+        .ok_or("Forgejo requires an owner/repository scope")?;
+    let page = match request.cursor.as_deref() {
+        None => 1_u32,
+        Some(cursor) => match cursor.parse::<u32>() {
+            Ok(page) if page > 1 && page.to_string() == cursor => page,
+            _ => return Err("invalid Forgejo/Gitea page cursor"),
+        },
+    };
+    Ok(format!(
+        "{base_url}/api/v1{}/pulls?state=all&page={page}&limit={PAGE_LIMIT}",
+        repository_path(owner, repo)
+    ))
+}
+
 fn repository_path(owner: &str, repo: &str) -> String {
     format!("/repos/{}/{}", segment(owner), segment(repo))
 }

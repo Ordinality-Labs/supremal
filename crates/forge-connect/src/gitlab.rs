@@ -890,6 +890,41 @@ fn finish<T>(value: T, issues: Vec<String>, fetched_at_ms: i64) -> FetchOutcome<
     }
 }
 
+pub(crate) fn fixture_list_url(
+    scope: &ConnectorScope,
+    request: &ListChangedRequest,
+) -> Result<String, &'static str> {
+    let host = scope.host.trim_end_matches('/');
+    let base_url = if host.contains("://") {
+        host.to_owned()
+    } else {
+        format!("https://{host}")
+    };
+    if authority(&base_url).is_none()
+        || base_url.contains(['?', '#', '\\'])
+        || base_url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("invalid GitLab host");
+    }
+    let project = scope
+        .repository
+        .as_deref()
+        .filter(|project| valid_project(project))
+        .ok_or("select a valid GitLab project path or numeric project ID")?;
+    let page = match request.cursor.as_deref() {
+        None => 1,
+        Some(cursor) => positive_number(cursor)
+            .filter(|n| *n > 1)
+            .ok_or("invalid GitLab page cursor")?,
+    };
+    Ok(format!(
+        "{base_url}/api/v4/projects/{}/merge_requests?scope=all&order_by=updated_at&sort=desc&per_page={PAGE_SIZE}&page={page}",
+        segment(project)
+    ))
+}
+
 fn authority(url: &str) -> Option<&str> {
     let (scheme, rest) = url.split_once("://")?;
     let authority = rest.split('/').next()?;
