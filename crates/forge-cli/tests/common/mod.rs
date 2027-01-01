@@ -346,6 +346,7 @@ fn collect_tree(root: &Path, dir: &Path, out: &mut Vec<TreeEntry>) {
 }
 
 #[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
 fn make_writable_recursive(path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(path) {
         let mut perms = meta.permissions();
@@ -353,11 +354,11 @@ fn make_writable_recursive(path: &Path) {
             perms.set_readonly(false);
             let _ = fs::set_permissions(path, perms);
         }
-        if meta.is_dir() {
-            if let Ok(entries) = fs::read_dir(path) {
-                for entry in entries.flatten() {
-                    make_writable_recursive(&entry.path());
-                }
+        if meta.is_dir()
+            && let Ok(entries) = fs::read_dir(path)
+        {
+            for entry in entries.flatten() {
+                make_writable_recursive(&entry.path());
             }
         }
     }
