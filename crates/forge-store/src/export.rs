@@ -14,7 +14,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 
-use forge_core::packet::redact_secrets;
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde_json::{Map, Value, json};
@@ -1924,7 +1923,7 @@ fn sql_ref_to_json(value: ValueRef<'_>) -> Result<Value, StoreError> {
         ValueRef::Text(bytes) => {
             let s = std::str::from_utf8(bytes)
                 .map_err(|_| StoreError::InvalidInput("database contains non-UTF-8 text".into()))?;
-            Value::String(redact_secrets(s))
+            Value::String(s.to_owned())
         }
         ValueRef::Blob(bytes) => json!({ "$blob_hex": hex_encode(bytes) }),
     })
