@@ -18,7 +18,8 @@ use crate::{
     validate_safe_rev,
 };
 
-use self::config::{CONFIG_PATH, Config, RuleTools, is_config_path};
+pub(crate) use self::config::CONFIG_PATH;
+use self::config::{Config, RuleTools, is_config_path};
 pub use self::format::CapKey;
 use self::format::{Format, Table};
 

@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::format::Format;
 
-pub(super) const CONFIG_PATH: &str = ".supremal.json";
+pub(crate) const CONFIG_PATH: &str = ".supremal.json";
 
 #[derive(Default)]
 pub(super) struct Config {

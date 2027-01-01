@@ -1,9 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use forge_core::derived::DerivedRuleKind;
 use forge_core::next_step::{Actor, ChangeState, NextStep, NextStepEvidence, decide_next_step};
 use forge_core::vcs::{
     DisagreementKind, GitBackendLoss, PairVerdict, RehearsalDisagreement, RehearsalOutcome,
@@ -13,8 +14,8 @@ use forge_git::jujutsu::JujutsuAdapter;
 use forge_git::ordinality::OrdinalityAdapter;
 use forge_git::vcs::{VcsAdapter, VcsError, detect_adapter, pair_verdict};
 use forge_git::{
-    CacheKey, Comparison, MergeKind, Rehearsal, RehearsalCache, RehearsalLimits, TrialMergeResult,
-    safe_git_command,
+    CacheKey, Comparison, ConflictStatus, DerivedConflict, MergeKind, Rehearsal, RehearsalCache,
+    RehearsalLimits, TrialMergeResult, safe_git_command,
 };
 use forge_store::{CachedMerge, RehearsalKey, RehearsalKind, SqliteStore};
 use serde_json::{Value, json};
@@ -427,11 +428,17 @@ fn output_rehearsal(
 ) -> ExitCode {
     let coverage = &report.coverage;
     let complete = coverage.complete() && ord.is_none_or(|ord| ord.complete);
-    let conflicts = report
+    let blocking_conflicts = report
         .trunk
         .iter()
         .chain(&report.pairs)
-        .filter(|row| !row.result.clean)
+        .filter(|row| row.is_blocking())
+        .count();
+    let derived_only_conflicts = report
+        .trunk
+        .iter()
+        .chain(&report.pairs)
+        .filter(|row| row.is_derived_only())
         .count();
     let ord_conflicts = ord.is_some_and(|ord| {
         ord.pairs
@@ -441,15 +448,21 @@ fn output_rehearsal(
     let disagreements = ord.is_some_and(|ord| !ord.disagreements.is_empty());
     let (status, description) = if !complete {
         ("incomplete", "incomplete")
-    } else if conflicts == 0 && ord_conflicts {
+    } else if blocking_conflicts == 0 && ord_conflicts {
         (
             "conflicts",
-            "Git clean text merge, Ordinality reported conflicts",
+            if derived_only_conflicts > 0 {
+                "Git derived-only conflicts, Ordinality reported conflicts"
+            } else {
+                "Git clean text merge, Ordinality reported conflicts"
+            },
         )
     } else if disagreements {
         ("conflicts", "conflicts; Git and Ordinality disagree")
-    } else if conflicts > 0 {
+    } else if blocking_conflicts > 0 {
         ("conflicts", "conflicts")
+    } else if derived_only_conflicts > 0 {
+        ("derived_conflicts", "derived-file conflicts only")
     } else {
         ("clean_text_merge", "clean text merge")
     };
@@ -472,6 +485,7 @@ fn output_rehearsal(
                 "landing_order_conflicts": landing.landing_order_conflicts,
                 "only_in_landing_order": landing.only_in_landing_order,
                 "only_in_direct": landing.only_in_direct,
+                "stopped_on_derived_conflict": landing.stopped_on_derived_conflict,
             });
         }
         if let Some(ord) = ord {
@@ -539,8 +553,13 @@ fn output_rehearsal(
             );
         }
         if let Some(landing) = &report.landing_order {
+            let note = if landing.stopped_on_derived_conflict {
+                " Sequential accumulation stopped at a derived-only conflict."
+            } else {
+                ""
+            };
             println!(
-                "Landing order: {} direct, {} sequential, {} only sequential, {} only direct.",
+                "Landing order: {} direct, {} sequential, {} only sequential, {} only direct.{note}",
                 landing.direct_conflicts,
                 landing.landing_order_conflicts,
                 landing.only_in_landing_order,
@@ -608,12 +627,71 @@ fn outcome_text(outcome: &RehearsalOutcome) -> String {
     }
 }
 
+fn derived_rule_name(rule: DerivedRuleKind) -> &'static str {
+    match rule {
+        DerivedRuleKind::Regenerate => "regenerate",
+        DerivedRuleKind::AddDifferences => "add_differences",
+    }
+}
+
+fn conflict_status_name(status: ConflictStatus) -> &'static str {
+    match status {
+        ConflictStatus::Clean => "clean",
+        ConflictStatus::DerivedOnly => "derived_only",
+        ConflictStatus::Blocking => "blocking",
+    }
+}
+
+fn format_derived_conflicts(conflicts: &[DerivedConflict]) -> String {
+    conflicts
+        .iter()
+        .map(|conflict| {
+            format!(
+                "{} [{}]",
+                redact_secrets(&conflict.path),
+                derived_rule_name(conflict.rule)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn derived_conflicts_json(conflicts: &[DerivedConflict]) -> Vec<Value> {
+    conflicts
+        .iter()
+        .map(|conflict| {
+            json!({
+                "path": redact_secrets(&conflict.path),
+                "rule": derived_rule_name(conflict.rule),
+            })
+        })
+        .collect()
+}
+
 fn paths(row: &Comparison) -> String {
-    let paths = row.result.conflict_paths.join(", ");
-    if paths.is_empty() {
-        "conflict".into()
-    } else {
-        redact_secrets(&paths)
+    match row.status() {
+        ConflictStatus::Clean => String::new(),
+        ConflictStatus::DerivedOnly => {
+            format!(
+                "derived-only ({})",
+                format_derived_conflicts(&row.derived_conflicts)
+            )
+        }
+        ConflictStatus::Blocking => {
+            let source = if row.source_conflict_paths.is_empty() {
+                "conflict".to_owned()
+            } else {
+                redact_secrets(&row.source_conflict_paths.join(", "))
+            };
+            if row.derived_conflicts.is_empty() {
+                source
+            } else {
+                format!(
+                    "{source}; derived: {}",
+                    format_derived_conflicts(&row.derived_conflicts)
+                )
+            }
+        }
     }
 }
 
@@ -621,8 +699,12 @@ fn comparison(row: &Comparison, left: Option<&String>, right: Option<&String>) -
     json!({
         "left_commit": row.left_commit, "right_commit": row.right_commit,
         "left": left, "right": right,
-        "clean": row.result.clean, "tree_oid": row.result.tree_oid,
+        "clean": row.result.clean,
+        "status": conflict_status_name(row.status()),
+        "tree_oid": row.result.tree_oid,
         "conflict_paths": row.result.conflict_paths.iter().map(|path| redact_secrets(path)).collect::<Vec<_>>(),
+        "source_conflict_paths": row.source_conflict_paths.iter().map(|path| redact_secrets(path)).collect::<Vec<_>>(),
+        "derived_conflicts": derived_conflicts_json(&row.derived_conflicts),
     })
 }
 
@@ -694,12 +776,24 @@ fn output_next(
         jj.print();
     }
     let mut earlier_conflict: HashMap<usize, (usize, Vec<String>)> = HashMap::new();
+    let mut derived_by_head: HashMap<&str, BTreeMap<String, DerivedRuleKind>> = HashMap::new();
     let indices: HashMap<_, _> = heads
         .iter()
         .enumerate()
         .map(|(i, head)| (head, i))
         .collect();
-    for row in report.pairs.iter().filter(|row| !row.result.clean) {
+    for row in &report.pairs {
+        if !row.derived_conflicts.is_empty() {
+            for commit in [row.left_commit.as_str(), row.right_commit.as_str()] {
+                let entry = derived_by_head.entry(commit).or_default();
+                for conflict in &row.derived_conflicts {
+                    entry.insert(conflict.path.clone(), conflict.rule);
+                }
+            }
+        }
+        if !row.is_blocking() {
+            continue;
+        }
         let left = indices[&row.left_commit];
         let right = indices[&row.right_commit];
         let (earlier, later) = if left < right {
@@ -708,8 +802,7 @@ fn output_next(
             (right, left)
         };
         let redacted: Vec<String> = row
-            .result
-            .conflict_paths
+            .source_conflict_paths
             .iter()
             .map(|path| redact_secrets(path))
             .collect();
@@ -726,13 +819,20 @@ fn output_next(
         .trunk
         .iter()
         .map(|row| {
+            if !row.derived_conflicts.is_empty() {
+                let entry = derived_by_head
+                    .entry(row.right_commit.as_str())
+                    .or_default();
+                for conflict in &row.derived_conflicts {
+                    entry.insert(conflict.path.clone(), conflict.rule);
+                }
+            }
             let redacted: Vec<String> = row
-                .result
-                .conflict_paths
+                .source_conflict_paths
                 .iter()
                 .map(|path| redact_secrets(path))
                 .collect();
-            (&row.right_commit, (row.result.clean, redacted))
+            (&row.right_commit, (row.is_blocking(), redacted))
         })
         .collect();
     let shown = options.output_limit.unwrap_or(heads.len()).min(heads.len());
@@ -743,7 +843,7 @@ fn output_next(
         .enumerate()
         .map(|(i, head)| {
             let trunk_entry = trunk.get(head);
-            let conflicts_with_trunk = matches!(trunk_entry, Some((false, _)));
+            let conflicts_with_trunk = matches!(trunk_entry, Some((true, _)));
             let trunk_paths: Vec<&str> = trunk_entry
                 .map(|(_, paths)| paths.iter().map(String::as_str).collect())
                 .unwrap_or_default();
@@ -770,8 +870,29 @@ fn output_next(
                 evidence_age_ms: 0,
                 ..ChangeState::EMPTY
             });
+            let derived: Vec<DerivedConflict> = derived_by_head
+                .get(head.as_str())
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .map(|(path, &rule)| DerivedConflict {
+                            path: path.clone(),
+                            rule,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             if !options.json {
-                println!("{}: {}", labels[head], decision.message);
+                if derived.is_empty() {
+                    println!("{}: {}", labels[head], decision.message);
+                } else {
+                    println!(
+                        "{}: {} (derived-file conflict: {})",
+                        labels[head],
+                        decision.message,
+                        format_derived_conflicts(&derived)
+                    );
+                }
             }
             json!({
                 "change": labels[head],
@@ -789,6 +910,7 @@ fn output_next(
                 "do_not_push": decision.do_not_push,
                 "evidence_age_ms": decision.evidence_age_ms,
                 "evidence": evidence_json(decision.evidence),
+                "derived_conflicts": derived_conflicts_json(&derived),
             })
         })
         .collect();

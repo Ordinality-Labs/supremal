@@ -474,3 +474,267 @@ fn rehearsal_distinguishes_clean_incomplete_and_errors() {
     }
     run(&repo.0.join("absent"), "rehearse", &[], 74);
 }
+
+#[test]
+fn rehearsal_and_next_classify_derived_conflicts_and_surface_stage_2_source_conflicts() {
+    let repo = Repo::new();
+    let config = r#"{
+        "derived_files": [
+            {
+                "path": "file_size_ratchet.json",
+                "rule": "add_differences",
+                "format": "file_size_ratchet",
+                "check": ["{tool}/check.py"]
+            }
+        ]
+    }"#;
+    fs::write(repo.0.join(".supremal.json"), config).unwrap();
+    fs::write(
+        repo.0.join("file_size_ratchet.json"),
+        "{\"max_lines\":10,\"allowlist\":{\"a\":1}}\n",
+    )
+    .unwrap();
+    fs::write(repo.0.join("src.txt"), "base\n").unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "Base with derived config"]);
+
+    repo.git(&["checkout", "-b", "branch-a", "main"]);
+    fs::write(
+        repo.0.join("file_size_ratchet.json"),
+        "{\"max_lines\":10,\"allowlist\":{\"a\":2}}\n",
+    )
+    .unwrap();
+    fs::write(repo.0.join("src.txt"), "branch-a\n").unwrap();
+    repo.git(&["commit", "-am", "branch-a"]);
+
+    repo.git(&["checkout", "-b", "branch-b", "main"]);
+    fs::write(
+        repo.0.join("file_size_ratchet.json"),
+        "{\"max_lines\":10,\"allowlist\":{\"a\":3}}\n",
+    )
+    .unwrap();
+    fs::write(repo.0.join("src.txt"), "branch-b\n").unwrap();
+    repo.git(&["commit", "-am", "branch-b"]);
+
+    repo.git(&["checkout", "main"]);
+    fs::write(
+        repo.0.join("file_size_ratchet.json"),
+        "{\"max_lines\":10,\"allowlist\":{\"a\":4}}\n",
+    )
+    .unwrap();
+    repo.git(&["commit", "-am", "main ratchet update"]);
+
+    let data = json(
+        &repo.run("rehearse", &["--json", "--landing-order"], 0),
+        "rehearse",
+        true,
+    );
+    assert_eq!(data["status"], "conflicts");
+    assert_eq!(data["coverage"]["heads_total"], 2);
+    assert_eq!(data["coverage"]["heads_checked"], 2);
+    assert_eq!(data["coverage"]["pairs_total"], 1);
+    assert_eq!(data["coverage"]["pairs_checked"], 1);
+    for entry in data["trunk"].as_array().unwrap() {
+        assert_eq!(entry["clean"], false);
+        assert_eq!(entry["status"], "derived_only");
+        assert_eq!(entry["source_conflict_paths"], serde_json::json!([]));
+        assert_eq!(
+            entry["derived_conflicts"],
+            serde_json::json!([{
+                "path": "file_size_ratchet.json",
+                "rule": "add_differences",
+            }])
+        );
+    }
+    assert_eq!(data["pairs"][0]["status"], "blocking");
+    assert_eq!(
+        data["pairs"][0]["source_conflict_paths"],
+        serde_json::json!(["src.txt"])
+    );
+    assert_eq!(
+        data["pairs"][0]["derived_conflicts"],
+        serde_json::json!([{
+            "path": "file_size_ratchet.json",
+            "rule": "add_differences",
+        }])
+    );
+    assert_eq!(data["landing_order"]["direct_conflicts"], 1);
+    assert_eq!(data["landing_order"]["stopped_on_derived_conflict"], true);
+
+    let text = String::from_utf8(repo.run("rehearse", &["--landing-order"], 0).stdout).unwrap();
+    assert!(text.contains("derived-only (file_size_ratchet.json [add_differences])"));
+    assert!(text.contains("src.txt; derived: file_size_ratchet.json [add_differences]"));
+    assert!(text.contains("Sequential accumulation stopped at a derived-only conflict."));
+
+    let next_data = json(
+        &repo.run(
+            "next",
+            &["--head", "branch-a", "--head", "branch-b", "--json"],
+            0,
+        ),
+        "next",
+        true,
+    );
+    assert_eq!(next_data["items"][0]["reason_code"], "queued_or_running");
+    assert_eq!(
+        next_data["items"][0]["derived_conflicts"],
+        serde_json::json!([{
+            "path": "file_size_ratchet.json",
+            "rule": "add_differences",
+        }])
+    );
+    assert_eq!(
+        next_data["items"][1]["reason_code"],
+        "queued_sibling_conflict"
+    );
+    assert_eq!(
+        next_data["items"][1]["evidence"]["paths"],
+        serde_json::json!(["src.txt"])
+    );
+    assert_eq!(
+        next_data["items"][1]["derived_conflicts"],
+        serde_json::json!([{
+            "path": "file_size_ratchet.json",
+            "rule": "add_differences",
+        }])
+    );
+
+    let next_text = String::from_utf8(
+        repo.run("next", &["--head", "branch-a", "--head", "branch-b"], 0)
+            .stdout,
+    )
+    .unwrap();
+    assert!(next_text.contains("derived-file conflict: file_size_ratchet.json [add_differences]"));
+}
+
+#[test]
+fn derived_only_rehearsal_is_not_reported_as_clean_text_merge() {
+    let repo = Repo::new();
+    let config = r#"{
+        "derived_files": [
+            {
+                "path": "generated.json",
+                "rule": "regenerate",
+                "generate": ["{tool}/gen.py"],
+                "check": ["{tool}/check.py"]
+            }
+        ]
+    }"#;
+    fs::write(repo.0.join(".supremal.json"), config).unwrap();
+    fs::write(repo.0.join("generated.json"), "{\"a\":1}\n").unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "Base"]);
+
+    repo.git(&["checkout", "-b", "branch-a", "main"]);
+    fs::write(repo.0.join("generated.json"), "{\"a\":2}\n").unwrap();
+    repo.git(&["commit", "-am", "branch-a"]);
+
+    repo.git(&["checkout", "main"]);
+    fs::write(repo.0.join("generated.json"), "{\"a\":3}\n").unwrap();
+    repo.git(&["commit", "-am", "main"]);
+
+    let data = json(&repo.run("rehearse", &["--json"], 0), "rehearse", true);
+    assert_eq!(data["status"], "derived_conflicts");
+    assert_eq!(data["trunk"][0]["status"], "derived_only");
+    assert_eq!(
+        data["trunk"][0]["derived_conflicts"],
+        serde_json::json!([{"path": "generated.json", "rule": "regenerate"}])
+    );
+
+    let text = String::from_utf8(repo.run("rehearse", &[], 0).stdout).unwrap();
+    assert!(text.contains("Rehearsal: derived-file conflicts only."));
+    assert!(!text.contains("clean text merge"));
+    assert!(text.contains("derived-only (generated.json [regenerate])"));
+
+    let next_data = json(
+        &repo.run("next", &["--head", "branch-a", "--json"], 0),
+        "next",
+        true,
+    );
+    assert_eq!(next_data["items"][0]["reason_code"], "queued_or_running");
+    assert_eq!(
+        next_data["items"][0]["derived_conflicts"],
+        serde_json::json!([{"path": "generated.json", "rule": "regenerate"}])
+    );
+}
+
+#[test]
+fn mixed_source_and_derived_trunk_conflict_stays_blocking_and_excluded_from_stage_2() {
+    let repo = Repo::new();
+    let config = r#"{
+        "derived_files": [
+            {
+                "path": "file_size_ratchet.json",
+                "rule": "add_differences",
+                "check": ["{tool}/check.py"]
+            }
+        ]
+    }"#;
+    fs::write(repo.0.join(".supremal.json"), config).unwrap();
+    fs::write(repo.0.join("file_size_ratchet.json"), "{\"a\":1}\n").unwrap();
+    fs::write(repo.0.join("src.txt"), "base\n").unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "Base"]);
+
+    repo.git(&["checkout", "-b", "mixed", "main"]);
+    fs::write(repo.0.join("file_size_ratchet.json"), "{\"a\":2}\n").unwrap();
+    fs::write(repo.0.join("src.txt"), "mixed\n").unwrap();
+    repo.git(&["commit", "-am", "mixed"]);
+
+    repo.git(&["checkout", "-b", "clean", "main"]);
+    fs::write(repo.0.join("other.txt"), "clean\n").unwrap();
+    repo.git(&["add", "other.txt"]);
+    repo.git(&["commit", "-m", "clean"]);
+
+    repo.git(&["checkout", "main"]);
+    fs::write(repo.0.join("file_size_ratchet.json"), "{\"a\":3}\n").unwrap();
+    fs::write(repo.0.join("src.txt"), "main\n").unwrap();
+    repo.git(&["commit", "-am", "main"]);
+
+    let data = json(&repo.run("rehearse", &["--json"], 0), "rehearse", true);
+    assert_eq!(data["status"], "conflicts");
+    assert_eq!(data["coverage"]["pairs_total"], 0);
+    let mixed = data["trunk"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["right"] == "mixed")
+        .unwrap();
+    assert_eq!(mixed["status"], "blocking");
+    assert_eq!(
+        mixed["source_conflict_paths"],
+        serde_json::json!(["src.txt"])
+    );
+    assert_eq!(
+        mixed["derived_conflicts"],
+        serde_json::json!([{"path": "file_size_ratchet.json", "rule": "add_differences"}])
+    );
+
+    let next_data = json(
+        &repo.run("next", &["--head", "mixed", "--json"], 0),
+        "next",
+        true,
+    );
+    assert_eq!(next_data["items"][0]["reason_code"], "conflicts_with_trunk");
+    assert_eq!(
+        next_data["items"][0]["evidence"]["paths"],
+        serde_json::json!(["src.txt"])
+    );
+}
+
+#[test]
+fn malformed_supremal_config_on_trunk_fails_rehearsal() {
+    let repo = Repo::new();
+    fs::write(repo.0.join(".supremal.json"), "{invalid json").unwrap();
+    repo.git(&["add", ".supremal.json"]);
+    repo.git(&["commit", "-m", "Bad config"]);
+    repo.branch("open", "open\n");
+
+    let data = json(&repo.run("rehearse", &["--json"], 1), "rehearse", false);
+    assert!(
+        data["error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid derived configuration")
+    );
+}

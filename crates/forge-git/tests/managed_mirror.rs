@@ -6,10 +6,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::HashMap, time::Duration};
 
+use forge_core::derived::DerivedRuleKind;
 use forge_git::{
-    CacheKey, GitError, LandingComparison, ManagedMirror, MergeKind, PrHeadFetchResult,
-    RehearsalCache, RehearsalLimits, RemoteAuth, TrialMergeResult, pr_head_ref, rehearse,
-    safe_git_command, safe_git_command_with_auth,
+    CacheKey, ConflictStatus, DerivedConflict, GitError, LandingComparison, ManagedMirror,
+    MergeKind, PrHeadFetchResult, RehearsalCache, RehearsalError, RehearsalLimits, RemoteAuth,
+    TrialMergeResult, pr_head_ref, rehearse, safe_git_command, safe_git_command_with_auth,
 };
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -223,6 +224,200 @@ fn rehearsal_uses_committed_merge_attributes_without_a_checkout() {
     )
     .unwrap();
     assert!(!changed_rules.pairs[0].result.clean);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn edit_files_from(dir: &Path, base: &str, files: &[(&str, &str)]) -> String {
+    git_ok(dir, &["checkout", "--detach", base]);
+    for (file, contents) in files {
+        fs::write(dir.join(file), contents).unwrap();
+        git_ok(dir, &["add", "--", file]);
+    }
+    git_ok(dir, &["commit", "-m", "edit"]);
+    git_ok(dir, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn rehearsal_classifies_derived_trunk_conflicts_and_runs_stage_2() {
+    let dir = temp_dir("rehearsal-derived");
+    let base = init_repo(&dir);
+    let config = r#"{
+        "derived_files": [
+            {
+                "path": "file_size_ratchet.json",
+                "rule": "add_differences",
+                "format": "file_size_ratchet",
+                "check": ["{tool}/check.py"]
+            }
+        ]
+    }"#;
+    let configured = edit_files_from(
+        &dir,
+        &base,
+        &[
+            (".supremal.json", config),
+            (
+                "file_size_ratchet.json",
+                "{\"max_lines\":10,\"allowlist\":{\"a\":1}}\n",
+            ),
+            ("src.txt", "base\n"),
+        ],
+    );
+    let trunk = edit_files_from(
+        &dir,
+        &configured,
+        &[
+            (
+                "file_size_ratchet.json",
+                "{\"max_lines\":10,\"allowlist\":{\"a\":2}}\n",
+            ),
+            ("hello.txt", "trunk\n"),
+        ],
+    );
+    let branch_a = edit_files_from(
+        &dir,
+        &configured,
+        &[
+            (
+                "file_size_ratchet.json",
+                "{\"max_lines\":10,\"allowlist\":{\"a\":3}}\n",
+            ),
+            ("src.txt", "branch-a\n"),
+        ],
+    );
+    let branch_b = edit_files_from(
+        &dir,
+        &configured,
+        &[
+            (
+                "file_size_ratchet.json",
+                "{\"max_lines\":10,\"allowlist\":{\"a\":4}}\n",
+            ),
+            ("src.txt", "branch-b\n"),
+        ],
+    );
+    let mixed = edit_files_from(
+        &dir,
+        &configured,
+        &[
+            (
+                "file_size_ratchet.json",
+                "{\"max_lines\":10,\"allowlist\":{\"a\":5}}\n",
+            ),
+            ("hello.txt", "mixed\n"),
+        ],
+    );
+
+    let mut cache = MemoryCache::default();
+    let heads = vec![branch_a.clone(), branch_b.clone(), mixed.clone()];
+    let report = rehearse(
+        &dir,
+        &trunk,
+        &heads,
+        RehearsalLimits::default(),
+        Some(&mut cache),
+        true,
+    )
+    .unwrap();
+    assert!(report.coverage.complete());
+    assert_eq!(report.coverage.heads_checked, 3);
+    assert_eq!(report.coverage.pairs_total, 1);
+    assert_eq!(report.coverage.pairs_checked, 1);
+    assert!(report.has_blocking_conflicts());
+    assert!(report.has_derived_only_conflicts());
+
+    let expected_derived = vec![DerivedConflict {
+        path: "file_size_ratchet.json".into(),
+        rule: DerivedRuleKind::AddDifferences,
+    }];
+    assert_eq!(report.trunk[0].status(), ConflictStatus::DerivedOnly);
+    assert!(report.trunk[0].source_conflict_paths.is_empty());
+    assert_eq!(report.trunk[0].derived_conflicts, expected_derived);
+    assert_eq!(report.trunk[1].status(), ConflictStatus::DerivedOnly);
+    assert!(report.trunk[1].source_conflict_paths.is_empty());
+    assert_eq!(report.trunk[1].derived_conflicts, expected_derived);
+    assert_eq!(report.trunk[2].status(), ConflictStatus::Blocking);
+    assert_eq!(report.trunk[2].source_conflict_paths, ["hello.txt"]);
+    assert_eq!(report.trunk[2].derived_conflicts, expected_derived);
+
+    assert_eq!(report.pairs.len(), 1);
+    assert_eq!(report.pairs[0].status(), ConflictStatus::Blocking);
+    assert_eq!(report.pairs[0].source_conflict_paths, ["src.txt"]);
+    assert_eq!(report.pairs[0].derived_conflicts, expected_derived);
+
+    assert_eq!(
+        report.landing_order.unwrap(),
+        LandingComparison {
+            direct_conflicts: 1,
+            landing_order_conflicts: 0,
+            only_in_landing_order: 0,
+            only_in_direct: 0,
+            stopped_on_derived_conflict: true,
+        }
+    );
+
+    // Reusing cached raw TrialMergeResult values keeps classification intact.
+    cache.writes.clear();
+    let cached = rehearse(
+        &dir,
+        &trunk,
+        &heads,
+        RehearsalLimits::default(),
+        Some(&mut cache),
+        false,
+    )
+    .unwrap();
+    assert!(cache.writes.is_empty());
+    assert_eq!(cached.coverage.pairs_checked, 1);
+    assert_eq!(cached.trunk[0].status(), ConflictStatus::DerivedOnly);
+    assert_eq!(cached.pairs[0].source_conflict_paths, ["src.txt"]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rehearsal_errors_on_malformed_config_and_ignores_untrusted_branch_config() {
+    let dir = temp_dir("rehearsal-config-security");
+    let base = init_repo(&dir);
+    let malformed_trunk = edit_from(&dir, &base, ".supremal.json", "{not valid json");
+    let head = edit_from(&dir, &base, "hello.txt", "branch\n");
+    let err = rehearse(
+        &dir,
+        &malformed_trunk,
+        std::slice::from_ref(&head),
+        RehearsalLimits::default(),
+        None,
+        false,
+    )
+    .unwrap_err();
+    assert!(matches!(err, RehearsalError::InvalidConfig(_)));
+
+    // Untrusted branch cannot add .supremal.json rules to bypass trunk conflict blocking.
+    let trunk = edit_from(&dir, &base, "hello.txt", "trunk\n");
+    let untrusted = edit_files_from(
+        &dir,
+        &base,
+        &[
+            (
+                ".supremal.json",
+                r#"{"derived_files":[{"path":"hello.txt","rule":"add_differences","check":["{tool}/check.py"]}]}"#,
+            ),
+            ("hello.txt", "untrusted\n"),
+        ],
+    );
+    let clean_branch = edit_from(&dir, &base, "other.txt", "clean\n");
+    let report = rehearse(
+        &dir,
+        &trunk,
+        &[untrusted, clean_branch],
+        RehearsalLimits::default(),
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.trunk[0].status(), ConflictStatus::Blocking);
+    assert_eq!(report.trunk[0].source_conflict_paths, ["hello.txt"]);
+    assert!(report.trunk[0].derived_conflicts.is_empty());
+    assert_eq!(report.coverage.pairs_total, 0);
     fs::remove_dir_all(dir).unwrap();
 }
 

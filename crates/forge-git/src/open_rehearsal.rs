@@ -9,10 +9,15 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use forge_core::derived::{DerivedFileConfig, DerivedRuleKind};
+
+use crate::derived::{CONFIG_PATH, DerivedMergeError, parse_diff_rules};
 use crate::{
     GitError, NEXT_TEMP_ID, ScratchGuard, TrialMergeResult, resolve_common_dir, run_git,
     safe_git_command, validate_safe_rev,
 };
+
+const MAX_DERIVED_CONFIG_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MergeKind {
@@ -45,6 +50,7 @@ pub trait RehearsalCache {
 pub enum RehearsalError {
     Git(GitError),
     Cache(Box<dyn std::error::Error>),
+    InvalidConfig(String),
 }
 
 impl fmt::Display for RehearsalError {
@@ -52,6 +58,7 @@ impl fmt::Display for RehearsalError {
         match self {
             Self::Git(error) => write!(f, "{error}"),
             Self::Cache(error) => write!(f, "rehearsal cache: {error}"),
+            Self::InvalidConfig(detail) => write!(f, "invalid derived configuration: {detail}"),
         }
     }
 }
@@ -99,21 +106,57 @@ impl Coverage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictStatus {
+    Clean,
+    DerivedOnly,
+    Blocking,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivedConflict {
+    pub path: String,
+    pub rule: DerivedRuleKind,
+}
+
 #[derive(Debug)]
 pub struct Comparison {
     pub left_commit: String,
     pub right_commit: String,
     pub result: TrialMergeResult,
+    pub source_conflict_paths: Vec<String>,
+    pub derived_conflicts: Vec<DerivedConflict>,
+}
+
+impl Comparison {
+    pub fn status(&self) -> ConflictStatus {
+        classify_status(
+            self.result.clean,
+            &self.source_conflict_paths,
+            &self.derived_conflicts,
+        )
+    }
+
+    pub fn is_blocking(&self) -> bool {
+        self.status() == ConflictStatus::Blocking
+    }
+
+    pub fn is_derived_only(&self) -> bool {
+        self.status() == ConflictStatus::DerivedOnly
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct LandingComparison {
-    /// Heads with at least one direct conflict against an earlier head.
+    /// Heads with at least one direct source conflict against an earlier head.
     pub direct_conflicts: usize,
-    /// Heads that conflicted with the accumulated landing tree.
+    /// Heads that had a blocking conflict with the accumulated landing tree.
     pub landing_order_conflicts: usize,
     pub only_in_landing_order: usize,
     pub only_in_direct: usize,
+    /// Whether sequential tree accumulation stopped because a head hit a
+    /// derived-only conflict that open rehearsal does not rebuild.
+    pub stopped_on_derived_conflict: bool,
 }
 
 #[derive(Debug, Default)]
@@ -122,6 +165,22 @@ pub struct Rehearsal {
     pub trunk: Vec<Comparison>,
     pub pairs: Vec<Comparison>,
     pub landing_order: Option<LandingComparison>,
+}
+
+impl Rehearsal {
+    pub fn has_blocking_conflicts(&self) -> bool {
+        self.trunk
+            .iter()
+            .chain(&self.pairs)
+            .any(Comparison::is_blocking)
+    }
+
+    pub fn has_derived_only_conflicts(&self) -> bool {
+        self.trunk
+            .iter()
+            .chain(&self.pairs)
+            .any(Comparison::is_derived_only)
+    }
 }
 
 fn is_oid(value: &[u8]) -> bool {
@@ -264,6 +323,7 @@ pub fn rehearse(
         return Ok(report);
     }
     let scratch = Repository::new(repo, trunk.len())?;
+    let derived = scratch.derived_config(trunk)?;
     let attributes = if cache.is_some() {
         scratch.attribute_key(trunk)?
     } else {
@@ -278,12 +338,13 @@ pub fn rehearse(
     let (results, timed_out) = compare(&scratch, trunk, trunk_keys, &budget, &mut cache)?;
     report.coverage.hit_time_limit = timed_out;
     report.coverage.heads_checked = results.len();
-    let eligible: Vec<_> = results
+    report.trunk = comparisons(results, &derived);
+    let eligible: Vec<_> = report
+        .trunk
         .iter()
-        .filter(|(_, result)| result.clean)
-        .map(|(key, _)| key.right_commit)
+        .filter(|comparison| !comparison.is_blocking())
+        .map(|comparison| comparison.right_commit.as_str())
         .collect();
-    report.trunk = comparisons(results);
     report.coverage.pairs_total = eligible
         .len()
         .saturating_mul(eligible.len().saturating_sub(1))
@@ -304,22 +365,64 @@ pub fn rehearse(
         let (results, timed_out) = compare(&scratch, trunk, keys, &budget, &mut cache)?;
         report.coverage.hit_time_limit = timed_out;
         report.coverage.pairs_checked = results.len();
-        report.pairs = comparisons(results);
+        report.pairs = comparisons(results, &derived);
     }
     if measure_landing_order && report.coverage.complete() {
-        report.landing_order = landing_order(&scratch, trunk, &eligible, &report.pairs, &budget)?;
+        report.landing_order =
+            landing_order(&scratch, trunk, &eligible, &report.pairs, &derived, &budget)?;
         report.coverage.hit_time_limit = report.landing_order.is_none();
     }
     Ok(report)
 }
 
-fn comparisons(results: Vec<(CacheKey<'_>, TrialMergeResult)>) -> Vec<Comparison> {
+fn classify_status(
+    clean: bool,
+    source_conflict_paths: &[String],
+    derived_conflicts: &[DerivedConflict],
+) -> ConflictStatus {
+    if clean {
+        ConflictStatus::Clean
+    } else if source_conflict_paths.is_empty() && !derived_conflicts.is_empty() {
+        ConflictStatus::DerivedOnly
+    } else {
+        ConflictStatus::Blocking
+    }
+}
+
+fn partition_conflicts(
+    result: &TrialMergeResult,
+    derived: &DerivedFileConfig,
+) -> (Vec<String>, Vec<DerivedConflict>) {
+    let mut source_conflict_paths = Vec::new();
+    let mut derived_conflicts = Vec::new();
+    for path in &result.conflict_paths {
+        if let Some(rule) = derived.rule_for(path) {
+            derived_conflicts.push(DerivedConflict {
+                path: path.clone(),
+                rule: rule.kind,
+            });
+        } else {
+            source_conflict_paths.push(path.clone());
+        }
+    }
+    (source_conflict_paths, derived_conflicts)
+}
+
+fn comparisons(
+    results: Vec<(CacheKey<'_>, TrialMergeResult)>,
+    derived: &DerivedFileConfig,
+) -> Vec<Comparison> {
     results
         .into_iter()
-        .map(|(key, result)| Comparison {
-            left_commit: key.left_commit.to_owned(),
-            right_commit: key.right_commit.to_owned(),
-            result,
+        .map(|(key, result)| {
+            let (source_conflict_paths, derived_conflicts) = partition_conflicts(&result, derived);
+            Comparison {
+                left_commit: key.left_commit.to_owned(),
+                right_commit: key.right_commit.to_owned(),
+                result,
+                source_conflict_paths,
+                derived_conflicts,
+            }
         })
         .collect()
 }
@@ -534,6 +637,63 @@ impl Repository {
         Ok((results, false))
     }
 
+    fn derived_config(&self, trunk: &str) -> Result<DerivedFileConfig, RehearsalError> {
+        let args = [
+            "ls-tree",
+            "--full-tree",
+            "--long",
+            "-z",
+            trunk,
+            "--",
+            CONFIG_PATH,
+        ];
+        let out = checked_output(&args, self.command(&args).output().map_err(GitError::from)?)?;
+        if out.is_empty() {
+            return Ok(DerivedFileConfig::default());
+        }
+        let entry = out.strip_suffix(&[0]).unwrap_or(&out);
+        let entry = std::str::from_utf8(entry)
+            .map_err(|err| RehearsalError::InvalidConfig(err.to_string()))?;
+        let (metadata, _) = entry
+            .split_once('\t')
+            .ok_or_else(|| RehearsalError::InvalidConfig("invalid Git tree entry".into()))?;
+        let mut fields = metadata.split_whitespace();
+        let (Some(mode), Some(kind), Some(oid), Some(size), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return Err(RehearsalError::InvalidConfig(
+                "invalid Git tree metadata".into(),
+            ));
+        };
+        if kind != "blob" || !matches!(mode, "100644" | "100755") {
+            return Err(RehearsalError::InvalidConfig(format!(
+                "{CONFIG_PATH} is not a regular file on trunk"
+            )));
+        }
+        let size: u64 = size
+            .parse()
+            .map_err(|_| RehearsalError::InvalidConfig("invalid derived config size".into()))?;
+        if size > MAX_DERIVED_CONFIG_BYTES {
+            return Err(RehearsalError::InvalidConfig(format!(
+                "{CONFIG_PATH} exceeds the size limit"
+            )));
+        }
+        let cat_args = ["cat-file", "blob", oid];
+        let bytes = checked_output(
+            &cat_args,
+            self.command(&cat_args).output().map_err(GitError::from)?,
+        )?;
+        parse_diff_rules(&bytes).map_err(|error| match error {
+            DerivedMergeError::InvalidConfig(detail) => RehearsalError::InvalidConfig(detail),
+            DerivedMergeError::Git(git) => RehearsalError::Git(git),
+            other => RehearsalError::InvalidConfig(other.to_string()),
+        })
+    }
+
     fn attribute_key(&self, commit: &str) -> Result<String, GitError> {
         let args = [
             "-c",
@@ -660,6 +820,7 @@ fn landing_order(
     trunk: &str,
     heads: &[&str],
     pairs: &[Comparison],
+    derived: &DerivedFileConfig,
     budget: &Budget,
 ) -> Result<Option<LandingComparison>, GitError> {
     let indices: std::collections::HashMap<_, _> = heads
@@ -668,29 +829,130 @@ fn landing_order(
         .map(|(i, &head)| (head, i))
         .collect();
     let mut direct = vec![false; heads.len()];
-    for pair in pairs.iter().filter(|pair| !pair.result.clean) {
+    for pair in pairs.iter().filter(|pair| pair.is_blocking()) {
         let later = indices[pair.left_commit.as_str()].max(indices[pair.right_commit.as_str()]);
         direct[later] = true;
     }
     let mut counts = LandingComparison::default();
     let mut base = trunk.to_owned();
-    for (&head, direct_conflict) in heads.iter().zip(direct) {
+    let mut iter = heads.iter().zip(direct);
+    while let Some((&head, direct_conflict)) = iter.next() {
         let (mut results, timed_out) =
             repo.merge(std::iter::once((base.as_str(), head)), &base, budget)?;
         if timed_out {
             return Ok(None);
         }
         let result = results.pop().expect("one result");
+        let (source_conflict_paths, derived_conflicts) = partition_conflicts(&result, derived);
+        let status = classify_status(result.clean, &source_conflict_paths, &derived_conflicts);
         counts.direct_conflicts += usize::from(direct_conflict);
-        counts.landing_order_conflicts += usize::from(!result.clean);
-        counts.only_in_landing_order += usize::from(!result.clean && !direct_conflict);
-        counts.only_in_direct += usize::from(result.clean && direct_conflict);
-        if let Some(tree) = result.tree_oid.filter(|_| result.clean) {
-            base = repo.commit(&tree, &base, head)?;
+        match status {
+            ConflictStatus::Clean => {
+                counts.only_in_direct += usize::from(direct_conflict);
+                if let Some(tree) = result.tree_oid {
+                    base = repo.commit(&tree, &base, head)?;
+                }
+            }
+            ConflictStatus::Blocking => {
+                counts.landing_order_conflicts += 1;
+                counts.only_in_landing_order += usize::from(!direct_conflict);
+            }
+            ConflictStatus::DerivedOnly => {
+                counts.stopped_on_derived_conflict = true;
+                for (_, remaining_direct) in iter {
+                    counts.direct_conflicts += usize::from(remaining_direct);
+                }
+                break;
+            }
         }
         if budget.remaining().is_none() {
             return Ok(None);
         }
     }
     Ok(Some(counts))
+}
+
+#[cfg(test)]
+mod classification_tests {
+    use super::*;
+    use forge_core::derived::DerivedFileRule;
+
+    fn config() -> DerivedFileConfig {
+        DerivedFileConfig {
+            files: vec![
+                DerivedFileRule {
+                    path: "file_size_ratchet.json".into(),
+                    kind: DerivedRuleKind::AddDifferences,
+                },
+                DerivedFileRule {
+                    path: "generated.json".into(),
+                    kind: DerivedRuleKind::Regenerate,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn classifies_clean_derived_only_mixed_and_empty_failure() {
+        let derived = config();
+        let clean = TrialMergeResult {
+            clean: true,
+            tree_oid: Some("0".repeat(40)),
+            conflict_paths: Vec::new(),
+        };
+        let (src, drv) = partition_conflicts(&clean, &derived);
+        assert_eq!(
+            classify_status(clean.clean, &src, &drv),
+            ConflictStatus::Clean
+        );
+
+        let derived_only = TrialMergeResult {
+            clean: false,
+            tree_oid: Some("0".repeat(40)),
+            conflict_paths: vec!["file_size_ratchet.json".into(), "generated.json".into()],
+        };
+        let (src, drv) = partition_conflicts(&derived_only, &derived);
+        assert!(src.is_empty());
+        assert_eq!(
+            drv,
+            vec![
+                DerivedConflict {
+                    path: "file_size_ratchet.json".into(),
+                    rule: DerivedRuleKind::AddDifferences,
+                },
+                DerivedConflict {
+                    path: "generated.json".into(),
+                    rule: DerivedRuleKind::Regenerate,
+                },
+            ]
+        );
+        assert_eq!(
+            classify_status(derived_only.clean, &src, &drv),
+            ConflictStatus::DerivedOnly
+        );
+
+        let mixed = TrialMergeResult {
+            clean: false,
+            tree_oid: Some("0".repeat(40)),
+            conflict_paths: vec!["file_size_ratchet.json".into(), "src.txt".into()],
+        };
+        let (src, drv) = partition_conflicts(&mixed, &derived);
+        assert_eq!(src, vec!["src.txt"]);
+        assert_eq!(drv.len(), 1);
+        assert_eq!(
+            classify_status(mixed.clean, &src, &drv),
+            ConflictStatus::Blocking
+        );
+
+        let empty_failure = TrialMergeResult {
+            clean: false,
+            tree_oid: Some("0".repeat(40)),
+            conflict_paths: Vec::new(),
+        };
+        let (src, drv) = partition_conflicts(&empty_failure, &derived);
+        assert_eq!(
+            classify_status(empty_failure.clean, &src, &drv),
+            ConflictStatus::Blocking
+        );
+    }
 }
