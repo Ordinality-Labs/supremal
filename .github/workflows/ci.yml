@@ -94,6 +94,18 @@ jobs:
           bash scripts/forgejo_gitea_test_env.sh both -- \
             cargo nextest run --locked -p forge-connect --test forgejo_connector --no-tests fail --run-ignored only
 
+  web-tests:
+    name: Web tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '22'
+      - name: Run web tests
+        run: node --test web/app.test.js
+
   offline-exit-drill:
     name: Offline exit drill
     runs-on: ubuntu-latest
@@ -128,7 +140,7 @@ jobs:
   merge-gate:
     name: merge-gate
     if: ${{ always() }}
-    needs: [linux, macos, windows, core-purity, dependencies, secrets, forgejo-gitea, offline-exit-drill]
+    needs: [linux, macos, windows, core-purity, dependencies, secrets, forgejo-gitea, web-tests, offline-exit-drill]
     runs-on: ubuntu-latest
     steps:
       - name: Require success from every job
@@ -140,11 +152,12 @@ jobs:
           DEPENDENCIES: ${{ needs.dependencies.result }}
           SECRET_SCAN: ${{ needs.secrets.result }}
           FORGEJO_GITEA: ${{ needs.forgejo-gitea.result }}
+          WEB_TESTS: ${{ needs.web-tests.result }}
           OFFLINE_EXIT_DRILL: ${{ needs.offline-exit-drill.result }}
         run: |
           set -euo pipefail
           failed=0
-          for job in LINUX MACOS WINDOWS CORE_PURITY DEPENDENCIES SECRET_SCAN FORGEJO_GITEA OFFLINE_EXIT_DRILL; do
+          for job in LINUX MACOS WINDOWS CORE_PURITY DEPENDENCIES SECRET_SCAN FORGEJO_GITEA WEB_TESTS OFFLINE_EXIT_DRILL; do
             if [[ "${!job}" != success ]]; then
               printf '%s: expected success, got %s\n' "$job" "${!job}" >&2
               failed=1
