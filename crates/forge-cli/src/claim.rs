@@ -5,7 +5,10 @@ use std::process::ExitCode;
 use forge_core::action::ActorRole;
 use forge_core::claim::Actor;
 use forge_server::why::WhyReplay;
-use forge_server::{claims, mcp::ClaimSession};
+use forge_server::{
+    claims,
+    mcp::{self, ClaimSession},
+};
 use forge_store::SqliteStore;
 use serde_json::{Map, Value};
 
@@ -93,6 +96,20 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
             }
         }
     }
+    if values.len() != claims::arguments(command).len() {
+        return Err(Usage);
+    }
+    if command == "mcp" && actor.is_none() {
+        if store.is_some() {
+            return Err(Usage);
+        }
+        let replay = events
+            .map(|path| WhyReplay::load(Path::new(path)).map_err(|_| Store))
+            .transpose()?;
+        mcp::serve_stdio_with_replay(io::stdin().lock(), io::stdout().lock(), replay.as_ref())
+            .map_err(|_| Store)?;
+        return Ok(None);
+    }
     let actor = if command == "claims" {
         Actor {
             name: "",
@@ -101,9 +118,6 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
     } else {
         actor.ok_or(Usage)?
     };
-    if values.len() != claims::arguments(command).len() {
-        return Err(Usage);
-    }
     let mut store =
         SqliteStore::open_claims(store.unwrap_or(DEFAULT_STORE_PATH)).map_err(|_| Store)?;
     if command == "mcp" {
