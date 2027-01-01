@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::atomic::Ordering;
 
 use forge_core::derived::DerivedFileConfig;
 use forge_core::diff::{
@@ -11,7 +12,10 @@ use forge_core::diff::{
     parse_unified_diff, relocate_comments,
 };
 
-use crate::{GitError, safe_git_command, validate_safe_rev};
+use crate::{
+    GitError, NEXT_TEMP_ID, ScratchGuard, create_private_dir, resolve_common_dir, safe_git_command,
+    validate_safe_rev,
+};
 
 pub type DiffError = GitError;
 
@@ -57,8 +61,261 @@ pub fn compare_since_last_review(
 ) -> Result<ReviewDiff, DiffError> {
     let (old_base_id, old_head_id) = (commit(repo, old_base)?, commit(repo, old_head)?);
     let (new_base_id, new_head_id) = (commit(repo, new_base)?, commit(repo, new_head)?);
-    let mut old = patch(repo, &old_base_id, &old_head_id, derived, limits)?;
-    let mut new = patch(repo, &new_base_id, &new_head_id, derived, limits)?;
+
+    let objects_dir = resolve_common_dir(repo)?.join("objects");
+    let scratch = create_diff_scratch_dir()?;
+    let scratch_objects = Some((scratch.path.as_path(), objects_dir.as_path()));
+
+    let mut review = match merge_tree_replay(
+        repo,
+        &scratch.path,
+        &objects_dir,
+        &old_base_id,
+        &old_head_id,
+        &new_base_id,
+    )? {
+        MergeTreeOutcome::Unsupported => {
+            let old = patch(repo, &old_base_id, &old_head_id, derived, limits)?;
+            let new = patch(repo, &new_base_id, &new_head_id, derived, limits)?;
+            fallback_since_last_review(
+                repo,
+                &old_base_id,
+                &old_head_id,
+                &new_base_id,
+                &new_head_id,
+                old_head,
+                new_base,
+                new_head,
+                old,
+                new,
+                limits,
+            )?
+        }
+        MergeTreeOutcome::Synthesized {
+            tree_oid,
+            conflict_paths,
+        } => {
+            let mut synthetic_files = patch_with_scratch(
+                repo,
+                scratch_objects,
+                &tree_oid,
+                &new_head_id,
+                derived,
+                limits,
+            )?;
+            let fallback_files = if conflict_paths.is_empty() {
+                Vec::new()
+            } else {
+                let old_patch = patch(repo, &old_base_id, &old_head_id, derived, limits)?;
+                let new_patch = patch(repo, &new_base_id, &new_head_id, derived, limits)?;
+                let fallback_paths = expand_conflict_paths(
+                    &conflict_paths,
+                    &synthetic_files,
+                    &old_patch,
+                    &new_patch,
+                );
+                synthetic_files.retain(|file| !file_touches_any(file, &fallback_paths));
+                let old_fallback = old_patch
+                    .into_iter()
+                    .filter(|file| file_touches_any(file, &fallback_paths))
+                    .collect();
+                let new_fallback = new_patch
+                    .into_iter()
+                    .filter(|file| file_touches_any(file, &fallback_paths))
+                    .collect();
+                fallback_since_last_review(
+                    repo,
+                    &old_base_id,
+                    &old_head_id,
+                    &new_base_id,
+                    &new_head_id,
+                    old_head,
+                    new_base,
+                    new_head,
+                    old_fallback,
+                    new_fallback,
+                    limits,
+                )?
+                .files
+            };
+
+            detect_moved_code(&mut synthetic_files, DEFAULT_MIN_MOVE_LINES);
+            for file in &mut synthetic_files {
+                load_images_with_scratch(
+                    repo,
+                    scratch_objects,
+                    &tree_oid,
+                    &new_head_id,
+                    file,
+                    limits,
+                )?;
+            }
+
+            let mut files = synthetic_files;
+            if !fallback_files.is_empty() {
+                files.extend(fallback_files);
+                files.sort_by(|a, b| {
+                    a.path
+                        .cmp(&b.path)
+                        .then_with(|| a.old_path.cmp(&b.old_path))
+                });
+            }
+            ReviewDiff {
+                base_rev: new_base.into(),
+                head_rev: new_head.into(),
+                compared_against_rev: Some(old_head.into()),
+                trunk_changes_removed: true,
+                total_files: files.len(),
+                total_additions: files.iter().map(|file| file.additions).sum(),
+                total_deletions: files.iter().map(|file| file.deletions).sum(),
+                files,
+                comments: Vec::new(),
+            }
+        }
+    };
+
+    drop(scratch);
+
+    if !anchors.is_empty() {
+        let rewrites = patch(repo, &old_head_id, &new_head_id, derived, limits)?;
+        let contents = anchor_contents(repo, &new_head_id, anchors, &rewrites, limits)?;
+        review.comments = relocate_comments(anchors, &rewrites, &contents);
+    }
+    Ok(review)
+}
+
+enum MergeTreeOutcome {
+    Synthesized {
+        tree_oid: String,
+        conflict_paths: BTreeSet<String>,
+    },
+    Unsupported,
+}
+
+fn create_diff_scratch_dir() -> Result<ScratchGuard, DiffError> {
+    let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let path =
+        std::env::temp_dir().join(format!("supremal-diff-scratch-{}-{id}", std::process::id()));
+    create_private_dir(&path)?;
+    Ok(ScratchGuard { path, _lease: None })
+}
+
+fn is_hex_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_unsupported_merge_tree_error(status: Option<i32>, stderr: &str) -> bool {
+    if status == Some(129) {
+        return true;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("unknown option")
+        || lower.contains("unrecognized")
+        || lower.contains("usage: git merge-tree")
+}
+
+fn merge_tree_replay(
+    repo: &Path,
+    scratch: &Path,
+    objects_dir: &Path,
+    old_base_id: &str,
+    old_head_id: &str,
+    new_base_id: &str,
+) -> Result<MergeTreeOutcome, DiffError> {
+    let merge_base_arg = format!("--merge-base={old_base_id}");
+    let args = [
+        "merge-tree",
+        "--write-tree",
+        &merge_base_arg,
+        "--name-only",
+        "--no-messages",
+        "-z",
+        old_head_id,
+        new_base_id,
+    ];
+    let output = git_with_scratch(repo, &args, Some((scratch, objects_dir))).output()?;
+    match output.status.code() {
+        Some(code @ (0 | 1)) => {
+            let mut fields = output.stdout.split(|&byte| byte == 0);
+            let Some(tree_bytes) = fields.next().filter(|tree| !tree.is_empty()) else {
+                return Ok(MergeTreeOutcome::Unsupported);
+            };
+            let tree_oid = String::from_utf8_lossy(tree_bytes).into_owned();
+            if !is_hex_oid(&tree_oid) {
+                return Ok(MergeTreeOutcome::Unsupported);
+            }
+            let conflict_paths: BTreeSet<String> = fields
+                .take_while(|path| !path.is_empty())
+                .map(|path| String::from_utf8_lossy(path).into_owned())
+                .collect();
+            if code == 1 && conflict_paths.is_empty() {
+                return Ok(MergeTreeOutcome::Unsupported);
+            }
+            Ok(MergeTreeOutcome::Synthesized {
+                tree_oid,
+                conflict_paths,
+            })
+        }
+        code => {
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            if is_unsupported_merge_tree_error(code, &stderr) {
+                Ok(MergeTreeOutcome::Unsupported)
+            } else {
+                Err(GitError::CommandFailed {
+                    args: args.iter().map(|s| (*s).into()).collect(),
+                    stderr,
+                })
+            }
+        }
+    }
+}
+
+fn file_touches_any(file: &FileDiff, paths: &BTreeSet<String>) -> bool {
+    paths.contains(&file.path)
+        || file
+            .old_path
+            .as_deref()
+            .is_some_and(|old| paths.contains(old))
+}
+
+fn expand_conflict_paths(
+    conflict_paths: &BTreeSet<String>,
+    synthetic: &[FileDiff],
+    old_patch: &[FileDiff],
+    new_patch: &[FileDiff],
+) -> BTreeSet<String> {
+    let mut expanded = conflict_paths.clone();
+    loop {
+        let mut changed = false;
+        for file in synthetic.iter().chain(old_patch).chain(new_patch) {
+            if file_touches_any(file, &expanded) {
+                changed |= expanded.insert(file.path.clone());
+                if let Some(old_path) = &file.old_path {
+                    changed |= expanded.insert(old_path.clone());
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    expanded
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fallback_since_last_review(
+    repo: &Path,
+    old_base_id: &str,
+    old_head_id: &str,
+    new_base_id: &str,
+    new_head_id: &str,
+    old_head: &str,
+    new_base: &str,
+    new_head: &str,
+    mut old: Vec<FileDiff>,
+    mut new: Vec<FileDiff>,
+    limits: &DiffLimits,
+) -> Result<ReviewDiff, DiffError> {
     let mut unchanged = BTreeSet::new();
     let new_by_path: BTreeMap<_, _> = new.iter().map(|file| (file.path.as_str(), file)).collect();
     for file in &old {
@@ -68,12 +325,12 @@ pub fn compare_since_last_review(
                 && (matches!(file.change_kind, FileChangeKind::Added)
                     || same_entry(
                         repo,
-                        &old_base_id,
-                        &new_base_id,
+                        old_base_id,
+                        new_base_id,
                         file.old_path.as_deref().unwrap_or(&file.path),
                     )?)
                 && (matches!(file.change_kind, FileChangeKind::Deleted)
-                    || same_entry(repo, &old_head_id, &new_head_id, &file.path)?)
+                    || same_entry(repo, old_head_id, new_head_id, &file.path)?)
             {
                 unchanged.insert(file.path.clone());
             }
@@ -82,10 +339,10 @@ pub fn compare_since_last_review(
                 || file.old_path.is_some() && current.old_path == file.old_path
         }) && adopted_by_trunk(
             repo,
-            &old_base_id,
-            &old_head_id,
-            &new_base_id,
-            &new_head_id,
+            old_base_id,
+            old_head_id,
+            new_base_id,
+            new_head_id,
             file,
         )? {
             unchanged.insert(file.path.clone());
@@ -95,7 +352,6 @@ pub fn compare_since_last_review(
     new.retain(|file| !unchanged.contains(&file.path));
     let mut review = diff_since_last_review(&old, &new, old_head, new_head);
     review.base_rev = new_base.into();
-    detect_moved_code(&mut review.files, DEFAULT_MIN_MOVE_LINES);
     for file in &mut review.files {
         if matches!(file.file_kind, FileKind::Image { .. }) {
             let reviewed = old
@@ -103,18 +359,12 @@ pub fn compare_since_last_review(
                 .find(|old| old.path == file.path || file.old_path.as_deref() == Some(&old.path));
             if let Some(reviewed) = reviewed {
                 file.image_old =
-                    image_blob(repo, &old_head_id, &reviewed.path, limits.max_image_bytes)?;
-                file.image_new =
-                    image_blob(repo, &new_head_id, &file.path, limits.max_image_bytes)?;
+                    image_blob(repo, old_head_id, &reviewed.path, limits.max_image_bytes)?;
+                file.image_new = image_blob(repo, new_head_id, &file.path, limits.max_image_bytes)?;
             } else {
-                load_images(repo, &new_base_id, &new_head_id, file, limits)?;
+                load_images(repo, new_base_id, new_head_id, file, limits)?;
             }
         }
-    }
-    if !anchors.is_empty() {
-        let rewrites = patch(repo, &old_head_id, &new_head_id, derived, limits)?;
-        let contents = anchor_contents(repo, &new_head_id, anchors, &rewrites, limits)?;
-        review.comments = relocate_comments(anchors, &rewrites, &contents);
     }
     Ok(review)
 }
@@ -181,11 +431,19 @@ pub fn read_derived_config(repo: &Path, revision: &str) -> Result<DerivedFileCon
         .map_err(|error| GitError::InvalidArg(error.to_string()))
 }
 
-fn git(repo: &Path, args: &[&str]) -> Command {
-    let mut cmd = safe_git_command(Some(repo), args, None, false);
+fn git_with_scratch(
+    repo: &Path,
+    args: &[&str],
+    scratch_objects: Option<(&Path, &Path)>,
+) -> Command {
+    let mut cmd = safe_git_command(Some(repo), args, scratch_objects, false);
     cmd.env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "");
     cmd
+}
+
+fn git(repo: &Path, args: &[&str]) -> Command {
+    git_with_scratch(repo, args, None)
 }
 
 fn checked(args: &[&str], output: Output) -> Result<Vec<u8>, DiffError> {
@@ -205,7 +463,7 @@ fn commit(repo: &Path, revision: &str) -> Result<String, DiffError> {
     let args = ["rev-parse", "--verify", "--end-of-options", &rev];
     let data = checked(&args, git(repo, &args).output()?)?;
     let oid = std::str::from_utf8(&data).unwrap_or_default().trim();
-    if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_hex_oid(oid) {
         return Err(GitError::InvalidArg(
             "Git did not return a commit ID".into(),
         ));
@@ -215,6 +473,17 @@ fn commit(repo: &Path, revision: &str) -> Result<String, DiffError> {
 
 fn patch(
     repo: &Path,
+    base: &str,
+    head: &str,
+    derived: &DerivedFileConfig,
+    limits: &DiffLimits,
+) -> Result<Vec<FileDiff>, DiffError> {
+    patch_with_scratch(repo, None, base, head, derived, limits)
+}
+
+fn patch_with_scratch(
+    repo: &Path,
+    scratch_objects: Option<(&Path, &Path)>,
     base: &str,
     head: &str,
     derived: &DerivedFileConfig,
@@ -238,7 +507,10 @@ fn patch(
         head,
         "--",
     ];
-    let bytes = checked(&args, git(repo, &args).output()?)?;
+    let bytes = checked(
+        &args,
+        git_with_scratch(repo, &args, scratch_objects).output()?,
+    )?;
     Ok(parse_unified_diff(
         &String::from_utf8_lossy(&bytes),
         derived,
@@ -247,17 +519,29 @@ fn patch(
 }
 
 fn blob_size(repo: &Path, revision: &str, path: &str) -> Result<Option<usize>, DiffError> {
+    blob_size_with_scratch(repo, None, revision, path)
+}
+
+fn blob_size_with_scratch(
+    repo: &Path,
+    scratch_objects: Option<(&Path, &Path)>,
+    revision: &str,
+    path: &str,
+) -> Result<Option<usize>, DiffError> {
     if path.contains('\0') {
         return Ok(None);
     }
     let object = format!("{revision}:{path}");
     let args = ["cat-file", "-t", &object];
-    let output = git(repo, &args).output()?;
+    let output = git_with_scratch(repo, &args, scratch_objects).output()?;
     if !output.status.success() || output.stdout.trim_ascii() != b"blob" {
         return Ok(None);
     }
     let args = ["cat-file", "-s", &object];
-    let size = checked(&args, git(repo, &args).output()?)?;
+    let size = checked(
+        &args,
+        git_with_scratch(repo, &args, scratch_objects).output()?,
+    )?;
     std::str::from_utf8(&size)
         .unwrap_or_default()
         .trim()
@@ -267,6 +551,15 @@ fn blob_size(repo: &Path, revision: &str, path: &str) -> Result<Option<usize>, D
 }
 
 fn show_blob(repo: &Path, revision: &str, path: &str) -> Result<Vec<u8>, DiffError> {
+    show_blob_with_scratch(repo, None, revision, path)
+}
+
+fn show_blob_with_scratch(
+    repo: &Path,
+    scratch_objects: Option<(&Path, &Path)>,
+    revision: &str,
+    path: &str,
+) -> Result<Vec<u8>, DiffError> {
     let object = format!("{revision}:{path}");
     let args = [
         "show",
@@ -276,11 +569,25 @@ fn show_blob(repo: &Path, revision: &str, path: &str) -> Result<Vec<u8>, DiffErr
         &object,
         "--",
     ];
-    checked(&args, git(repo, &args).output()?)
+    checked(
+        &args,
+        git_with_scratch(repo, &args, scratch_objects).output()?,
+    )
 }
 
 fn load_images(
     repo: &Path,
+    base: &str,
+    head: &str,
+    file: &mut FileDiff,
+    limits: &DiffLimits,
+) -> Result<(), DiffError> {
+    load_images_with_scratch(repo, None, base, head, file, limits)
+}
+
+fn load_images_with_scratch(
+    repo: &Path,
+    scratch_objects: Option<(&Path, &Path)>,
     base: &str,
     head: &str,
     file: &mut FileDiff,
@@ -291,10 +598,17 @@ fn load_images(
     }
     if file.change_kind != FileChangeKind::Added {
         let path = file.old_path.as_deref().unwrap_or(&file.path);
-        file.image_old = image_blob(repo, base, path, limits.max_image_bytes)?;
+        file.image_old =
+            image_blob_with_scratch(repo, scratch_objects, base, path, limits.max_image_bytes)?;
     }
     if file.change_kind != FileChangeKind::Deleted {
-        file.image_new = image_blob(repo, head, &file.path, limits.max_image_bytes)?;
+        file.image_new = image_blob_with_scratch(
+            repo,
+            scratch_objects,
+            head,
+            &file.path,
+            limits.max_image_bytes,
+        )?;
     }
     Ok(())
 }
@@ -305,17 +619,32 @@ fn image_blob(
     path: &str,
     limit: usize,
 ) -> Result<Option<ImageBlob>, DiffError> {
+    image_blob_with_scratch(repo, None, rev, path, limit)
+}
+
+fn image_blob_with_scratch(
+    repo: &Path,
+    scratch_objects: Option<(&Path, &Path)>,
+    rev: &str,
+    path: &str,
+    limit: usize,
+) -> Result<Option<ImageBlob>, DiffError> {
     let FileKind::Image { mime } = classify_file_kind(path, false) else {
         return Ok(None);
     };
-    let Some(byte_size) = blob_size(repo, rev, path)? else {
+    let Some(byte_size) = blob_size_with_scratch(repo, scratch_objects, rev, path)? else {
         return Ok(None);
     };
     let truncated = byte_size > limit;
     let data_base64 = if truncated {
         None
     } else {
-        Some(base64(&show_blob(repo, rev, path)?))
+        Some(base64(&show_blob_with_scratch(
+            repo,
+            scratch_objects,
+            rev,
+            path,
+        )?))
     };
     Ok(Some(ImageBlob {
         mime,
@@ -802,6 +1131,318 @@ mod tests {
         assert!(matches!(
             commit(&repo.0.path, "missing"),
             Err(GitError::CommandFailed { .. })
+        ));
+    }
+
+    fn numbered_lines(prefix: &str, count: usize) -> String {
+        let mut out = String::new();
+        for i in 1..=count {
+            out.push_str(&format!("{prefix} {i}\n"));
+        }
+        out
+    }
+
+    fn snapshot_tree(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+        fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<std::path::PathBuf, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let rel = path.strip_prefix(base).unwrap().to_path_buf();
+                if path.is_dir() {
+                    walk(base, &path, out);
+                } else {
+                    out.insert(rel, fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    #[test]
+    fn partial_hunk_edit_across_twenty_line_trunk_shift_emits_single_line_diff_without_moves() {
+        let repo = Repo::new();
+        let mut base_lines: Vec<String> = (1..=30).map(|i| format!("orig line {i}")).collect();
+        repo.put("code.txt", format!("{}\n", base_lines.join("\n")));
+        let old_base = repo.commit();
+
+        repo.git(&["checkout", "-b", "review"]);
+        let mut reviewed_lines = base_lines.clone();
+        for (i, line) in reviewed_lines.iter_mut().enumerate().take(20).skip(10) {
+            *line = format!("reviewed line {}", i + 1);
+        }
+        repo.put("code.txt", format!("{}\n", reviewed_lines.join("\n")));
+        let old_head = repo.commit();
+
+        repo.git(&["checkout", "main"]);
+        let mut trunk_lines: Vec<String> = (1..=20).map(|i| format!("trunk header {i}")).collect();
+        trunk_lines.append(&mut base_lines);
+        repo.put("code.txt", format!("{}\n", trunk_lines.join("\n")));
+        let new_base = repo.commit();
+
+        repo.git(&["checkout", "review"]);
+        repo.git(&["rebase", "main"]);
+        let mut updated_lines: Vec<String> =
+            (1..=20).map(|i| format!("trunk header {i}")).collect();
+        updated_lines.extend(reviewed_lines);
+        // Edit 1 line inside the 10-line reviewed hunk (1-based line 35 in new revision).
+        updated_lines[34] = "reviewed line 15 updated".into();
+        repo.put("code.txt", format!("{}\n", updated_lines.join("\n")));
+        repo.commit();
+
+        let review = repo.since(&old_base, &old_head, &new_base, &[]);
+        assert_eq!(review.total_files, 1);
+        assert_eq!(review.total_additions, 1);
+        assert_eq!(review.total_deletions, 1);
+        let file = &review.files[0];
+        assert_eq!(file.path, "code.txt");
+        assert_eq!(file.hunks.len(), 1);
+        let hunk = &file.hunks[0];
+        assert!(hunk.lines.iter().all(|line| !matches!(
+            line.kind,
+            DiffLineKind::MovedFrom { .. } | DiffLineKind::MovedTo { .. }
+        )));
+        let removed = hunk
+            .lines
+            .iter()
+            .find(|line| line.kind == DiffLineKind::Removed)
+            .unwrap();
+        let added = hunk
+            .lines
+            .iter()
+            .find(|line| line.kind == DiffLineKind::Added)
+            .unwrap();
+        assert_eq!(removed.text, "reviewed line 15");
+        assert_eq!(added.text, "reviewed line 15 updated");
+        assert_eq!(removed.old_line, Some(35));
+        assert_eq!(added.new_line, Some(35));
+    }
+
+    #[test]
+    fn renaming_modified_file_with_zero_content_edits_across_rebase_emits_pure_rename() {
+        let repo = Repo::new();
+        let base_content = numbered_lines("stable line", 15);
+        repo.put("original.txt", &base_content);
+        let old_base = repo.commit();
+
+        repo.git(&["checkout", "-b", "review"]);
+        let modified = base_content.replace("stable line 10", "modified line 10");
+        repo.put("original.txt", &modified);
+        let old_head = repo.commit();
+
+        repo.git(&["checkout", "main"]);
+        let trunk_shifted = format!("trunk top 1\ntrunk top 2\n{base_content}");
+        repo.put("original.txt", &trunk_shifted);
+        let new_base = repo.commit();
+
+        repo.git(&["checkout", "review"]);
+        repo.git(&["rebase", "main"]);
+        repo.git(&["mv", "original.txt", "renamed.txt"]);
+        repo.commit();
+
+        let review = repo.since(&old_base, &old_head, &new_base, &[]);
+        assert_eq!(review.total_files, 1);
+        assert_eq!(review.total_additions, 0);
+        assert_eq!(review.total_deletions, 0);
+        let file = &review.files[0];
+        assert_eq!(file.path, "renamed.txt");
+        assert_eq!(file.old_path.as_deref(), Some("original.txt"));
+        assert!(matches!(
+            file.change_kind,
+            FileChangeKind::Renamed { ref from, similarity: 100 } if from == "original.txt"
+        ));
+        assert!(file.hunks.is_empty());
+    }
+
+    #[test]
+    fn partial_and_whole_hunk_trunk_adoption_emit_zero_false_reverts() {
+        let repo = Repo::new();
+        let mut partial_base: Vec<String> = (1..=25).map(|i| format!("partial {i}")).collect();
+        let mut whole_base: Vec<String> = (1..=25).map(|i| format!("whole {i}")).collect();
+        repo.put("partial.txt", format!("{}\n", partial_base.join("\n")));
+        repo.put("whole.txt", format!("{}\n", whole_base.join("\n")));
+        let old_base = repo.commit();
+
+        repo.git(&["checkout", "-b", "review"]);
+        let mut partial_branch = partial_base.clone();
+        partial_branch[2] = "partial 3 branch".into();
+        partial_branch[21] = "partial 22 branch".into();
+        let mut whole_branch = whole_base.clone();
+        whole_branch[4] = "whole 5 branch".into();
+        repo.put("partial.txt", format!("{}\n", partial_branch.join("\n")));
+        repo.put("whole.txt", format!("{}\n", whole_branch.join("\n")));
+        let old_head = repo.commit();
+
+        repo.git(&["checkout", "main"]);
+        // Trunk adopts 1 of 2 hunks in partial.txt, and adopts the whole hunk in whole.txt
+        // alongside an unrelated trunk edit.
+        partial_base[2] = "partial 3 branch".into();
+        whole_base[4] = "whole 5 branch".into();
+        whole_base[20] = "whole 21 unrelated trunk edit".into();
+        repo.put("partial.txt", format!("{}\n", partial_base.join("\n")));
+        repo.put("whole.txt", format!("{}\n", whole_base.join("\n")));
+        let new_base = repo.commit();
+
+        repo.git(&["checkout", "review"]);
+        repo.git(&["rebase", "main"]);
+
+        let review = repo.since(&old_base, &old_head, &new_base, &[]);
+        assert_eq!(review.total_files, 0);
+        assert!(review.files.is_empty());
+    }
+
+    #[test]
+    fn merged_hunks_via_trunk_deletion_and_shifted_duplicate_edits_emit_zero_spurious_hunks() {
+        let repo = Repo::new();
+        let merge_base = concat!(
+            "head 1\nhead 2\nhead 3\n",
+            "first target\n",
+            "middle 1\nmiddle 2\nmiddle 3\nmiddle 4\nmiddle 5\nmiddle 6\nmiddle 7\n",
+            "second target\n",
+            "tail 1\ntail 2\ntail 3\n"
+        );
+        let dup_base = concat!(
+            "section a\nctx a1\nkeep a\nitem = 1\nctx a2\n",
+            "spacer 1\nspacer 2\nspacer 3\nspacer 4\nspacer 5\nspacer 6\nspacer 7\n",
+            "section b\nctx b1\nkeep b\nitem = 1\nctx b2\n"
+        );
+        repo.put("merge.txt", merge_base);
+        repo.put("dup.txt", dup_base);
+        let old_base = repo.commit();
+
+        repo.git(&["checkout", "-b", "review"]);
+        repo.put(
+            "merge.txt",
+            merge_base
+                .replace("first target", "first reviewed")
+                .replace("second target", "second reviewed"),
+        );
+        repo.put("dup.txt", dup_base.replace("item = 1", "item = 2"));
+        let old_head = repo.commit();
+
+        repo.git(&["checkout", "main"]);
+        // Delete middle lines so the two branch hunks merge into one hunk after rebase.
+        repo.put(
+            "merge.txt",
+            merge_base.replace("middle 2\nmiddle 3\nmiddle 4\nmiddle 5\nmiddle 6\n", ""),
+        );
+        // Shift context near one of the duplicate edits.
+        repo.put(
+            "dup.txt",
+            dup_base.replace("ctx b1\n", "trunk shifted ctx b1\n"),
+        );
+        let new_base = repo.commit();
+
+        repo.git(&["checkout", "review"]);
+        repo.git(&["rebase", "main"]);
+
+        let review = repo.since(&old_base, &old_head, &new_base, &[]);
+        assert_eq!(review.total_files, 0);
+        assert!(review.files.is_empty());
+    }
+
+    #[test]
+    fn conflict_on_one_file_uses_clean_synthetic_diff_for_others_and_never_leaks_markers() {
+        let repo = Repo::new();
+        let mut clean_base: Vec<String> = (1..=30).map(|i| format!("clean {i}")).collect();
+        repo.put("clean.txt", format!("{}\n", clean_base.join("\n")));
+        repo.put("conflict.txt", "header\nshared line\nfooter\n");
+        let old_base = repo.commit();
+
+        repo.git(&["checkout", "-b", "review"]);
+        let mut clean_reviewed = clean_base.clone();
+        for (i, line) in clean_reviewed.iter_mut().enumerate().take(20).skip(10) {
+            *line = format!("clean reviewed {}", i + 1);
+        }
+        repo.put("clean.txt", format!("{}\n", clean_reviewed.join("\n")));
+        repo.put("conflict.txt", "header\nbranch version\nfooter\n");
+        let old_head = repo.commit();
+
+        repo.git(&["checkout", "main"]);
+        let mut clean_trunk: Vec<String> = (1..=20).map(|i| format!("trunk top {i}")).collect();
+        clean_trunk.append(&mut clean_base);
+        repo.put("clean.txt", format!("{}\n", clean_trunk.join("\n")));
+        repo.put("conflict.txt", "header\ntrunk version\nfooter\n");
+        let new_base = repo.commit();
+
+        // Simulate a resolved rebase on top of new_base with a 1-line follow-up edit in clean.txt.
+        repo.git(&["checkout", "-B", "review", &new_base]);
+        let mut clean_final: Vec<String> = (1..=20).map(|i| format!("trunk top {i}")).collect();
+        clean_final.extend(clean_reviewed);
+        clean_final[34] = "clean reviewed 15 edited".into();
+        repo.put("clean.txt", format!("{}\n", clean_final.join("\n")));
+        repo.put("conflict.txt", "header\nresolved version\nfooter\n");
+        repo.commit();
+
+        let review = repo.since(&old_base, &old_head, &new_base, &[]);
+        assert_eq!(review.total_files, 2);
+        let clean = review.files.iter().find(|f| f.path == "clean.txt").unwrap();
+        assert_eq!((clean.additions, clean.deletions), (1, 1));
+        assert!(
+            clean
+                .hunks
+                .iter()
+                .flat_map(|h| &h.lines)
+                .all(|line| !matches!(
+                    line.kind,
+                    DiffLineKind::MovedFrom { .. } | DiffLineKind::MovedTo { .. }
+                ))
+        );
+        let conflict = review
+            .files
+            .iter()
+            .find(|f| f.path == "conflict.txt")
+            .unwrap();
+        assert!(!conflict.hunks.is_empty());
+        for file in &review.files {
+            for hunk in &file.hunks {
+                for line in &hunk.lines {
+                    assert!(
+                        !line.text.starts_with("<<<<<<<")
+                            && !line.text.starts_with("=======")
+                            && !line.text.starts_with(">>>>>>>"),
+                        "conflict marker leaked in {}: {:?}",
+                        file.path,
+                        line.text
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compare_since_last_review_leaves_repo_byte_identical_and_cleans_scratch_dirs() {
+        let (repo, old_base, old_head, new_base) = rebased();
+        repo.put("after.txt", "new edit\n");
+        repo.commit();
+
+        let scratch = create_diff_scratch_dir().unwrap();
+        let scratch_path = scratch.path.clone();
+        assert!(scratch_path.is_dir());
+        drop(scratch);
+        assert!(!scratch_path.exists());
+
+        let before_repo = snapshot_tree(&repo.0.path);
+        let review = repo.since(&old_base, &old_head, &new_base, &[]);
+        assert_eq!(review.total_files, 1);
+        let after_repo = snapshot_tree(&repo.0.path);
+        assert_eq!(before_repo, after_repo);
+    }
+
+    #[test]
+    fn detects_unsupported_merge_tree_errors_for_fallback() {
+        assert!(is_unsupported_merge_tree_error(
+            Some(129),
+            "error: unknown option `merge-base'"
+        ));
+        assert!(is_unsupported_merge_tree_error(
+            Some(1),
+            "usage: git merge-tree <base-tree> <branch1> <branch2>"
+        ));
+        assert!(!is_unsupported_merge_tree_error(
+            Some(128),
+            "fatal: not a git repository"
         ));
     }
 }

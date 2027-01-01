@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::fmt;
-use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -10,8 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::{
-    GitError, NEXT_TEMP_ID, ScratchGuard, TrialMergeResult, resolve_common_dir, run_git,
-    safe_git_command, validate_safe_rev,
+    GitError, NEXT_TEMP_ID, ScratchGuard, TrialMergeResult, create_private_dir, resolve_common_dir,
+    run_git, safe_git_command, validate_safe_rev,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -584,19 +583,10 @@ impl Repository {
     }
 }
 
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new().mode(0o700).create(path)
-    }
-    #[cfg(not(unix))]
-    fs::create_dir(path)
-}
-
 #[cfg(all(test, unix))]
 #[test]
 fn scratch_directory_is_private() {
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
     let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);

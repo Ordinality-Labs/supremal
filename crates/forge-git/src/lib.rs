@@ -818,6 +818,16 @@ fn remove_children(dir: &Path) -> Result<(), GitError> {
     Ok(())
 }
 
+pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(path)
+}
+
 pub(crate) fn remove_dir_force(path: &Path) -> Result<(), GitError> {
     if !path.exists() {
         return Ok(());

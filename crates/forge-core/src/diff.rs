@@ -774,6 +774,8 @@ fn same_change_kind(old: &FileDiff, new: &FileDiff) -> bool {
         | (FileChangeKind::Copied { from: a, .. }, FileChangeKind::Copied { from: b, .. }) => {
             a == b
         }
+        (FileChangeKind::Modified, FileChangeKind::Renamed { from, .. }) => from == &old.path,
+        (FileChangeKind::Renamed { .. }, FileChangeKind::Modified) => old.path == new.path,
         (a, b) => a == b,
     }
 }
@@ -1401,6 +1403,48 @@ mod tests {
                 similarity: 100
             }
         );
+    }
+
+    #[test]
+    fn modified_to_renamed_matches_unchanged_hunks_and_reports_only_new_edits() {
+        let old = parse("diff --git a/a.rs b/a.rs\n@@ -1,3 +1,3 @@\n top\n-old\n+new\n bottom\n");
+        let renamed_same = parse(concat!(
+            "diff --git a/a.rs b/b.rs\n",
+            "similarity index 90%\n",
+            "rename from a.rs\n",
+            "rename to b.rs\n",
+            "@@ -1,3 +1,3 @@\n top\n-old\n+new\n bottom\n"
+        ));
+        let review = diff_since_last_review(&old, &renamed_same, "old", "new");
+        assert_eq!(review.total_files, 1);
+        assert_eq!(review.files[0].path, "b.rs");
+        assert_eq!(review.files[0].old_path.as_deref(), Some("a.rs"));
+        assert!(matches!(
+            review.files[0].change_kind,
+            FileChangeKind::Renamed { ref from, .. } if from == "a.rs"
+        ));
+        assert!(review.files[0].hunks.is_empty());
+        assert_eq!((review.total_additions, review.total_deletions), (0, 0));
+
+        let renamed_with_extra = parse(concat!(
+            "diff --git a/a.rs b/b.rs\n",
+            "similarity index 85%\n",
+            "rename from a.rs\n",
+            "rename to b.rs\n",
+            "@@ -1,3 +1,3 @@\n top\n-old\n+new\n bottom\n",
+            "@@ -20,3 +20,3 @@\n a\n-x\n+y\n b\n"
+        ));
+        let review = diff_since_last_review(&old, &renamed_with_extra, "old", "new");
+        assert_eq!(review.total_files, 1);
+        assert_eq!(review.files[0].hunks.len(), 1);
+        assert_eq!(review.files[0].hunks[0], renamed_with_extra[0].hunks[1]);
+        assert_eq!((review.total_additions, review.total_deletions), (1, 1));
+
+        let modified_after_trunk_rename =
+            parse("diff --git a/b.rs b/b.rs\n@@ -1,3 +1,3 @@\n top\n-old\n+new\n bottom\n");
+        let review =
+            diff_since_last_review(&renamed_same, &modified_after_trunk_rename, "old", "new");
+        assert!(review.files.is_empty());
     }
 
     #[test]
