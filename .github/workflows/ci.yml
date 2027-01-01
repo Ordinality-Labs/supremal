@@ -94,10 +94,41 @@ jobs:
           bash scripts/forgejo_gitea_test_env.sh both -- \
             cargo nextest run --locked -p forge-connect --test forgejo_connector --no-tests fail --run-ignored only
 
+  offline-exit-drill:
+    name: Offline exit drill
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build sup binary
+        run: cargo build --locked -p forge-cli --bin sup
+      - name: Seed reference fixture
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/exit-drill-fixture"
+          python3 scripts/seed_exit_drill_store.py \
+            --sup target/debug/sup \
+            --data-dir "${RUNNER_TEMP}/exit-drill-fixture"
+      - name: Run offline exit drill and Git bundle verification with network isolated
+        run: |
+          set -euo pipefail
+          SUP_BIN="$(pwd)/target/debug/sup"
+          FIXTURE_DIR="${RUNNER_TEMP}/exit-drill-fixture"
+          BUNDLE_DIR="${RUNNER_TEMP}/exit-drill-bundle"
+          VERIFY_GIT="${RUNNER_TEMP}/exit-drill-verify-git"
+          rm -rf "${BUNDLE_DIR}" "${VERIFY_GIT}"
+          unshare -rn bash -euo pipefail -c '
+            ip link set lo up
+            "$1" backup exit-drill --data-dir "$2" --json
+            "$1" export --output "$3" --data-dir "$2" --json
+            git init --bare "$4" >/dev/null
+            git --git-dir="$4" bundle verify "$3/git/default.bundle"
+          ' _ "${SUP_BIN}" "${FIXTURE_DIR}" "${BUNDLE_DIR}" "${VERIFY_GIT}"
+
   merge-gate:
     name: merge-gate
     if: ${{ always() }}
-    needs: [linux, macos, windows, core-purity, dependencies, secrets, forgejo-gitea]
+    needs: [linux, macos, windows, core-purity, dependencies, secrets, forgejo-gitea, offline-exit-drill]
     runs-on: ubuntu-latest
     steps:
       - name: Require success from every job
@@ -109,10 +140,11 @@ jobs:
           DEPENDENCIES: ${{ needs.dependencies.result }}
           SECRET_SCAN: ${{ needs.secrets.result }}
           FORGEJO_GITEA: ${{ needs.forgejo-gitea.result }}
+          OFFLINE_EXIT_DRILL: ${{ needs.offline-exit-drill.result }}
         run: |
           set -euo pipefail
           failed=0
-          for job in LINUX MACOS WINDOWS CORE_PURITY DEPENDENCIES SECRET_SCAN FORGEJO_GITEA; do
+          for job in LINUX MACOS WINDOWS CORE_PURITY DEPENDENCIES SECRET_SCAN FORGEJO_GITEA OFFLINE_EXIT_DRILL; do
             if [[ "${!job}" != success ]]; then
               printf '%s: expected success, got %s\n' "$job" "${!job}" >&2
               failed=1

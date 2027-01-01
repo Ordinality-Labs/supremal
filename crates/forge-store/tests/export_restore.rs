@@ -10,8 +10,8 @@ use forge_store::backup::{
     BackupState, configure_backup_schedule, run_scheduled_backup, test_restore_backup,
 };
 use forge_store::export::{
-    EXPORT_FORMAT_VERSION, ExportOptions, ExportSource, compute_inventory, export_bundle,
-    restore_bundle, verify_bundle,
+    EXPORT_FORMAT_VERSION, ExportOptions, ExportSource, compare_bundles, compute_inventory,
+    export_bundle, restore_bundle, verify_bundle,
 };
 use forge_store::roles::{FileStore, GitDataStore, GitObjectKind, RecordsStore};
 use forge_store::{
@@ -561,4 +561,177 @@ fn scheduled_backups_retention_and_tested_restore_tracking() {
 
     let _ = fs::remove_dir_all(&src);
     let _ = fs::remove_dir_all(&backups);
+}
+
+#[test]
+fn compare_bundles_passes_across_roundtrip_timestamps_and_repacked_git_bundles() {
+    let src = temp_dir("cmp-roundtrip-src");
+    let bundle_a = temp_dir("cmp-roundtrip-a");
+    let restored = temp_dir("cmp-roundtrip-restored");
+    let bundle_b = temp_dir("cmp-roundtrip-b");
+
+    let _ = seed_reference_workload(&src);
+    let source = ExportSource::from_data_root(&src);
+    export_bundle(
+        &source,
+        &bundle_a,
+        ExportOptions {
+            exported_at_ms: 1_700_000_010_000,
+        },
+    )
+    .unwrap();
+
+    restore_bundle(&bundle_a, &restored).unwrap();
+
+    // Repack the restored bare Git repository to exercise packfile variance.
+    let repack = Command::new("git")
+        .arg("--git-dir")
+        .arg(restored.join("git"))
+        .args(["repack", "-ad"])
+        .output()
+        .unwrap();
+    assert!(
+        repack.status.success(),
+        "git repack failed: {}",
+        String::from_utf8_lossy(&repack.stderr)
+    );
+
+    let restored_source = ExportSource::from_data_root(&restored);
+    export_bundle(
+        &restored_source,
+        &bundle_b,
+        ExportOptions {
+            exported_at_ms: 1_700_000_999_999,
+        },
+    )
+    .unwrap();
+
+    let report = compare_bundles(&bundle_a, &bundle_b).unwrap();
+    assert!(
+        report.equivalent,
+        "expected semantic equivalence, got mismatches: {:?}",
+        report.mismatches
+    );
+    assert!(report.mismatches.is_empty());
+    assert_ne!(report.left_exported_at_ms, report.right_exported_at_ms);
+    assert_eq!(report.compared_git_repositories, 1);
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle_a);
+    let _ = fs::remove_dir_all(&restored);
+    let _ = fs::remove_dir_all(&bundle_b);
+}
+
+#[test]
+fn compare_bundles_reports_exact_mismatches_for_record_file_and_git_ref() {
+    let src = temp_dir("cmp-diff-src");
+    let bundle_base = temp_dir("cmp-diff-base");
+    let bundle_record = temp_dir("cmp-diff-record");
+    let bundle_file = temp_dir("cmp-diff-file");
+    let bundle_git = temp_dir("cmp-diff-git");
+
+    let _ = seed_reference_workload(&src);
+    let source = ExportSource::from_data_root(&src);
+    export_bundle(
+        &source,
+        &bundle_base,
+        ExportOptions {
+            exported_at_ms: 1_700_000_010_000,
+        },
+    )
+    .unwrap();
+
+    // 1. Differing record row (observations)
+    {
+        let mut store = SqliteStore::open(src.join("supremal.db")).unwrap();
+        store
+            .append_observation(&obs(
+                "obs-extra",
+                1_700_000_050_000,
+                r#"{"kind":"pr","number":99}"#,
+            ))
+            .unwrap();
+    }
+    export_bundle(
+        &source,
+        &bundle_record,
+        ExportOptions {
+            exported_at_ms: 1_700_000_020_000,
+        },
+    )
+    .unwrap();
+    let rec_report = compare_bundles(&bundle_base, &bundle_record).unwrap();
+    assert!(!rec_report.equivalent);
+    assert!(
+        rec_report
+            .mismatches
+            .iter()
+            .any(|m| m.target == "records/observations.jsonl"),
+        "expected records/observations.jsonl mismatch, got: {:?}",
+        rec_report.mismatches
+    );
+
+    // 2. Differing file blob
+    let file_store = FilesystemFileStore::open(src.join("files")).unwrap();
+    let extra_digest = file_store.put_once(b"extra artifact blob\n").unwrap();
+    export_bundle(
+        &source,
+        &bundle_file,
+        ExportOptions {
+            exported_at_ms: 1_700_000_030_000,
+        },
+    )
+    .unwrap();
+    let file_report = compare_bundles(&bundle_record, &bundle_file).unwrap();
+    assert!(!file_report.equivalent);
+    let expected_file_part = format!("files/{}", extra_digest.as_str());
+    assert!(
+        file_report
+            .mismatches
+            .iter()
+            .any(|m| m.target == expected_file_part),
+        "expected {expected_file_part} mismatch, got: {:?}",
+        file_report.mismatches
+    );
+
+    // 3. Differing Git ref
+    let git_store = BareGitDataStore::open(src.join("git")).unwrap();
+    let main_oid = git_store.read_ref("refs/heads/main").unwrap().unwrap();
+    git_store
+        .update_ref_if_expected("refs/heads/feature-x", None, &main_oid)
+        .unwrap();
+    export_bundle(
+        &source,
+        &bundle_git,
+        ExportOptions {
+            exported_at_ms: 1_700_000_040_000,
+        },
+    )
+    .unwrap();
+    let git_report = compare_bundles(&bundle_file, &bundle_git).unwrap();
+    assert!(!git_report.equivalent);
+    assert!(
+        git_report
+            .mismatches
+            .iter()
+            .any(|m| m.target == "git/default:refs/heads/feature-x"),
+        "expected git/default:refs/heads/feature-x mismatch, got: {:?}",
+        git_report.mismatches
+    );
+
+    // 4. Tampered bundle is refused before comparison (via verify_bundle)
+    fs::write(bundle_git.join("records/actions.jsonl"), b"tampered\n").unwrap();
+    let err = compare_bundles(&bundle_base, &bundle_git)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("records/actions.jsonl"),
+        "expected verify_bundle error naming records/actions.jsonl, got: {err}"
+    );
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle_base);
+    let _ = fs::remove_dir_all(&bundle_record);
+    let _ = fs::remove_dir_all(&bundle_file);
+    let _ = fs::remove_dir_all(&bundle_git);
 }

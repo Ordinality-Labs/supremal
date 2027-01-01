@@ -97,4 +97,8 @@ Scheduled backup settings and restore-test history are stored in `<data_root>/ba
 - `sup backup schedule --interval 24h --destination <dir> [--retain 7]` configures periodic consistent exports.
 - `sup backup run [--force]` runs an export when due (or immediately with `--force`) and prunes older backups beyond `retain`.
 - `sup backup test-restore [--bundle <dir>]` performs an offline restore into a clean temporary directory, verifies inventory match, cleans up, and records `last_tested_restore_at_ms` and `last_tested_restore_ok`.
+- `sup backup exit-drill [--data-dir <dir>] [--db <path>] [--keep-temp] [--record-status] [--json]` runs a full offline export -> restore -> re-export -> semantic comparison round-trip plus local command smoke checks (`doctor`, `trunk`, `next`, `rehearse`, `serve`, `ui`).
+- `sup export compare --left <dir> --right <dir> [--json]` verifies two bundles and checks semantic equivalence while ignoring `exported_at_ms` and raw `git/*.bundle` packfile bytes.
 - `sup backup status` and `sup doctor` display the backup schedule, last backup time, and the date of the last tested restore side by side.
+
+See [docs/exit-drill.md](exit-drill.md) for the complete offline exit-drill runbook, network-isolated execution (`unshare -rn`), backend migration checks, and standalone Git recovery steps.

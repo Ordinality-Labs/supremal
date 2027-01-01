@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  release-export:
+    name: Build release binary and export reference bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build release sup binary
+        run: cargo build --locked --release -p forge-cli --bin sup
+      - name: Seed reference workload and export bundle
+        run: |
+          set -euo pipefail
+          STAGE_DIR="${RUNNER_TEMP}/release-artifact"
+          SEED_DIR="${RUNNER_TEMP}/release-seed"
+          rm -rf "${STAGE_DIR}" "${SEED_DIR}"
+          mkdir -p "${STAGE_DIR}/bin"
+          cp target/release/sup "${STAGE_DIR}/bin/sup"
+          chmod +x "${STAGE_DIR}/bin/sup"
+          python3 scripts/seed_exit_drill_store.py \
+            --sup "${STAGE_DIR}/bin/sup" \
+            --data-dir "${SEED_DIR}"
+          "${STAGE_DIR}/bin/sup" export \
+            --output "${STAGE_DIR}/bundle" \
+            --data-dir "${SEED_DIR}" \
+            --json
+      - name: Upload release binary and export bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: supremal-release-bundle
+          path: ${{ runner.temp }}/release-artifact
+          if-no-files-found: error
+          retention-days: 7
+
+  release-restore-verify:
+    name: Verify cross-machine offline restore
+    needs: [release-export]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download release binary and export bundle (no source checkout)
+        uses: actions/download-artifact@v4
+        with:
+          name: supremal-release-bundle
+          path: ${{ runner.temp }}/release-artifact
+      - name: Restore, re-export, compare, and smoke-check offline
+        run: |
+          set -euo pipefail
+          ARTIFACT_DIR="${RUNNER_TEMP}/release-artifact"
+          SUP_BIN="${ARTIFACT_DIR}/bin/sup"
+          BUNDLE_A="${ARTIFACT_DIR}/bundle"
+          RESTORED_DIR="${RUNNER_TEMP}/restored-store"
+          BUNDLE_B="${RUNNER_TEMP}/reexported-bundle"
+          VERIFY_GIT="${RUNNER_TEMP}/verify-git"
+          chmod +x "${SUP_BIN}"
+          rm -rf "${RESTORED_DIR}" "${BUNDLE_B}" "${VERIFY_GIT}"
+          unshare -rn bash -euo pipefail -c '
+            ip link set lo up
+            "$1" restore --bundle "$2" --target "$3" --json
+            "$1" export --output "$4" --data-dir "$3" --json
+            "$1" export compare --left "$2" --right "$4" --json
+            SUP_STORE_PATH="$3/supremal.db" "$1" doctor --json
+            SUP_STORE_PATH="$3/supremal.db" "$1" trunk --json
+            SUP_STORE_PATH="$3/supremal.db" "$1" next --json
+            git init --bare "$5" >/dev/null
+            git --git-dir="$5" bundle verify "$2/git/default.bundle"
+          ' _ "${SUP_BIN}" "${BUNDLE_A}" "${RESTORED_DIR}" "${BUNDLE_B}" "${VERIFY_GIT}"
+
+  release-publish:
+    name: Release publish gate
+    needs: [release-export, release-restore-verify]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirm cross-machine restore verification passed
+        env:
+          EXPORT_RESULT: ${{ needs.release-export.result }}
+          RESTORE_RESULT: ${{ needs.release-restore-verify.result }}
+        run: |
+          set -euo pipefail
+          if [[ "${EXPORT_RESULT}" != success || "${RESTORE_RESULT}" != success ]]; then
+            printf 'Release gate failed (export=%s, restore=%s)\n' "${EXPORT_RESULT}" "${RESTORE_RESULT}" >&2
+            exit 1
+          fi
+          echo "Cross-machine offline restore verified; release is cleared to publish."

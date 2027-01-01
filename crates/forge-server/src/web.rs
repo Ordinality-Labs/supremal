@@ -300,8 +300,17 @@ impl WebServer {
         &self.session_token
     }
 
+    pub fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
+        self.listener.local_addr()
+    }
+
     pub fn url(&self) -> String {
         format!("{}/?token={}", self.origin, self.session_token())
+    }
+
+    pub fn serve_one(&self) -> io::Result<()> {
+        let (stream, _) = self.listener.accept()?;
+        self.handle(stream)
     }
 
     pub fn serve(&self) -> io::Result<()> {

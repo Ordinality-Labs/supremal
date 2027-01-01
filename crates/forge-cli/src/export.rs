@@ -1,20 +1,29 @@
 //! CLI handlers for `sup export`, `sup restore`, and `sup backup`.
 
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use forge_core::packet::redact_secrets;
+use forge_server::api::Server;
 use forge_server::claims::now_ms;
 use forge_server::views;
+use forge_server::web::{Views, WebServer};
 use forge_store::backup::{
     BackupState, configure_backup_schedule, format_interval, format_utc_timestamp,
     parse_interval_secs, run_scheduled_backup, test_restore_backup,
 };
 use forge_store::export::{
-    ExportOptions, ExportSource, export_bundle, restore_bundle, verify_bundle,
+    BundleComparisonReport, ExportOptions, ExportSource, compare_bundles, export_bundle,
+    restore_bundle, verify_bundle,
 };
 use forge_store::{SqliteStore, StorageConfig};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE};
 
@@ -30,6 +39,9 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
 }
 
 fn cmd_export(args: &[String]) -> ExitCode {
+    if args.first().map(String::as_str) == Some("compare") {
+        return cmd_export_compare(&args[1..]);
+    }
     let mut output: Option<PathBuf> = None;
     let mut data_dir: Option<PathBuf> = None;
     let mut db: Option<PathBuf> = None;
@@ -107,6 +119,104 @@ fn cmd_export(args: &[String]) -> ExitCode {
         }
         Err(err) => emit_error("export", json_mode, &err.to_string()),
     }
+}
+
+fn cmd_export_compare(args: &[String]) -> ExitCode {
+    let mut left: Option<PathBuf> = None;
+    let mut right: Option<PathBuf> = None;
+    let mut json_mode = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json_mode = true,
+            "--left" => {
+                let Some(v) = next_value(args, &mut i) else {
+                    return export_compare_usage();
+                };
+                left = Some(PathBuf::from(v));
+            }
+            "--right" => {
+                let Some(v) = next_value(args, &mut i) else {
+                    return export_compare_usage();
+                };
+                right = Some(PathBuf::from(v));
+            }
+            _ => return export_compare_usage(),
+        }
+        i += 1;
+    }
+
+    let (Some(left_dir), Some(right_dir)) = (left, right) else {
+        return export_compare_usage();
+    };
+
+    match compare_bundles(&left_dir, &right_dir) {
+        Ok(report) => {
+            if json_mode {
+                println!(
+                    "{}",
+                    views::envelope(
+                        "export compare",
+                        report.equivalent,
+                        json!({
+                            "left": redact_secrets(&left_dir.display().to_string()),
+                            "right": redact_secrets(&right_dir.display().to_string()),
+                            "equivalent": report.equivalent,
+                            "report": redacted_comparison_json(&report),
+                        })
+                    )
+                );
+            } else if report.equivalent {
+                println!(
+                    "Bundles match semantically ({} parts, {} git repos; ignored exported_at_ms and raw git packfile bytes).",
+                    report.compared_parts, report.compared_git_repositories
+                );
+            } else {
+                eprintln!("Bundles differ ({} mismatch(es)):", report.mismatches.len());
+                for mismatch in &report.mismatches {
+                    eprintln!(
+                        "  - [{}] {}: {}",
+                        redact_secrets(&mismatch.category),
+                        redact_secrets(&mismatch.target),
+                        redact_secrets(&mismatch.detail)
+                    );
+                }
+            }
+            ExitCode::from(if report.equivalent {
+                EXIT_OK
+            } else {
+                EXIT_FAILED
+            })
+        }
+        Err(err) => emit_error("export compare", json_mode, &err.to_string()),
+    }
+}
+
+fn redacted_comparison_json(report: &BundleComparisonReport) -> Value {
+    let mismatches: Vec<Value> = report
+        .mismatches
+        .iter()
+        .map(|m| {
+            json!({
+                "category": redact_secrets(&m.category),
+                "target": redact_secrets(&m.target),
+                "detail": redact_secrets(&m.detail),
+            })
+        })
+        .collect();
+    json!({
+        "equivalent": report.equivalent,
+        "left_format_version": redact_secrets(&report.left_format_version),
+        "right_format_version": redact_secrets(&report.right_format_version),
+        "left_schema_version": report.left_schema_version,
+        "right_schema_version": report.right_schema_version,
+        "left_exported_at_ms": report.left_exported_at_ms,
+        "right_exported_at_ms": report.right_exported_at_ms,
+        "compared_parts": report.compared_parts,
+        "compared_git_repositories": report.compared_git_repositories,
+        "mismatches": mismatches,
+    })
 }
 
 fn cmd_restore(args: &[String]) -> ExitCode {
@@ -217,6 +327,7 @@ fn cmd_backup(args: &[String]) -> ExitCode {
         "schedule" => cmd_backup_schedule(rest),
         "run" => cmd_backup_run(rest),
         "test-restore" => cmd_backup_test_restore(rest),
+        "exit-drill" => cmd_backup_exit_drill(rest),
         "status" => cmd_backup_status(rest),
         _ => backup_usage(),
     }
@@ -416,6 +527,444 @@ fn cmd_backup_test_restore(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_backup_exit_drill(args: &[String]) -> ExitCode {
+    let mut data_dir: Option<PathBuf> = None;
+    let mut db: Option<PathBuf> = None;
+    let mut keep_temp = false;
+    let mut record_status = false;
+    let mut json_mode = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json_mode = true,
+            "--keep-temp" => keep_temp = true,
+            "--record-status" => record_status = true,
+            "--data-dir" => {
+                let Some(v) = next_value(args, &mut i) else {
+                    return backup_usage();
+                };
+                data_dir = Some(PathBuf::from(v));
+            }
+            "--db" => {
+                let Some(v) = next_value(args, &mut i) else {
+                    return backup_usage();
+                };
+                db = Some(PathBuf::from(v));
+            }
+            _ => return backup_usage(),
+        }
+        i += 1;
+    }
+
+    let source = resolve_source(data_dir.as_deref(), db.as_deref());
+    let started_ms = now_ms();
+    let temp_root = std::env::temp_dir().join(format!(
+        "sup-exit-drill-{}-{started_ms}-{}",
+        std::process::id(),
+        next_drill_id()
+    ));
+    let bundle_a = temp_root.join("bundle-a");
+    let restored_dir = temp_root.join("restored");
+    let bundle_b = temp_root.join("bundle-b");
+
+    let mut checks: Vec<DrillCheck> = Vec::new();
+    let mut comparison: Option<BundleComparisonReport> = None;
+    let mut first_error: Option<String> = None;
+
+    if let Err(err) = create_drill_dir(&temp_root) {
+        return emit_error("backup exit-drill", json_mode, &err.to_string());
+    }
+
+    // 1. Export source installation into bundle-a.
+    let export_ok = match export_bundle(
+        &source,
+        &bundle_a,
+        ExportOptions {
+            exported_at_ms: started_ms,
+        },
+    ) {
+        Ok(manifest) => {
+            let total_rows: usize = manifest.counts.tables.values().sum();
+            checks.push(DrillCheck::pass(
+                "export",
+                format!(
+                    "{total_rows} records, {} files, {} git repos, {} git refs",
+                    manifest.counts.files,
+                    manifest.counts.git_repositories,
+                    manifest.counts.git_refs
+                ),
+            ));
+            true
+        }
+        Err(err) => {
+            let msg = redact_secrets(&err.to_string());
+            first_error.get_or_insert_with(|| msg.clone());
+            checks.push(DrillCheck::fail("export", msg));
+            false
+        }
+    };
+
+    // 2. Restore bundle-a into clean restored directory.
+    let restore_ok = if export_ok {
+        match restore_bundle(&bundle_a, &restored_dir) {
+            Ok(report) => {
+                checks.push(DrillCheck::pass(
+                    "restore",
+                    format!(
+                        "inventory matched ({} files, {} git repos, {} git refs)",
+                        report.inventory.files,
+                        report.inventory.git_repositories,
+                        report.inventory.git_refs
+                    ),
+                ));
+                true
+            }
+            Err(err) => {
+                let msg = redact_secrets(&err.to_string());
+                first_error.get_or_insert_with(|| msg.clone());
+                checks.push(DrillCheck::fail("restore", msg));
+                false
+            }
+        }
+    } else {
+        false
+    };
+
+    // 3. Re-export restored store into bundle-b with a distinct timestamp.
+    let reexport_ok = if restore_ok {
+        let restored_source = ExportSource::from_data_root(&restored_dir);
+        match export_bundle(
+            &restored_source,
+            &bundle_b,
+            ExportOptions {
+                exported_at_ms: started_ms.saturating_add(1),
+            },
+        ) {
+            Ok(manifest) => {
+                checks.push(DrillCheck::pass(
+                    "reexport",
+                    format!("{} parts exported", manifest.parts.len()),
+                ));
+                true
+            }
+            Err(err) => {
+                let msg = redact_secrets(&err.to_string());
+                first_error.get_or_insert_with(|| msg.clone());
+                checks.push(DrillCheck::fail("reexport", msg));
+                false
+            }
+        }
+    } else {
+        false
+    };
+
+    // 4. Semantic bundle comparison (bundle-a vs bundle-b).
+    if reexport_ok {
+        match compare_bundles(&bundle_a, &bundle_b) {
+            Ok(report) => {
+                if report.equivalent {
+                    checks.push(DrillCheck::pass(
+                        "compare",
+                        format!(
+                            "{} parts and {} git repos semantically equivalent",
+                            report.compared_parts, report.compared_git_repositories
+                        ),
+                    ));
+                } else {
+                    let msg = format!("{} semantic mismatch(es)", report.mismatches.len());
+                    first_error.get_or_insert_with(|| msg.clone());
+                    checks.push(DrillCheck::fail("compare", msg));
+                }
+                comparison = Some(report);
+            }
+            Err(err) => {
+                let msg = redact_secrets(&err.to_string());
+                first_error.get_or_insert_with(|| msg.clone());
+                checks.push(DrillCheck::fail("compare", msg));
+            }
+        }
+    }
+
+    // 5. Core local offline smoke checks against the restored store.
+    if restore_ok {
+        let restored_db = restored_dir.join("supremal.db");
+        for (name, args) in [
+            ("doctor", &["doctor", "--json"][..]),
+            ("trunk", &["trunk", "--json"][..]),
+            ("next", &["next", "--json"][..]),
+            ("rehearse", &["rehearse", "--json"][..]),
+        ] {
+            let check = smoke_check_cli(name, args, &restored_db);
+            if !check.ok {
+                first_error.get_or_insert_with(|| check.detail.clone());
+            }
+            checks.push(check);
+        }
+
+        let serve_check = smoke_check_serve(&restored_db);
+        if !serve_check.ok {
+            first_error.get_or_insert_with(|| serve_check.detail.clone());
+        }
+        checks.push(serve_check);
+
+        let ui_check = smoke_check_ui(&restored_db);
+        if !ui_check.ok {
+            first_error.get_or_insert_with(|| ui_check.detail.clone());
+        }
+        checks.push(ui_check);
+    }
+
+    let all_ok = !checks.is_empty() && checks.iter().all(|c| c.ok);
+
+    let recorded_state = if record_status {
+        match BackupState::update_atomic(&source.data_root, |latest| {
+            latest.last_tested_restore_at_ms = Some(started_ms);
+            latest.last_tested_restore_ok = Some(all_ok);
+            latest.last_tested_restore_bundle = if keep_temp {
+                Some(bundle_a.clone())
+            } else {
+                latest.last_backup_path.clone()
+            };
+            latest.last_tested_restore_error = if all_ok { None } else { first_error.clone() };
+        }) {
+            Ok(state) => Some(state),
+            Err(err) => {
+                let msg = redact_secrets(&err.to_string());
+                first_error.get_or_insert_with(|| msg.clone());
+                checks.push(DrillCheck::fail("record-status", msg));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let all_ok = !checks.is_empty() && checks.iter().all(|c| c.ok);
+
+    if !keep_temp {
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    if json_mode {
+        println!(
+            "{}",
+            views::envelope(
+                "backup exit-drill",
+                all_ok,
+                json!({
+                    "ok": all_ok,
+                    "tested_at_ms": started_ms,
+                    "tested_at": format_utc_timestamp(started_ms),
+                    "kept_temp": keep_temp,
+                    "temp_dir": if keep_temp {
+                        Some(redact_secrets(&temp_root.display().to_string()))
+                    } else {
+                        None
+                    },
+                    "checks": checks.iter().map(DrillCheck::to_json_value).collect::<Vec<_>>(),
+                    "comparison": comparison.as_ref().map(redacted_comparison_json),
+                    "backup_state": recorded_state.as_ref().map(BackupState::to_json_value),
+                })
+            )
+        );
+    } else if all_ok {
+        println!(
+            "Offline exit drill passed ({} checks verified at {}).",
+            checks.len(),
+            format_utc_timestamp(started_ms)
+        );
+        if keep_temp {
+            println!("Temporary artifacts kept at {}", temp_root.display());
+        }
+    } else {
+        eprintln!(
+            "Offline exit drill FAILED ({} of {} checks failed):",
+            checks.iter().filter(|c| !c.ok).count(),
+            checks.len()
+        );
+        for check in checks.iter().filter(|c| !c.ok) {
+            eprintln!("  - {}: {}", check.name, redact_secrets(&check.detail));
+        }
+        if keep_temp {
+            eprintln!("Temporary artifacts kept at {}", temp_root.display());
+        }
+    }
+
+    ExitCode::from(if all_ok { EXIT_OK } else { EXIT_FAILED })
+}
+
+struct DrillCheck {
+    name: &'static str,
+    ok: bool,
+    detail: String,
+}
+
+impl DrillCheck {
+    fn pass(name: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            name,
+            ok: true,
+            detail: redact_secrets(&detail.into()),
+        }
+    }
+
+    fn fail(name: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            name,
+            ok: false,
+            detail: redact_secrets(&detail.into()),
+        }
+    }
+
+    fn to_json_value(&self) -> Value {
+        json!({
+            "name": self.name,
+            "ok": self.ok,
+            "detail": self.detail,
+        })
+    }
+}
+
+fn smoke_check_cli(name: &'static str, args: &[&str], restored_db: &Path) -> DrillCheck {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => return DrillCheck::fail(name, format!("could not locate sup binary: {err}")),
+    };
+    let output = match Command::new(exe)
+        .args(args)
+        .env("SUP_STORE_PATH", restored_db)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => return DrillCheck::fail(name, format!("failed to run command: {err}")),
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim().to_owned()
+        } else {
+            stdout.trim().to_owned()
+        };
+        return DrillCheck::fail(name, format!("exited with {}: {detail}", output.status));
+    }
+    match serde_json::from_slice::<Value>(&output.stdout) {
+        Ok(val) if val.get("ok") == Some(&Value::Bool(true)) => {
+            DrillCheck::pass(name, "returned ok=true offline")
+        }
+        Ok(val) => DrillCheck::fail(name, format!("unexpected JSON ok field: {}", val["ok"])),
+        Err(err) => DrillCheck::fail(name, format!("invalid JSON output: {err}")),
+    }
+}
+
+fn smoke_check_serve(restored_db: &Path) -> DrillCheck {
+    let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let server = match Server::bind(bind_addr, restored_db) {
+        Ok(server) => server,
+        Err(err) => return DrillCheck::fail("serve", format!("bind failed: {err}")),
+    };
+    let addr = server.local_addr();
+    let token = server.session_token().to_owned();
+    let probe = http_loopback_get(addr, "/api/v1/doctor", &token);
+    let shutdown = server.shutdown();
+    match (probe, shutdown) {
+        (Ok((status_line, body)), Ok(())) => {
+            if !status_line.starts_with("HTTP/1.1 200") {
+                return DrillCheck::fail("serve", format!("unexpected HTTP status: {status_line}"));
+            }
+            match serde_json::from_str::<Value>(&body) {
+                Ok(val) if val.get("ok") == Some(&Value::Bool(true)) => DrillCheck::pass(
+                    "serve",
+                    format!(
+                        "loopback GET /api/v1/doctor returned 200 on 127.0.0.1:{}",
+                        addr.port()
+                    ),
+                ),
+                Ok(_) => DrillCheck::fail("serve", "GET /api/v1/doctor returned ok != true"),
+                Err(err) => DrillCheck::fail("serve", format!("invalid JSON body: {err}")),
+            }
+        }
+        (Err(err), _) => DrillCheck::fail("serve", format!("loopback request failed: {err}")),
+        (Ok(_), Err(err)) => DrillCheck::fail("serve", format!("shutdown failed: {err}")),
+    }
+}
+
+fn smoke_check_ui(restored_db: &Path) -> DrillCheck {
+    let server = match WebServer::bind_with_repositories(0, &Views::default(), restored_db) {
+        Ok(server) => server,
+        Err(err) => return DrillCheck::fail("ui", format!("bind failed: {err}")),
+    };
+    let addr = match server.local_addr() {
+        Ok(addr) => addr,
+        Err(err) => return DrillCheck::fail("ui", format!("local_addr failed: {err}")),
+    };
+    let token = server.session_token().to_owned();
+    let handle = thread::spawn(move || server.serve_one());
+    let probe = http_loopback_get(addr, "/", &token);
+    let joined = handle
+        .join()
+        .map_err(|_| "ui server thread panicked".to_owned())
+        .and_then(|res| res.map_err(|err| err.to_string()));
+    match (probe, joined) {
+        (Ok((status_line, body)), Ok(())) => {
+            if !status_line.starts_with("HTTP/1.1 200") {
+                return DrillCheck::fail("ui", format!("unexpected HTTP status: {status_line}"));
+            }
+            if !body.to_ascii_lowercase().contains("<html") {
+                return DrillCheck::fail("ui", "GET / did not return HTML");
+            }
+            DrillCheck::pass(
+                "ui",
+                format!(
+                    "loopback GET / returned 200 HTML on 127.0.0.1:{}",
+                    addr.port()
+                ),
+            )
+        }
+        (Err(err), _) => DrillCheck::fail("ui", format!("loopback request failed: {err}")),
+        (Ok(_), Err(err)) => DrillCheck::fail("ui", format!("serve_one failed: {err}")),
+    }
+}
+
+fn http_loopback_get(
+    addr: SocketAddr,
+    path: &str,
+    bearer_token: &str,
+) -> std::io::Result<(String, String)> {
+    let timeout = Duration::from_secs(3);
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bearer_token}\r\nConnection: close\r\n\r\n"
+    )?;
+    stream.flush()?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw)?;
+    let (head, body) = raw
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| std::io::Error::other("malformed HTTP response"))?;
+    let status_line = head.lines().next().unwrap_or_default().to_owned();
+    Ok((status_line, body.to_owned()))
+}
+
+fn create_drill_dir(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn next_drill_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 fn cmd_backup_status(args: &[String]) -> ExitCode {
     let mut data_dir: Option<PathBuf> = None;
     let mut json_mode = false;
@@ -541,7 +1090,14 @@ fn emit_error(command: &str, json_mode: bool, msg: &str) -> ExitCode {
 }
 
 fn export_usage() -> ExitCode {
-    eprintln!("Usage: {NAME} export --output <dir> [--data-dir <dir>] [--db <path>] [--json]");
+    eprintln!("Usage:");
+    eprintln!("  {NAME} export --output <dir> [--data-dir <dir>] [--db <path>] [--json]");
+    eprintln!("  {NAME} export compare --left <dir> --right <dir> [--json]");
+    ExitCode::from(EXIT_USAGE)
+}
+
+fn export_compare_usage() -> ExitCode {
+    eprintln!("Usage: {NAME} export compare --left <dir> --right <dir> [--json]");
     ExitCode::from(EXIT_USAGE)
 }
 
@@ -559,6 +1115,9 @@ fn backup_usage() -> ExitCode {
         "  {NAME} backup run [--data-dir <dir>] [--db <path>] [--destination <dir>] [--force] [--json]"
     );
     eprintln!("  {NAME} backup test-restore [--bundle <dir>] [--data-dir <dir>] [--json]");
+    eprintln!(
+        "  {NAME} backup exit-drill [--data-dir <dir>] [--db <path>] [--keep-temp] [--record-status] [--json]"
+    );
     eprintln!("  {NAME} backup status [--data-dir <dir>] [--json]");
     ExitCode::from(EXIT_USAGE)
 }

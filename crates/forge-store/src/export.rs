@@ -962,6 +962,60 @@ impl RestoreReport {
     }
 }
 
+/// One semantic mismatch found while comparing two verified export bundles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleMismatch {
+    pub category: String,
+    pub target: String,
+    pub detail: String,
+}
+
+impl BundleMismatch {
+    pub fn to_json_value(&self) -> Value {
+        json!({
+            "category": self.category,
+            "target": self.target,
+            "detail": self.detail,
+        })
+    }
+}
+
+/// Result of semantically comparing two verified export bundles.
+///
+/// Ignores `exported_at_ms` timestamps and raw `git/*.bundle` packfile bytes/SHA-256 digests,
+/// comparing authoritative records, content-addressed files, config files, manifest metadata,
+/// and Git repository ref maps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleComparisonReport {
+    pub equivalent: bool,
+    pub left_format_version: String,
+    pub right_format_version: String,
+    pub left_schema_version: u32,
+    pub right_schema_version: u32,
+    pub left_exported_at_ms: i64,
+    pub right_exported_at_ms: i64,
+    pub compared_parts: usize,
+    pub compared_git_repositories: usize,
+    pub mismatches: Vec<BundleMismatch>,
+}
+
+impl BundleComparisonReport {
+    pub fn to_json_value(&self) -> Value {
+        json!({
+            "equivalent": self.equivalent,
+            "left_format_version": self.left_format_version,
+            "right_format_version": self.right_format_version,
+            "left_schema_version": self.left_schema_version,
+            "right_schema_version": self.right_schema_version,
+            "left_exported_at_ms": self.left_exported_at_ms,
+            "right_exported_at_ms": self.right_exported_at_ms,
+            "compared_parts": self.compared_parts,
+            "compared_git_repositories": self.compared_git_repositories,
+            "mismatches": self.mismatches.iter().map(BundleMismatch::to_json_value).collect::<Vec<_>>(),
+        })
+    }
+}
+
 /// Export all authoritative records, content-addressed files, and bare Git repositories
 /// into a self-contained, versioned directory bundle at `output_dir`.
 ///
@@ -1373,6 +1427,327 @@ pub fn verify_bundle(bundle_dir: impl AsRef<Path>) -> Result<ExportManifest, Sto
     }
 
     Ok(manifest)
+}
+
+/// Semantically compare two export bundles after verifying both with [`verify_bundle`].
+///
+/// Compares `format_version`, `schema_version`, `counts`, `excluded`, `reconnect`,
+/// SHA-256 digests of every `records/*.jsonl`, `files/*`, and `config/*` part, and
+/// `git_repositories` entries by repository name, `empty` flag, `head`, and sorted
+/// `(ref_name, oid)` maps.
+///
+/// Ignores `exported_at_ms` timestamps and raw `git/*.bundle` packfile bytes/SHA-256 digests.
+pub fn compare_bundles(
+    left: impl AsRef<Path>,
+    right: impl AsRef<Path>,
+) -> Result<BundleComparisonReport, StoreError> {
+    let left_dir = left.as_ref();
+    let right_dir = right.as_ref();
+    let left_manifest = verify_bundle(left_dir)?;
+    let right_manifest = verify_bundle(right_dir)?;
+
+    let mut mismatches = Vec::new();
+
+    if left_manifest.format_version != right_manifest.format_version {
+        mismatches.push(BundleMismatch {
+            category: "manifest".into(),
+            target: "format_version".into(),
+            detail: format!(
+                "left '{}', right '{}'",
+                left_manifest.format_version, right_manifest.format_version
+            ),
+        });
+    }
+
+    if left_manifest.schema_version != right_manifest.schema_version {
+        mismatches.push(BundleMismatch {
+            category: "manifest".into(),
+            target: "schema_version".into(),
+            detail: format!(
+                "left {}, right {}",
+                left_manifest.schema_version, right_manifest.schema_version
+            ),
+        });
+    }
+
+    compare_counts(
+        &left_manifest.counts,
+        &right_manifest.counts,
+        &mut mismatches,
+    );
+
+    if left_manifest.excluded != right_manifest.excluded {
+        mismatches.push(BundleMismatch {
+            category: "excluded".into(),
+            target: "manifest.excluded".into(),
+            detail: format!(
+                "excluded item lists differ (left {} items, right {} items)",
+                left_manifest.excluded.len(),
+                right_manifest.excluded.len()
+            ),
+        });
+    }
+
+    if left_manifest.reconnect != right_manifest.reconnect {
+        mismatches.push(BundleMismatch {
+            category: "reconnect".into(),
+            target: "manifest.reconnect".into(),
+            detail: format!(
+                "reconnect account lists differ (left {} items, right {} items)",
+                left_manifest.reconnect.len(),
+                right_manifest.reconnect.len()
+            ),
+        });
+    }
+
+    let left_parts: BTreeMap<&str, &BundlePart> = left_manifest
+        .parts
+        .iter()
+        .filter(|part| part.kind != "git_bundle")
+        .map(|part| (part.path.as_str(), part))
+        .collect();
+    let right_parts: BTreeMap<&str, &BundlePart> = right_manifest
+        .parts
+        .iter()
+        .filter(|part| part.kind != "git_bundle")
+        .map(|part| (part.path.as_str(), part))
+        .collect();
+    let all_part_paths: BTreeSet<&str> = left_parts
+        .keys()
+        .chain(right_parts.keys())
+        .copied()
+        .collect();
+
+    for path in &all_part_paths {
+        match (left_parts.get(path), right_parts.get(path)) {
+            (Some(_), None) => mismatches.push(BundleMismatch {
+                category: "part".into(),
+                target: (*path).to_owned(),
+                detail: "present in left bundle but missing in right bundle".into(),
+            }),
+            (None, Some(_)) => mismatches.push(BundleMismatch {
+                category: "part".into(),
+                target: (*path).to_owned(),
+                detail: "missing in left bundle but present in right bundle".into(),
+            }),
+            (Some(l), Some(r)) => {
+                if l.kind != r.kind {
+                    mismatches.push(BundleMismatch {
+                        category: "part".into(),
+                        target: (*path).to_owned(),
+                        detail: format!(
+                            "part kind differs (left '{}', right '{}')",
+                            l.kind, r.kind
+                        ),
+                    });
+                } else if l.sha256 != r.sha256 {
+                    let is_expected_cred_transition = *path == "records/credential_refs.jsonl"
+                        && credential_refs_semantically_equal(
+                            &left_dir.join(path),
+                            &right_dir.join(path),
+                        )?;
+                    if !is_expected_cred_transition {
+                        mismatches.push(BundleMismatch {
+                            category: "part".into(),
+                            target: (*path).to_owned(),
+                            detail: format!(
+                                "SHA-256 mismatch (left {}, right {})",
+                                l.sha256, r.sha256
+                            ),
+                        });
+                    }
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    let left_repos: BTreeMap<&str, &GitRepositoryEntry> = left_manifest
+        .git_repositories
+        .iter()
+        .map(|repo| (repo.name.as_str(), repo))
+        .collect();
+    let right_repos: BTreeMap<&str, &GitRepositoryEntry> = right_manifest
+        .git_repositories
+        .iter()
+        .map(|repo| (repo.name.as_str(), repo))
+        .collect();
+    let all_repo_names: BTreeSet<&str> = left_repos
+        .keys()
+        .chain(right_repos.keys())
+        .copied()
+        .collect();
+
+    for name in &all_repo_names {
+        let target_repo = format!("git/{name}");
+        match (left_repos.get(name), right_repos.get(name)) {
+            (Some(_), None) => mismatches.push(BundleMismatch {
+                category: "git_repository".into(),
+                target: target_repo,
+                detail: "repository present in left bundle but missing in right bundle".into(),
+            }),
+            (None, Some(_)) => mismatches.push(BundleMismatch {
+                category: "git_repository".into(),
+                target: target_repo,
+                detail: "repository missing in left bundle but present in right bundle".into(),
+            }),
+            (Some(l), Some(r)) => {
+                if l.empty != r.empty {
+                    mismatches.push(BundleMismatch {
+                        category: "git_repository".into(),
+                        target: target_repo.clone(),
+                        detail: format!("empty flag differs (left {}, right {})", l.empty, r.empty),
+                    });
+                }
+                if l.head != r.head {
+                    mismatches.push(BundleMismatch {
+                        category: "git_repository".into(),
+                        target: target_repo.clone(),
+                        detail: format!(
+                            "HEAD differs (left {}, right {})",
+                            l.head.as_deref().unwrap_or("<none>"),
+                            r.head.as_deref().unwrap_or("<none>")
+                        ),
+                    });
+                }
+                let left_refs: BTreeMap<&str, &str> = l
+                    .refs
+                    .iter()
+                    .map(|(ref_name, oid)| (ref_name.as_str(), oid.as_str()))
+                    .collect();
+                let right_refs: BTreeMap<&str, &str> = r
+                    .refs
+                    .iter()
+                    .map(|(ref_name, oid)| (ref_name.as_str(), oid.as_str()))
+                    .collect();
+                let all_refs: BTreeSet<&str> =
+                    left_refs.keys().chain(right_refs.keys()).copied().collect();
+                for ref_name in all_refs {
+                    let ref_target = format!("{target_repo}:{ref_name}");
+                    match (left_refs.get(ref_name), right_refs.get(ref_name)) {
+                        (Some(l_oid), None) => mismatches.push(BundleMismatch {
+                            category: "git_ref".into(),
+                            target: ref_target,
+                            detail: format!("ref present in left ({l_oid}) but missing in right"),
+                        }),
+                        (None, Some(r_oid)) => mismatches.push(BundleMismatch {
+                            category: "git_ref".into(),
+                            target: ref_target,
+                            detail: format!("ref missing in left but present in right ({r_oid})"),
+                        }),
+                        (Some(l_oid), Some(r_oid)) if l_oid != r_oid => {
+                            mismatches.push(BundleMismatch {
+                                category: "git_ref".into(),
+                                target: ref_target,
+                                detail: format!("OID differs (left {l_oid}, right {r_oid})"),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    Ok(BundleComparisonReport {
+        equivalent: mismatches.is_empty(),
+        left_format_version: left_manifest.format_version,
+        right_format_version: right_manifest.format_version,
+        left_schema_version: left_manifest.schema_version,
+        right_schema_version: right_manifest.schema_version,
+        left_exported_at_ms: left_manifest.exported_at_ms,
+        right_exported_at_ms: right_manifest.exported_at_ms,
+        compared_parts: all_part_paths.len(),
+        compared_git_repositories: all_repo_names.len(),
+        mismatches,
+    })
+}
+
+fn compare_counts(
+    left: &ExportInventory,
+    right: &ExportInventory,
+    mismatches: &mut Vec<BundleMismatch>,
+) {
+    if left.files != right.files {
+        mismatches.push(BundleMismatch {
+            category: "counts".into(),
+            target: "counts.files".into(),
+            detail: format!("left {}, right {}", left.files, right.files),
+        });
+    }
+    if left.git_repositories != right.git_repositories {
+        mismatches.push(BundleMismatch {
+            category: "counts".into(),
+            target: "counts.git_repositories".into(),
+            detail: format!(
+                "left {}, right {}",
+                left.git_repositories, right.git_repositories
+            ),
+        });
+    }
+    if left.git_refs != right.git_refs {
+        mismatches.push(BundleMismatch {
+            category: "counts".into(),
+            target: "counts.git_refs".into(),
+            detail: format!("left {}, right {}", left.git_refs, right.git_refs),
+        });
+    }
+    let all_tables: BTreeSet<&str> = left
+        .tables
+        .keys()
+        .chain(right.tables.keys())
+        .map(String::as_str)
+        .collect();
+    for table in all_tables {
+        match (left.tables.get(table), right.tables.get(table)) {
+            (Some(l), Some(r)) if l == r => {}
+            (l, r) => mismatches.push(BundleMismatch {
+                category: "counts".into(),
+                target: format!("counts.tables.{table}"),
+                detail: format!(
+                    "left {}, right {}",
+                    l.map_or_else(|| "<missing>".into(), ToString::to_string),
+                    r.map_or_else(|| "<missing>".into(), ToString::to_string)
+                ),
+            }),
+        }
+    }
+}
+
+/// Returns `true` when two `records/credential_refs.jsonl` files differ solely because
+/// `restore_bundle` downgraded `status = "active"` rows to `status = "missing"` with the
+/// standard reconnect message (because OS secrets are never exported).
+fn credential_refs_semantically_equal(left: &Path, right: &Path) -> Result<bool, StoreError> {
+    let normalize = |path: &Path| -> Result<Vec<Value>, StoreError> {
+        let file = File::open(path)?;
+        let reader = BufReader::new(file);
+        let mut rows = Vec::new();
+        for line in reader.lines() {
+            let line = line?;
+            if line.is_empty() {
+                continue;
+            }
+            let mut val: Value = serde_json::from_str(&line).map_err(|err| {
+                damaged(
+                    "records/credential_refs.jsonl",
+                    &format!("invalid JSON: {err}"),
+                )
+            })?;
+            if let Some(obj) = val.as_object_mut()
+                && obj.get("status").and_then(Value::as_str) == Some("active")
+            {
+                obj.insert("status".into(), Value::String("missing".into()));
+                obj.insert(
+                    "status_message".into(),
+                    Value::String("reconnect after restore (credentials are not exported)".into()),
+                );
+            }
+            rows.push(val);
+        }
+        Ok(rows)
+    };
+    Ok(normalize(left)? == normalize(right)?)
 }
 
 /// Restore a verified export bundle offline into a clean `target_dir`.
