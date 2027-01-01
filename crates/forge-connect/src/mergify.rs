@@ -20,6 +20,8 @@ use crate::contract::{
 };
 use crate::model::{CheckEntry, FetchOutcome, TransportError};
 
+/// Default Mergify API hostname.
+pub const DEFAULT_MERGIFY_HOST: &str = "api.mergify.com";
 /// Pinned `Mergify-Version` header value sent on every live API request.
 pub const DEFAULT_MERGIFY_API_VERSION: &str = "2026-11-16";
 /// Required check name used by Mergify to record queue attempts on a PR head.

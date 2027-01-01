@@ -9,11 +9,12 @@ use forge_connect::runner_report::{
 };
 use forge_core::routing::TrustClass;
 use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult};
+use forge_server::views;
 use forge_store::SqliteStore;
 use serde_json::{Value, json};
 
 use crate::runner::Options;
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE};
 
 const USAGE: &str = "Usage: sup runner report <target.json> <result.json> [--store PATH] [--json]";
 
@@ -36,7 +37,10 @@ pub(crate) fn run(options: Option<Options<'_>>, json: bool) -> ExitCode {
                 }
             };
             if json {
-                emit_json("runner", true, &json!({"outcome": status}).to_string());
+                println!(
+                    "{}",
+                    views::envelope("runner", true, json!({"outcome": status}))
+                );
             } else {
                 println!("{message}");
             }
@@ -44,8 +48,11 @@ pub(crate) fn run(options: Option<Options<'_>>, json: bool) -> ExitCode {
         }
         Err(error) => {
             if json {
-                let error = forge_server::views::redact_secrets(&error.to_string());
-                emit_json("runner", false, &json!({"error": error}).to_string());
+                let error = views::redact_secrets(&error.to_string());
+                println!(
+                    "{}",
+                    views::envelope("runner", false, json!({"error": error}))
+                );
             } else {
                 eprintln!("sup runner report: {error}");
             }
@@ -56,7 +63,10 @@ pub(crate) fn run(options: Option<Options<'_>>, json: bool) -> ExitCode {
 
 fn usage(json: bool) -> ExitCode {
     if json {
-        emit_json("runner", false, &json!({"error": USAGE}).to_string());
+        println!(
+            "{}",
+            views::envelope("runner", false, json!({"error": USAGE}))
+        );
     } else {
         eprintln!("{USAGE}");
     }

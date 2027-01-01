@@ -13,9 +13,10 @@ use forge_git::sandbox::{
     run_check_in_sandbox_with_status,
 };
 use forge_git::{ManagedMirror, TrunkCheckCommand, safe_git_command};
+use forge_server::views;
 use serde_json::{Value, json};
 
-use crate::{EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
+use crate::{EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_USAGE, redact_secrets};
 
 #[cfg(test)]
 #[path = "reproduce_tests.rs"]
@@ -473,7 +474,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         ),
     };
     if options.json {
-        emit_json("reproduce", exit == EXIT_OK, &data.to_string());
+        println!("{}", views::envelope("reproduce", exit == EXIT_OK, data));
     } else {
         println!("{data:#}");
     }

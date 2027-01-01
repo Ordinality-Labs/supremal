@@ -1,0 +1,348 @@
+//! Offline routing replay loading, duration inference, and default runner catalog.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read};
+use std::num::NonZeroU32;
+use std::path::Path;
+
+use flate2::read::{GzDecoder, MultiGzDecoder};
+use forge_core::routing::{
+    Destination, JobRequirements, Network, RecordedJob, RoutingRecommendation, ScenarioTotals,
+    SimulationReport, TrustClass, simulate_routing,
+};
+use serde_json::{Value, json};
+
+pub const DEFAULT_EVENTS: &str = "fixtures/ordinality-2026-12-28/events.jsonl.gz";
+const LINUX: &str = "github-linux-x64";
+const DIRECT_CHECKS: [&str; 2] = ["Gitleaks secret scan", "Privacy & hygiene guard"];
+const REQUIRED_CHECKS: [&str; 5] = [
+    "check (linux)",
+    "check (windows)",
+    "check (macos apple silicon)",
+    DIRECT_CHECKS[0],
+    DIRECT_CHECKS[1],
+];
+const PLATFORM_GATES: usize = REQUIRED_CHECKS.len() - DIRECT_CHECKS.len();
+pub const LIMITS: &str = "PR runner placement and policy are inferred from check names; commit time substitutes for an unrecorded submission. Platform gates are used as readiness constraints, not priced as runner jobs. Missing PR starts use matching successful batch-check median run time (or elapsed time if unavailable). Prices are GitHub list rates, not invoices; capacity, startup, transfer, reliability and speed are assumptions. Landing changes model required-check readiness, not merge-queue, review or trunk delays.";
+
+pub fn default_github_actions_catalog() -> [Destination; 4] {
+    // https://docs.github.com/en/billing/reference/actions-runner-pricing
+    [
+        (LINUX, "linux", "x64", 20, 5, 1, 10_000, 6_000),
+        (
+            "github-linux-x64-4core",
+            "linux",
+            "x64",
+            5,
+            8,
+            2,
+            15_000,
+            12_000,
+        ),
+        (
+            "github-windows-x64",
+            "windows",
+            "x64",
+            10,
+            10,
+            2,
+            10_000,
+            10_000,
+        ),
+        (
+            "github-macos-arm64",
+            "macos",
+            "arm64",
+            5,
+            10,
+            2,
+            10_000,
+            62_000,
+        ),
+    ]
+    .map(
+        |(id, platform, arch, capacity, startup, transfer, speed, price)| Destination {
+            id: id.into(),
+            platform: platform.into(),
+            arch: arch.into(),
+            tools: ["git", "gitleaks", "python"].map(String::from).into(),
+            trust_class: TrustClass::Untrusted,
+            network: Network::Limited,
+            secrets_allowed: false,
+            region: "github-hosted".into(),
+            licence: "github-actions".into(),
+            capacity,
+            startup_secs: startup,
+            artifact_transfer_secs: transfer,
+            speed_factor_bps: NonZeroU32::new(speed).expect("positive catalog speed"),
+            reliability_bps: 9_900,
+            price_per_min_micro_usd: price,
+            artifact_transfer_micro_usd: 0,
+        },
+    )
+}
+
+type Revision = (u64, u64);
+
+struct Check {
+    revision: Revision,
+    sequence: u64,
+    name: usize,
+    successful: bool,
+    cancelled: bool,
+    started: Option<u64>,
+    submitted: Option<u64>,
+    completed: u64,
+}
+
+impl Check {
+    fn timing(&self, commit: u64) -> Option<(u64, u64, Option<u64>)> {
+        let submitted = self.submitted.unwrap_or(commit);
+        let elapsed = self.completed.checked_sub(submitted)?;
+        let run = match self.started {
+            Some(started) if (submitted..=self.completed).contains(&started) => {
+                Some(self.completed - started)
+            }
+            Some(_) => return None,
+            None => None,
+        };
+        (!self.cancelled).then_some((submitted, elapsed, run))
+    }
+}
+
+#[derive(Default)]
+pub struct Replay {
+    pub jobs: Vec<RecordedJob>,
+    pub excluded_checks: usize,
+    pub estimated_jobs: usize,
+}
+
+pub fn load_replay(path: &Path) -> io::Result<Replay> {
+    let file = File::open(path)?;
+    if path.extension().is_some_and(|ext| ext == "gz") {
+        read_replay_events(BufReader::new(MultiGzDecoder::new(file)))
+    } else {
+        read_replay_events(BufReader::new(file))
+    }
+}
+
+pub fn simulate_replay(path: &Path) -> io::Result<(Replay, SimulationReport)> {
+    let replay = load_replay(path)?;
+    let report = simulate_routing(&replay.jobs, &default_github_actions_catalog());
+    Ok((replay, report))
+}
+
+pub fn decompress_gzip(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    GzDecoder::new(bytes).read_to_end(&mut out)?;
+    Ok(out)
+}
+
+fn invalid_event() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid routing replay event")
+}
+
+pub fn read_replay_events(reader: impl BufRead) -> io::Result<Replay> {
+    let mut revisions = BTreeMap::new();
+    let mut heads = BTreeMap::<u64, u64>::new();
+    let mut landed = BTreeMap::new();
+    let mut checks = Vec::new();
+    let mut batch_samples = [Vec::new(), Vec::new()];
+    let mut replay = Replay::default();
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let event: Value = serde_json::from_str(&line).map_err(|_| invalid_event())?;
+        let number = |field| event[field].as_u64().ok_or_else(invalid_event);
+        let revision = || Ok::<_, io::Error>((number("number")?, number("index")?));
+        let kind = event["kind"]
+            .as_str()
+            .filter(|kind| !kind.is_empty())
+            .ok_or_else(invalid_event)?;
+        match kind {
+            "revision" => {
+                let key @ (pr, index) = revision()?;
+                revisions.insert(key, number("committed_at")?);
+                heads
+                    .entry(pr)
+                    .and_modify(|head| *head = (*head).max(index))
+                    .or_insert(index);
+            }
+            "pr_landed" => {
+                landed.insert(number("number")?, number("timestamp_ms")? / 1_000);
+            }
+            "pr_check" => {
+                let name = event["name"].as_str().ok_or_else(invalid_event)?;
+                if let Some(name) = REQUIRED_CHECKS.iter().position(|check| *check == name) {
+                    let outcome = event["conclusion"].as_str().ok_or_else(invalid_event)?;
+                    checks.push(Check {
+                        revision: revision()?,
+                        sequence: number("sequence")?,
+                        name,
+                        successful: outcome == "SUCCESS",
+                        cancelled: matches!(outcome, "CANCELLED" | "SKIPPED" | "NEUTRAL"),
+                        started: event["started_at"].as_u64(),
+                        submitted: event["submitted_at"].as_u64(),
+                        completed: number("completed_at")?,
+                    });
+                } else {
+                    replay.excluded_checks += 1;
+                }
+            }
+            "batch_check" if event["conclusion"] == "SUCCESS" => {
+                if let Some(i) = DIRECT_CHECKS.iter().position(|name| event["name"] == *name)
+                    && let (Some(started), Some(completed)) =
+                        (event["started_at"].as_u64(), event["completed_at"].as_u64())
+                    && completed >= started
+                {
+                    batch_samples[i].push(completed - started);
+                }
+            }
+            _ => {}
+        }
+    }
+    let medians = batch_samples.map(|mut samples| {
+        samples.sort_unstable();
+        samples.get(samples.len() / 2).copied()
+    });
+    checks.sort_by_key(|check| (check.completed, check.sequence));
+    let mut required = BTreeMap::new();
+    for check in &checks {
+        let (pr, index) = check.revision;
+        if heads.get(&pr) == Some(&index) && landed.get(&pr).is_some_and(|t| check.completed <= *t)
+        {
+            required
+                .entry(check.revision)
+                .or_insert([None; REQUIRED_CHECKS.len()])[check.name] = Some(check);
+        }
+    }
+    for check in &checks {
+        let Some(direct) = check.name.checked_sub(PLATFORM_GATES) else {
+            replay.excluded_checks += 1;
+            continue;
+        };
+        let Some(&commit) = revisions.get(&check.revision) else {
+            replay.excluded_checks += 1;
+            continue;
+        };
+        let Some((submitted, elapsed, measured_run)) = check.timing(commit) else {
+            replay.excluded_checks += 1;
+            continue;
+        };
+        let run = measured_run.unwrap_or_else(|| {
+            replay.estimated_jobs += 1;
+            medians[direct].map_or(elapsed, |median| median.min(elapsed))
+        });
+        let (pr, revision) = check.revision;
+        let mut landing_group_id = None;
+        let mut landing_blocked_until_secs = None;
+        let mut on_critical_path = false;
+        let mut slack = None;
+        if let Some(gates) = required.get(&check.revision)
+            && gates
+                .iter()
+                .all(|gate| gate.is_some_and(|gate| gate.successful))
+            && gates[check.name].is_some_and(|gate| gate.sequence == check.sequence)
+        {
+            let other = gates
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != check.name)
+                .filter_map(|(_, gate)| gate.map(|gate| gate.completed))
+                .max()
+                .unwrap_or(0);
+            on_critical_path = check.completed > other;
+            slack = Some(check.completed.abs_diff(other));
+            landing_group_id = Some(format!("#{pr}/{revision}"));
+            landing_blocked_until_secs = gates
+                .iter()
+                .enumerate()
+                .filter_map(|(i, gate)| {
+                    gate.filter(|gate| i < PLATFORM_GATES || gate.timing(commit).is_none())
+                        .map(|gate| gate.completed)
+                })
+                .max();
+        }
+        replay.jobs.push(RecordedJob {
+            id: format!("#{pr}/{revision}/{}", check.sequence),
+            check_name: DIRECT_CHECKS[direct].into(),
+            submitted_at_secs: submitted,
+            actual_wait_secs: elapsed - run,
+            actual_run_secs: run,
+            actual_destination_id: LINUX.into(),
+            landing_group_id,
+            landing_blocked_until_secs,
+            on_critical_path,
+            landing_slack_secs: slack,
+            requirements: JobRequirements {
+                platform: "linux".into(),
+                arch: "x64".into(),
+                required_tools: ["git".into(), ["gitleaks", "python"][direct].into()].into(),
+                trust_class: TrustClass::Untrusted,
+                network: Network::Limited,
+                needs_secrets: false,
+                region: None,
+                licence: Some("github-actions".into()),
+            },
+        });
+    }
+    Ok(replay)
+}
+
+pub fn recommendation(report: &SimulationReport) -> (&'static str, &'static str) {
+    match report.recommendation {
+        RoutingRecommendation::Continue { rationale } => ("Continue", rationale),
+        RoutingRecommendation::Stop { rationale } => ("Stop", rationale),
+    }
+}
+
+fn totals_json(totals: &ScenarioTotals) -> Value {
+    json!({
+        "jobs": totals.jobs,
+        "wait_secs": totals.wait_secs,
+        "run_secs": totals.run_secs,
+        "cost_micro_usd": totals.cost_micro_usd,
+        "unpriced_jobs": totals.unpriced_jobs,
+        "landing_delta_secs": totals.landing_delta_secs,
+    })
+}
+
+pub fn report_json(replay: &Replay, report: &SimulationReport) -> Value {
+    let (recommendation, rationale) = recommendation(report);
+    let decisions: Vec<_> = report.decisions.iter().map(|decision| json!({
+        "job_id": decision.job_id,
+        "check_name": decision.check_name,
+        "actual_destination_id": decision.actual_destination_id,
+        "chosen_destination_id": decision.chosen_destination_id,
+        "explanation": decision.explanation,
+        "ranked_candidates": decision.ranked_candidates.iter().map(|candidate| json!({
+            "destination_id": candidate.destination_id,
+            "predicted_wait_secs": candidate.predicted_wait_secs,
+            "predicted_startup_secs": candidate.predicted_startup_secs,
+            "predicted_run_secs": candidate.predicted_run_secs,
+            "predicted_artifact_secs": candidate.predicted_artifact_secs,
+            "predicted_total_secs": candidate.predicted_total_secs,
+            "predicted_landing_delta_secs": candidate.predicted_landing_delta_secs,
+            "reliability_bps": candidate.reliability_bps,
+            "predicted_cost_micro_usd": candidate.predicted_cost_micro_usd,
+        })).collect::<Vec<_>>(),
+        "rejected_destinations": decision.rejected_destinations.iter().map(|rejected| json!({
+            "destination_id": rejected.destination_id,
+            "reasons": rejected.reasons.iter().map(|reason| reason.explanation()).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })).collect();
+    json!({
+        "recorded_placement": totals_json(&report.actual),
+        "estimated_timing_jobs": replay.estimated_jobs,
+        "excluded_checks": replay.excluded_checks,
+        "current_placement_replay": totals_json(&report.current_placement),
+        "routed_replay": totals_json(&report.routed),
+        "landing_time_saved_secs": report.landing_time_saved_secs,
+        "recommendation": {"decision": recommendation, "rationale": rationale},
+        "limits": LIMITS,
+        "decisions": decisions,
+    })
+}

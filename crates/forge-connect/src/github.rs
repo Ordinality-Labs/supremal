@@ -136,6 +136,8 @@ fn reported_check_run(
 
 /// Default GitHub host when targeting github.com.
 pub const DEFAULT_GITHUB_HOST: &str = "github.com";
+/// Default GitHub instance URL when targeting github.com.
+pub const DEFAULT_GITHUB_URL: &str = "https://github.com";
 
 /// Ambient token environment variables removed from every child `gh` process
 /// so shell overrides never hijack an account-scoped session.

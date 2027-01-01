@@ -37,18 +37,20 @@ pub use forgejo::{
     HostIdentity, RepositoryRecord, ReviewRecord, UnsupportedActionError, detect_flavor,
 };
 pub use github::{
-    DEFAULT_GITHUB_HOST, GhCliAccountConfig, GhCliConfigTransport, GhCliTransport, GitHubConnector,
-    GitHubViewerIdentity, SCRUBBED_GH_ENV_VARS, stale_from_cache, with_offline_fallback,
+    DEFAULT_GITHUB_HOST, DEFAULT_GITHUB_URL, GhCliAccountConfig, GhCliConfigTransport,
+    GhCliTransport, GitHubConnector, GitHubViewerIdentity, SCRUBBED_GH_ENV_VARS, stale_from_cache,
+    with_offline_fallback,
 };
 pub use gitlab::{
-    CurlGitLabTransport, GitLabConnector, GitLabHttpResponse, GitLabHttpTransport,
-    GitLabMergeRequest, GitLabPipeline, GitLabTrainAttempt,
+    CurlGitLabTransport, DEFAULT_GITLAB_HOST, DEFAULT_GITLAB_URL, GitLabConnector,
+    GitLabHttpResponse, GitLabHttpTransport, GitLabMergeRequest, GitLabPipeline,
+    GitLabTrainAttempt,
 };
 pub use mergify::{
-    BatchOutcome, DEFAULT_MERGIFY_API_VERSION, LiveQueueStatus, MERGIFY_CHECK_NAME,
-    MergifyConnector, MergifyHttpTransport, QueueAttemptRecord, QueueBatchRecord, QueueSnapshot,
-    classify_batch_jobs, parse_attempt_from_check, parse_batch_members_and_stack,
-    parse_live_status_json, summarize_dequeue_reasons,
+    BatchOutcome, DEFAULT_MERGIFY_API_VERSION, DEFAULT_MERGIFY_HOST, LiveQueueStatus,
+    MERGIFY_CHECK_NAME, MergifyConnector, MergifyHttpTransport, QueueAttemptRecord,
+    QueueBatchRecord, QueueSnapshot, classify_batch_jobs, parse_attempt_from_check,
+    parse_batch_members_and_stack, parse_live_status_json, summarize_dequeue_reasons,
 };
 pub use model::{
     CheckEntry, DEFAULT_BACKGROUND_REMOTE_FLOOR, DEFAULT_FOREGROUND_REMOTE_FLOOR,

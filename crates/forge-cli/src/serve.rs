@@ -10,10 +10,11 @@ use forge_server::api::{ActionIdentity, Server};
 use forge_server::git_http::{
     GitHttpConfig, GitHttpServer, GitTokenStore, TlsConfig, jsonl_access_log, jsonl_access_writer,
 };
+use forge_server::views;
 use forge_store::SqliteStore;
 use serde_json::json;
 
-use crate::{DEFAULT_STORE_PATH, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::{DEFAULT_STORE_PATH, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE};
 
 pub fn run(args: &[String]) -> ExitCode {
     if args.iter().any(|arg| arg == "--git") {
@@ -74,10 +75,9 @@ pub fn run(args: &[String]) -> ExitCode {
         Ok(server) => server,
         Err(error) => {
             if json {
-                emit_json(
-                    "serve",
-                    false,
-                    &json!({"error":error.to_string()}).to_string(),
+                println!(
+                    "{}",
+                    views::envelope("serve", false, json!({"error": error.to_string()}))
                 );
             } else {
                 eprintln!("sup serve: {error}");
@@ -88,10 +88,13 @@ pub fn run(args: &[String]) -> ExitCode {
     let address = server.local_addr();
     let token = server.session_token();
     if json {
-        emit_json(
-            "serve",
-            true,
-            &json!({"address":address.to_string(), "session_token":token}).to_string(),
+        println!(
+            "{}",
+            views::envelope(
+                "serve",
+                true,
+                json!({"address": address.to_string(), "session_token": token}),
+            )
         );
     } else {
         println!("Supremal API: http://{address}/api/v1\nSession token: {token}");
@@ -116,11 +119,13 @@ fn run_git(args: &[String]) -> ExitCode {
         let address = server.local_addr();
         let scheme = if https { "https" } else { "http" };
         if json {
-            emit_json(
-                "serve",
-                true,
-                &json!({"address": address.to_string(), "url": format!("{scheme}://{address}")})
-                    .to_string(),
+            println!(
+                "{}",
+                views::envelope(
+                    "serve",
+                    true,
+                    json!({"address": address.to_string(), "url": format!("{scheme}://{address}")}),
+                )
             );
         } else {
             println!("Supremal Git: {scheme}://{address}");
@@ -130,10 +135,9 @@ fn run_git(args: &[String]) -> ExitCode {
     });
     if let Err(error) = result {
         if json {
-            emit_json(
-                "serve",
-                false,
-                &json!({"error": error.to_string()}).to_string(),
+            println!(
+                "{}",
+                views::envelope("serve", false, json!({"error": error.to_string()}))
             );
         } else {
             eprintln!("sup serve: {error}");

@@ -11,9 +11,11 @@ use forge_store::result_applicability::{
 use forge_store::{SqliteStore, StoreError};
 use serde_json::{Value, json};
 
+use forge_server::views;
+
 use crate::{
     DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE,
-    emit_json, redact_secrets,
+    redact_secrets,
 };
 
 const USAGE: &str = "Usage: sup result explain --input FILE [--store PATH] [--json]\n\
@@ -265,7 +267,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         )
     };
     if json {
-        emit_json(name, exit == EXIT_OK, &data.to_string());
+        println!("{}", views::envelope(name, exit == EXIT_OK, data));
     } else if matches!(exit, EXIT_USAGE | EXIT_UNREADABLE) {
         eprintln!("{message}");
     } else {

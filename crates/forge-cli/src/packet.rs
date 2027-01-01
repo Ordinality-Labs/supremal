@@ -2,8 +2,10 @@ use std::fs;
 use std::process::ExitCode;
 
 use forge_server::packet::packet_json;
+use forge_server::views;
+use serde_json::Value;
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE};
 
 pub(super) fn run(args: &[String]) -> ExitCode {
     let mut args = args.iter().map(String::as_str);
@@ -43,7 +45,8 @@ pub(super) fn run(args: &[String]) -> ExitCode {
     match packet_json(input.as_deref().unwrap_or("{}"), Some(target), max) {
         Ok(data) => {
             if json {
-                emit_json("packet", true, &data);
+                let value: Value = serde_json::from_str(&data).expect("valid packet JSON");
+                println!("{}", views::envelope("packet", true, value));
             } else {
                 println!("{data}");
             }
@@ -58,7 +61,8 @@ pub(super) fn run(args: &[String]) -> ExitCode {
 
 fn print_error(json: bool, data: &str) {
     if json {
-        emit_json("packet", false, data);
+        let value: Value = serde_json::from_str(data).expect("valid packet error JSON");
+        println!("{}", views::envelope("packet", false, value));
     } else {
         eprintln!("{data}");
     }

@@ -1,16 +1,16 @@
 use std::fs;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_core::runner::{
     HashedBlobRef, JobResultSubmission, JobSpec, LogChunk, RunnerRecord, RunnerStatus,
     resolve_job_policy,
 };
+use forge_server::views;
 use forge_store::runner::{LeaseClaim, RunnerStoreError, wire};
 use forge_store::{SqliteStore, sha256_hex};
 use serde_json::{Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE};
 
 const USAGE: &str = "Usage: sup runner <command> [--store PATH] [--json]
   register ID TRUST PLATFORM ARCH [TOOL...]
@@ -67,7 +67,7 @@ pub fn run(args: &[String]) -> ExitCode {
         }
     };
     if json {
-        emit_json("runner", exit == EXIT_OK, &data.to_string());
+        println!("{}", views::envelope("runner", exit == EXIT_OK, data));
     } else if exit == EXIT_OK {
         println!("{data:#}");
     } else {
@@ -267,14 +267,7 @@ fn positive_number(value: &str) -> Result<u64, Error> {
     value.parse().ok().filter(|&n| n > 0).ok_or(Error::Usage)
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Wall clock adapter for real runner leases"
-)]
 fn now_ms() -> Result<u64, Error> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
-        .ok_or(Error::Input("system clock unavailable"))
+    u64::try_from(forge_server::claims::now_ms())
+        .map_err(|_| Error::Input("system clock unavailable"))
 }

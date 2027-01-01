@@ -3,11 +3,12 @@ use std::process::ExitCode;
 
 use forge_core::hosted_repo::{HostedRepoId, RepoLimits, RepoVisibility, validate_owner};
 use forge_server::hosted_repo::{lookup_json, repo_json};
+use forge_server::views;
 use forge_store::SqliteStore;
 use forge_store::hosted_repo::{HostedRepoError, NewHostedRepo, RestoreTarget};
 use serde_json::{Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json};
+use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE};
 
 pub(super) fn run(args: &[String]) -> ExitCode {
     let Some((command, args)) = args.split_first() else {
@@ -145,7 +146,10 @@ pub(super) fn run(args: &[String]) -> ExitCode {
     match result {
         Ok(data) => {
             if json_output {
-                emit_json(&format!("repo {command}"), true, &data.to_string());
+                println!(
+                    "{}",
+                    views::envelope(&format!("repo {command}"), true, data)
+                );
             } else if let Some(items) = data.as_array() {
                 if items.is_empty() {
                     println!("No repositories.");
@@ -165,10 +169,13 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         }
         Err(error) => {
             if json_output {
-                emit_json(
-                    &format!("repo {command}"),
-                    false,
-                    &json!({"error": error.to_string()}).to_string(),
+                println!(
+                    "{}",
+                    views::envelope(
+                        &format!("repo {command}"),
+                        false,
+                        json!({"error": error.to_string()}),
+                    )
                 );
             } else {
                 eprintln!("sup repo {command}: {error}");

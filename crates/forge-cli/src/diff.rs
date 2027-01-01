@@ -7,9 +7,10 @@ use forge_core::diff::{
     ReviewDiff, to_split_rows,
 };
 use forge_git::diff::{compare_revisions, compare_since_last_review, read_derived_config};
+use forge_server::views;
 use serde_json::{Value, json};
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, redact_secrets};
 
 const USAGE: &str = "Usage: sup diff --repo <PATH> --base <REV> --head <REV> [--since-base <REV> --since-head <REV>] [--mode unified|split] [--json]";
 
@@ -98,10 +99,9 @@ pub fn run(args: &[String]) -> ExitCode {
         Err(error) => return failure(json, EXIT_FAILED, &error.to_string()),
     };
     if json {
-        emit_json(
-            "diff",
-            true,
-            &review_json(&review, options.mode).to_string(),
+        println!(
+            "{}",
+            views::envelope("diff", true, review_json(&review, options.mode))
         );
     } else {
         print_summary(&review);
@@ -112,7 +112,10 @@ pub fn run(args: &[String]) -> ExitCode {
 fn failure(json: bool, code: u8, message: &str) -> ExitCode {
     let message = redact_secrets(message);
     if json {
-        emit_json("diff", false, &json!({ "error": message }).to_string());
+        println!(
+            "{}",
+            views::envelope("diff", false, json!({ "error": message }))
+        );
     } else {
         eprintln!("{message}");
     }

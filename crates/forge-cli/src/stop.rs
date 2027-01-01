@@ -1,14 +1,15 @@
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_connect::stop::{StopReport, stop_all_automation};
 use forge_core::action::ActorRole;
+use forge_server::SCHEMA;
+use forge_server::claims::now_ms;
 use forge_store::SqliteStore;
 use serde_json::json;
 
-use super::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, SCHEMA, redact_secrets};
+use super::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, redact_secrets};
 
 fn automation_store_path() -> PathBuf {
     SqliteStore::configured_path().unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH))
@@ -157,12 +158,4 @@ pub(crate) fn resume(args: &[String]) -> ExitCode {
             ExitCode::from(EXIT_FAILED)
         }
     }
-}
-
-#[allow(clippy::disallowed_methods)]
-fn now_ms() -> i64 {
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }

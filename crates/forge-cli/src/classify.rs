@@ -4,9 +4,10 @@ use std::io::{self, BufReader, Read};
 use std::process::ExitCode;
 
 use forge_core::failure_class::{Attempt, ExitReason, Report, Scope, classify};
+use forge_server::views;
 use serde_json::{Value, json};
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, redact_secrets};
 
 pub(super) fn run(args: &[String]) -> ExitCode {
     let mut path = None;
@@ -197,10 +198,13 @@ fn output(report: &Report<'_>, machine: bool) {
                 })
             })
             .collect();
-        emit_json(
-            "classify",
-            true,
-            &json!({ "failures": failures, "flaky_tests": flaky_tests }).to_string(),
+        println!(
+            "{}",
+            views::envelope(
+                "classify",
+                true,
+                json!({ "failures": failures, "flaky_tests": flaky_tests }),
+            )
         );
     } else {
         if report.failures.is_empty() {
@@ -237,10 +241,9 @@ fn output(report: &Report<'_>, machine: bool) {
 
 fn error(json: bool, message: &str, code: u8) -> ExitCode {
     if json {
-        emit_json(
-            "classify",
-            false,
-            &serde_json::json!({ "error": message }).to_string(),
+        println!(
+            "{}",
+            views::envelope("classify", false, json!({ "error": message }))
         );
     } else {
         eprintln!("{message}");

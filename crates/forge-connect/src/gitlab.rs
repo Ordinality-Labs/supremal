@@ -22,6 +22,11 @@ use crate::{
 
 pub use http::{CurlGitLabTransport, GitLabHttpResponse, GitLabHttpTransport};
 
+/// Default GitLab host when targeting gitlab.com.
+pub const DEFAULT_GITLAB_HOST: &str = "gitlab.com";
+/// Default GitLab instance URL when targeting gitlab.com.
+pub const DEFAULT_GITLAB_URL: &str = "https://gitlab.com";
+
 const PAGE_SIZE: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

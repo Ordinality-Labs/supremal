@@ -6,9 +6,10 @@ use std::process::ExitCode;
 use forge_core::landing_order::{
     ChangeInput, ConflictEdge, ConflictGraph, RehearsalState, suggest_landing_order,
 };
+use forge_server::views;
 use serde_json::{Value, json};
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, redact_secrets};
 
 struct Snapshot {
     changes: Vec<ChangeInput>,
@@ -144,7 +145,7 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
                 "id": redact_secrets(&row.id), "reason": redact_secrets(&row.reason),
             })).collect::<Vec<_>>(),
         });
-        emit_json("suggest order", true, &data.to_string());
+        println!("{}", views::envelope("suggest order", true, data));
     } else {
         println!("{}", advice.notice);
         if changes.is_empty() {
@@ -219,10 +220,9 @@ fn display(text: &str) -> String {
 
 fn error(json: bool, message: &str, code: u8) -> ExitCode {
     if json {
-        emit_json(
-            "suggest order",
-            false,
-            &json!({ "error": message }).to_string(),
+        println!(
+            "{}",
+            views::envelope("suggest order", false, json!({ "error": message }))
         );
     } else {
         eprintln!("{message}");

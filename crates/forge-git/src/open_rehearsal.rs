@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -114,6 +114,64 @@ pub struct LandingComparison {
     pub landing_order_conflicts: usize,
     pub only_in_landing_order: usize,
     pub only_in_direct: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct RehearsalInputs {
+    pub trunk: String,
+    pub heads: Vec<String>,
+    pub labels: HashMap<String, String>,
+}
+
+pub fn resolve_rehearsal_inputs(
+    repo: &Path,
+    trunk: Option<&str>,
+    requested_heads: &[&str],
+    default_trunk: Option<&str>,
+) -> Result<RehearsalInputs, GitError> {
+    let trunk_ref = if let Some(trunk) = trunk.or(default_trunk) {
+        trunk
+    } else {
+        let branches = local_heads(repo, None)?;
+        if branches.iter().any(|(name, _)| name == "refs/heads/main") {
+            "refs/heads/main"
+        } else {
+            "HEAD"
+        }
+    };
+    let mut revs = vec![trunk_ref];
+    revs.extend(requested_heads);
+    let commits = resolve_commits(repo, &revs)?;
+    let mut commits = commits.into_iter();
+    let trunk = commits.next().expect("trunk");
+    let candidates: Vec<_> = if requested_heads.is_empty() {
+        let mut discovered = Vec::new();
+        for (name, oid) in local_heads(repo, Some(&trunk))? {
+            if share_history(repo, &trunk, &oid)? {
+                discovered.push((name.trim_start_matches("refs/heads/").to_owned(), oid));
+            }
+        }
+        discovered
+    } else {
+        requested_heads
+            .iter()
+            .map(|head| (*head).to_owned())
+            .zip(commits)
+            .collect()
+    };
+    let mut heads = Vec::new();
+    let mut labels = HashMap::new();
+    for (label, oid) in candidates {
+        if let std::collections::hash_map::Entry::Vacant(entry) = labels.entry(oid) {
+            heads.push(entry.key().clone());
+            entry.insert(forge_core::packet::redact_secrets(&label));
+        }
+    }
+    Ok(RehearsalInputs {
+        trunk,
+        heads,
+        labels,
+    })
 }
 
 #[derive(Debug, Default)]

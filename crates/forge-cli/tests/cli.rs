@@ -696,12 +696,12 @@ fn landing_report_uses_the_cli_dispatch_and_envelope() {
 
     let json = run(&["report", "landing", "--json"]);
     assert_eq!(json.status.code(), Some(0));
-    let body = String::from_utf8(json.stdout).unwrap();
-    assert!(
-        body.contains(r#""schema":"ordinality.forge.v1","command":"report landing","ok":true"#)
-    );
-    assert!(body.contains(r#""merged":{"count":0"#));
-    assert!(body.contains(r#""largest_cause":"none""#));
+    let body: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(body["schema"], "ordinality.forge.v1");
+    assert_eq!(body["command"], "report landing");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["data"]["merged"]["count"], 0);
+    assert_eq!(body["data"]["largest_cause"], "none");
 
     for args in [
         &["report"][..],

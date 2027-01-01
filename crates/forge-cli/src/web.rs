@@ -3,11 +3,12 @@ use std::io::BufReader;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use forge_server::views;
 use forge_server::web::{Views, WebServer};
 use forge_store::SqliteStore;
 use serde_json::{Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE};
 
 pub(super) fn run(args: &[String]) -> ExitCode {
     let mut args = args.iter();
@@ -57,7 +58,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         Views::default()
     };
     if json {
-        emit_json("ui", true, &views.to_json().to_string());
+        println!("{}", views::envelope("ui", true, views.to_json()));
         return ExitCode::from(EXIT_OK);
     }
     let store = store
@@ -86,7 +87,10 @@ fn usage() -> ExitCode {
 
 fn input_error(json_output: bool, message: &str, code: u8) -> ExitCode {
     if json_output {
-        emit_json("ui", false, &json!({ "error": message }).to_string());
+        println!(
+            "{}",
+            views::envelope("ui", false, json!({ "error": message }))
+        );
     } else {
         eprintln!("Supremal UI: {message}");
     }

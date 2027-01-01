@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_core::budget::{Cost, Credit, DAY_MS, Limits, Period, Scope, Usage};
+use forge_server::claims::now_ms;
+use forge_server::views;
 use forge_store::{
     StoreError,
     budget::{BudgetStore, Job, JobRequest},
@@ -10,8 +11,7 @@ use forge_store::{
 use serde_json::{Value, json};
 
 use crate::{
-    DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json,
-    redact_secrets,
+    DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, redact_secrets,
 };
 
 const USAGE: &str = "Usage: sup budget <command> [--store PATH] [--json]
@@ -68,7 +68,7 @@ pub fn run(args: &[String]) -> ExitCode {
         } else {
             format!("budget {command}")
         };
-        emit_json(&label, exit == EXIT_OK, &value.to_string());
+        println!("{}", views::envelope(&label, exit == EXIT_OK, value));
     } else if exit == EXIT_OK {
         println!("{value:#}");
     } else {
@@ -201,26 +201,15 @@ fn parse_day(value: &str) -> Option<i64> {
     )
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Wall clock adapter for UTC budget days and credit expiry"
-)]
-fn now_ms() -> Result<i64, StoreError> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
-        .ok_or_else(|| StoreError::InvalidInput("system time is out of range".into()))
-}
-
 fn execute(request: Request<'_>, path: &str) -> Result<Value, StoreError> {
     let mut store = BudgetStore::open(path)?;
+    let clock = || Ok(now_ms());
     Ok(match request {
         Request::Set(scope, limits) => json!({ "id": store.set_budget(scope, limits)? }),
         Request::List(day) => {
             let day = match day {
                 Some(day) => day,
-                None => now_ms()? / DAY_MS,
+                None => now_ms() / DAY_MS,
             };
             let budgets: Vec<_> = store.list(day)?.into_iter().map(|record| {
                 let budget = record.budget;
@@ -244,20 +233,20 @@ fn execute(request: Request<'_>, path: &str) -> Result<Value, StoreError> {
             if let Some(credit) = credit {
                 store.set_credit(provider, account, credit, &billed_jobs)?;
             }
-            let now = now_ms()?;
+            let now = now_ms();
             json!({ "credit": store.credit(provider, account)?.map(|credit| json!({
                 "balance_usd_micros": credit.balance,
                 "expires_at_ms": credit.expires_at_ms,
                 "expired": credit.expires_at_ms <= now,
             })) })
         }
-        Request::Reserve(request) => job_json(store.reserve(request, now_ms)?),
+        Request::Reserve(request) => job_json(store.reserve(request, clock)?),
         Request::Status(id) => job_json(
             store
                 .status(id)?
                 .ok_or_else(|| StoreError::InvalidInput("unknown job ID".into()))?,
         ),
-        Request::Approve(id, limits) => job_json(store.approve(id, limits, now_ms)?),
+        Request::Approve(id, limits) => job_json(store.approve(id, limits, clock)?),
         Request::Deny(id) => job_json(store.deny(id)?),
         Request::Cancel(id) => job_json(store.cancel(id)?),
         Request::Settle(id, cost, net) => job_json(store.settle(id, cost, net)?),

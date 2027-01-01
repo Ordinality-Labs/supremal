@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, Cursor, Write};
 use std::process::{Command, Output, Stdio};
 
-use flate2::read::GzDecoder;
+use forge_server::routing::decompress_gzip;
 use serde_json::{Value, json};
 
 fn sup(args: &[&str]) -> Output {
@@ -37,7 +37,8 @@ fn replays_labelled_batch_logs_with_recorded_check_outcomes() {
     let events = include_bytes!("../../../fixtures/ordinality-2026-12-28/events.jsonl.gz");
     let batches =
         include_bytes!("../../../fixtures/ordinality-2026-12-28/failed_batch_logs.json.gz");
-    let batches: Vec<Value> = serde_json::from_reader(GzDecoder::new(&batches[..])).unwrap();
+    let batches = decompress_gzip(batches).unwrap();
+    let batches: Vec<Value> = serde_json::from_slice(&batches).unwrap();
     let labels: BTreeMap<_, _> = batches
         .iter()
         .map(|batch| {
@@ -49,7 +50,8 @@ fn replays_labelled_batch_logs_with_recorded_check_outcomes() {
         .collect();
     assert_eq!(labels.len(), 60);
     let mut failed_checks = BTreeSet::new();
-    for line in BufReader::new(GzDecoder::new(&events[..])).lines() {
+    let events = decompress_gzip(events).unwrap();
+    for line in Cursor::new(events).lines() {
         let event: Value = serde_json::from_str(&line.unwrap()).unwrap();
         if event["kind"] == "batch_check" && event["conclusion"] == "FAILURE" {
             let number = event["number"].as_u64().unwrap();

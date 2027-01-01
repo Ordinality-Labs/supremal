@@ -3,12 +3,13 @@ use std::io::{self, Write as _};
 use std::path::Path;
 use std::process::ExitCode;
 
+use forge_server::views;
 use forge_server::why::{
     WhyReplay, render_change_json, render_change_page_html, render_change_text,
 };
 use serde_json::json;
 
-use crate::{EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::{EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE};
 
 pub fn usage() -> ExitCode {
     eprintln!("Usage: sup why <change> [--json] [--events <path>] [--html <path>]");
@@ -62,7 +63,10 @@ pub fn run(json: bool, changes: &[&str], events: Option<&str>, html: Option<&str
 
 fn unreadable(json: bool, message: &str) -> ExitCode {
     if json {
-        emit_json("why", false, &json!({"error":message}).to_string());
+        println!(
+            "{}",
+            views::envelope("why", false, json!({"error": message}))
+        );
     } else {
         eprintln!("sup why: {message}");
     }

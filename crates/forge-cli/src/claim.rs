@@ -5,11 +5,11 @@ use std::process::ExitCode;
 use forge_core::action::ActorRole;
 use forge_core::claim::Actor;
 use forge_server::why::WhyReplay;
-use forge_server::{claims, mcp::ClaimSession};
+use forge_server::{claims, mcp::ClaimSession, views};
 use forge_store::SqliteStore;
 use serde_json::{Map, Value};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE};
 
 pub fn run(command: &str, args: &[String]) -> ExitCode {
     let json = args.iter().any(|arg| arg == "--json");
@@ -27,7 +27,7 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
         }
     };
     if json {
-        emit_json(command, exit == EXIT_OK, &data.to_string());
+        println!("{}", views::envelope(command, exit == EXIT_OK, data));
     } else if exit == EXIT_OK {
         println!("{data:#}");
     } else {

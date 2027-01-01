@@ -5,7 +5,9 @@ use std::process::ExitCode;
 use forge_connect::fixture::{
     clean_fixture_json, record_github_fixture, record_mergify_fixture_with_key,
 };
-use forge_connect::{ConnectorScope, GhCliTransport, ListChangedRequest};
+use forge_connect::{
+    ConnectorScope, DEFAULT_GITHUB_HOST, DEFAULT_MERGIFY_HOST, GhCliTransport, ListChangedRequest,
+};
 use forge_core::account::AccountId;
 use forge_store::SqliteStore;
 use forge_store::profile::Profile;
@@ -41,7 +43,7 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         ["record", "mergify", repository] => {
             let scope = ConnectorScope {
-                host: "api.mergify.com".to_owned(),
+                host: DEFAULT_MERGIFY_HOST.to_owned(),
                 account: None,
                 repository: Some((*repository).to_owned()),
             };
@@ -77,7 +79,7 @@ fn record_github(profile: &str, repository: &str) -> Result<Value, Box<dyn std::
     let root =
         std::env::var_os("SUP_DATA_DIR").map_or_else(|| PathBuf::from(".supremal"), PathBuf::from);
     let profile = Profile::new(&root, profile)?;
-    let host = AccountId::new("github", "github.com", "0").expect("valid GitHub host");
+    let host = AccountId::new("github", DEFAULT_GITHUB_HOST, "0").expect("valid GitHub host");
     let account = SqliteStore::open_readonly(profile.database())?
         .resolve_repository_account(&host, repository)?;
     let scope = ConnectorScope {

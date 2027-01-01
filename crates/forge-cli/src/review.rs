@@ -2,11 +2,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use forge_core::review::{DraftRevisionStatus, check_draft_revision};
+use forge_server::views;
 use forge_store::review::{parse_review_draft, review_draft_json, review_item_json};
 use forge_store::{SqliteStore, StoreError};
 use serde_json::{Map, Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE};
 
 #[derive(Clone, Copy)]
 enum Command {
@@ -172,7 +173,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         ),
     };
     if json {
-        emit_json(command, exit == EXIT_OK, &data.to_string());
+        println!("{}", views::envelope(command, exit == EXIT_OK, data));
     } else if exit == EXIT_OK {
         println!("{data:#}");
     } else if let Some(error) = data["error"].as_str().or_else(|| data["warning"].as_str()) {

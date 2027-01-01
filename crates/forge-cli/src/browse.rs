@@ -3,11 +3,10 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use forge_git::browse::{BrowseLimits, RepositoryReader, TreeEntry};
+use forge_server::views;
 use serde_json::{Value, json};
 
-use crate::{
-    EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets,
-};
+use crate::{EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, redact_secrets};
 
 const USAGE: &str = "Usage: sup browse <tree|file|history|blame> --repo PATH [--rev REV] [--path PATH | --path-hex HEX] [--limit N] [--max-bytes N] [--start-line N | --skip N] [--json | --raw]";
 
@@ -128,10 +127,9 @@ pub fn run(args: &[String]) -> ExitCode {
                     return ExitCode::from(EXIT_UNREADABLE);
                 }
             } else if options.json {
-                emit_json(
-                    &format!("browse {}", options.command),
-                    !incomplete,
-                    &data.to_string(),
+                println!(
+                    "{}",
+                    views::envelope(&format!("browse {}", options.command), !incomplete, data)
                 );
             } else {
                 println!("{data:#}");
@@ -141,10 +139,13 @@ pub fn run(args: &[String]) -> ExitCode {
         Err(error) => {
             let message = redact_secrets(&error.to_string());
             if options.json {
-                emit_json(
-                    &format!("browse {}", options.command),
-                    false,
-                    &json!({"error":message}).to_string(),
+                println!(
+                    "{}",
+                    views::envelope(
+                        &format!("browse {}", options.command),
+                        false,
+                        json!({"error":message}),
+                    )
                 );
             } else {
                 eprintln!("sup browse: {message}");

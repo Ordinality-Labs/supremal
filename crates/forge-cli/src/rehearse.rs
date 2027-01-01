@@ -8,11 +8,10 @@ use forge_core::rehearsal::{
     DEFAULT_TIMEOUT_SECS, DerivedFileRuleEntry, RehearsalChange, RehearsalConfig, RehearsalStatus,
     UnrehearsedReason, advise_rehearsal,
 };
+use forge_server::views;
 use serde_json::{Value, json};
 
-use crate::{
-    EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets,
-};
+use crate::{EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, redact_secrets};
 
 struct RehearsalSnapshot {
     changes: Vec<RehearsalChange>,
@@ -272,7 +271,7 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
                 "reason": redact_secrets(&row.reason_text),
             })).collect::<Vec<_>>(),
         });
-        emit_json("rehearse", !advice.incomplete, &data.to_string());
+        println!("{}", views::envelope("rehearse", !advice.incomplete, data));
     } else {
         println!("{}", advice.notice);
         if changes.is_empty() {
@@ -365,10 +364,13 @@ fn display(text: &str) -> String {
 
 fn error(json: bool, message: &str, code: u8) -> ExitCode {
     if json {
-        emit_json(
-            "rehearse",
-            false,
-            &json!({ "error": redact_secrets(message) }).to_string(),
+        println!(
+            "{}",
+            views::envelope(
+                "rehearse",
+                false,
+                json!({ "error": redact_secrets(message) })
+            )
         );
     } else {
         eprintln!("{}", redact_secrets(message));

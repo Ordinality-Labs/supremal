@@ -3,11 +3,12 @@ use std::process::ExitCode;
 
 use forge_connect::GhCliTransport;
 use forge_core::account::AccountId;
+use forge_server::views;
 use forge_store::profile::{CachedRepository, Profile};
 use forge_store::{CURRENT_SCHEMA_VERSION, SqliteStore};
 use serde_json::{Value, json};
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, redact_secrets};
 
 const USAGE: &str = "Usage: sup profile <name> <gh-config|disconnect> <account> [--json]\n       sup profile <name> connect <account> [--gh-user <login>] [--json]\n       sup profile <name> bind <repository> <account> [--json]\n       sup profile <name> <fetch|open> <host> <repository> [--json]\n       sup profile <name> <search|suggest> <text> [--json]";
 
@@ -33,7 +34,7 @@ pub fn run(args: &[String]) -> ExitCode {
     match execute(name, action, params) {
         Ok(value) => {
             if json {
-                emit_json(&command, true, &value.to_string());
+                println!("{}", views::envelope(&command, true, value));
             } else if action == "gh-config" {
                 println!("{}", value["path"].as_str().unwrap_or_default());
             } else {
@@ -44,7 +45,10 @@ pub fn run(args: &[String]) -> ExitCode {
         Err(err) => {
             let error = redact_secrets(&err.to_string());
             if json {
-                emit_json(&command, false, &json!({ "error": error }).to_string());
+                println!(
+                    "{}",
+                    views::envelope(&command, false, json!({ "error": error }))
+                );
             } else {
                 eprintln!("{error}");
             }

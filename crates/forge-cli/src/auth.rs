@@ -1,14 +1,12 @@
-use std::{
-    path::PathBuf,
-    process::ExitCode,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{path::PathBuf, process::ExitCode, time::Duration};
 
 use forge_connect::auth::{
     AuthError, CurlOAuthTransport, OAuthClock, OAuthConfig, OsCredentialStore, SignInPrompt,
     ensure_valid_token, logout, sign_in,
 };
+use forge_connect::{DEFAULT_GITHUB_URL, DEFAULT_GITLAB_URL};
 use forge_core::auth::{CredentialRef, CredentialStatus, Provider, identity_scopes};
+use forge_server::claims::now_ms;
 use forge_store::SqliteStore;
 
 use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, redact_secrets};
@@ -16,13 +14,8 @@ use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, redact_secrets
 struct Clock;
 
 impl OAuthClock for Clock {
-    #[allow(clippy::disallowed_methods)]
     fn now_ms(&self) -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| {
-                duration.as_millis().try_into().unwrap_or(i64::MAX)
-            })
+        now_ms()
     }
 
     #[allow(clippy::disallowed_methods)]
@@ -82,8 +75,8 @@ pub fn run(args: &[String]) -> ExitCode {
             };
             let instance = match (instance, provider) {
                 (Some(instance), _) => instance,
-                (None, Provider::GitHub) => "https://github.com",
-                (None, Provider::GitLab) => "https://gitlab.com",
+                (None, Provider::GitHub) => DEFAULT_GITHUB_URL,
+                (None, Provider::GitLab) => DEFAULT_GITLAB_URL,
                 (None, Provider::Forgejo) => return usage(),
             };
             OAuthConfig::new(provider, instance, client_id).and_then(|config| {

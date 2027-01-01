@@ -4,9 +4,10 @@ use std::process::ExitCode;
 use forge_core::refresh::RefreshContext;
 use forge_git::refresh::RefreshPreparation;
 use forge_git::{ManagedMirror, resolve_commits};
+use forge_server::views;
 use serde_json::{Value, json};
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, redact_secrets};
 
 pub(super) fn run(args: &[String]) -> ExitCode {
     let [repo, data_dir, trunk, head, proximity, incident] = args else {
@@ -65,7 +66,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             }),
         ),
     };
-    emit_json("refresh", ok, &result.to_string());
+    println!("{}", views::envelope("refresh", ok, result));
     ExitCode::from(if ok { EXIT_OK } else { EXIT_FAILED })
 }
 
