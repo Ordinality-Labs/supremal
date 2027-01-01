@@ -1,11 +1,15 @@
-use std::fs::{self, File};
+use std::fs;
+#[cfg(target_os = "linux")]
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use forge_store::{CURRENT_SCHEMA_VERSION, ObservationInput, SqliteStore, StoreError, sha256_hex};
+#[cfg(target_os = "linux")]
+use forge_store::CURRENT_SCHEMA_VERSION;
+use forge_store::{ObservationInput, SqliteStore, StoreError, sha256_hex};
 
 struct TempDir(PathBuf);
 
