@@ -244,7 +244,7 @@ fn read_mirror(row: &Row<'_>) -> rusqlite::Result<RepositoryMirror> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::migrations::{MIRROR_SCHEMA_VERSION, RUNNER_REPORT_SCHEMA_VERSION, backup_path_for};
+    use crate::migrations::{CURRENT_SCHEMA_VERSION, RUNNER_REPORT_SCHEMA_VERSION, backup_path_for};
 
     #[test]
     fn migrates_runner_database_and_persists_one_authority() {
@@ -268,7 +268,7 @@ mod tests {
 
         let store = SqliteStore::open(&db).unwrap();
         assert!(backup_path_for(&db, RUNNER_REPORT_SCHEMA_VERSION).exists());
-        assert_eq!(store.schema_version().unwrap(), MIRROR_SCHEMA_VERSION);
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert!(store.latest_runner_delivery("preserved").unwrap().is_some());
         assert!(store.list_mirrors().unwrap().is_empty());
         let config = MirrorConfig::Incoming {
