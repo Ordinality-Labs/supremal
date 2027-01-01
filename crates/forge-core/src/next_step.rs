@@ -145,6 +145,7 @@ pub struct ChangeState<'a> {
     pub failing_summary: Option<&'a str>,
     pub repro_command: Option<&'a str>,
     pub conflicts_with_trunk: bool,
+    pub near_landing: bool,
     pub trunk_conflict_paths: &'a [&'a str],
     pub trunk_conflict_landing: Option<&'a str>,
     pub incident_open: bool,
@@ -173,6 +174,7 @@ impl ChangeState<'_> {
         failing_summary: None,
         repro_command: None,
         conflicts_with_trunk: false,
+        near_landing: false,
         trunk_conflict_paths: &[],
         trunk_conflict_landing: None,
         incident_open: false,
@@ -247,7 +249,15 @@ pub const fn decide_next_step<'a>(state: &ChangeState<'a>) -> NextStepDecision<'
                 repro_command: state.repro_command,
             },
         )
-    } else if state.conflicts_with_trunk {
+    } else if crate::refresh::refresh_eligibility(
+        crate::refresh::RefreshContext {
+            near_landing: state.near_landing,
+            incident_open: state.incident_open,
+        },
+        Some(state.conflicts_with_trunk),
+    )
+    .is_ok()
+    {
         (
             2,
             NextStepEvidence::ConflictsWithTrunk {
@@ -399,10 +409,12 @@ mod tests {
         let trunk_paths = ["Cargo.toml", "crates/forge-core/src/next_step.rs"];
         let trunk_conflict = decide_next_step(&ChangeState {
             conflicts_with_trunk: true,
+            near_landing: true,
             trunk_conflict_paths: &trunk_paths,
             trunk_conflict_landing: Some("#4884"),
-            incident_open: true,
-            incident_id: Some("inc-42"),
+            needs_decision: true,
+            conflicts_with_change_ahead: true,
+            queued: true,
             evidence_age_ms: 2_500,
             ..base_state()
         });
@@ -522,5 +534,94 @@ mod tests {
         );
         assert_eq!(DECISION.evidence_age_ms, 500);
         const { assert!(DECISION.do_not_push) };
+    }
+
+    #[test]
+    fn conflicting_branch_holds_during_open_incident() {
+        let trunk_paths = ["crates/forge-core/src/next_step.rs"];
+        let wait_during_incident = decide_next_step(&ChangeState {
+            conflicts_with_trunk: true,
+            near_landing: true,
+            trunk_conflict_paths: &trunk_paths,
+            trunk_conflict_landing: Some("#4884"),
+            incident_open: true,
+            incident_id: Some("inc-42"),
+            queued: true,
+            ..base_state()
+        });
+        assert_eq!(wait_during_incident.rule_order, 5);
+        assert_eq!(wait_during_incident.step, NextStep::Wait);
+        assert_eq!(wait_during_incident.reason_code, "open_incident");
+        assert_eq!(
+            wait_during_incident.evidence,
+            NextStepEvidence::OpenIncident {
+                incident_id: Some("inc-42"),
+            }
+        );
+        assert!(wait_during_incident.do_not_push);
+
+        let repair_during_incident = decide_next_step(&ChangeState {
+            conflicts_with_trunk: true,
+            near_landing: true,
+            trunk_conflict_paths: &trunk_paths,
+            incident_open: true,
+            repairs_open_incident: true,
+            incident_id: Some("inc-42"),
+            queued: true,
+            ..base_state()
+        });
+        assert_eq!(repair_during_incident.rule_order, 4);
+        assert_eq!(repair_during_incident.step, NextStep::Decide);
+        assert_eq!(repair_during_incident.reason_code, "repairs_open_incident");
+        assert!(repair_during_incident.do_not_push);
+    }
+
+    #[test]
+    fn conflicting_waiting_branch_holds_until_near_landing() {
+        let trunk_paths = ["crates/forge-core/src/next_step.rs"];
+        let sibling_paths = ["Cargo.toml"];
+
+        let waiting_queued = decide_next_step(&ChangeState {
+            conflicts_with_trunk: true,
+            near_landing: false,
+            trunk_conflict_paths: &trunk_paths,
+            queued: true,
+            queue_position: Some(3),
+            ..base_state()
+        });
+        assert_eq!(waiting_queued.rule_order, 8);
+        assert_eq!(waiting_queued.step, NextStep::Wait);
+        assert_eq!(waiting_queued.reason_code, "queued_or_running");
+        assert!(waiting_queued.do_not_push);
+
+        let waiting_sibling = decide_next_step(&ChangeState {
+            conflicts_with_trunk: true,
+            near_landing: false,
+            trunk_conflict_paths: &trunk_paths,
+            conflicts_with_change_ahead: true,
+            blocking_change: Some("pr-101"),
+            sibling_conflict_paths: &sibling_paths,
+            queued: true,
+            queue_position: Some(2),
+            ..base_state()
+        });
+        assert_eq!(waiting_sibling.rule_order, 7);
+        assert_eq!(waiting_sibling.step, NextStep::Wait);
+        assert_eq!(waiting_sibling.reason_code, "queued_sibling_conflict");
+        assert!(waiting_sibling.do_not_push);
+
+        let near_landing_conflict = decide_next_step(&ChangeState {
+            conflicts_with_trunk: true,
+            near_landing: true,
+            trunk_conflict_paths: &trunk_paths,
+            trunk_conflict_landing: Some("#4884"),
+            queued: true,
+            queue_position: Some(1),
+            ..base_state()
+        });
+        assert_eq!(near_landing_conflict.rule_order, 3);
+        assert_eq!(near_landing_conflict.step, NextStep::Repair);
+        assert_eq!(near_landing_conflict.reason_code, "conflicts_with_trunk");
+        assert!(!near_landing_conflict.do_not_push);
     }
 }

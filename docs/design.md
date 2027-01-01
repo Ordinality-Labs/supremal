@@ -135,7 +135,7 @@ Each open change gets the first answer that applies.
 | -- | -- | -- | -- |
 | 1 | Data is missing or too old, including the trunk's verdict for a check this change fails | Unknown | What could not be read, and since when. |
 | 2 | Its own current revision fails a check that passes on the trunk | Repair | The job, the failure and how to reproduce it. |
-| 3 | It conflicts with the trunk | Repair | The paths and the landing that caused it. |
+| 3 | It conflicts with the trunk, is close to landing, and no incident is open | Repair | The paths and the landing that caused it. |
 | 4 | An incident is open and this change repairs it | Decide | Offer to move it to the front. |
 | 5 | An incident is open | Wait | "Not caused by this change. Do not push." |
 | 6 | It needs a review, a release from hold, a budget or a policy decision | Decide | Who can decide. |

@@ -1095,6 +1095,7 @@ fn next_schema_validates_populated_decisions_for_all_eight_rules() {
             "pr-3",
             decide_next_step(&ChangeState {
                 conflicts_with_trunk: true,
+                near_landing: true,
                 trunk_conflict_paths: &trunk_paths,
                 trunk_conflict_landing: Some("#4884"),
                 evidence_age_ms: 2_000,

@@ -474,3 +474,190 @@ fn rehearsal_distinguishes_clean_incomplete_and_errors() {
     }
     run(&repo.0.join("absent"), "rehearse", &[], 74);
 }
+
+#[test]
+fn next_gates_trunk_conflicts_on_landing_proximity_and_open_incidents() {
+    use forge_store::{DerivedRecord, RecordKind, SqliteStore, roles::RecordsStore};
+
+    let repo = Repo::new();
+    repo.branch("front", "front\n");
+    repo.branch("waiting", "waiting\n");
+    repo.git(&["switch", "main"]);
+    fs::write(repo.0.join("path.txt"), "trunk\n").unwrap();
+    repo.git(&["add", "path.txt"]);
+    repo.git(&["commit", "-m", "Move trunk"]);
+
+    // Explicit --head order: front (i == 0) is near landing -> Repair, do_not_push: false;
+    // waiting (i == 1) is not near landing -> Wait, do_not_push: true.
+    let data = json(
+        &repo.run(
+            "next",
+            &["--head", "front", "--head", "waiting", "--json"],
+            0,
+        ),
+        "next",
+        true,
+    );
+    assert_eq!(data["items"][0]["change"], "front");
+    assert_eq!(data["items"][0]["rule_order"], 3);
+    assert_eq!(data["items"][0]["step"], "repair");
+    assert_eq!(data["items"][0]["reason_code"], "conflicts_with_trunk");
+    assert_eq!(data["items"][0]["do_not_push"], false);
+
+    assert_eq!(data["items"][1]["change"], "waiting");
+    assert_eq!(data["items"][1]["rule_order"], 8);
+    assert_eq!(data["items"][1]["step"], "wait");
+    assert_eq!(data["items"][1]["reason_code"], "queued_or_running");
+    assert_eq!(data["items"][1]["do_not_push"], true);
+    assert_eq!(data["items"][1]["evidence"]["queue_position"], 2);
+
+    // --not-near-landing holds even the front head; --near-landing unlocks waiting heads.
+    let held = json(
+        &repo.run(
+            "next",
+            &["--head", "front", "--not-near-landing", "--json"],
+            0,
+        ),
+        "next",
+        true,
+    );
+    assert_eq!(held["items"][0]["step"], "wait");
+    assert_eq!(held["items"][0]["reason_code"], "queued_or_running");
+    assert_eq!(held["items"][0]["do_not_push"], true);
+
+    let unlocked = json(
+        &repo.run(
+            "next",
+            &[
+                "--head",
+                "front",
+                "--head",
+                "waiting",
+                "--near-landing",
+                "--json",
+            ],
+            0,
+        ),
+        "next",
+        true,
+    );
+    assert_eq!(unlocked["items"][1]["step"], "repair");
+    assert_eq!(unlocked["items"][1]["reason_code"], "conflicts_with_trunk");
+    assert_eq!(unlocked["items"][1]["do_not_push"], false);
+
+    let discovered = json(&repo.run("next", &["--json"], 0), "next", true);
+    assert_eq!(discovered["total"], 2);
+    for item in discovered["items"].as_array().unwrap() {
+        assert_eq!(item["step"], "wait");
+        assert_eq!(item["reason_code"], "queued_or_running");
+        assert_eq!(item["do_not_push"], true);
+        assert!(item["evidence"]["queue_position"].is_null());
+    }
+
+    // Offline --incident-open flag holds a near-landing trunk conflict.
+    let flag_incident = json(
+        &repo.run("next", &["--head", "front", "--incident-open", "--json"], 0),
+        "next",
+        true,
+    );
+    assert_eq!(flag_incident["items"][0]["rule_order"], 5);
+    assert_eq!(flag_incident["items"][0]["step"], "wait");
+    assert_eq!(flag_incident["items"][0]["reason_code"], "open_incident");
+    assert_eq!(flag_incident["items"][0]["do_not_push"], true);
+
+    // Closed incident in SQLite does NOT hold a near-landing trunk conflict.
+    let db_path = repo.0.join("incidents.db");
+    let db = db_path.to_str().unwrap();
+    {
+        let mut store = SqliteStore::open(&db_path).unwrap();
+        store
+            .upsert_view(&DerivedRecord {
+                kind: RecordKind::Incident,
+                id: "inc-closed-1".into(),
+                source_seq: 1,
+                payload: r#"{"id":"inc-closed-1","status":"closed","resolved_at_ms":1000}"#.into(),
+            })
+            .unwrap();
+    }
+    let closed_only = json(
+        &repo.run("next", &["--head", "front", "--db", db, "--json"], 0),
+        "next",
+        true,
+    );
+    assert_eq!(closed_only["items"][0]["step"], "repair");
+    assert_eq!(
+        closed_only["items"][0]["reason_code"],
+        "conflicts_with_trunk"
+    );
+    assert_eq!(closed_only["items"][0]["do_not_push"], false);
+
+    // Open incident in SQLite holds via --db and via SUP_STORE_PATH.
+    {
+        let mut store = SqliteStore::open(&db_path).unwrap();
+        store
+            .upsert_view(&DerivedRecord {
+                kind: RecordKind::Incident,
+                id: "inc-open-9".into(),
+                source_seq: 2,
+                payload: r#"{"id":"inc-open-9","status":"open"}"#.into(),
+            })
+            .unwrap();
+    }
+    let db_incident = json(
+        &repo.run("next", &["--head", "front", "--db", db, "--json"], 0),
+        "next",
+        true,
+    );
+    assert_eq!(db_incident["items"][0]["rule_order"], 5);
+    assert_eq!(db_incident["items"][0]["step"], "wait");
+    assert_eq!(db_incident["items"][0]["reason_code"], "open_incident");
+    assert_eq!(db_incident["items"][0]["do_not_push"], true);
+    assert_eq!(
+        db_incident["items"][0]["evidence"]["incident_id"],
+        "inc-open-9"
+    );
+
+    let env_out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env("SUP_STORE_PATH", &db_path)
+        .args(["next", "--repo"])
+        .arg(&repo.0)
+        .args(["--head", "front", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(env_out.status.code(), Some(0));
+    let env_incident = json(&env_out, "next", true);
+    assert_eq!(env_incident["items"][0]["reason_code"], "open_incident");
+    assert_eq!(env_incident["items"][0]["do_not_push"], true);
+    assert_eq!(
+        env_incident["items"][0]["evidence"]["incident_id"],
+        "inc-open-9"
+    );
+
+    // Active queue pause in SQLite also holds as open_incident.
+    let pause_db = repo.0.join("pause.db");
+    {
+        let mut store = SqliteStore::open(&pause_db).unwrap();
+        store
+            .record_queue_pause("owner/repo", "trunk ratchet broken", 60_000)
+            .unwrap();
+    }
+    let pause_incident = json(
+        &repo.run(
+            "next",
+            &[
+                "--head",
+                "front",
+                "--db",
+                pause_db.to_str().unwrap(),
+                "--json",
+            ],
+            0,
+        ),
+        "next",
+        true,
+    );
+    assert_eq!(pause_incident["items"][0]["rule_order"], 5);
+    assert_eq!(pause_incident["items"][0]["step"], "wait");
+    assert_eq!(pause_incident["items"][0]["reason_code"], "open_incident");
+    assert_eq!(pause_incident["items"][0]["do_not_push"], true);
+}

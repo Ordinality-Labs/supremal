@@ -213,6 +213,7 @@ pub fn explain_change(mut evidence: ChangeEvidence<'_>) -> ChangeExplanation {
             || !(own_check_failed || conflicts || evidence.incident_open || needs_review || queued),
         own_check_failed_while_trunk_passes: own_check_failed,
         conflicts_with_trunk: conflicts,
+        near_landing: !queued,
         incident_open: evidence.incident_open,
         repairs_open_incident: false,
         needs_decision: needs_review,

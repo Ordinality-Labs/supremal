@@ -16,7 +16,9 @@ use forge_git::{
     CacheKey, Comparison, MergeKind, Rehearsal, RehearsalCache, RehearsalLimits, TrialMergeResult,
     safe_git_command,
 };
-use forge_store::{CachedMerge, RehearsalKey, RehearsalKind, SqliteStore};
+use forge_store::{
+    CachedMerge, DerivedRecord, RecordKind, RehearsalKey, RehearsalKind, SqliteStore,
+};
 use serde_json::{Value, json};
 
 use crate::{
@@ -33,6 +35,8 @@ struct Options<'a> {
     db: Option<PathBuf>,
     landing_order: bool,
     output_limit: Option<usize>,
+    incident_open: bool,
+    near_landing: Option<bool>,
 }
 
 impl<'a> Options<'a> {
@@ -46,12 +50,27 @@ impl<'a> Options<'a> {
             db: None,
             landing_order: false,
             output_limit: None,
+            incident_open: false,
+            near_landing: None,
         };
         let mut args = args.iter().map(String::as_str);
         while let Some(arg) = args.next() {
             match arg {
                 "--json" => options.json = true,
                 "--landing-order" if command == "rehearse" => options.landing_order = true,
+                "--incident-open" if command == "next" => options.incident_open = true,
+                "--near-landing" if command == "next" => {
+                    if options.near_landing == Some(false) {
+                        return Err("Cannot combine --near-landing and --not-near-landing".into());
+                    }
+                    options.near_landing = Some(true);
+                }
+                "--not-near-landing" if command == "next" => {
+                    if options.near_landing == Some(true) {
+                        return Err("Cannot combine --near-landing and --not-near-landing".into());
+                    }
+                    options.near_landing = Some(false);
+                }
                 "--repo" | "--trunk" | "--head" | "--db" | "--max-heads" | "--timeout-secs"
                 | "--limit" => {
                     let value = args
@@ -167,13 +186,24 @@ fn run_local(
         Ok(report) => report,
         Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
     };
-    if let Some(cache) = cache
+    if let Some(cache) = &mut cache
         && let Err(error) = cache.flush()
     {
         return failure(command, options.json, EXIT_FAILED, &error.to_string());
     }
     if command == "next" {
-        return output_next(&options, &heads, &labels, &report, backend.as_ref());
+        let incident = match resolve_incident_state(&options, cache.as_ref().map(|c| &c.store)) {
+            Ok(incident) => incident,
+            Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
+        };
+        return output_next(
+            &options,
+            &heads,
+            &labels,
+            &report,
+            &incident,
+            backend.as_ref(),
+        );
     }
     let ord = match ord_rehearsal(options.repo, &trunk, &heads, &report, ord, remaining()) {
         Ok(ord) => ord,
@@ -681,11 +711,90 @@ fn evidence_json(evidence: NextStepEvidence<'_>) -> Value {
     }
 }
 
+struct IncidentState {
+    open: bool,
+    id: Option<String>,
+}
+
+fn resolve_incident_state(
+    options: &Options<'_>,
+    open_store: Option<&SqliteStore>,
+) -> Result<IncidentState, forge_store::StoreError> {
+    let from_store = if let Some(store) = open_store {
+        store_incident_state(store)?
+    } else if let Some(path) = SqliteStore::configured_path() {
+        if path.try_exists()? {
+            let store = SqliteStore::open_readonly(path)?;
+            store_incident_state(&store)?
+        } else {
+            IncidentState {
+                open: false,
+                id: None,
+            }
+        }
+    } else {
+        IncidentState {
+            open: false,
+            id: None,
+        }
+    };
+    Ok(IncidentState {
+        open: from_store.open || options.incident_open,
+        id: from_store.id,
+    })
+}
+
+fn store_incident_state(store: &SqliteStore) -> Result<IncidentState, forge_store::StoreError> {
+    if let Some(record) = store
+        .list_view_records(RecordKind::Incident)?
+        .into_iter()
+        .find(is_open_incident)
+    {
+        return Ok(IncidentState {
+            open: true,
+            id: Some(incident_id_from_record(&record)),
+        });
+    }
+    let has_queue_pause = !store.queue_pause_warnings()?.is_empty();
+    Ok(IncidentState {
+        open: has_queue_pause,
+        id: None,
+    })
+}
+
+fn is_open_incident(record: &DerivedRecord) -> bool {
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&record.payload) else {
+        return true;
+    };
+    if let Some(status) = map.get("status").and_then(Value::as_str)
+        && (status.eq_ignore_ascii_case("closed") || status.eq_ignore_ascii_case("resolved"))
+    {
+        return false;
+    }
+    !(map.get("resolved_at_ms").is_some_and(|v| !v.is_null())
+        || map.get("closed_at_ms").is_some_and(|v| !v.is_null())
+        || map.get("closed").and_then(Value::as_bool) == Some(true)
+        || map.get("open").and_then(Value::as_bool) == Some(false))
+}
+
+fn incident_id_from_record(record: &DerivedRecord) -> String {
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&record.payload)
+        && let Some(id) = map
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+    {
+        return redact_secrets(id);
+    }
+    redact_secrets(&record.id)
+}
+
 fn output_next(
     options: &Options<'_>,
     heads: &[String],
     labels: &Labels,
     report: &Rehearsal,
+    incident: &IncidentState,
     jj: Option<&JujutsuGitBackend>,
 ) -> ExitCode {
     if !options.json
@@ -757,16 +866,22 @@ fn output_next(
             let data_missing_or_stale = !report.coverage.complete()
                 && !conflicts_with_trunk
                 && !conflicts_with_change_ahead;
+            let queued = !options.heads.is_empty();
+            let near_landing = options.near_landing.unwrap_or(queued && i == 0);
+            let queue_position = queued.then(|| u32::try_from(i + 1).ok()).flatten();
             let decision = decide_next_step(&ChangeState {
                 data_missing_or_stale,
                 missing_source: data_missing_or_stale.then_some("rehearsal"),
                 conflicts_with_trunk,
+                near_landing,
                 trunk_conflict_paths: &trunk_paths,
+                incident_open: incident.open,
+                incident_id: incident.id.as_deref(),
                 conflicts_with_change_ahead,
                 blocking_change,
                 sibling_conflict_paths: &sibling_paths,
-                queued: true,
-                queue_position: u32::try_from(i + 1).ok(),
+                queued,
+                queue_position,
                 evidence_age_ms: 0,
                 ..ChangeState::EMPTY
             });
@@ -842,11 +957,11 @@ impl PersistentCache {
         }
     }
 
-    fn flush(mut self) -> Result<(), forge_store::StoreError> {
+    fn flush(&mut self) -> Result<(), forge_store::StoreError> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let pending = self.pending;
+        let pending = std::mem::take(&mut self.pending);
         self.store.put_rehearsal_batch(pending.iter().map(|entry| {
             (
                 store_key(CacheKey {
@@ -1018,6 +1133,8 @@ mod tests {
             db: None,
             landing_order: false,
             output_limit: None,
+            incident_open: false,
+            near_landing: None,
         }
     }
 
