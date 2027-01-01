@@ -65,6 +65,10 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
     match WebServer::bind_with_repositories(port.unwrap_or(0), &views, &store) {
         Ok(server) => {
+            let server = match std::env::current_dir() {
+                Ok(dir) if dir.join(".git").exists() => server.with_repo(dir),
+                _ => server,
+            };
             println!("Supremal is listening at {}", server.url());
             if let Err(error) = server.serve() {
                 eprintln!("Could not serve Supremal UI: {error}");

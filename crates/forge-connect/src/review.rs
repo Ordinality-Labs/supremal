@@ -1,5 +1,7 @@
 use forge_core::action::{ActionDenial, ActionKind, ActionPreview, ActionTarget};
-use forge_core::review::{ReviewAccount, ReviewDraft, ReviewInboxItem, ReviewTarget};
+use forge_core::review::{
+    ReviewAccount, ReviewDraft, ReviewDraftComment, ReviewInboxItem, ReviewTarget, ReviewVerdict,
+};
 use forge_store::{ActionRecord, SqliteStore, StoreError};
 use serde_json::json;
 
@@ -31,14 +33,39 @@ pub fn sync_review_inbox(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewAction {
-    Comment { body: String },
-    Reply { thread: String, body: String },
-    ResolveThread { thread: String },
+    Comment {
+        body: String,
+    },
+    Reply {
+        thread: String,
+        body: String,
+    },
+    ResolveThread {
+        thread: String,
+    },
     Approve,
-    RequestChanges { body: String },
+    RequestChanges {
+        body: String,
+    },
+    SubmitBatch {
+        verdict: ReviewVerdict,
+        body: String,
+        comments: Vec<ReviewDraftComment>,
+    },
 }
 
 impl ReviewAction {
+    pub fn from_draft(draft: &ReviewDraft) -> Result<Self, ActionError> {
+        if !draft.is_complete() {
+            return Err(ActionError::Invalid("incomplete review draft"));
+        }
+        Ok(Self::SubmitBatch {
+            verdict: draft.verdict.unwrap_or(ReviewVerdict::Comment),
+            body: draft.body.clone(),
+            comments: draft.comments.clone(),
+        })
+    }
+
     pub const fn kind(&self) -> ActionKind {
         match self {
             Self::Comment { .. } => ActionKind::Comment,
@@ -46,14 +73,20 @@ impl ReviewAction {
             Self::ResolveThread { .. } => ActionKind::ResolveThread,
             Self::Approve => ActionKind::ApproveReview,
             Self::RequestChanges { .. } => ActionKind::RequestChanges,
+            Self::SubmitBatch { verdict, .. } => match verdict {
+                ReviewVerdict::Comment => ActionKind::Comment,
+                ReviewVerdict::Approve => ActionKind::ApproveReview,
+                ReviewVerdict::RequestChanges => ActionKind::RequestChanges,
+            },
         }
     }
 
     fn body(&self) -> Option<&str> {
         match self {
-            Self::Comment { body } | Self::Reply { body, .. } | Self::RequestChanges { body } => {
-                Some(body)
-            }
+            Self::Comment { body }
+            | Self::Reply { body, .. }
+            | Self::RequestChanges { body }
+            | Self::SubmitBatch { body, .. } => Some(body),
             _ => None,
         }
     }
@@ -72,6 +105,55 @@ impl ReviewAction {
         idempotency_key: &str,
     ) -> Result<ActionPreview, ActionError> {
         let kind = self.kind();
+        let (effect, cost) = match self {
+            Self::SubmitBatch {
+                verdict,
+                body,
+                comments,
+            } => {
+                let has_content = !body.trim().is_empty()
+                    || !comments.is_empty()
+                    || *verdict == ReviewVerdict::Approve;
+                if !has_content || !comments.iter().all(ReviewDraftComment::is_complete) {
+                    return Err(ActionError::Invalid("incomplete batch review action"));
+                }
+                let serialized_comments: Vec<_> = comments
+                    .iter()
+                    .map(|comment| {
+                        json!({
+                            "id": comment.id,
+                            "path": comment.path,
+                            "start_line": comment.start_line,
+                            "line": comment.line,
+                            "side": comment.side.map(forge_core::diff::CommentSide::as_str),
+                            "body": comment.body,
+                        })
+                    })
+                    .collect();
+                (
+                    json!({
+                        "action": "submit_batch",
+                        "verdict": verdict.as_str(),
+                        "body": body,
+                        "comments": serialized_comments,
+                    })
+                    .to_string(),
+                    if comments.is_empty() {
+                        "one host review update".to_owned()
+                    } else {
+                        format!(
+                            "one host batch review ({} queued comment(s))",
+                            comments.len()
+                        )
+                    },
+                )
+            }
+            _ => (
+                json!({"action": kind.as_str(), "thread": self.thread(), "body": self.body()})
+                    .to_string(),
+                "one host review update".to_owned(),
+            ),
+        };
         let preview = ActionPreview {
             account: target.source.account.clone(),
             target: ActionTarget {
@@ -84,16 +166,17 @@ impl ReviewAction {
                 subject: target.change.clone(),
             },
             expected_revision: revision.to_owned(),
-            effect: json!({"action": kind.as_str(), "thread": self.thread(), "body": self.body()})
-                .to_string(),
-            cost: "one host review update".to_owned(),
+            effect,
+            cost,
             action_class: kind.class(),
             action_kind: kind,
             idempotency_key: idempotency_key.to_owned(),
         };
+        let missing_body = !matches!(self, Self::SubmitBatch { .. })
+            && self.body().is_some_and(|body| body.trim().is_empty());
         if !target.is_complete()
             || !preview.is_complete()
-            || self.body().is_some_and(|body| body.trim().is_empty())
+            || missing_body
             || self.thread().is_some_and(|thread| thread.trim().is_empty())
         {
             return Err(ActionError::Invalid("incomplete review action"));
@@ -106,7 +189,24 @@ impl ReviewAction {
         draft: &ReviewDraft,
         idempotency_key: &str,
     ) -> Result<ActionPreview, ActionError> {
-        if !draft.is_complete() || self.body() != Some(&draft.body) {
+        if !draft.is_complete() {
+            return Err(ActionError::Invalid(
+                "review action does not match the draft",
+            ));
+        }
+        let matches = match self {
+            Self::SubmitBatch {
+                verdict,
+                body,
+                comments,
+            } => {
+                draft.verdict.unwrap_or(ReviewVerdict::Comment) == *verdict
+                    && &draft.body == body
+                    && &draft.comments == comments
+            }
+            _ => draft.comments.is_empty() && self.body() == Some(&draft.body),
+        };
+        if !matches {
             return Err(ActionError::Invalid(
                 "review action does not match the draft",
             ));

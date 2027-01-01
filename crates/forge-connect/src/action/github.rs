@@ -302,6 +302,140 @@ impl GhCliActionTransport {
             .stderr(Stdio::null());
         Ok(command)
     }
+
+    /// Submit a batch pull request review in one atomic GitHub API request,
+    /// with deterministic fallback to summary review + issue comments if the host
+    /// rejects inline review comments.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_batch_review(
+        &self,
+        repo: &str,
+        pull: u64,
+        verdict: forge_core::review::ReviewVerdict,
+        body: &str,
+        comments: &[forge_core::review::ReviewDraftComment],
+        expected_head_sha: Option<&str>,
+        dispatch: Dispatch<'_>,
+    ) -> Result<String, TransportError> {
+        let repo = repository(repo)?;
+        if pull == 0 {
+            return Err(failed("invalid pull request number"));
+        }
+        self.require_account(repo)?;
+        let payload = github_batch_review_payload(verdict, body, comments, expected_head_sha);
+        let endpoint = format!("repos/{repo}/pulls/{pull}/reviews");
+        let send_json = |endpoint: &str, body_json: &Value| -> Result<Value, TransportError> {
+            let mut command = self.transport.command(&[
+                "api",
+                "--hostname",
+                self.transport.account().instance(),
+                "--method",
+                "POST",
+                "--input",
+                "-",
+                endpoint,
+            ])?;
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let mut child = dispatch.start(|| spawn(&mut command))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write as _;
+                stdin
+                    .write_all(body_json.to_string().as_bytes())
+                    .map_err(|_| failed("could not send GitHub review payload"))?;
+            }
+            let (status, stdout) = dispatch.wait_for_child(child)?;
+            parse_response(status, &stdout)
+        };
+        match send_json(&endpoint, &payload) {
+            Ok(_) => Ok(format!(
+                "batch review submitted ({}, {} comment(s))",
+                verdict.as_str(),
+                comments.len()
+            )),
+            Err(_) if !comments.is_empty() => {
+                // Deterministic fallback: submit review summary without inline array, then post each comment.
+                let summary_payload =
+                    github_batch_review_payload(verdict, body, &[], expected_head_sha);
+                send_json(&endpoint, &summary_payload)?;
+                let comment_endpoint = format!("repos/{repo}/issues/{pull}/comments");
+                for item in comments {
+                    let location = match (item.start_line, item.line) {
+                        (Some(start), Some(end)) if start < end => {
+                            format!("{}:{start}-{end}", item.path)
+                        }
+                        (_, Some(line)) => format!("{}:{line}", item.path),
+                        _ => format!("file {}", item.path),
+                    };
+                    let fallback = serde_json::json!({
+                        "body": format!("[{location}]\n{}", item.body),
+                    });
+                    send_json(&comment_endpoint, &fallback)?;
+                }
+                Ok(format!(
+                    "batch review submitted via fallback ({}, {} comment(s))",
+                    verdict.as_str(),
+                    comments.len()
+                ))
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+pub fn github_batch_review_payload(
+    verdict: forge_core::review::ReviewVerdict,
+    body: &str,
+    comments: &[forge_core::review::ReviewDraftComment],
+    expected_head_sha: Option<&str>,
+) -> Value {
+    let event = match verdict {
+        forge_core::review::ReviewVerdict::Comment => "COMMENT",
+        forge_core::review::ReviewVerdict::Approve => "APPROVE",
+        forge_core::review::ReviewVerdict::RequestChanges => "REQUEST_CHANGES",
+    };
+    let mut payload = serde_json::json!({
+        "event": event,
+        "body": body,
+    });
+    if let Some(sha) = expected_head_sha {
+        payload["commit_id"] = serde_json::json!(sha);
+    }
+    if !comments.is_empty() {
+        let items: Vec<Value> = comments
+            .iter()
+            .map(|item| {
+                let mut entry = serde_json::json!({
+                    "path": item.path,
+                    "body": item.body,
+                });
+                match (item.line, item.side) {
+                    (Some(line), Some(side)) => {
+                        let side_str = match side {
+                            forge_core::diff::CommentSide::Old => "LEFT",
+                            forge_core::diff::CommentSide::New => "RIGHT",
+                        };
+                        entry["line"] = serde_json::json!(line);
+                        entry["side"] = serde_json::json!(side_str);
+                        if let Some(start) = item.start_line
+                            && start < line
+                        {
+                            entry["start_line"] = serde_json::json!(start);
+                            entry["start_side"] = serde_json::json!(side_str);
+                        }
+                    }
+                    _ => {
+                        entry["subject_type"] = serde_json::json!("file");
+                    }
+                }
+                entry
+            })
+            .collect();
+        payload["comments"] = serde_json::json!(items);
+    }
+    payload
 }
 
 impl ActionTransport for GhCliActionTransport {

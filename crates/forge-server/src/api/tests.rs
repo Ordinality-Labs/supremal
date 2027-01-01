@@ -289,7 +289,12 @@ fn openapi_matches_served_spec_and_every_dispatched_operation() {
                 status,
                 match (method.as_str(), path.as_str()) {
                     ("post", "/api/v1/actions") | ("delete", "/api/v1/reviews/drafts") => 400,
-                    ("post", "/api/v1/reviews/drafts") => 415,
+                    (
+                        "post",
+                        "/api/v1/reviews/drafts"
+                        | "/api/v1/reviews/suggestions/preview"
+                        | "/api/v1/reviews/suggestions/apply",
+                    ) => 415,
                     ("post", "/v1/repos" | "/v1/repos/local/missing/rename") => 415,
                     (_, path) if path.starts_with("/v1/repos/") => 404,
                     _ => 200,
@@ -733,6 +738,7 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
         Server::start(
             "127.0.0.1:0".parse().unwrap(),
             &db.0,
+            None,
             Some(actions::Actions::new(
                 ActionIdentity {
                     actor: "bot".into(),
@@ -817,4 +823,224 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(sends.load(Ordering::Relaxed), 3);
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn submit_review_batch_action_dispatches_and_clears_local_draft() {
+    let db = Database::new();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let server = Server::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        None,
+        Some(actions::Actions::new(
+            ActionIdentity {
+                actor: "bot".into(),
+                account: "login".into(),
+            },
+            Box::new(Mock(Arc::clone(&sends))),
+        )),
+    )
+    .unwrap();
+
+    // Save structured batch draft locally first.
+    let draft = json!({
+        "id": "batch-draft-1",
+        "provider": "github",
+        "instance": "github.com",
+        "account": "login",
+        "repository": "org/repo",
+        "change": "42",
+        "revision": "head",
+        "body": "Batch review summary",
+        "verdict": "request_changes",
+        "comments": [
+            {
+                "id": "c1",
+                "path": "src/lib.rs",
+                "start_line": 10,
+                "line": 12,
+                "side": "new",
+                "body": "Tighten range check"
+            }
+        ]
+    });
+    let draft_body = draft.to_string();
+    let saved = request(
+        &server,
+        &format!(
+            "{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{draft_body}",
+            head(&server, "POST", "/api/v1/reviews/drafts"),
+            draft_body.len(),
+        ),
+    );
+    assert_eq!(saved.0, 200, "{}", saved.2);
+    assert_eq!(
+        get(&server, "/api/v1/reviews/drafts")["data"]["items"],
+        json!([draft])
+    );
+
+    // Issue grant for RequestChanges (A2).
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    forge_connect::action::ActionPipeline::new(&mut store, &Mock(Arc::clone(&sends)))
+        .create_grant(
+            &Grant {
+                id: "review-grant".into(),
+                actor: "bot".into(),
+                repository: "org/repo".into(),
+                max_class: ActionClass::A2,
+                kinds: vec![ActionKind::RequestChanges],
+                expires_at_ms: i64::MAX,
+                rate_limit_count: 3,
+                rate_limit_window_ms: 60000,
+                issued_by: "alice".into(),
+                issued_by_role: ActorRole::Human,
+            },
+            claims::now_ms(),
+        )
+        .unwrap();
+    drop(store);
+
+    let batch_req = json!({
+        "kind": "submit_review_batch",
+        "repository": "org/repo",
+        "subject": "pull/42",
+        "expected_revision": "head",
+        "verdict": "request_changes",
+        "body": "Batch review summary",
+        "draft_id": "batch-draft-1",
+        "grant_id": "review-grant",
+        "comments": [
+            {
+                "id": "c1",
+                "path": "src/lib.rs",
+                "start_line": 10,
+                "line": 12,
+                "side": "new",
+                "body": "Tighten range check"
+            }
+        ]
+    });
+    let body = batch_req.to_string();
+    let submitted = request(
+        &server,
+        &format!(
+            "{}Idempotency-Key: batch-1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            head(&server, "POST", "/api/v1/actions"),
+            body.len(),
+        ),
+    );
+    assert_eq!(submitted.0, 200, "{}", submitted.2);
+    assert_eq!(sends.load(Ordering::Relaxed), 1);
+    // Draft is cleared after confirmed batch submission.
+    assert_eq!(
+        get(&server, "/api/v1/reviews/drafts")["data"]["items"],
+        json!([])
+    );
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn local_suggestion_preview_and_confirmed_apply_endpoints() {
+    let db = Database::new();
+    let repo_dir = db.0.parent().unwrap().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}: {:?}", args, out);
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-b", "main"]);
+    std::fs::write(repo_dir.join("lib.rs"), "line1\nold_line\nline3\n").unwrap();
+    git(&["add", "lib.rs"]);
+    git(&["commit", "-m", "init"]);
+    let rev = git(&["rev-parse", "HEAD"]);
+
+    let server = Server::bind_with_repo("127.0.0.1:0".parse().unwrap(), &db.0, &repo_dir).unwrap();
+    let post = |path: &str, payload: Value| {
+        let body = payload.to_string();
+        request(
+            &server,
+            &format!(
+                "{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                head(&server, "POST", path),
+                body.len(),
+            ),
+        )
+    };
+
+    // Preview succeeds without modifying disk.
+    let preview = post(
+        "/api/v1/reviews/suggestions/preview",
+        json!({
+            "path": "lib.rs",
+            "start_line": 2,
+            "end_line": 2,
+            "expected_revision": rev,
+            "replacement": "new_line"
+        }),
+    );
+    assert_eq!(preview.0, 200, "{}", preview.2);
+    let preview_val: Value = serde_json::from_str(&preview.2).unwrap();
+    assert_eq!(preview_val["data"]["applied"], false);
+    assert_eq!(preview_val["data"]["confirm_required"], true);
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("lib.rs")).unwrap(),
+        "line1\nold_line\nline3\n"
+    );
+
+    // Apply without confirmed: true is rejected.
+    let unconfirmed = post(
+        "/api/v1/reviews/suggestions/apply",
+        json!({
+            "path": "lib.rs",
+            "start_line": 2,
+            "end_line": 2,
+            "expected_revision": rev,
+            "replacement": "new_line",
+            "confirmed": false
+        }),
+    );
+    assert_eq!(unconfirmed.0, 400, "{}", unconfirmed.2);
+
+    // Stale revision is rejected with 409.
+    let stale = post(
+        "/api/v1/reviews/suggestions/apply",
+        json!({
+            "path": "lib.rs",
+            "start_line": 2,
+            "end_line": 2,
+            "expected_revision": "0000000000000000000000000000000000000000",
+            "replacement": "new_line",
+            "confirmed": true
+        }),
+    );
+    assert_eq!(stale.0, 409, "{}", stale.2);
+
+    // Confirmed apply updates local worktree.
+    let applied = post(
+        "/api/v1/reviews/suggestions/apply",
+        json!({
+            "path": "lib.rs",
+            "start_line": 2,
+            "end_line": 2,
+            "expected_revision": rev,
+            "replacement": "new_line",
+            "confirmed": true
+        }),
+    );
+    assert_eq!(applied.0, 200, "{}", applied.2);
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("lib.rs")).unwrap(),
+        "line1\nnew_line\nline3\n"
+    );
+    server.shutdown().unwrap();
 }

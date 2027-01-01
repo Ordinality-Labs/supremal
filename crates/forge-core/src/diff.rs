@@ -919,6 +919,23 @@ pub enum CommentSide {
     New,
 }
 
+impl CommentSide {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Old => "old",
+            Self::New => "new",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "old" => Some(Self::Old),
+            "new" => Some(Self::New),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommentAnchor {
     pub id: String,
@@ -926,24 +943,30 @@ pub struct CommentAnchor {
     pub body: String,
     pub path: String,
     pub revision: String,
-    pub line: u32,
+    pub start_line: Option<u32>,
+    pub line: Option<u32>,
     pub side: CommentSide,
     pub context_before: Vec<String>,
-    pub target_line: String,
+    pub target_lines: Vec<String>,
     pub context_after: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommentPlacement {
+    File {
+        path: String,
+    },
     Current {
         path: String,
+        start_line: Option<u32>,
         line: u32,
         side: CommentSide,
     },
     Outdated {
         original_path: String,
         original_revision: String,
-        original_line: u32,
+        original_start_line: Option<u32>,
+        original_line: Option<u32>,
         reason: String,
     },
 }
@@ -982,24 +1005,40 @@ pub fn relocate_comments(
                 .get(anchor.path.as_str())
                 .copied()
                 .unwrap_or(&anchor.path);
-            let placement = new_file_contents
-                .get(path)
-                .filter(|_| !deleted.contains(path))
-                .ok_or("file deleted or unavailable")
-                .and_then(|lines| find_anchor(anchor, lines))
-                .map_or_else(
-                    |reason| CommentPlacement::Outdated {
+            let placement = if anchor.line.is_none() {
+                if !deleted.contains(path) && new_file_contents.contains_key(path) {
+                    CommentPlacement::File { path: path.into() }
+                } else {
+                    CommentPlacement::Outdated {
                         original_path: anchor.path.clone(),
                         original_revision: anchor.revision.clone(),
+                        original_start_line: anchor.start_line,
                         original_line: anchor.line,
-                        reason: reason.into(),
-                    },
-                    |line| CommentPlacement::Current {
-                        path: path.into(),
-                        line,
-                        side: anchor.side,
-                    },
-                );
+                        reason: "file deleted or unavailable".into(),
+                    }
+                }
+            } else {
+                new_file_contents
+                    .get(path)
+                    .filter(|_| !deleted.contains(path))
+                    .ok_or("file deleted or unavailable")
+                    .and_then(|lines| find_anchor(anchor, lines))
+                    .map_or_else(
+                        |reason| CommentPlacement::Outdated {
+                            original_path: anchor.path.clone(),
+                            original_revision: anchor.revision.clone(),
+                            original_start_line: anchor.start_line,
+                            original_line: anchor.line,
+                            reason: reason.into(),
+                        },
+                        |(start_line, line)| CommentPlacement::Current {
+                            path: path.into(),
+                            start_line,
+                            line,
+                            side: anchor.side,
+                        },
+                    )
+            };
             RelocatedComment {
                 id: anchor.id.clone(),
                 author: anchor.author.clone(),
@@ -1010,24 +1049,41 @@ pub fn relocate_comments(
         .collect()
 }
 
-fn find_anchor(anchor: &CommentAnchor, lines: &[String]) -> Result<u32, &'static str> {
+fn find_anchor(
+    anchor: &CommentAnchor,
+    lines: &[String],
+) -> Result<(Option<u32>, u32), &'static str> {
+    if anchor.target_lines.is_empty() {
+        return Err("target line or surrounding context changed");
+    }
+    if let (Some(start), Some(end)) = (anchor.start_line, anchor.line)
+        && (start == 0 || start > end)
+    {
+        return Err("invalid line range");
+    }
     let before = anchor.context_before.len();
+    let target_len = anchor.target_lines.len();
     let after = anchor.context_after.len();
-    let mut matches = lines
-        .windows(before + 1 + after)
-        .enumerate()
-        .filter(|(_, window)| {
-            window[before] == anchor.target_line
-                && window[..before] == anchor.context_before
-                && window[before + 1..] == anchor.context_after
-        });
+    let window_len = before + target_len + after;
+    let mut matches = lines.windows(window_len).enumerate().filter(|(_, window)| {
+        window[..before] == anchor.context_before
+            && window[before..before + target_len] == anchor.target_lines
+            && window[before + target_len..] == anchor.context_after
+    });
     let Some((start, _)) = matches.next() else {
         return Err("target line or surrounding context changed");
     };
     if matches.next().is_some() {
         return Err("ambiguous match across multiple lines");
     }
-    u32::try_from(start + before + 1).map_err(|_| "line number out of range")
+    let first_line = u32::try_from(start + before + 1).map_err(|_| "line number out of range")?;
+    let last_line =
+        u32::try_from(start + before + target_len).map_err(|_| "line number out of range")?;
+    if anchor.start_line.is_some() || target_len > 1 {
+        Ok((Some(first_line), last_line))
+    } else {
+        Ok((None, last_line))
+    }
 }
 
 #[cfg(test)]
@@ -1440,10 +1496,11 @@ mod tests {
             body: "Why?".into(),
             path: "original".into(),
             revision: "reviewed".into(),
-            line: 2,
+            start_line: None,
+            line: Some(2),
             side: CommentSide::New,
             context_before: vec!["before".into()],
-            target_line: "target".into(),
+            target_lines: vec!["target".into()],
             context_after: vec!["after".into()],
         };
         let renamed = parse(
@@ -1504,12 +1561,14 @@ mod tests {
                 match expected {
                     Ok(line) => CommentPlacement::Current {
                         path: path.into(),
+                        start_line: None,
                         line,
                         side: anchor.side
                     },
                     Err(reason) => CommentPlacement::Outdated {
                         original_path: anchor.path.clone(),
                         original_revision: anchor.revision.clone(),
+                        original_start_line: None,
                         original_line: anchor.line,
                         reason: reason.into(),
                     },
@@ -1517,6 +1576,106 @@ mod tests {
             );
         }
         assert!(relocate_comments(&[], &[], &BTreeMap::new()).is_empty());
+    }
+
+    #[test]
+    fn relocates_file_and_multiline_range_anchors_across_renames_and_shifts() {
+        let renamed = parse(
+            "diff --git a/old.rs b/new.rs\nsimilarity index 95%\nrename from old.rs\nrename to new.rs\n",
+        );
+        let deleted = parse("diff --git a/old.rs b/old.rs\ndeleted file mode 100644\n");
+        let file_anchor = CommentAnchor {
+            id: "file-1".into(),
+            author: "Reviewer".into(),
+            body: "file note".into(),
+            path: "old.rs".into(),
+            revision: "rev1".into(),
+            start_line: None,
+            line: None,
+            side: CommentSide::New,
+            context_before: Vec::new(),
+            target_lines: Vec::new(),
+            context_after: Vec::new(),
+        };
+        let range_anchor = CommentAnchor {
+            id: "range-1".into(),
+            author: "Reviewer".into(),
+            body: "range note".into(),
+            path: "old.rs".into(),
+            revision: "rev1".into(),
+            start_line: Some(2),
+            line: Some(4),
+            side: CommentSide::New,
+            context_before: vec!["ctx_before".into()],
+            target_lines: vec!["line_a".into(), "line_b".into(), "line_c".into()],
+            context_after: vec!["ctx_after".into()],
+        };
+        let shifted = BTreeMap::from([(
+            "new.rs".into(),
+            vec![
+                "header1".into(),
+                "header2".into(),
+                "ctx_before".into(),
+                "line_a".into(),
+                "line_b".into(),
+                "line_c".into(),
+                "ctx_after".into(),
+            ],
+        )]);
+        let relocated = relocate_comments(
+            &[file_anchor.clone(), range_anchor.clone()],
+            &renamed,
+            &shifted,
+        );
+        assert_eq!(
+            relocated[0].placement,
+            CommentPlacement::File {
+                path: "new.rs".into()
+            }
+        );
+        assert_eq!(
+            relocated[1].placement,
+            CommentPlacement::Current {
+                path: "new.rs".into(),
+                start_line: Some(4),
+                line: 6,
+                side: CommentSide::New,
+            }
+        );
+
+        let modified = BTreeMap::from([(
+            "new.rs".into(),
+            vec![
+                "ctx_before".into(),
+                "line_a".into(),
+                "line_b_edited".into(),
+                "line_c".into(),
+                "ctx_after".into(),
+            ],
+        )]);
+        let outdated_range = &relocate_comments(&[range_anchor], &renamed, &modified)[0];
+        assert_eq!(
+            outdated_range.placement,
+            CommentPlacement::Outdated {
+                original_path: "old.rs".into(),
+                original_revision: "rev1".into(),
+                original_start_line: Some(2),
+                original_line: Some(4),
+                reason: "target line or surrounding context changed".into(),
+            }
+        );
+
+        let deleted_file = &relocate_comments(&[file_anchor], &deleted, &BTreeMap::new())[0];
+        assert_eq!(
+            deleted_file.placement,
+            CommentPlacement::Outdated {
+                original_path: "old.rs".into(),
+                original_revision: "rev1".into(),
+                original_start_line: None,
+                original_line: None,
+                reason: "file deleted or unavailable".into(),
+            }
+        );
     }
 
     #[test]

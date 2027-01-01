@@ -21,6 +21,8 @@ pub(super) enum Route<'a> {
     ReviewDrafts,
     SaveReviewDraft,
     DeleteReviewDraft,
+    PreviewSuggestion,
+    ApplySuggestion,
     Actions,
     SubmitAction,
     Events,
@@ -44,6 +46,22 @@ pub(super) fn route<'a>(method: &str, path: &'a str) -> Result<Route<'a>> {
         "/api/v1/reviews/drafts" if method == "POST" => return Ok(SaveReviewDraft),
         "/api/v1/reviews/drafts" if method == "DELETE" => return Ok(DeleteReviewDraft),
         "/api/v1/reviews/drafts" => ReviewDrafts,
+        "/api/v1/reviews/suggestions/preview" if method == "POST" => return Ok(PreviewSuggestion),
+        "/api/v1/reviews/suggestions/preview" => {
+            return Err(Fault::new(
+                405,
+                "method_not_allowed",
+                "method not supported on this path",
+            ));
+        }
+        "/api/v1/reviews/suggestions/apply" if method == "POST" => return Ok(ApplySuggestion),
+        "/api/v1/reviews/suggestions/apply" => {
+            return Err(Fault::new(
+                405,
+                "method_not_allowed",
+                "method not supported on this path",
+            ));
+        }
         "/api/v1/actions" if method == "POST" => return Ok(SubmitAction),
         "/api/v1/actions" => Actions,
         "/api/v1/events" => Events,

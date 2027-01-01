@@ -6,11 +6,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use forge_core::trunk::{CheckVerdict, TrunkHealth};
+use forge_store::SqliteStore;
+use forge_store::review::{parse_review_draft, review_draft_json};
 use serde_json::{Value, json};
 
 mod redaction;
-use crate::api::http::{self, Query, Request};
-use crate::hosted_repo;
+use crate::api::http::{self, Fault, Query, Request};
+use crate::api::suggestions;
+use crate::{hosted_repo, views};
 mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -258,6 +261,7 @@ pub struct WebServer {
     session_token: String,
     session_cookie_name: String,
     database: Option<PathBuf>,
+    repo: Option<PathBuf>,
     landing: String,
     trunk: String,
     diff: String,
@@ -271,6 +275,11 @@ impl WebServer {
 
     pub fn bind_with_repositories(port: u16, views: &Views, database: &Path) -> io::Result<Self> {
         Self::start(port, views, Some(database.to_owned()))
+    }
+
+    pub fn with_repo(mut self, repo: impl AsRef<Path>) -> Self {
+        self.repo = Some(repo.as_ref().to_owned());
+        self
     }
 
     fn start(port: u16, views: &Views, database: Option<PathBuf>) -> io::Result<Self> {
@@ -289,6 +298,7 @@ impl WebServer {
             session_token,
             session_cookie_name,
             database,
+            repo: None,
             landing: payload["landing"].to_string(),
             trunk: payload["trunk"].to_string(),
             diff: payload["diff"].to_string(),
@@ -341,6 +351,48 @@ impl WebServer {
                                 http::json_reply(&mut stream, error.status, &error.json())
                             }
                         };
+                    }
+                    if path == "/api/v1/reviews/drafts"
+                        && let Some(db) = &self.database
+                    {
+                        let result =
+                            self.handle_review_drafts(db, &request, query, &mut stream, buffered);
+                        return match result {
+                            Ok((status, value)) => http::json_reply(&mut stream, status, &value),
+                            Err(error) => {
+                                http::json_reply(&mut stream, error.status, &error.json())
+                            }
+                        };
+                    }
+                    if path == "/api/v1/reviews/suggestions/preview" && request.method == "POST" {
+                        let result = request
+                            .body(&mut stream, buffered)
+                            .and_then(|body| suggestions::preview(self.repo.as_deref(), body));
+                        return match result {
+                            Ok((status, value)) => http::json_reply(&mut stream, status, &value),
+                            Err(error) => {
+                                http::json_reply(&mut stream, error.status, &error.json())
+                            }
+                        };
+                    }
+                    if path == "/api/v1/reviews/suggestions/apply" && request.method == "POST" {
+                        let result = request
+                            .body(&mut stream, buffered)
+                            .and_then(|body| suggestions::apply(self.repo.as_deref(), body));
+                        return match result {
+                            Ok((status, value)) => http::json_reply(&mut stream, status, &value),
+                            Err(error) => {
+                                http::json_reply(&mut stream, error.status, &error.json())
+                            }
+                        };
+                    }
+                    if path == "/api/v1/actions" && request.method == "POST" {
+                        let fault = Fault::new(
+                            403,
+                            "actions_disabled",
+                            "no action identity configured for this UI session",
+                        );
+                        return http::json_reply(&mut stream, fault.status, &fault.json());
                     }
                     self.view(&request)
                 }
@@ -451,6 +503,68 @@ impl WebServer {
             _ => return ("404 Not Found", TEXT, "Not found.", false),
         };
         ("200 OK", content_type, body, false)
+    }
+
+    fn handle_review_drafts(
+        &self,
+        db: &Path,
+        request: &Request,
+        query: &str,
+        stream: &mut TcpStream,
+        buffered: Vec<u8>,
+    ) -> http::Result<(u16, Value)> {
+        let params = Query::parse(query)?;
+        match request.method.as_str() {
+            "GET" => {
+                params.only(&[])?;
+                let store = SqliteStore::open(db).map_err(Fault::store)?;
+                let drafts = store.list_review_drafts().map_err(Fault::store)?;
+                let items: Vec<_> = drafts.iter().map(review_draft_json).collect();
+                Ok((
+                    200,
+                    views::envelope(
+                        "reviews draft list",
+                        true,
+                        json!({"items": items, "next_cursor": null, "has_more": false}),
+                    ),
+                ))
+            }
+            "POST" => {
+                params.only(&[])?;
+                let draft = parse_review_draft(&request.body(stream, buffered)?)
+                    .map_err(|_| Fault::bad_request("invalid review draft"))?;
+                let store = SqliteStore::open(db).map_err(Fault::store)?;
+                store.save_review_draft(&draft).map_err(Fault::store)?;
+                Ok((
+                    200,
+                    views::envelope("reviews draft save", true, review_draft_json(&draft)),
+                ))
+            }
+            "DELETE" => {
+                params.only(&["id"])?;
+                let id = params
+                    .get("id")
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| Fault::bad_request("review draft id is required"))?;
+                let store = SqliteStore::open(db).map_err(Fault::store)?;
+                if !store.delete_review_draft(id).map_err(Fault::store)? {
+                    return Err(Fault::new(404, "not_found", "unknown review draft"));
+                }
+                Ok((
+                    200,
+                    views::envelope(
+                        "reviews draft delete",
+                        true,
+                        json!({"id": id, "deleted": true}),
+                    ),
+                ))
+            }
+            _ => Err(Fault::new(
+                405,
+                "method_not_allowed",
+                "method not supported on this path",
+            )),
+        }
     }
 
     fn loopback_authority<'a>(&self, value: &'a str) -> Option<&'a str> {

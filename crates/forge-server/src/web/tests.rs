@@ -450,3 +450,17 @@ fn builds_and_serializes_200_rows_under_budget() {
         "200-row build and serialization p95: {p95:?}"
     );
 }
+
+#[test]
+fn web_server_serves_local_review_drafts_when_database_is_configured() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ui.db");
+    let views = Views::from_json(&snapshot()).unwrap();
+    let server = WebServer::bind_with_repositories(0, &views, &db).unwrap();
+    let auth = format!("Authorization: Bearer {}\r\n", server.session_token());
+    let list = request(&server, "/api/v1/reviews/drafts", &auth);
+    assert!(list.starts_with("HTTP/1.1 200 OK"), "{list}");
+    let (_, body) = list.split_once("\r\n\r\n").unwrap();
+    let parsed: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(parsed["data"]["items"], json!([]));
+}

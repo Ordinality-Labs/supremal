@@ -1,6 +1,7 @@
 use alloc::{string::String, vec::Vec};
 
 use crate::action::ActionKind;
+use crate::diff::CommentSide;
 
 macro_rules! review_enum {
     ($name:ident { $($variant:ident => $value:literal),+ $(,)? }) => {
@@ -141,20 +142,58 @@ pub fn build_review_inbox(mut items: Vec<ReviewInboxItem>) -> Vec<ReviewInboxIte
     items
 }
 
+review_enum!(ReviewVerdict {
+    Comment => "comment", Approve => "approve", RequestChanges => "request_changes",
+});
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewDraftComment {
+    pub id: String,
+    pub path: String,
+    pub start_line: Option<u32>,
+    pub line: Option<u32>,
+    pub side: Option<CommentSide>,
+    pub body: String,
+}
+
+impl ReviewDraftComment {
+    pub fn is_complete(&self) -> bool {
+        if self.id.trim().is_empty() || self.path.trim().is_empty() || self.body.trim().is_empty() {
+            return false;
+        }
+        match self.line {
+            None => self.start_line.is_none() && self.side.is_none(),
+            Some(end) => {
+                end > 0
+                    && self.side.is_some()
+                    && self
+                        .start_line
+                        .is_none_or(|start| start > 0 && start <= end)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewDraft {
     pub id: String,
     pub target: ReviewTarget,
     pub revision: String,
     pub body: String,
+    pub verdict: Option<ReviewVerdict>,
+    pub comments: Vec<ReviewDraftComment>,
 }
 
 impl ReviewDraft {
     pub fn is_complete(&self) -> bool {
+        let has_content = !self.body.trim().is_empty()
+            || !self.comments.is_empty()
+            || self.verdict == Some(ReviewVerdict::Approve);
         self.target.is_complete()
-            && [&self.id, &self.revision, &self.body]
-                .into_iter()
-                .all(|value| !value.trim().is_empty())
+            && !self.id.trim().is_empty()
+            && !self.revision.trim().is_empty()
+            && has_content
+            && self.comments.iter().all(ReviewDraftComment::is_complete)
     }
 }
 
@@ -169,5 +208,76 @@ pub fn check_draft_revision(draft: &ReviewDraft, current_revision: &str) -> Draf
         DraftRevisionStatus::Current
     } else {
         DraftRevisionStatus::Stale
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+
+    fn sample_target() -> ReviewTarget {
+        ReviewTarget {
+            source: ReviewAccount {
+                provider: "github".into(),
+                instance: "github.com".into(),
+                account: "alice".into(),
+            },
+            repository: "owner/repo".into(),
+            change: "42".into(),
+        }
+    }
+
+    #[test]
+    fn batch_draft_validates_verdict_and_anchored_comments() {
+        let file_comment = ReviewDraftComment {
+            id: "c1".into(),
+            path: "src/lib.rs".into(),
+            start_line: None,
+            line: None,
+            side: None,
+            body: "file note".into(),
+        };
+        let range_comment = ReviewDraftComment {
+            id: "c2".into(),
+            path: "src/lib.rs".into(),
+            start_line: Some(10),
+            line: Some(14),
+            side: Some(CommentSide::New),
+            body: "range note".into(),
+        };
+        let batch = ReviewDraft {
+            id: "batch-1".into(),
+            target: sample_target(),
+            revision: "rev-1".into(),
+            body: String::new(),
+            verdict: Some(ReviewVerdict::RequestChanges),
+            comments: vec![file_comment, range_comment.clone()],
+        };
+        assert!(batch.is_complete());
+
+        let approve_without_body = ReviewDraft {
+            id: "approve-1".into(),
+            target: sample_target(),
+            revision: "rev-1".into(),
+            body: String::new(),
+            verdict: Some(ReviewVerdict::Approve),
+            comments: Vec::new(),
+        };
+        assert!(approve_without_body.is_complete());
+
+        let inverted_range = ReviewDraftComment {
+            start_line: Some(15),
+            line: Some(14),
+            ..range_comment.clone()
+        };
+        assert!(!inverted_range.is_complete());
+
+        let missing_side = ReviewDraftComment {
+            side: None,
+            ..range_comment
+        };
+        assert!(!missing_side.is_complete());
     }
 }

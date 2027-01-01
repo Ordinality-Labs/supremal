@@ -104,6 +104,22 @@
         "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "404": { "$ref": "#/components/responses/Error" }, "default": { "$ref": "#/components/responses/Error" } }
       }
     },
+    "/api/v1/reviews/suggestions/preview": {
+      "post": {
+        "operationId": "previewSuggestion",
+        "description": "Validate revision and line bounds against the local checkout and return a unified diff preview without modifying the working tree.",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SuggestionRequest" } } } },
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "409": { "$ref": "#/components/responses/Error" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/api/v1/reviews/suggestions/apply": {
+      "post": {
+        "operationId": "applySuggestion",
+        "description": "Apply a validated suggestion to the local working tree after explicit confirmation.",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SuggestionRequest" } } } },
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "409": { "$ref": "#/components/responses/Error" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
     "/api/v1/actions": {
       "get": {
         "operationId": "actions",
@@ -168,6 +184,18 @@
       "Error": { "description": "Structured request or service error", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
     },
     "schemas": {
+      "ReviewDraftComment": {
+        "type": "object",
+        "required": ["id", "path", "body"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "path": { "type": "string", "minLength": 1 },
+          "start_line": { "type": ["integer", "null"], "minimum": 1 },
+          "line": { "type": ["integer", "null"], "minimum": 1 },
+          "side": { "type": ["string", "null"], "enum": ["old", "new", null] },
+          "body": { "type": "string", "minLength": 1 }
+        }
+      },
       "ReviewDraft": {
         "type": "object",
         "required": ["id", "provider", "instance", "account", "repository", "change", "revision", "body"],
@@ -179,7 +207,22 @@
           "repository": { "type": "string", "minLength": 1 },
           "change": { "type": "string", "minLength": 1 },
           "revision": { "type": "string", "minLength": 1 },
-          "body": { "type": "string", "minLength": 1 }
+          "body": { "type": "string" },
+          "verdict": { "type": ["string", "null"], "enum": ["comment", "approve", "request_changes", null] },
+          "comments": { "type": "array", "items": { "$ref": "#/components/schemas/ReviewDraftComment" } }
+        }
+      },
+      "SuggestionRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "start_line", "end_line", "expected_revision", "replacement"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "start_line": { "type": "integer", "minimum": 1 },
+          "end_line": { "type": "integer", "minimum": 1 },
+          "expected_revision": { "type": "string", "minLength": 1 },
+          "replacement": { "type": "string" },
+          "confirmed": { "type": "boolean", "default": false }
         }
       },
       "Envelope": {
@@ -222,13 +265,17 @@
       "ActionRequest": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["kind", "repository", "subject", "expected_revision", "label"],
+        "required": ["kind", "repository", "subject", "expected_revision"],
         "properties": {
-          "kind": { "const": "add_label" },
+          "kind": { "type": "string", "enum": ["add_label", "submit_review_batch"] },
           "repository": { "type": "string", "example": "owner/repo" },
           "subject": { "type": "string", "pattern": "^(issue|pull)/[1-9][0-9]*$" },
           "expected_revision": { "type": "string", "description": "PR head SHA or issue updated_at value" },
           "label": { "type": "string", "minLength": 1 },
+          "verdict": { "type": "string", "enum": ["comment", "approve", "request_changes"] },
+          "body": { "type": "string" },
+          "comments": { "type": "array", "items": { "$ref": "#/components/schemas/ReviewDraftComment" } },
+          "draft_id": { "type": ["string", "null"] },
           "grant_id": { "type": ["string", "null"], "description": "Matching locally issued grant; no grant means the action is refused" }
         }
       }

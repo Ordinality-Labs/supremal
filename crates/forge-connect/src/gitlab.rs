@@ -527,6 +527,143 @@ impl<T: GitLabHttpTransport> GitLabConnector<T> {
         }
         Ok((project, raw, data))
     }
+
+    /// Submit a batch merge request review using GitLab draft notes + `bulk_publish`,
+    /// falling back deterministically to individual discussions/notes when draft notes
+    /// are unavailable on the instance.
+    pub fn submit_batch_review(
+        &mut self,
+        scope: &ConnectorScope,
+        iid: u64,
+        verdict: forge_core::review::ReviewVerdict,
+        body: &str,
+        comments: &[forge_core::review::ReviewDraftComment],
+        expected_head_sha: Option<&str>,
+    ) -> Result<Value, TransportError> {
+        if iid == 0 {
+            return Err(TransportError::Failed("invalid merge request IID".into()));
+        }
+        let project = self
+            .project_path(scope)
+            .map_err(|_| TransportError::Failed("invalid GitLab project scope".into()))?;
+        let base_mr = format!("{project}/merge_requests/{iid}");
+        let mut used_fallback = false;
+
+        if !comments.is_empty() {
+            let mut batch_ok = true;
+            for item in comments {
+                let mut note_payload = serde_json::json!({
+                    "note": gitlab_comment_body(item),
+                });
+                if let Some(line) = item.line {
+                    let mut position = serde_json::json!({
+                        "position_type": "text",
+                        "new_path": item.path,
+                        "old_path": item.path,
+                    });
+                    if let Some(sha) = expected_head_sha {
+                        position["head_sha"] = serde_json::json!(sha);
+                    }
+                    match item.side.unwrap_or(forge_core::diff::CommentSide::New) {
+                        forge_core::diff::CommentSide::Old => {
+                            position["old_line"] = serde_json::json!(line);
+                        }
+                        forge_core::diff::CommentSide::New => {
+                            position["new_line"] = serde_json::json!(line);
+                        }
+                    }
+                    note_payload["position"] = position;
+                }
+                let url = self.url(&format!("{base_mr}/draft_notes"));
+                let resp = self.transport.post(&url, &note_payload.to_string())?;
+                if matches!(resp.status, 404 | 405 | 501) {
+                    batch_ok = false;
+                    used_fallback = true;
+                    break;
+                }
+                if !(200..300).contains(&resp.status) {
+                    return Err(TransportError::Failed(format!(
+                        "GitLab draft note failed with HTTP {}",
+                        resp.status
+                    )));
+                }
+            }
+
+            if batch_ok {
+                let publish_url = self.url(&format!("{base_mr}/draft_notes/bulk_publish"));
+                let resp = self.transport.post(&publish_url, "{}")?;
+                if matches!(resp.status, 404 | 405 | 501) {
+                    used_fallback = true;
+                } else if !(200..300).contains(&resp.status) {
+                    return Err(TransportError::Failed(format!(
+                        "GitLab bulk_publish failed with HTTP {}",
+                        resp.status
+                    )));
+                }
+            }
+
+            if used_fallback {
+                for item in comments {
+                    let disc_url = self.url(&format!("{base_mr}/discussions"));
+                    let disc_payload = serde_json::json!({ "body": gitlab_comment_body(item) });
+                    let resp = self.transport.post(&disc_url, &disc_payload.to_string())?;
+                    if !(200..300).contains(&resp.status) {
+                        return Err(TransportError::Failed(format!(
+                            "GitLab fallback discussion failed with HTTP {}",
+                            resp.status
+                        )));
+                    }
+                }
+            }
+        }
+
+        if !body.trim().is_empty() {
+            let note_url = self.url(&format!("{base_mr}/notes"));
+            let resp = self
+                .transport
+                .post(&note_url, &serde_json::json!({ "body": body }).to_string())?;
+            if !(200..300).contains(&resp.status) {
+                return Err(TransportError::Failed(format!(
+                    "GitLab review note failed with HTTP {}",
+                    resp.status
+                )));
+            }
+        }
+
+        if verdict == forge_core::review::ReviewVerdict::Approve {
+            let approve_url = self.url(&format!("{base_mr}/approve"));
+            let mut approve_payload = serde_json::json!({});
+            if let Some(sha) = expected_head_sha {
+                approve_payload["sha"] = serde_json::json!(sha);
+            }
+            let resp = self
+                .transport
+                .post(&approve_url, &approve_payload.to_string())?;
+            if !(200..300).contains(&resp.status) {
+                return Err(TransportError::Failed(format!(
+                    "GitLab approve failed with HTTP {}",
+                    resp.status
+                )));
+            }
+        }
+
+        Ok(serde_json::json!({
+            "iid": iid,
+            "verdict": verdict.as_str(),
+            "comments_submitted": comments.len(),
+            "fallback": used_fallback,
+        }))
+    }
+}
+
+fn gitlab_comment_body(item: &forge_core::review::ReviewDraftComment) -> String {
+    match (item.start_line, item.line) {
+        (Some(start), Some(end)) if start < end => {
+            format!("[{}:{start}-{end}]\n{}", item.path, item.body)
+        }
+        (None, Some(line)) => format!("[{}:{line}]\n{}", item.path, item.body),
+        _ => format!("[file: {}]\n{}", item.path, item.body),
+    }
 }
 
 impl<T: GitLabHttpTransport> Connector for GitLabConnector<T> {

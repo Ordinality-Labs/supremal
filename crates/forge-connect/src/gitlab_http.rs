@@ -14,6 +14,10 @@ pub struct GitLabHttpResponse {
 
 pub trait GitLabHttpTransport {
     fn get(&mut self, url: &str) -> Result<GitLabHttpResponse, TransportError>;
+
+    fn post(&mut self, _url: &str, _body: &str) -> Result<GitLabHttpResponse, TransportError> {
+        Err(failed("POST is not supported by this GitLab transport"))
+    }
 }
 
 pub struct CurlGitLabTransport {
@@ -53,6 +57,65 @@ impl GitLabHttpTransport for CurlGitLabTransport {
                 "-",
                 "--header",
                 "Accept: application/json",
+                "--url",
+            ])
+            .arg(url)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| failed("could not start curl"))?;
+        let config = (|| {
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| failed("missing curl stdin"))?;
+            if let Some(token) = &self.token {
+                writeln!(stdin, "header = \"Authorization: Bearer {token}\"")
+                    .map_err(|_| failed("could not configure curl request"))?;
+            }
+            Ok(())
+        })();
+        let output = child
+            .wait_with_output()
+            .map_err(|_| failed("could not wait for curl"))?;
+        if !output.status.success() {
+            return Err(match output.status.code() {
+                Some(code @ (5 | 6 | 7 | 28 | 52 | 55 | 56)) => {
+                    TransportError::Offline(format!("curl exit code {code}"))
+                }
+                Some(code) => failed(&format!("curl exit code {code}")),
+                None => failed("curl did not exit normally"),
+            });
+        }
+        config?;
+        parse_response(&output.stdout)
+    }
+
+    fn post(&mut self, url: &str, body: &str) -> Result<GitLabHttpResponse, TransportError> {
+        let mut child = Command::new("curl")
+            .args([
+                "--disable",
+                "--silent",
+                "--globoff",
+                "--proto",
+                "=http,https",
+                "--connect-timeout",
+                "5",
+                "--max-time",
+                "30",
+                "--include",
+                "--suppress-connect-headers",
+                "--request",
+                "POST",
+                "-K",
+                "-",
+                "--header",
+                "Accept: application/json",
+                "--header",
+                "Content-Type: application/json",
+                "--data-raw",
+                body,
                 "--url",
             ])
             .arg(url)

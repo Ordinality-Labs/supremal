@@ -7,7 +7,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { landing, trunk } = require("../fixtures/ui-view.json");
 const messages = require("./messages.js");
-const { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
+const { escapeHtml, formatAge, parseSuggestionBlocks, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
 
 const read = path => readFileSync(require.resolve(path), "utf8");
 const index = read("./index.html");
@@ -762,5 +762,151 @@ test("500 files and 10,000 lines mount bounded windows in under one second p95",
     const p95 = timings[18];
     t.diagnostic(`${name} DOM projection p95: ${p95.toFixed(1)} ms`);
     assert.ok(p95 < 1000);
+  }
+});
+
+test("parseSuggestionBlocks parses fenced suggestions safely without HTML interpretation", () => {
+  const parsed = parseSuggestionBlocks("Check this:\r\n```suggestion\r\nconst x = \"<script>alert(1)</script>\";\r\n```\r\nThanks.");
+  assert.equal(parsed.hasSuggestion, true);
+  assert.deepEqual(parsed.segments, [
+    { kind: "text", text: "Check this:" },
+    { kind: "suggestion", code: "const x = \"<script>alert(1)</script>\";" },
+    { kind: "text", text: "Thanks." },
+  ]);
+  const unclosed = parseSuggestionBlocks("```suggestion\nunclosed");
+  assert.equal(unclosed.hasSuggestion, false);
+});
+
+test("Reviews supports file comments, multi-line range queueing, and consolidated batch preview/submit", async () => {
+  const calls = [];
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options = {}) => {
+    calls.push({ url, method: options.method ?? "GET", body: options.body ? JSON.parse(options.body) : null });
+    if (url === "/api/v1/reviews/drafts" && (!options.method || options.method === "GET")) {
+      return { ok: true, status: 200, json: async () => ({ data: { items: [] } }) };
+    }
+    if (url === "/api/v1/reviews/drafts") {
+      return { ok: true, status: 200, json: async () => ({ data: options.body ? JSON.parse(options.body) : {} }) };
+    }
+    if (url === "/api/v1/actions") {
+      return { ok: true, status: 200, json: async () => ({ data: { state: "confirmed" } }) };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  try {
+    const root = dom.createElement("main");
+    const file = textFile("src/review.rs", [
+      { kind: "context", old_line: 10, new_line: 10, text: "fn validate() {" },
+      { kind: "added", new_line: 11, text: "    let ok = true;" },
+      { kind: "added", new_line: 12, text: "    ok" },
+      { kind: "context", old_line: 11, new_line: 13, text: "}" },
+    ]);
+    const diff = {
+      ...comparison([file], {
+        comments: [{
+          author: "Reviewer",
+          body: "File-level architecture note",
+          placement: { kind: "file", path: "src/review.rs" },
+        }],
+      }),
+      repository: "org/repo",
+      change: "42",
+    };
+    renderReviews(root, diff);
+
+    // Existing file-level comment is rendered.
+    assert.match(withClass(root, "review-file-comments")[0].textContent, /File-level architecture note/);
+
+    // Select line 11, then Shift+click line 12 to form a multi-line range.
+    const cells = withClass(root, "diff-cell-selectable");
+    cells[1].onclick({ shiftKey: false });
+    const cellsAfter = withClass(root, "diff-cell-selectable");
+    cellsAfter[2].onclick({ shiftKey: true });
+    assert.equal(withClass(root, "diff-cell-selected").length, 2);
+
+    // Insert suggestion pre-fills selected lines and queues to pending review.
+    const composer = withClass(root, "review-composer")[0];
+    button(composer, "Insert suggestion").onclick();
+    const textarea = composer.querySelector("textarea");
+    assert.match(textarea.value, /```suggestion\n    let ok = true;\n    ok\n```/);
+    button(composer, "Add to pending review").onclick();
+
+    // Pending sidebar now has 1 queued item.
+    const sidebar = withClass(root, "review-sidebar")[0];
+    assert.match(sidebar.textContent, /1 queued/);
+    assert.equal(withClass(sidebar, "review-draft-item").length, 1);
+
+    // Open consolidated preview and confirm batch submit.
+    button(sidebar, "Preview & submit review").onclick();
+    assert.equal(withClass(sidebar, "batch-preview").length, 1);
+    await button(sidebar, "Confirm & submit batch review").onclick();
+
+    const actionCall = calls.find(c => c.url === "/api/v1/actions" && c.method === "POST");
+    assert.ok(actionCall);
+    assert.equal(actionCall.body.kind, "submit_review_batch");
+    assert.equal(actionCall.body.repository, "org/repo");
+    assert.equal(actionCall.body.subject, "pull/42");
+    assert.equal(actionCall.body.comments.length, 1);
+    assert.equal(actionCall.body.comments[0].start_line, 11);
+    assert.equal(actionCall.body.comments[0].line, 12);
+    assert.match(sidebar.textContent, /Batch review submitted/);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("Reviews renders fenced suggestion diff preview with bidi safety and confirmed local apply", async () => {
+  const calls = [];
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options = {}) => {
+    calls.push({ url, method: options.method ?? "GET", body: options.body ? JSON.parse(options.body) : null });
+    if (url === "/api/v1/reviews/drafts") {
+      return { ok: true, status: 200, json: async () => ({ data: { items: [] } }) };
+    }
+    if (url === "/api/v1/reviews/suggestions/preview") {
+      return { ok: true, status: 200, json: async () => ({ data: { unified_diff: "--- a/src/lib.rs\n+++ b/src/lib.rs\n-old\n+new" } }) };
+    }
+    if (url === "/api/v1/reviews/suggestions/apply") {
+      return { ok: true, status: 200, json: async () => ({ data: { applied: true } }) };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  try {
+    const root = dom.createElement("main");
+    const file = textFile("src/lib.rs", [
+      { kind: "added", new_line: 5, text: "let val = 1;" },
+    ]);
+    const diff = comparison([file], {
+      comments: [{
+        author: "Alice",
+        body: "Use constant:\n```suggestion\nlet val = 2; // \u202e<svg onload=alert(1)>\n```",
+        placement: { kind: "current", path: "src/lib.rs", side: "new", start_line: 5, line: 5 },
+      }],
+    });
+    renderReviews(root, diff);
+
+    // Zero hostile tags created, bidi control isolated.
+    assert.equal(nodes(root).filter(el => ["script", "svg", "img", "a"].includes(el.tagName)).length, 0);
+    const box = withClass(root, "suggestion-box")[0];
+    assert.ok(box);
+    assert.match(box.textContent, /Suggested change/);
+    assert.match(box.textContent, /U\+202E/);
+
+    // Clicking Apply locally opens preview first; apply is NOT called until confirmed.
+    await button(box, "Apply locally").onclick();
+    assert.equal(calls.filter(c => c.url === "/api/v1/reviews/suggestions/preview").length, 1);
+    assert.equal(calls.filter(c => c.url === "/api/v1/reviews/suggestions/apply").length, 0);
+
+    // Explicit confirm calls /api/v1/reviews/suggestions/apply with confirmed: true.
+    await button(box, "Confirm apply to local worktree").onclick();
+    const applyCall = calls.find(c => c.url === "/api/v1/reviews/suggestions/apply");
+    assert.ok(applyCall);
+    assert.equal(applyCall.body.confirmed, true);
+    assert.equal(applyCall.body.path, "src/lib.rs");
+    assert.equal(applyCall.body.start_line, 5);
+    assert.equal(applyCall.body.end_line, 5);
+    assert.match(box.textContent, /Suggestion applied to local checkout/);
+  } finally {
+    globalThis.fetch = prevFetch;
   }
 });

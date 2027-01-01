@@ -739,10 +739,24 @@ mod tests {
             path: "review.txt".into(),
             revision: old_head.clone(),
             side: CommentSide::New,
-            line: 2,
-            target_line: "target".into(),
+            start_line: None,
+            line: Some(2),
+            target_lines: vec!["target".into()],
             context_before: vec!["before".into()],
             context_after: vec!["after".into()],
+        };
+        let file_anchor = CommentAnchor {
+            id: "file-review".into(),
+            author: "Reviewer".into(),
+            body: "File note".into(),
+            path: "review.txt".into(),
+            revision: old_head.clone(),
+            side: CommentSide::New,
+            start_line: None,
+            line: None,
+            target_lines: Vec::new(),
+            context_before: Vec::new(),
+            context_after: Vec::new(),
         };
         let placement = || {
             repo.since(
@@ -759,6 +773,7 @@ mod tests {
             placement(),
             CommentPlacement::Current {
                 path: "review.txt".into(),
+                start_line: None,
                 line: 3,
                 side: CommentSide::New
             }
@@ -769,8 +784,20 @@ mod tests {
             placement(),
             CommentPlacement::Current {
                 path: "renamed.txt".into(),
+                start_line: None,
                 line: 3,
                 side: CommentSide::New
+            }
+        );
+        let file_placement = repo
+            .since(&old_base, &old_head, &new_base, &[file_anchor])
+            .comments
+            .remove(0)
+            .placement;
+        assert_eq!(
+            file_placement,
+            CommentPlacement::File {
+                path: "renamed.txt".into()
             }
         );
         repo.put("renamed.txt", "trunk prefix\nbefore\ntarget\nafter\nlong stable content for rename detection\nbefore\ntarget\nafter\n");
@@ -780,7 +807,8 @@ mod tests {
             CommentPlacement::Outdated {
                 original_path: anchor.path.clone(),
                 original_revision: old_head.clone(),
-                original_line: 2,
+                original_start_line: None,
+                original_line: Some(2),
                 reason: "ambiguous match across multiple lines".into(),
             }
         );

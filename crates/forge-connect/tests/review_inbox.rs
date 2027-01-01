@@ -367,6 +367,8 @@ fn draft_survives_reopening_and_a_stale_revision_blocks_dispatch() {
         target: target.clone(),
         revision: "abc".into(),
         body: "local draft".into(),
+        verdict: None,
+        comments: Vec::new(),
     };
     db.open().save_review_draft(&draft).unwrap();
     let mut store = db.open();
@@ -394,6 +396,78 @@ fn draft_survives_reopening_and_a_stale_revision_blocks_dispatch() {
     let preview = action.preview_draft(&updated, "updated-draft").unwrap();
     let result = execution
         .execute(&mut store, &host, &request(preview), conditions)
+        .unwrap();
+    assert_eq!(result.state, ActionState::Confirmed.as_str());
+    assert_eq!(host.sent.borrow().len(), 1);
+}
+
+#[test]
+fn batch_review_draft_generates_one_consolidated_preview_and_dispatches_once() {
+    use forge_core::diff::CommentSide;
+    use forge_core::review::{ReviewDraftComment, ReviewVerdict};
+
+    let db = Database::new();
+    let target = target("forge-a.example", "alice");
+    let host = Host {
+        source: target.source.clone(),
+        revision: "head-sha-2",
+        sent: RefCell::default(),
+        lose_response: false,
+    };
+    let draft = ReviewDraft {
+        id: "batch-draft".into(),
+        target: target.clone(),
+        revision: "head-sha-1".into(),
+        body: "Batch review summary".into(),
+        verdict: Some(ReviewVerdict::RequestChanges),
+        comments: vec![
+            ReviewDraftComment {
+                id: "c-file".into(),
+                path: "crates/forge-core/src/review.rs".into(),
+                start_line: None,
+                line: None,
+                side: None,
+                body: "File comment".into(),
+            },
+            ReviewDraftComment {
+                id: "c-range".into(),
+                path: "crates/forge-core/src/review.rs".into(),
+                start_line: Some(144),
+                line: Some(152),
+                side: Some(CommentSide::New),
+                body: "Range comment".into(),
+            },
+        ],
+    };
+    let mut store = db.open();
+    store.save_review_draft(&draft).unwrap();
+    let action = ReviewAction::from_draft(&draft).unwrap();
+    let stale_preview = action.preview_draft(&draft, "batch-stale").unwrap();
+    assert!(stale_preview.effect.contains("\"submit_batch\""));
+    assert!(stale_preview.effect.contains("\"c-file\""));
+    assert!(stale_preview.effect.contains("\"c-range\""));
+    assert!(stale_preview.cost.contains("2 queued comment(s)"));
+    install(&mut store, &stale_preview);
+
+    let execution = ReviewExecution {
+        target: &target,
+        action: &action,
+        draft_id: Some("batch-draft"),
+    };
+    let err = execution
+        .execute(&mut store, &host, &request(stale_preview), conditions)
+        .unwrap_err();
+    assert!(err.to_string().contains("stale review draft"));
+    assert!(host.sent.borrow().is_empty());
+
+    let fresh = ReviewDraft {
+        revision: "head-sha-2".into(),
+        ..draft
+    };
+    store.save_review_draft(&fresh).unwrap();
+    let fresh_preview = action.preview_draft(&fresh, "batch-fresh").unwrap();
+    let result = execution
+        .execute(&mut store, &host, &request(fresh_preview), conditions)
         .unwrap();
     assert_eq!(result.state, ActionState::Confirmed.as_str());
     assert_eq!(host.sent.borrow().len(), 1);

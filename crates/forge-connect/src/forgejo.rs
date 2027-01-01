@@ -597,6 +597,100 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_batch_review(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        verdict: forge_core::review::ReviewVerdict,
+        body: &str,
+        comments: &[forge_core::review::ReviewDraftComment],
+        expected_head_sha: Option<&str>,
+    ) -> Result<ReviewRecord, TransportError> {
+        let event = match verdict {
+            forge_core::review::ReviewVerdict::Comment => "COMMENT",
+            forge_core::review::ReviewVerdict::Approve => "APPROVED",
+            forge_core::review::ReviewVerdict::RequestChanges => "REQUEST_CHANGES",
+        };
+        let mut summary_parts = Vec::new();
+        if !body.trim().is_empty() {
+            summary_parts.push(body.to_owned());
+        }
+        let mut inline_comments = Vec::new();
+        for item in comments {
+            match (item.line, item.side) {
+                (Some(line), Some(side)) => {
+                    let comment_body = match item.start_line {
+                        Some(start) if start < line => {
+                            format!("(lines {start}–{line})\n{}", item.body)
+                        }
+                        _ => item.body.clone(),
+                    };
+                    let mut entry = json!({
+                        "path": item.path,
+                        "body": comment_body,
+                    });
+                    match side {
+                        forge_core::diff::CommentSide::Old => {
+                            entry["old_position"] = json!(line);
+                        }
+                        forge_core::diff::CommentSide::New => {
+                            entry["new_position"] = json!(line);
+                        }
+                    }
+                    inline_comments.push(entry);
+                }
+                _ => {
+                    summary_parts.push(format!("[file: {}]\n{}", item.path, item.body));
+                }
+            }
+        }
+        let combined_body = summary_parts.join("\n\n");
+        let mut payload = json!({"event": event, "body": combined_body});
+        if let Some(sha) = expected_head_sha {
+            payload["commit_id"] = json!(sha);
+        }
+        if !inline_comments.is_empty() {
+            payload["comments"] = json!(inline_comments);
+        }
+        let path = format!("{}/reviews", pull_path(owner, repo, number));
+        match self.write_record(&path, &payload, review) {
+            Ok(record) => Ok(record),
+            Err(TransportError::Failed(msg))
+                if !inline_comments.is_empty()
+                    && (msg.contains("400")
+                        || msg.contains("404")
+                        || msg.contains("405")
+                        || msg.contains("422")
+                        || msg.contains("501")) =>
+            {
+                // Deterministic fallback when the Forgejo/Gitea instance rejects batch inline comments:
+                // submit the review summary first, then post each inline comment deterministically.
+                let record = self.submit_review(
+                    owner,
+                    repo,
+                    number,
+                    event,
+                    &combined_body,
+                    expected_head_sha,
+                )?;
+                for item in comments {
+                    if let Some(line) = item.line {
+                        let range = match item.start_line {
+                            Some(start) if start < line => format!("{start}-{line}"),
+                            _ => line.to_string(),
+                        };
+                        let fallback_body = format!("[{}:{range}]\n{}", item.path, item.body);
+                        self.create_comment(owner, repo, number, &fallback_body)?;
+                    }
+                }
+                Ok(record)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     pub fn merge_pull_request(
         &mut self,
         owner: &str,

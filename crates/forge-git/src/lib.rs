@@ -26,6 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub mod refresh;
 pub mod rehearsal;
 pub mod sandbox;
+pub mod suggestion;
 pub mod vcs;
 pub use rehearsal::{QueuedHead, TrunkCheckCommand};
 

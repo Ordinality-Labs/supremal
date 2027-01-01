@@ -238,7 +238,7 @@ function filterCommands(commands, value) {
 }
 
 const ROW_HEIGHT = 28;
-const WINDOW_SIZE = 120;
+const WINDOW_SIZE = 100;
 const OVERSCAN = 12;
 const RASTER_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/avif"]);
 const LINE_LABELS = new Map([
@@ -290,6 +290,85 @@ function diffPath(file, format) {
   return { old: format(file.old_path), path: format(file.path), similarity: file.similarity ?? 0 };
 }
 
+function parseSuggestionBlocks(body) {
+  const source = String(body ?? "").replace(/\r\n/g, "\n");
+  const lines = source.split("\n");
+  const segments = [];
+  let textLines = [];
+  let inSuggestion = false;
+  let fenceLen = 0;
+  let codeLines = [];
+  let hasSuggestion = false;
+
+  const flushText = () => {
+    if (!textLines.length) return;
+    const text = textLines.join("\n");
+    if (text.trim().length > 0) segments.push({ kind: "text", text });
+    textLines = [];
+  };
+
+  for (const line of lines) {
+    if (!inSuggestion) {
+      const open = /^(`{3,})suggestion[ \t]*$/i.exec(line);
+      if (open) {
+        flushText();
+        inSuggestion = true;
+        fenceLen = open[1].length;
+        codeLines = [];
+        continue;
+      }
+      textLines.push(line);
+    } else {
+      const close = /^(`{3,})[ \t]*$/.exec(line);
+      if (close && close[1].length >= fenceLen) {
+        hasSuggestion = true;
+        segments.push({ kind: "suggestion", code: codeLines.join("\n") });
+        inSuggestion = false;
+        fenceLen = 0;
+        codeLines = [];
+      } else {
+        codeLines.push(line);
+      }
+    }
+  }
+  if (inSuggestion) {
+    textLines.push("`".repeat(fenceLen) + "suggestion", ...codeLines);
+  }
+  flushText();
+  return { hasSuggestion, segments };
+}
+
+function formatLineAnchor(side, startLine, line) {
+  if (line == null) return t("fileCommentAnchor");
+  const hasRange = startLine != null && startLine !== line;
+  if (hasRange) {
+    const start = Math.min(startLine, line);
+    const end = Math.max(startLine, line);
+    return t(side === "old" ? "oldLineRange" : "newLineRange", { start, end });
+  }
+  return t(side === "old" ? "oldLine" : "newLine", { number: line });
+}
+
+function extractFileLines(file, side, startLine, endLine) {
+  if (!file || startLine == null || endLine == null) return [];
+  const low = Math.min(startLine, endLine);
+  const high = Math.max(startLine, endLine);
+  const byNumber = new Map();
+  for (const hunk of list(file.hunks)) {
+    for (const entry of list(hunk?.lines)) {
+      const num = side === "old" ? entry?.old_line : entry?.new_line;
+      if (num != null && num >= low && num <= high && !byNumber.has(num)) {
+        byNumber.set(num, entry.text ?? "");
+      }
+    }
+  }
+  const result = [];
+  for (let n = low; n <= high; n++) {
+    if (byNumber.has(n)) result.push(byNumber.get(n));
+  }
+  return result;
+}
+
 function renderReviews(root, diff) {
   root.replaceChildren();
   if (!diff) {
@@ -303,7 +382,8 @@ function renderReviews(root, diff) {
   }
 
   const files = list(diff.files).filter(file => typeof file?.path === "string");
-  const comments = new Map();
+  const lineComments = new Map();
+  const fileComments = new Map();
   let outdated;
   for (const comment of list(diff.comments)) {
     const placement = comment?.placement;
@@ -314,17 +394,24 @@ function renderReviews(root, diff) {
         outdated.setAttribute("aria-labelledby", "outdatedComments-heading");
         reviewHeading(outdated, "outdatedComments", t("outdatedComments"));
       }
+      const origLine = placement.original_start_line != null && placement.original_start_line !== placement.original_line
+        ? `${placement.original_start_line}–${placement.original_line ?? ""}`
+        : (placement.original_line ?? "");
       appendMessage(node(outdated, "p", "meta"), "outdatedLocation", {
         revision: placement.original_revision ?? "", path: placement.original_path ?? "",
-        line: placement.original_line ?? "", reason: placement.reason ?? "",
+        line: origLine, reason: placement.reason ?? "",
       });
       appendComment(node(outdated, "p", "review-comment"), comment);
+    } else if (placement?.kind === "file") {
+      const listForFile = fileComments.get(placement.path) ?? [];
+      listForFile.push(comment);
+      fileComments.set(placement.path, listForFile);
     } else if (placement?.kind === "current") {
-      const byLine = comments.get(placement.path) ?? new Map();
+      const byLine = lineComments.get(placement.path) ?? new Map();
       const key = `${placement.side}:${placement.line}`;
       if (!byLine.has(key)) byLine.set(key, []);
       byLine.get(key).push(comment);
-      comments.set(placement.path, byLine);
+      lineComments.set(placement.path, byLine);
     }
   }
   if (!files.length) {
@@ -333,7 +420,33 @@ function renderReviews(root, diff) {
     return;
   }
 
-  const controls = node(root, "div", "review-controls");
+  const reviewMeta = {
+    provider: diff.provider ?? "github",
+    instance: diff.instance ?? "github.com",
+    account: diff.account ?? "local",
+    repository: diff.repository ?? "local/repo",
+    change: String(diff.change ?? "1"),
+    revision: String(diff.head_rev ?? "HEAD"),
+  };
+  const draftId = `review-${reviewMeta.repository.replace(/[^a-zA-Z0-9_-]/g, "-")}-${reviewMeta.change}`;
+  const draft = {
+    id: draftId,
+    verdict: "comment",
+    body: "",
+    comments: [],
+    statusNote: "",
+    previewOpen: false,
+  };
+  let nextDraftCommentId = 1;
+  let selection = null;
+  let fileComposerOpen = false;
+  let mode = "unified";
+  const expanded = new Set();
+
+  const workspace = node(root, "div", "review-workspace");
+  const mainCol = node(workspace, "div", "review-main");
+
+  const controls = node(mainCol, "div", "review-controls");
   const modes = node(controls, "div", "review-controls");
   modes.setAttribute("role", "group");
   modes.setAttribute("aria-label", t("diffMode"));
@@ -347,40 +460,368 @@ function renderReviews(root, diff) {
     option.setAttribute("dir", "auto");
     option.value = String(index);
   }
-  const body = node(root, "section", "card review-file");
+  const addFileBtn = node(controls, "button", "", t("addFileComment"));
+  addFileBtn.type = "button";
+
+  const body = node(mainCol, "section", "card review-file");
   body.setAttribute("aria-labelledby", "reviewFile-heading");
-  if (outdated) root.append(outdated);
-  let mode = "unified";
-  const expanded = new Set();
+  if (outdated) mainCol.append(outdated);
+
+  const sidebar = node(workspace, "aside", "card review-sidebar");
+  sidebar.setAttribute("aria-label", t("pendingReviewHeading"));
+
   for (const button of [unified, split]) button.type = "button";
   unified.onclick = () => { mode = "unified"; paintFile(); };
   split.onclick = () => { mode = "split"; paintFile(); };
-  fileSelect.onchange = paintFile;
+  fileSelect.onchange = () => { selection = null; fileComposerOpen = false; paintFile(); };
+  addFileBtn.onclick = () => { fileComposerOpen = !fileComposerOpen; paintFile(); };
+
+  function currentFile() {
+    return files[Number(fileSelect.value)] ?? files[0];
+  }
+
+  function draftPayload() {
+    return {
+      id: draft.id,
+      provider: reviewMeta.provider,
+      instance: reviewMeta.instance,
+      account: reviewMeta.account,
+      repository: reviewMeta.repository,
+      change: reviewMeta.change,
+      revision: reviewMeta.revision,
+      body: draft.body,
+      verdict: draft.verdict,
+      comments: draft.comments.map(c => ({
+        id: c.id,
+        path: c.path,
+        start_line: c.start_line ?? null,
+        line: c.line ?? null,
+        side: c.side ?? null,
+        body: c.body,
+      })),
+    };
+  }
+
+  async function persistDraft() {
+    if (typeof fetch !== "function") return;
+    try {
+      const hasContent = draft.body.trim().length > 0 || draft.comments.length > 0 || draft.verdict === "approve";
+      if (!hasContent) {
+        await fetch(`/api/v1/reviews/drafts?id=${encodeURIComponent(draft.id)}`, { method: "DELETE", cache: "no-store" });
+        draft.statusNote = "";
+      } else {
+        const resp = await fetch("/api/v1/reviews/drafts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(draftPayload()),
+          cache: "no-store",
+        });
+        draft.statusNote = resp.ok ? t("draftSavedLocal") : t("draftOfflineLocal");
+      }
+    } catch {
+      draft.statusNote = t("draftOfflineLocal");
+    }
+    paintSidebar();
+  }
+
+  async function hydrateDraft() {
+    if (typeof fetch !== "function") return;
+    try {
+      const resp = await fetch("/api/v1/reviews/drafts", { cache: "no-store" });
+      if (!resp.ok) return;
+      const json = await resp.json();
+      const match = list(json?.data?.items).find(item => item?.id === draft.id);
+      if (!match) return;
+      draft.body = match.body ?? "";
+      draft.verdict = match.verdict ?? "comment";
+      draft.comments = list(match.comments).map(c => ({
+        id: String(c.id),
+        path: String(c.path),
+        start_line: c.start_line ?? null,
+        line: c.line ?? null,
+        side: c.side ?? null,
+        body: String(c.body ?? ""),
+      }));
+      nextDraftCommentId = draft.comments.length + 1;
+      paintFile();
+      paintSidebar();
+    } catch {
+      // Offline or unavailable: keep empty in-memory draft.
+    }
+  }
+
+  function queueDraftComment(entry) {
+    draft.comments.push({
+      id: `draft-c-${nextDraftCommentId++}`,
+      path: entry.path,
+      start_line: entry.start_line ?? null,
+      line: entry.line ?? null,
+      side: entry.side ?? null,
+      body: entry.body.trim(),
+    });
+    selection = null;
+    fileComposerOpen = false;
+    paintFile();
+    paintSidebar();
+    void persistDraft();
+  }
+
+  function removeDraftComment(id) {
+    draft.comments = draft.comments.filter(c => c.id !== id);
+    paintFile();
+    paintSidebar();
+    void persistDraft();
+  }
+
+  function jumpToDraftComment(item) {
+    const idx = files.findIndex(f => f.path === item.path);
+    if (idx >= 0) fileSelect.value = String(idx);
+    selection = item.line != null
+      ? { path: item.path, side: item.side ?? "new", startLine: item.start_line ?? item.line, endLine: item.line }
+      : null;
+    paintFile();
+  }
+
+  function mergedCommentsForFile(file) {
+    const merged = new Map();
+    const existing = lineComments.get(file.path);
+    if (existing) {
+      for (const [key, items] of existing.entries()) merged.set(key, [...items]);
+    }
+    for (const item of draft.comments) {
+      if (item.path !== file.path || item.line == null) continue;
+      const key = `${item.side ?? "new"}:${item.line}`;
+      const bucket = merged.get(key) ?? [];
+      bucket.push({
+        author: t("sqliteDraftBadge"),
+        body: item.body,
+        placement: { kind: "current", path: item.path, side: item.side ?? "new", start_line: item.start_line, line: item.line },
+      });
+      merged.set(key, bucket);
+    }
+    return merged;
+  }
+
+  function renderComposer(parent, file, target) {
+    const form = node(parent, "div", "review-composer");
+    const isFile = target.endLine == null;
+    const anchorText = isFile
+      ? t("commentFileTitle", { path: file.path })
+      : t("commentRangeTitle", { path: file.path, anchor: formatLineAnchor(target.side, target.startLine, target.endLine) });
+    isolated(anchorText)(node(form, "strong", ""));
+    const textarea = node(form, "textarea", "");
+    textarea.setAttribute("aria-label", anchorText);
+    textarea.placeholder = t("commentPlaceholder");
+    const actions = node(form, "div", "review-composer-actions");
+    if (!isFile) {
+      const suggestBtn = node(actions, "button", "", t("insertSuggestion"));
+      suggestBtn.type = "button";
+      suggestBtn.onclick = () => {
+        const original = extractFileLines(file, target.side, target.startLine, target.endLine);
+        const snippet = "```suggestion\n" + original.join("\n") + "\n```";
+        textarea.value = textarea.value ? `${textarea.value}\n${snippet}` : snippet;
+        textarea.focus();
+      };
+    }
+    const queueBtn = node(actions, "button", "review-primary-btn", t("addToPendingReview"));
+    queueBtn.type = "button";
+    queueBtn.onclick = () => {
+      if (!textarea.value.trim()) return;
+      queueDraftComment({
+        path: file.path,
+        start_line: isFile ? null : target.startLine,
+        line: isFile ? null : target.endLine,
+        side: isFile ? null : target.side,
+        body: textarea.value,
+      });
+    };
+    const cancelBtn = node(actions, "button", "", t("cancel"));
+    cancelBtn.type = "button";
+    cancelBtn.onclick = () => {
+      if (isFile) fileComposerOpen = false;
+      else selection = null;
+      paintFile();
+    };
+  }
+
+  function paintSidebar() {
+    sidebar.replaceChildren();
+    const head = node(sidebar, "div", "review-sidebar-head");
+    node(head, "h3", "", t("pendingReviewHeading"));
+    node(head, "span", "review-badge", `${t("sqliteDraftBadge")} · ${t("queuedCount", { count: draft.comments.length })}`);
+
+    if (!draft.comments.length) {
+      node(sidebar, "p", "muted", t("noQueuedComments"));
+    } else {
+      const ul = node(sidebar, "ul", "review-draft-list");
+      for (const item of draft.comments) {
+        const li = node(ul, "li", "review-draft-item");
+        const meta = node(li, "div", "review-draft-meta");
+        isolated(item.path)(node(meta, "span", ""));
+        node(meta, "span", "review-badge", formatLineAnchor(item.side, item.start_line, item.line));
+        isolated(item.body)(node(li, "p", "review-comment"));
+        const actions = node(li, "div", "review-draft-actions");
+        const jumpBtn = node(actions, "button", "", t("jumpToComment"));
+        jumpBtn.type = "button";
+        jumpBtn.onclick = () => jumpToDraftComment(item);
+        const delBtn = node(actions, "button", "", t("deleteComment"));
+        delBtn.type = "button";
+        delBtn.onclick = () => removeDraftComment(item.id);
+      }
+    }
+
+    const summaryLabel = node(sidebar, "label", "", t("reviewSummaryLabel"));
+    const summaryInput = node(summaryLabel, "textarea", "");
+    summaryInput.value = draft.body;
+    summaryInput.placeholder = t("reviewSummaryPlaceholder");
+    summaryInput.oninput = () => {
+      draft.body = summaryInput.value;
+      updateSubmitButton();
+      void persistDraft();
+    };
+
+    const verdictSet = node(sidebar, "fieldset", "review-verdict-group");
+    node(verdictSet, "legend", "", t("reviewVerdictLabel"));
+    for (const [value, key] of [
+      ["comment", "verdictComment"],
+      ["approve", "verdictApprove"],
+      ["request_changes", "verdictRequestChanges"],
+    ]) {
+      const optionLabel = node(verdictSet, "label", "");
+      const radio = node(optionLabel, "input", "");
+      radio.type = "radio";
+      radio.name = "review-verdict";
+      radio.value = value;
+      radio.checked = draft.verdict === value;
+      radio.onchange = () => {
+        draft.verdict = value;
+        updateSubmitButton();
+        void persistDraft();
+      };
+      node(optionLabel, "span", "", t(key));
+    }
+
+    const previewBtn = node(sidebar, "button", "review-primary-btn", t("previewAndSubmit"));
+    previewBtn.type = "button";
+    function updateSubmitButton() {
+      const ready = draft.body.trim().length > 0 || draft.comments.length > 0 || draft.verdict === "approve";
+      previewBtn.disabled = !ready;
+    }
+    updateSubmitButton();
+    previewBtn.onclick = () => {
+      draft.previewOpen = !draft.previewOpen;
+      paintSidebar();
+    };
+
+    if (draft.previewOpen) {
+      const panel = node(sidebar, "div", "batch-preview");
+      node(panel, "h4", "", t("batchPreviewHeading"));
+      const verdictLabel = draft.verdict === "approve"
+        ? t("verdictApprove")
+        : draft.verdict === "request_changes" ? t("verdictRequestChanges") : t("verdictComment");
+      node(panel, "p", "meta", t("batchPreviewMeta", {
+        target: `${reviewMeta.repository}#${reviewMeta.change}`,
+        revision: reviewMeta.revision,
+        verdict: verdictLabel,
+        count: draft.comments.length,
+      }));
+      if (draft.body.trim()) isolated(draft.body)(node(panel, "p", "review-comment"));
+      const confirmActions = node(panel, "div", "review-composer-actions");
+      const confirmBtn = node(confirmActions, "button", "review-primary-btn", t("confirmSubmitBatch"));
+      confirmBtn.type = "button";
+      confirmBtn.onclick = async () => {
+        confirmBtn.disabled = true;
+        try {
+          if (typeof fetch !== "function") {
+            draft.statusNote = t("batchSubmitError", { detail: "offline" });
+            paintSidebar();
+            return;
+          }
+          const resp = await fetch("/api/v1/actions", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Idempotency-Key": `review-batch-${Date.now()}`,
+            },
+            body: JSON.stringify({
+              kind: "submit_review_batch",
+              repository: reviewMeta.repository,
+              subject: `pull/${reviewMeta.change}`,
+              expected_revision: reviewMeta.revision,
+              verdict: draft.verdict,
+              body: draft.body,
+              draft_id: draft.id,
+              comments: draft.comments,
+            }),
+            cache: "no-store",
+          });
+          const payload = await resp.json().catch(() => ({}));
+          if (!resp.ok) {
+            draft.statusNote = t("batchSubmitError", { detail: payload?.error?.message ?? `HTTP ${resp.status}` });
+          } else {
+            draft.body = "";
+            draft.comments = [];
+            draft.verdict = "comment";
+            draft.previewOpen = false;
+            draft.statusNote = t("batchSubmitSuccess");
+            paintFile();
+          }
+        } catch (err) {
+          draft.statusNote = t("batchSubmitError", { detail: err?.message ?? "network error" });
+        }
+        paintSidebar();
+      };
+      const cancelBtn = node(confirmActions, "button", "", t("cancel"));
+      cancelBtn.type = "button";
+      cancelBtn.onclick = () => { draft.previewOpen = false; paintSidebar(); };
+    }
+
+    if (draft.statusNote) {
+      node(sidebar, "p", "review-status-note", draft.statusNote);
+    }
+  }
 
   function paintFile() {
     unified.setAttribute("aria-pressed", String(mode === "unified"));
     split.setAttribute("aria-pressed", String(mode === "split"));
-    const file = files[Number(fileSelect.value)] ?? files[0];
+    const file = currentFile();
     body.replaceChildren();
     const heading = reviewHeading(body, "reviewFile", undefined, "review-path");
     if (file.old_path) appendMessage(heading, "renamedPath", diffPath(file, value => value));
     else isolated(file.path)(heading);
     if (file.collapsed_by_default) {
       appendMessage(node(body, "p", "review-badge"), "derived", { rule: file.derived_rule ?? t("configuredRule") });
-      const toggle = node(body, "button", "", t(expanded.has(file) ? "collapse" : "expand"));
+      const toggle = node(body, "button", "review-expand-toggle", t(expanded.has(file) ? "collapse" : "expand"));
       toggle.type = "button";
       toggle.setAttribute("aria-expanded", String(expanded.has(file)));
       toggle.onclick = () => {
         if (expanded.has(file)) expanded.delete(file);
         else expanded.add(file);
         paintFile();
-        body.querySelector("button").focus();
+        body.querySelector("button")?.focus();
       };
       if (!expanded.has(file)) return;
     }
     if (file.truncated && file.truncation_reason) {
       isolated(file.truncation_reason)(node(body, "p", "muted"));
     }
+
+    const existingFileNotes = fileComments.get(file.path) ?? [];
+    const draftFileNotes = draft.comments.filter(c => c.path === file.path && c.line == null);
+    if (existingFileNotes.length || draftFileNotes.length || fileComposerOpen) {
+      const fileBox = node(body, "div", "review-file-comments");
+      node(fileBox, "h3", "", t("fileCommentAnchor"));
+      for (const note of existingFileNotes) {
+        appendComment(node(fileBox, "div", "review-comment"), note, { file, revision: reviewMeta.revision });
+      }
+      for (const note of draftFileNotes) {
+        appendComment(node(fileBox, "div", "review-comment"), { author: t("sqliteDraftBadge"), body: note.body }, { file, revision: reviewMeta.revision });
+      }
+      if (fileComposerOpen) {
+        renderComposer(fileBox, file, { line: null });
+      }
+    }
+
     if (file.file_kind === "binary") {
       binaryFallback(body, file.byte_size);
     } else if (file.file_kind === "image") {
@@ -391,12 +832,39 @@ function renderReviews(root, diff) {
       const additions = file.additions ?? 0;
       const deletions = file.deletions ?? 0;
       node(body, "p", "", t("diffSummary", { additions, deletions }));
-      const rows = reviewRows(file, mode, comments.get(file.path));
-      if (rows.length) windowRows(body, rows, mode);
-      else node(body, "p", "muted", t("noTextChanges"));
+      const rows = reviewRows(file, mode, mergedCommentsForFile(file));
+      if (rows.length) {
+        windowRows(body, rows, mode, {
+          file,
+          revision: reviewMeta.revision,
+          selection: selection?.path === file.path ? selection : null,
+          onSelectLine(side, lineNumber, shiftKey) {
+            if (lineNumber == null) return;
+            if (shiftKey && selection && selection.path === file.path && selection.side === side) {
+              selection = {
+                path: file.path,
+                side,
+                startLine: Math.min(selection.startLine, lineNumber),
+                endLine: Math.max(selection.endLine, lineNumber),
+              };
+            } else {
+              selection = { path: file.path, side, startLine: lineNumber, endLine: lineNumber };
+            }
+            paintFile();
+          },
+          renderRangeComposer(container) {
+            if (selection && selection.path === file.path) {
+              renderComposer(container, file, selection);
+            }
+          },
+        });
+      } else node(body, "p", "muted", t("noTextChanges"));
     }
   }
+
   paintFile();
+  paintSidebar();
+  void hydrateDraft();
 }
 
 function reviewHeading(parent, id, text, className = "") {
@@ -423,8 +891,124 @@ function renderImage(parent, label, blob, bytes) {
   node(figure, "figcaption", "", label);
 }
 
-function appendComment(parent, comment) {
-  appendMessage(parent, "reviewComment", { author: comment.author ?? t("reviewer"), body: comment.body ?? "" });
+function appendComment(parent, comment, context = null) {
+  const parsed = parseSuggestionBlocks(comment?.body ?? "");
+  if (!parsed.hasSuggestion) {
+    appendMessage(parent, "reviewComment", { author: comment.author ?? t("reviewer"), body: comment.body ?? "" });
+    return;
+  }
+  const author = comment.author ?? t("reviewer");
+  isolated(`${author}: `)(node(parent, "strong", ""));
+  const placement = comment.placement;
+  const startLine = placement?.start_line ?? placement?.line ?? null;
+  const endLine = placement?.line ?? startLine;
+  const side = placement?.side ?? "new";
+  const originalLines = context?.file && startLine != null && endLine != null
+    ? extractFileLines(context.file, side, startLine, endLine)
+    : [];
+
+  for (const segment of parsed.segments) {
+    if (segment.kind === "text") {
+      isolated(segment.text)(node(parent, "p", ""));
+    } else {
+      const box = node(parent, "div", "suggestion-box");
+      const header = node(box, "div", "suggestion-header");
+      node(header, "strong", "", t("suggestedChange"));
+      const actions = node(header, "div", "suggestion-actions");
+      const previewBtn = node(actions, "button", "", t("previewPatch"));
+      previewBtn.type = "button";
+      const applyBtn = node(actions, "button", "review-primary-btn", t("applyLocally"));
+      applyBtn.type = "button";
+
+      const diffPre = node(box, "pre", "suggestion-diff");
+      for (const orig of originalLines) {
+        isolated(`- ${orig}`)(node(diffPre, "code", "suggestion-line-del"));
+      }
+      const replacementLines = segment.code === "" ? [] : segment.code.split("\n");
+      for (const rep of replacementLines) {
+        isolated(`+ ${rep}`)(node(diffPre, "code", "suggestion-line-add"));
+      }
+
+      const previewSlot = node(box, "div", "");
+      async function openPreview() {
+        previewSlot.replaceChildren();
+        const panel = node(previewSlot, "div", "suggestion-preview");
+        const targetPath = placement?.path ?? context?.file?.path ?? "";
+        const expectedRevision = context?.revision ?? "HEAD";
+        let unifiedText = "";
+        let errorText = "";
+        if (typeof fetch === "function" && targetPath && startLine != null && endLine != null) {
+          try {
+            const resp = await fetch("/api/v1/reviews/suggestions/preview", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                path: targetPath,
+                start_line: startLine,
+                end_line: endLine,
+                expected_revision: expectedRevision,
+                replacement: segment.code,
+              }),
+              cache: "no-store",
+            });
+            const payload = await resp.json().catch(() => ({}));
+            if (resp.ok && payload?.data?.unified_diff) {
+              unifiedText = payload.data.unified_diff;
+            } else {
+              errorText = t("suggestionPreviewError", { detail: payload?.error?.message ?? `HTTP ${resp.status}` });
+            }
+          } catch (err) {
+            errorText = t("suggestionPreviewError", { detail: err?.message ?? "offline" });
+          }
+        }
+        if (!unifiedText && !errorText) {
+          unifiedText = [
+            `--- a/${targetPath}`,
+            `+++ b/${targetPath}`,
+            ...originalLines.map(l => `-${l}`),
+            ...replacementLines.map(l => `+${l}`),
+          ].join("\n");
+        }
+        if (errorText) {
+          node(panel, "p", "review-status-note", errorText);
+        } else {
+          isolated(unifiedText)(node(panel, "pre", "suggestion-diff"));
+          const confirmRow = node(panel, "div", "suggestion-actions");
+          const confirmBtn = node(confirmRow, "button", "review-primary-btn", t("confirmApplyLocal"));
+          confirmBtn.type = "button";
+          confirmBtn.onclick = async () => {
+            confirmBtn.disabled = true;
+            try {
+              const resp = await fetch("/api/v1/reviews/suggestions/apply", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  path: targetPath,
+                  start_line: startLine,
+                  end_line: endLine,
+                  expected_revision: expectedRevision,
+                  replacement: segment.code,
+                  confirmed: true,
+                }),
+                cache: "no-store",
+              });
+              const payload = await resp.json().catch(() => ({}));
+              node(panel, "p", "review-status-note", resp.ok
+                ? t("suggestionApplied")
+                : t("suggestionApplyError", { detail: payload?.error?.message ?? `HTTP ${resp.status}` }));
+            } catch (err) {
+              node(panel, "p", "review-status-note", t("suggestionApplyError", { detail: err?.message ?? "offline" }));
+            }
+          };
+          const cancelBtn = node(confirmRow, "button", "", t("cancel"));
+          cancelBtn.type = "button";
+          cancelBtn.onclick = () => previewSlot.replaceChildren();
+        }
+      }
+      previewBtn.onclick = openPreview;
+      applyBtn.onclick = openPreview;
+    }
+  }
 }
 
 function splitRows(lines) {
@@ -465,7 +1049,10 @@ function reviewRows(file, mode, comments) {
         const key = `${side}:${number}`;
         if (!added.has(key) && comments.has(key)) {
           added.add(key);
-          for (const comment of comments.get(key)) rows.push({ comment, anchor: t(side === "old" ? "oldLine" : "newLine", { number }) });
+          for (const comment of comments.get(key)) {
+            const startLine = comment?.placement?.start_line;
+            rows.push({ comment, anchor: formatLineAnchor(side, startLine, number) });
+          }
         }
       }
     }
@@ -473,7 +1060,7 @@ function reviewRows(file, mode, comments) {
   return rows;
 }
 
-function windowRows(parent, rows, mode) {
+function windowRows(parent, rows, mode, opts = null) {
   const scroller = node(parent, "div", "diff-scroll");
   scroller.tabIndex = 0;
   scroller.setAttribute("role", "region");
@@ -490,22 +1077,43 @@ function windowRows(parent, rows, mode) {
     before.style.height = `${start * ROW_HEIGHT}px`;
     after.style.height = `${(rows.length - end) * ROW_HEIGHT}px`;
     const window = parent.ownerDocument.createDocumentFragment();
+    const sel = opts?.selection;
     for (let i = start; i < end; i++) {
       const row = rows[i];
       if ("header" in row) isolated(row.header)(node(window, "h3", "diff-row diff-heading"));
-      else if (row.comment) appendMessage(node(window, "div", "diff-row review-comment"), "anchoredComment", {
-        anchor: row.anchor, comment: parent => appendComment(parent, row.comment),
-      });
-      else {
+      else if (row.comment) {
+        const hasSuggestion = parseSuggestionBlocks(row.comment.body ?? "").hasSuggestion;
+        const cls = hasSuggestion ? "diff-row review-comment review-comment-rich" : "diff-row review-comment";
+        appendMessage(node(window, "div", cls), "anchoredComment", {
+          anchor: row.anchor,
+          comment: target => appendComment(target, row.comment, opts),
+        });
+      } else {
         const line = node(window, "div", "diff-row diff-lines");
+        let renderComposerAfter = false;
         for (const [side, entry] of row.pair.entries()) {
           const marker = LINE_LABELS.get(entry?.kind);
-          const cell = node(line, "div", marker ? `diff-cell diff-${entry.kind}` : "diff-cell");
+          const entrySide = mode === "split"
+            ? (side === 0 ? "old" : "new")
+            : (entry?.new_line != null ? "new" : "old");
+          const lineNumber = mode === "split" && side === 0 ? entry?.old_line : entry?.new_line ?? entry?.old_line;
+          const isSelected = Boolean(
+            sel && entry && sel.side === entrySide && lineNumber != null
+            && lineNumber >= sel.startLine && lineNumber <= sel.endLine
+          );
+          if (isSelected && lineNumber === sel.endLine) renderComposerAfter = true;
+          const baseClass = marker ? `diff-cell diff-${entry.kind}` : "diff-cell";
+          const cellClass = entry
+            ? (isSelected ? `${baseClass} diff-cell-selectable diff-cell-selected` : `${baseClass} diff-cell-selectable`)
+            : baseClass;
+          const cell = node(line, "div", cellClass);
           if (!entry) {
             cell.setAttribute("aria-hidden", "true");
             continue;
           }
-          const lineNumber = mode === "split" && side === 0 ? entry.old_line : entry.new_line ?? entry.old_line;
+          if (opts?.onSelectLine && lineNumber != null) {
+            cell.onclick = event => opts.onSelectLine(entrySide, lineNumber, Boolean(event?.shiftKey));
+          }
           const lineLabel = mode === "unified" && entry.kind === "context" &&
               entry.old_line != null && entry.new_line != null
             ? t("contextBothLines", { old: entry.old_line, new: entry.new_line })
@@ -521,6 +1129,9 @@ function windowRows(parent, rows, mode) {
           }
           isolated(entry.text ?? "")(node(cell, "code", ""));
           if (entry.no_newline_at_eof) node(cell, "span", "diff-mark", t("noNewline"));
+        }
+        if (renderComposerAfter && opts?.renderRangeComposer) {
+          opts.renderRangeComposer(window);
         }
       }
     }
@@ -923,5 +1534,5 @@ function start() {
   fromHash();
 }
 
-if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
+if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, parseSuggestionBlocks, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
 else start();

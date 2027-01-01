@@ -3,6 +3,7 @@
 mod actions;
 mod contract;
 pub(crate) mod http;
+pub(crate) mod suggestions;
 #[cfg(test)]
 mod tests;
 
@@ -43,6 +44,7 @@ struct State {
     origin: String,
     token: String,
     db: PathBuf,
+    repo: Option<PathBuf>,
     storage: StorageConfig,
     stop: AtomicBool,
     actions: Option<actions::Actions>,
@@ -50,7 +52,15 @@ struct State {
 
 impl Server {
     pub fn bind(addr: SocketAddr, db: impl AsRef<Path>) -> io::Result<Self> {
-        Self::start(addr, db.as_ref(), None)
+        Self::start(addr, db.as_ref(), None, None)
+    }
+
+    pub fn bind_with_repo(
+        addr: SocketAddr,
+        db: impl AsRef<Path>,
+        repo: impl AsRef<Path>,
+    ) -> io::Result<Self> {
+        Self::start(addr, db.as_ref(), Some(repo.as_ref().to_owned()), None)
     }
 
     /// Bind a write-enabled session to a trusted, launch-time actor and account.
@@ -60,10 +70,20 @@ impl Server {
         identity: ActionIdentity,
     ) -> io::Result<Self> {
         let db = db.as_ref();
-        Self::start(addr, db, Some(actions::Actions::github(identity, db)?))
+        Self::start(
+            addr,
+            db,
+            None,
+            Some(actions::Actions::github(identity, db)?),
+        )
     }
 
-    fn start(addr: SocketAddr, db: &Path, actions: Option<actions::Actions>) -> io::Result<Self> {
+    fn start(
+        addr: SocketAddr,
+        db: &Path,
+        repo: Option<PathBuf>,
+        actions: Option<actions::Actions>,
+    ) -> io::Result<Self> {
         if !addr.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -89,6 +109,7 @@ impl Server {
             origin: format!("http://{addr}"),
             token,
             db: db.to_owned(),
+            repo,
             storage,
             stop: AtomicBool::new(false),
             actions,
@@ -382,6 +403,12 @@ fn reply(
                 true,
                 json!({"id": id, "deleted": true}),
             )
+        }
+        PreviewSuggestion => {
+            return suggestions::preview(state.repo.as_deref(), request.body(stream, buffered)?);
+        }
+        ApplySuggestion => {
+            return suggestions::apply(state.repo.as_deref(), request.body(stream, buffered)?);
         }
         Actions => {
             let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;

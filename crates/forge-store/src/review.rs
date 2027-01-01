@@ -1,8 +1,9 @@
 use forge_core::action::ActionKind;
+use forge_core::diff::CommentSide;
 use forge_core::review::{
     AllowedNow, FourFacts, HostApproval, HostSays, ProofVerifies, ReviewAccount, ReviewDraft,
-    ReviewInboxItem, ReviewItemKind, ReviewTarget, SupremalSaw, build_review_inbox,
-    evaluate_host_approvals,
+    ReviewDraftComment, ReviewInboxItem, ReviewItemKind, ReviewTarget, ReviewVerdict, SupremalSaw,
+    build_review_inbox, evaluate_host_approvals,
 };
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -116,17 +117,97 @@ pub fn review_draft_json(draft: &ReviewDraft) -> Value {
     value["id"] = json!(draft.id);
     value["revision"] = json!(draft.revision);
     value["body"] = json!(draft.body);
+    if let Some(verdict) = draft.verdict {
+        value["verdict"] = json!(verdict.as_str());
+    }
+    if !draft.comments.is_empty() {
+        value["comments"] = json!(
+            draft
+                .comments
+                .iter()
+                .map(draft_comment_json)
+                .collect::<Vec<_>>()
+        );
+    }
     value
 }
 
 pub fn parse_review_draft(value: &Value) -> Result<ReviewDraft, StoreError> {
+    let body = match value.get("body") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        _ => return Err(invalid()),
+    };
+    let verdict = match value.get("verdict") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(ReviewVerdict::parse(text).ok_or_else(invalid)?),
+        _ => return Err(invalid()),
+    };
+    let comments = match value.get("comments") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(parse_draft_comment)
+            .collect::<Result<Vec<_>, _>>()?,
+        _ => return Err(invalid()),
+    };
     let draft = ReviewDraft {
         id: string(value, "id")?,
         target: parse_target(value)?,
         revision: string(value, "revision")?,
-        body: string(value, "body")?,
+        body,
+        verdict,
+        comments,
     };
     draft.is_complete().then_some(draft).ok_or_else(invalid)
+}
+
+fn draft_comment_json(comment: &ReviewDraftComment) -> Value {
+    let mut value = json!({
+        "id": comment.id,
+        "path": comment.path,
+        "body": comment.body,
+    });
+    if let Some(start_line) = comment.start_line {
+        value["start_line"] = json!(start_line);
+    }
+    if let Some(line) = comment.line {
+        value["line"] = json!(line);
+    }
+    if let Some(side) = comment.side {
+        value["side"] = json!(side.as_str());
+    }
+    value
+}
+
+fn parse_draft_comment(value: &Value) -> Result<ReviewDraftComment, StoreError> {
+    let start_line = optional_u32(value, "start_line")?;
+    let line = optional_u32(value, "line")?;
+    let side = match value.get("side") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(CommentSide::parse(text).ok_or_else(invalid)?),
+        _ => return Err(invalid()),
+    };
+    let comment = ReviewDraftComment {
+        id: string(value, "id")?,
+        path: string(value, "path")?,
+        start_line,
+        line,
+        side,
+        body: string(value, "body")?,
+    };
+    comment.is_complete().then_some(comment).ok_or_else(invalid)
+}
+
+fn optional_u32(value: &Value, name: &str) -> Result<Option<u32>, StoreError> {
+    match value.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(invalid),
+    }
 }
 
 pub fn review_item_json(item: &ReviewInboxItem) -> Value {
@@ -257,4 +338,75 @@ fn array(value: &Value) -> Result<&[Value], StoreError> {
 
 fn decode(payload: &str) -> Result<Value, StoreError> {
     serde_json::from_str(payload).map_err(|_| invalid())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_flat_and_structured_batch_drafts_in_sqlite() {
+        let dir =
+            std::env::temp_dir().join(format!("sup-store-review-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SqliteStore::open(dir.join("review.db")).unwrap();
+        let flat_json = json!({
+            "id": "flat-1",
+            "provider": "github",
+            "instance": "github.com",
+            "account": "alice",
+            "repository": "owner/repo",
+            "change": "42",
+            "revision": "rev-a",
+            "body": "legacy flat draft"
+        });
+        let flat = parse_review_draft(&flat_json).unwrap();
+        assert_eq!(flat.verdict, None);
+        assert!(flat.comments.is_empty());
+        assert_eq!(review_draft_json(&flat), flat_json);
+        store.save_review_draft(&flat).unwrap();
+        assert_eq!(store.get_review_draft("flat-1").unwrap(), Some(flat));
+
+        let batch = ReviewDraft {
+            id: "batch-1".into(),
+            target: ReviewTarget {
+                source: ReviewAccount {
+                    provider: "github".into(),
+                    instance: "github.com".into(),
+                    account: "alice".into(),
+                },
+                repository: "owner/repo".into(),
+                change: "42".into(),
+            },
+            revision: "rev-b".into(),
+            body: "Batch summary".into(),
+            verdict: Some(ReviewVerdict::RequestChanges),
+            comments: vec![
+                ReviewDraftComment {
+                    id: "c1".into(),
+                    path: "src/lib.rs".into(),
+                    start_line: None,
+                    line: None,
+                    side: None,
+                    body: "File-level feedback".into(),
+                },
+                ReviewDraftComment {
+                    id: "c2".into(),
+                    path: "src/lib.rs".into(),
+                    start_line: Some(144),
+                    line: Some(152),
+                    side: Some(CommentSide::New),
+                    body: "Range feedback".into(),
+                },
+            ],
+        };
+        store.save_review_draft(&batch).unwrap();
+        let loaded = store.get_review_draft("batch-1").unwrap().unwrap();
+        assert_eq!(loaded, batch);
+        let serialized = review_draft_json(&loaded);
+        assert_eq!(serialized["verdict"], "request_changes");
+        assert_eq!(serialized["comments"].as_array().unwrap().len(), 2);
+        assert_eq!(parse_review_draft(&serialized).unwrap(), batch);
+    }
 }
