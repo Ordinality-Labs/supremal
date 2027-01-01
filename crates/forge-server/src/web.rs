@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 
 mod redaction;
 use crate::api::http::{self, Query, Request};
-use crate::hosted_repo;
+use crate::{claims, hosted_repo, views};
+use forge_store::SqliteStore;
 mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -322,6 +323,14 @@ impl WebServer {
                         .target
                         .split_once('?')
                         .unwrap_or((&request.target, ""));
+                    if let Some(result) = self.handle_notifications(&request.method, path, query) {
+                        return match result {
+                            Ok((status, value)) => http::json_reply(&mut stream, status, &value),
+                            Err(error) => {
+                                http::json_reply(&mut stream, error.status, &error.json())
+                            }
+                        };
+                    }
                     if let Some(db) = &self.database
                         && let Some(route) = hosted_repo::route(&request.method, path)
                     {
@@ -427,6 +436,94 @@ impl WebServer {
         } else {
             Err(UNAUTHORIZED)
         }
+    }
+
+    fn handle_notifications(
+        &self,
+        method: &str,
+        path: &str,
+        query: &str,
+    ) -> Option<http::Result<(u16, Value)>> {
+        if path == "/api/v1/notifications" {
+            if method != "GET" {
+                return Some(Err(http::Fault::new(
+                    405,
+                    "method_not_allowed",
+                    "method not supported on this path",
+                )));
+            }
+            let result = (|| {
+                let params = Query::parse(query)?;
+                params.only(&["unread"])?;
+                let unread_only = match params.get("unread") {
+                    None | Some("0") | Some("false") => false,
+                    Some("1") | Some("true") => true,
+                    Some(_) => {
+                        return Err(http::Fault::bad_request("expected 0, 1, false, or true"));
+                    }
+                };
+                let items = if let Some(db) = &self.database
+                    && db.exists()
+                {
+                    let store = SqliteStore::open_readonly(db).map_err(http::Fault::store)?;
+                    store
+                        .list_notifications(unread_only)
+                        .map_err(http::Fault::store)?
+                } else {
+                    Vec::new()
+                };
+                let unread_count = items
+                    .iter()
+                    .filter(|n| n.acknowledged_at_ms.is_none())
+                    .count();
+                let items: Vec<Value> = items.iter().map(views::notification_json).collect();
+                Ok((
+                    200,
+                    views::envelope(
+                        "notifications",
+                        true,
+                        json!({
+                            "items": items,
+                            "unread_only": unread_only,
+                            "unread_count": unread_count,
+                        }),
+                    ),
+                ))
+            })();
+            return Some(result);
+        }
+        if let Some(raw_id) = path
+            .strip_prefix("/api/v1/notifications/")
+            .and_then(|rest| rest.strip_suffix("/ack"))
+            .filter(|segment| !segment.is_empty() && !segment.contains('/'))
+        {
+            if method != "POST" {
+                return Some(Err(http::Fault::new(
+                    405,
+                    "method_not_allowed",
+                    "method not supported on this path",
+                )));
+            }
+            let result = (|| {
+                let id = http::decode(raw_id)?;
+                let Some(db) = &self.database else {
+                    return Err(http::Fault::new(404, "not_found", "unknown notification"));
+                };
+                let mut store = SqliteStore::open_notifications(db).map_err(http::Fault::store)?;
+                let Some(record) = store
+                    .acknowledge_notification(&id, claims::now_ms())
+                    .map_err(http::Fault::store)?
+                else {
+                    return Err(http::Fault::new(404, "not_found", "unknown notification"));
+                };
+                Ok((
+                    200,
+                    views::envelope("notifications ack", true, views::notification_json(&record)),
+                ))
+            })();
+            return Some(result);
+        }
+        None
     }
 
     fn view(&self, request: &Request) -> Response<'_> {

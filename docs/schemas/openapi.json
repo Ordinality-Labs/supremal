@@ -123,10 +123,30 @@
         }
       }
     },
+    "/api/v1/notifications": {
+      "get": {
+        "operationId": "notifications",
+        "description": "Persisted profile-isolated notifications in sequence order. Pass unread=1 or unread=true to filter to unacknowledged notifications.",
+        "parameters": [
+          { "$ref": "#/components/parameters/Limit" },
+          { "$ref": "#/components/parameters/Cursor" },
+          { "in": "query", "name": "unread", "schema": { "type": "boolean", "default": false } }
+        ],
+        "responses": { "200": { "$ref": "#/components/responses/Page" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/api/v1/notifications/{id}/ack": {
+      "post": {
+        "operationId": "acknowledgeNotification",
+        "description": "Marks a persisted notification as acknowledged. Idempotent if already acknowledged.",
+        "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string", "minLength": 1 } }],
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "404": { "$ref": "#/components/responses/Error" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
     "/api/v1/events": {
       "get": {
         "operationId": "events",
-        "description": "Committed observation and action changes in sequence order. Resume strictly after Last-Event-ID (preferred) or after. Use once=1 to replay through the current high-water mark and close.",
+        "description": "Committed observation, action, and notification changes in sequence order. Resume strictly after Last-Event-ID (preferred) or after. Use once=1 to replay through the current high-water mark and close.",
         "parameters": [
           { "in": "header", "name": "Last-Event-ID", "schema": { "type": "integer", "minimum": 0 } },
           { "in": "query", "name": "after", "schema": { "type": "integer", "minimum": 0, "default": 0 } },
@@ -134,7 +154,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Server-sent events. Each frame has id (sequence), event (observation or action), and data (JSON with seq, source_seq, id and nullable state).",
+            "description": "Server-sent events. Each frame has id (sequence), event (observation, action, or notification), and data (JSON with seq, source_seq, id, nullable state, and for notification events redacted kind, account, and summary).",
             "content": { "text/event-stream": { "schema": { "type": "string" } } }
           },
           "default": { "$ref": "#/components/responses/Error" }

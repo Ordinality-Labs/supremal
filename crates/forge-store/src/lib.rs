@@ -17,6 +17,7 @@ mod git_data;
 pub mod hosted_repo;
 pub mod migrations;
 pub mod mirror;
+pub mod notifications;
 pub mod profile;
 pub mod push;
 mod queue_pauses;
@@ -42,6 +43,7 @@ pub use error::StoreError;
 pub use filesystem::FilesystemFileStore;
 pub use git_data::BareGitDataStore;
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
+pub use notifications::NotificationRecord;
 pub use queue_pauses::{PersistedQueuePause, QueuePauseUpdate, queue_pause_warnings};
 pub use records::{
     ActionLogEntry, ActionRecord, DerivedRecord, GrantRecord, NewAction, NewActionLogEntry,
@@ -108,6 +110,8 @@ pub struct ApiEvent {
     pub source_seq: i64,
     pub changed_id: String,
     pub state: Option<String>,
+    pub account: Option<String>,
+    pub summary: Option<String>,
 }
 
 impl SqliteStore {
@@ -143,6 +147,19 @@ impl SqliteStore {
         }
     }
 
+    /// Open the store for short transactional notification and checkpoint writes
+    /// without acquiring the long-lived observation writer lock.
+    pub fn open_notifications(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::descriptor().validate()?;
+        let path = path.as_ref().to_path_buf();
+        let conn = Self::open_transactional(&path)?;
+        Ok(Self {
+            conn,
+            path,
+            _writer_lock: None,
+        })
+    }
+
     /// Open the store for reading and writing, acquiring the single-writer lock.
     ///
     /// Refuses databases whose schema version is newer than
@@ -176,6 +193,7 @@ impl SqliteStore {
             profile.secure_database_files()?;
         }
         let mut conn = Connection::open(&path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
@@ -253,7 +271,9 @@ impl SqliteStore {
             ));
         }
 
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let latest_digest: Option<String> = tx
             .query_row(
                 "SELECT payload_digest
@@ -331,11 +351,37 @@ impl SqliteStore {
 
     /// Read a bounded, ordered segment of the committed API change feed.
     pub fn api_events_after(&self, after: i64, limit: u32) -> Result<Vec<ApiEvent>, StoreError> {
+        if self.schema_version()? < migrations::NOTIFICATIONS_SCHEMA_VERSION {
+            let mut stmt = self.conn.prepare(
+                "SELECT e.seq, e.kind, e.source_seq, COALESCE(a.action_id, o.native_id), a.state
+                   FROM api_events e
+                   LEFT JOIN action_log a ON e.kind = 'action' AND a.seq = e.source_seq
+                   LEFT JOIN observations o ON e.kind = 'observation' AND o.seq = e.source_seq
+                  WHERE e.seq > ?1 ORDER BY e.seq LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![after, limit], |row| {
+                Ok(ApiEvent {
+                    seq: row.get(0)?,
+                    kind: row.get(1)?,
+                    source_seq: row.get(2)?,
+                    changed_id: row.get(3)?,
+                    state: row.get(4)?,
+                    account: None,
+                    summary: None,
+                })
+            })?;
+            return Ok(rows.collect::<Result<_, _>>()?);
+        }
         let mut stmt = self.conn.prepare(
-            "SELECT e.seq, e.kind, e.source_seq, COALESCE(a.action_id, o.native_id), a.state
+            "SELECT e.seq, e.kind, e.source_seq,
+                    COALESCE(a.action_id, o.native_id, n.id),
+                    COALESCE(a.state, n.kind),
+                    n.account,
+                    n.summary
                FROM api_events e
                LEFT JOIN action_log a ON e.kind = 'action' AND a.seq = e.source_seq
                LEFT JOIN observations o ON e.kind = 'observation' AND o.seq = e.source_seq
+               LEFT JOIN notifications n ON e.kind = 'notification' AND n.seq = e.source_seq
               WHERE e.seq > ?1 ORDER BY e.seq LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![after, limit], |row| {
@@ -345,6 +391,8 @@ impl SqliteStore {
                 source_seq: row.get(2)?,
                 changed_id: row.get(3)?,
                 state: row.get(4)?,
+                account: row.get(5)?,
+                summary: row.get(6)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)

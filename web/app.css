@@ -178,6 +178,10 @@ dd { margin: 0; }
   :focus-visible { outline-width: 4px; }
 }
 
+.notifications-controls { display: flex; gap: var(--space-3, 1rem); align-items: center; margin-block: var(--space-3, 1rem); }
+.notification-header { display: flex; flex-wrap: wrap; gap: var(--space-2, 0.5rem); align-items: center; justify-content: space-between; margin-block-end: var(--space-2, 0.5rem); }
+.notification-summary { margin-block: var(--space-2, 0.5rem); font-weight: 500; }
+
 @media (forced-colors: active) {
   :focus-visible { outline-color: Highlight; }
   .skip { color: LinkText; }

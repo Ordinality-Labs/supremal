@@ -291,6 +291,11 @@ fn openapi_matches_served_spec_and_every_dispatched_operation() {
                     ("post", "/api/v1/actions") | ("delete", "/api/v1/reviews/drafts") => 400,
                     ("post", "/api/v1/reviews/drafts") => 415,
                     ("post", "/v1/repos" | "/v1/repos/local/missing/rename") => 415,
+                    ("post", path)
+                        if path.starts_with("/api/v1/notifications/") && path.ends_with("/ack") =>
+                    {
+                        404
+                    }
                     (_, path) if path.starts_with("/v1/repos/") => 404,
                     _ => 200,
                 },
@@ -740,6 +745,7 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
                 },
                 Box::new(Mock(Arc::clone(&sends))),
             )),
+            ServerOptions::default(),
         )
         .unwrap()
     };
@@ -817,4 +823,90 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(sends.load(Ordering::Relaxed), 3);
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn notifications_api_paginates_filters_unread_acks_and_streams_redacted_sse() {
+    let db = Database::new();
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    store
+        .record_notification_if_new(
+            "github:github.com:42",
+            "new_incident",
+            "inc:1",
+            "Main broken with ghp_1234567890abcdefghijklmnop1234567890",
+            1_000,
+        )
+        .unwrap();
+    store
+        .record_notification_if_new(
+            "github:github.com:42",
+            "changed_blocker",
+            "blk:1",
+            "Blocker changed to CI",
+            2_000,
+        )
+        .unwrap();
+    drop(store);
+
+    let server = db.bind();
+    // Cursor pagination
+    let page1 = get(&server, "/api/v1/notifications?limit=1");
+    assert_eq!(page1["command"], "notifications");
+    assert_eq!(page1["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page1["data"]["items"][0]["id"], "notif-1");
+    assert_eq!(page1["data"]["items"][0]["unread"], true);
+    assert!(
+        !page1["data"]["items"][0]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("ghp_123456")
+    );
+    assert_eq!(page1["data"]["has_more"], true);
+    let cursor = page1["data"]["next_cursor"].as_str().unwrap();
+
+    let page2 = get(
+        &server,
+        &format!("/api/v1/notifications?limit=1&cursor={cursor}"),
+    );
+    assert_eq!(page2["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page2["data"]["items"][0]["id"], "notif-2");
+    assert_eq!(page2["data"]["has_more"], false);
+
+    // SSE stream emits redacted `event: notification` frames
+    let (status, _, sse_body) = request(
+        &server,
+        &format!("{}\r\n", head(&server, "GET", "/api/v1/events?once=1")),
+    );
+    assert_eq!(status, 200);
+    assert!(sse_body.contains("event: notification\ndata: "));
+    assert!(sse_body.contains("\"id\":\"notif-1\""));
+    assert!(sse_body.contains("\"kind\":\"new_incident\""));
+    assert!(!sse_body.contains("ghp_123456"));
+
+    // Acknowledge notif-1 and verify unread filter updates
+    let (ack_status, _, ack_body) = request(
+        &server,
+        &format!(
+            "{}\r\n",
+            head(&server, "POST", "/api/v1/notifications/notif-1/ack")
+        ),
+    );
+    assert_eq!(ack_status, 200, "{ack_body}");
+    let ack_json: Value = serde_json::from_str(&ack_body).unwrap();
+    assert_eq!(ack_json["data"]["unread"], false);
+
+    let unread = get(&server, "/api/v1/notifications?unread=1");
+    assert_eq!(unread["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(unread["data"]["items"][0]["id"], "notif-2");
+
+    // Unknown ID returns 404
+    let (missing_status, _, _) = request(
+        &server,
+        &format!(
+            "{}\r\n",
+            head(&server, "POST", "/api/v1/notifications/missing/ack")
+        ),
+    );
+    assert_eq!(missing_status, 404);
 }

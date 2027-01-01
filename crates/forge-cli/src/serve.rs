@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use forge_core::git_http::GitTransferLimits;
-use forge_server::api::{ActionIdentity, Server};
+use forge_server::api::{ActionIdentity, Server, ServerOptions};
 use forge_server::git_http::{
     GitHttpConfig, GitHttpServer, GitTokenStore, TlsConfig, jsonl_access_log, jsonl_access_writer,
 };
@@ -24,10 +24,15 @@ pub fn run(args: &[String]) -> ExitCode {
     let mut actor = None;
     let mut account = None;
     let mut json = false;
+    let mut no_desktop_notify = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == "--json" && !json {
             json = true;
+            continue;
+        }
+        if arg == "--no-desktop-notify" && !no_desktop_notify {
+            no_desktop_notify = true;
             continue;
         }
         let slot = match arg.as_str() {
@@ -58,15 +63,19 @@ pub fn run(args: &[String]) -> ExitCode {
         .map(PathBuf::from)
         .or_else(SqliteStore::configured_path)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
+    let options = ServerOptions {
+        desktop_notify: !no_desktop_notify,
+    };
     let server = match (actor, account) {
-        (None, None) => Server::bind(addr, db),
-        (Some(actor), Some(account)) => Server::bind_with_actions(
+        (None, None) => Server::bind_with_options(addr, db, options),
+        (Some(actor), Some(account)) => Server::bind_with_actions_and_options(
             addr,
             db,
             ActionIdentity {
                 actor: actor.clone(),
                 account: account.clone(),
             },
+            options,
         ),
         _ => return usage(),
     };
@@ -240,7 +249,7 @@ fn scaled(value: &str, factor: u64) -> Option<u64> {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage: sup serve [--bind 127.0.0.1:0] [--db PATH] [--actor NAME --account PROVIDER:HOST:USER-ID] [--json]"
+        "Usage: sup serve [--bind 127.0.0.1:0] [--db PATH] [--actor NAME --account PROVIDER:HOST:USER-ID] [--no-desktop-notify] [--json]"
     );
     ExitCode::from(EXIT_USAGE)
 }

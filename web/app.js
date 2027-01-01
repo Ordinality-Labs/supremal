@@ -24,6 +24,7 @@ const SECTIONS = [
   ["verdicts", "breakages", "exposure"],
   ["reviewFile", "outdatedComments"],
   [],
+  [],
 ];
 const LOCAL_TIME = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 const BIDI = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
@@ -229,7 +230,7 @@ function globalShortcut(event) {
   if (key === "k" && (event.ctrlKey !== event.metaKey)) return "palette";
   if (event.ctrlKey || event.metaKey || event.target?.isContentEditable ||
       event.target?.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return;
-  return ({ "1": "landing", "2": "trunk", "3": "reviews", "4": "repositories", r: "refresh", u: "utc" })[key];
+  return ({ "1": "landing", "2": "trunk", "3": "reviews", "4": "repositories", "5": "notifications", r: "refresh", u: "utc" })[key];
 }
 
 function filterCommands(commands, value) {
@@ -585,6 +586,38 @@ function repositoryRequest(action, fields, repo) {
   return [`${target}/${action}${expected}`, "POST", action === "rename" ? { new_name: name } : undefined];
 }
 
+const NOTIFICATION_KINDS = new Map([
+  ["new_incident", ["notificationKindIncident", "×", "negative"]],
+  ["changed_blocker", ["notificationKindBlocker", "!", "caution"]],
+  ["new_decision", ["notificationKindDecision", "◆", "neutral"]],
+]);
+
+function renderNotifications(data, now = Date.now(), options) {
+  if (!data) return "";
+  const items = data.items ?? [];
+  if (!items.length) {
+    return `<p class="muted">${t(data.unread_only ? "notificationsUnreadEmpty" : "notificationsEmpty")}</p>`;
+  }
+  return `<ul class="rows" role="list">${items.map(item => {
+    const kindBadge = NOTIFICATION_KINDS.get(item.kind) ?? ["unknown", "?", "neutral"];
+    const stateBadge = item.unread
+      ? label(["notificationUnread", "●", "caution"])
+      : label(["notificationAcknowledged", "✓", "positive"]);
+    const ackButton = item.unread
+      ? `<button type="button" class="notification-ack" data-notification-id="${escapeHtml(item.id)}">${t("notificationAck")}</button>`
+      : "";
+    return `<li class="card notification-item">
+      <div class="notification-header">${label(kindBadge)} ${stateBadge} ${ackButton}</div>
+      <p class="notification-summary">${safeText(item.summary)}</p>
+      ${fields([
+        ["account", safeText(item.account)],
+        ["notificationKey", code(item.key)],
+        ["age", formatAge(item.created_at_ms, now, options)],
+      ])}
+    </li>`;
+  }).join("")}</ul>`;
+}
+
 function start() {
   for (const element of document.querySelectorAll("[data-message]")) element.textContent = t(element.dataset.message);
   for (const element of document.querySelectorAll("[data-label]")) element.setAttribute("aria-label", t(element.dataset.label));
@@ -606,7 +639,9 @@ function start() {
   const failures = new Set();
   const renderers = [renderLanding, renderTrunk];
   const repoIndex = tabs.findIndex(tab => tab.dataset.view === "repositories");
+  const notifIndex = tabs.findIndex(tab => tab.dataset.view === "notifications");
   let repositoryRequestPending = false;
+  let notificationRequestPending = false;
   let renderedReview = Symbol();
   let cachedReviewSnapshot;
   let active = 0;
@@ -628,7 +663,8 @@ function start() {
     const retryWasFocused = oldRetry && document.activeElement === oldRetry;
     const reviews = tabs[active].dataset.view === "reviews";
     const repositories = active === repoIndex;
-    const markup = renderStatus((reviews || repositories) && data ? { data_status: "ready" } : data, {
+    const notifications = active === notifIndex;
+    const markup = renderStatus((reviews || repositories || notifications) && data ? { data_status: "ready" } : data, {
       offline: !navigator.onLine || failures.has(active),
       loading: pending.has(active),
     });
@@ -645,7 +681,11 @@ function start() {
         if (focused) (document.getElementById(focused.id) ?? panel).focus();
       }
     } else {
-      const markupView = repositories ? renderRepositories(data) : renderers[active](data, Date.now(), { showUtc });
+      const markupView = repositories
+        ? renderRepositories(data)
+        : notifications
+          ? renderNotifications(data, Date.now(), { showUtc })
+          : renderers[active](data, Date.now(), { showUtc });
       if (content.innerHTML !== markupView) {
         const focused = content.contains(document.activeElement) ? document.activeElement : null;
         content.innerHTML = markupView;
@@ -660,7 +700,12 @@ function start() {
     pending.set(index, done.promise);
     paint();
     try {
-      const url = index === repoIndex ? "/api/repos?include_deleted=true" : `/api/v1/views/${tabs[index].dataset.view}`;
+      const unreadToggle = notifIndex >= 0 ? panels[notifIndex].querySelector("#notifications-unread-only") : null;
+      const url = index === repoIndex
+        ? "/api/repos?include_deleted=true"
+        : index === notifIndex
+          ? `/api/v1/notifications${unreadToggle?.checked ? "?unread=1" : ""}`
+          : `/api/v1/views/${tabs[index].dataset.view}`;
       const response = await fetch(url, { cache: "no-store" });
       if (!response.ok) {
         failures.add(index);
@@ -673,7 +718,7 @@ function start() {
           cache.set(index, data);
           cachedReviewSnapshot = snapshot;
         }
-      } else cache.set(index, index === repoIndex ? { ...data.data, data_status: "ready" } : data);
+      } else cache.set(index, (index === repoIndex || index === notifIndex) ? { ...data.data, data_status: "ready" } : data);
       failures.delete(index);
     } catch {
       failures.add(index);
@@ -740,6 +785,39 @@ function start() {
         result.textContent = t("repoError");
       } finally {
         repositoryRequestPending = false;
+      }
+    });
+  }
+
+  if (notifIndex >= 0) {
+    const panel = panels[notifIndex];
+    const unreadToggle = panel.querySelector("#notifications-unread-only");
+    if (unreadToggle) {
+      unreadToggle.addEventListener("change", () => void load(notifIndex, true));
+    }
+    panel.addEventListener("click", async event => {
+      const button = event.target?.closest?.(".notification-ack");
+      if (!button || notificationRequestPending) return;
+      const id = button.dataset.notificationId;
+      if (!id) return;
+      const result = panel.querySelector(".notifications-result");
+      notificationRequestPending = true;
+      try {
+        const response = await fetch(`/api/v1/notifications/${encodeURIComponent(id)}/ack`, {
+          method: "POST",
+          cache: "no-store",
+        });
+        if (!response.ok) {
+          result.textContent = t("notificationAckError");
+          return;
+        }
+        await pending.get(notifIndex);
+        await load(notifIndex, true);
+        result.textContent = t("notificationAckedStatus", { id });
+      } catch {
+        result.textContent = t("notificationAckError");
+      } finally {
+        notificationRequestPending = false;
       }
     });
   }
@@ -923,5 +1001,5 @@ function start() {
   fromHash();
 }
 
-if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
+if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, renderNotifications, repositoryRequest, start };
 else start();

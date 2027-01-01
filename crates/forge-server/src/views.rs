@@ -190,3 +190,17 @@ pub fn landing_report() -> Value {
 }
 
 pub use forge_core::packet::redact_secrets;
+
+pub fn notification_json(record: &forge_store::NotificationRecord) -> Value {
+    json!({
+        "seq": record.seq,
+        "id": redact_secrets(&record.id),
+        "account": redact_secrets(&record.account),
+        "kind": record.kind,
+        "key": redact_secrets(&record.dedup_key),
+        "summary": redact_secrets(&record.summary),
+        "created_at_ms": record.created_at_ms,
+        "acknowledged_at_ms": record.acknowledged_at_ms,
+        "unread": record.acknowledged_at_ms.is_none(),
+    })
+}

@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = NOTIFICATIONS_SCHEMA_VERSION;
 
+pub const NOTIFICATIONS_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -708,6 +709,42 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 );
                 INSERT INTO schema_migrations (version) VALUES (22);
                 PRAGMA user_version = 22;",
+            )?;
+            tx.commit()
+        }
+        NOTIFICATIONS_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS notifications (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id TEXT NOT NULL UNIQUE,
+                    account TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK (kind IN ('new_incident', 'changed_blocker', 'new_decision')),
+                    dedup_key TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    acknowledged_at_ms INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS idx_notifications_unread ON notifications (acknowledged_at_ms, seq);
+                CREATE INDEX IF NOT EXISTS idx_notifications_account ON notifications (account, seq);
+                CREATE TABLE IF NOT EXISTS notification_dedup (
+                    account TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK (kind IN ('new_incident', 'changed_blocker', 'new_decision')),
+                    dedup_key TEXT NOT NULL,
+                    notification_id TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (account, kind, dedup_key)
+                );
+                CREATE TABLE IF NOT EXISTS service_checkpoints (
+                    name TEXT PRIMARY KEY,
+                    last_poll_ms INTEGER NOT NULL,
+                    last_observation_seq INTEGER NOT NULL
+                );
+                CREATE TRIGGER IF NOT EXISTS api_notification_event AFTER INSERT ON notifications BEGIN
+                    INSERT INTO api_events (kind, source_seq) VALUES ('notification', NEW.seq);
+                END;
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                PRAGMA user_version = 24;",
             )?;
             tx.commit()
         }

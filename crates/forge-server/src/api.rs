@@ -20,6 +20,8 @@ use forge_store::review::{parse_review_draft, review_draft_json, review_item_jso
 use forge_store::{SqliteStore, StorageConfig};
 use serde_json::{Value, json};
 
+use crate::desktop_notify::DesktopNotifier;
+use crate::service::NotificationEvaluator;
 use crate::{claims, views};
 use http::{Fault, Request, Result, decode};
 
@@ -27,15 +29,23 @@ pub use actions::ActionIdentity;
 pub use contract::openapi_document;
 
 const POLL: Duration = Duration::from_millis(50);
+const NOTIFY_EVAL_POLL: Duration = Duration::from_millis(100);
 const BACKUP_POLL: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONNECTIONS: usize = 32;
 const MAX_PAGE: usize = 100;
 
+/// Options controlling background service features of [`Server`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ServerOptions {
+    pub desktop_notify: bool,
+}
+
 pub struct Server {
     addr: SocketAddr,
     state: Arc<State>,
     thread: Option<JoinHandle<io::Result<()>>>,
+    evaluator: Option<JoinHandle<()>>,
 }
 
 struct State {
@@ -50,7 +60,15 @@ struct State {
 
 impl Server {
     pub fn bind(addr: SocketAddr, db: impl AsRef<Path>) -> io::Result<Self> {
-        Self::start(addr, db.as_ref(), None)
+        Self::start(addr, db.as_ref(), None, ServerOptions::default())
+    }
+
+    pub fn bind_with_options(
+        addr: SocketAddr,
+        db: impl AsRef<Path>,
+        options: ServerOptions,
+    ) -> io::Result<Self> {
+        Self::start(addr, db.as_ref(), None, options)
     }
 
     /// Bind a write-enabled session to a trusted, launch-time actor and account.
@@ -60,10 +78,36 @@ impl Server {
         identity: ActionIdentity,
     ) -> io::Result<Self> {
         let db = db.as_ref();
-        Self::start(addr, db, Some(actions::Actions::github(identity, db)?))
+        Self::start(
+            addr,
+            db,
+            Some(actions::Actions::github(identity, db)?),
+            ServerOptions::default(),
+        )
     }
 
-    fn start(addr: SocketAddr, db: &Path, actions: Option<actions::Actions>) -> io::Result<Self> {
+    /// Bind a write-enabled session with explicit service options.
+    pub fn bind_with_actions_and_options(
+        addr: SocketAddr,
+        db: impl AsRef<Path>,
+        identity: ActionIdentity,
+        options: ServerOptions,
+    ) -> io::Result<Self> {
+        let db = db.as_ref();
+        Self::start(
+            addr,
+            db,
+            Some(actions::Actions::github(identity, db)?),
+            options,
+        )
+    }
+
+    fn start(
+        addr: SocketAddr,
+        db: &Path,
+        actions: Option<actions::Actions>,
+        options: ServerOptions,
+    ) -> io::Result<Self> {
         if !addr.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -99,10 +143,18 @@ impl Server {
                 .name("sup-api".into())
                 .spawn(move || accept(listener, &state))?
         };
+        let evaluator = {
+            let state = Arc::clone(&state);
+            let desktop_notify = options.desktop_notify;
+            thread::Builder::new()
+                .name("sup-notify-eval".into())
+                .spawn(move || run_notification_evaluator(&state, desktop_notify))?
+        };
         Ok(Self {
             addr,
             state,
             thread: Some(thread),
+            evaluator: Some(evaluator),
         })
     }
 
@@ -124,11 +176,15 @@ impl Server {
     }
 
     fn join(&mut self) -> io::Result<()> {
-        self.thread.take().map_or(Ok(()), |thread| {
+        let api_res = self.thread.take().map_or(Ok(()), |thread| {
             thread
                 .join()
                 .map_err(|_| io::Error::other("API server thread panicked"))?
-        })
+        });
+        if let Some(evaluator) = self.evaluator.take() {
+            let _ = evaluator.join();
+        }
+        api_res
     }
 }
 
@@ -301,6 +357,7 @@ fn reply(
     }
     let page = match route {
         Next | Incidents | Claims | Actions | Reviews | ReviewDrafts => Some(Page::parse(&params)?),
+        Notifications => Some(Page::parse_with_extra(&params, &["unread"])?),
         DeleteReviewDraft => {
             params.only(&["id"])?;
             None
@@ -392,6 +449,32 @@ fn reply(
             views::envelope("actions", true, page.expect("actions page").apply(items))
         }
         SubmitAction => return actions::submit(state, request, stream, buffered),
+        Notifications => {
+            let unread_only = parse_bool_param(&params, "unread")?;
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            let items = store
+                .list_notifications(unread_only)
+                .map_err(Fault::store)?;
+            let items = items
+                .into_iter()
+                .map(|item| (format!("{:019}", item.seq), views::notification_json(&item)));
+            views::envelope(
+                "notifications",
+                true,
+                page.expect("notifications page").apply(items),
+            )
+        }
+        AckNotification(raw_id) => {
+            let id = decode(raw_id)?;
+            let mut store = SqliteStore::open_notifications(&state.db).map_err(Fault::store)?;
+            let Some(record) = store
+                .acknowledge_notification(&id, claims::now_ms())
+                .map_err(Fault::store)?
+            else {
+                return Err(Fault::new(404, "not_found", "unknown notification"));
+            };
+            views::envelope("notifications ack", true, views::notification_json(&record))
+        }
         Events | Repos(_) => unreachable!(),
     };
     Ok((200, value))
@@ -404,7 +487,13 @@ struct Page {
 
 impl Page {
     fn parse(query: &http::Query) -> Result<Self> {
-        query.only(&["limit", "cursor"])?;
+        Self::parse_with_extra(query, &[])
+    }
+
+    fn parse_with_extra(query: &http::Query, extra: &[&str]) -> Result<Self> {
+        let mut allowed = vec!["limit", "cursor"];
+        allowed.extend_from_slice(extra);
+        query.only(&allowed)?;
         let limit = query.sequence("limit")?.unwrap_or(MAX_PAGE as i64);
         if !(1..=MAX_PAGE as i64).contains(&limit) {
             return Err(Fault::bad_request("limit must be between 1 and 100"));
@@ -468,10 +557,22 @@ fn events(
             .map_err(io::Error::other)?;
         let mut wrote = false;
         for event in batch.into_iter().take_while(|event| event.seq <= end) {
-            let data = json!({
-                "seq": event.seq, "source_seq": event.source_seq,
-                "id": views::redact_secrets(&event.changed_id), "state": event.state,
-            });
+            let data = if event.kind == "notification" {
+                json!({
+                    "seq": event.seq,
+                    "source_seq": event.source_seq,
+                    "id": views::redact_secrets(&event.changed_id),
+                    "state": event.state,
+                    "kind": event.state,
+                    "account": event.account.as_deref().map(views::redact_secrets),
+                    "summary": event.summary.as_deref().map(views::redact_secrets),
+                })
+            } else {
+                json!({
+                    "seq": event.seq, "source_seq": event.source_seq,
+                    "id": views::redact_secrets(&event.changed_id), "state": event.state,
+                })
+            };
             write!(
                 stream,
                 "id: {}\nevent: {}\ndata: {}\n\n",
@@ -494,4 +595,29 @@ fn events(
         }
     }
     Ok(())
+}
+
+fn parse_bool_param(query: &http::Query, key: &str) -> Result<bool> {
+    match query.get(key) {
+        None | Some("0") | Some("false") => Ok(false),
+        Some("1") | Some("true") => Ok(true),
+        Some(_) => Err(Fault::bad_request("expected 0, 1, false, or true")),
+    }
+}
+
+fn run_notification_evaluator(state: &State, desktop_notify: bool) {
+    let desktop = DesktopNotifier::new(desktop_notify);
+    let mut evaluator = match NotificationEvaluator::open(state.db.clone()) {
+        Ok(evaluator) => evaluator,
+        Err(_) => return,
+    };
+    while !state.stop.load(Ordering::Relaxed) {
+        let now_ms = u64::try_from(claims::now_ms()).unwrap_or(0);
+        let _ = evaluator.poll_once(now_ms, Some(&desktop));
+        if state.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        thread::park_timeout(NOTIFY_EVAL_POLL);
+    }
+    desktop.shutdown();
 }

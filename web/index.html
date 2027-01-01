@@ -19,6 +19,7 @@
         <button type="button" role="tab" id="trunk-tab" aria-controls="trunk-panel" aria-selected="false" data-view="trunk" data-message="trunk" tabindex="-1"></button>
         <button type="button" role="tab" id="reviews-tab" aria-controls="reviews-panel" aria-selected="false" data-view="reviews" data-message="reviews" tabindex="-1"></button>
         <button type="button" role="tab" id="repositories-tab" aria-controls="repositories-panel" aria-selected="false" data-view="repositories" data-message="repositories" tabindex="-1"></button>
+        <button type="button" role="tab" id="notifications-tab" aria-controls="notifications-panel" aria-selected="false" data-view="notifications" data-message="notifications" tabindex="-1"></button>
       </div>
       <div class="toolbar" role="group" data-label="viewControls">
         <button type="button" id="commands-button" aria-haspopup="dialog" aria-controls="command-palette" aria-keyshortcuts="Control+K Meta+K" data-message="commands"></button>
@@ -59,6 +60,15 @@
         <button type="submit" data-message="repoShow"></button>
       </form>
       <p class="repo-result" role="status" aria-live="polite" aria-atomic="true"></p>
+      <div class="content"></div>
+    </div>
+    <div id="notifications-panel" role="tabpanel" aria-labelledby="notifications-tab" tabindex="0" hidden>
+      <h1 data-message="notifications"></h1>
+      <div class="view-status"></div>
+      <div class="notifications-controls">
+        <label><input type="checkbox" id="notifications-unread-only" checked> <span data-message="notificationsUnreadOnly"></span></label>
+      </div>
+      <p class="notifications-result" role="status" aria-live="polite" aria-atomic="true"></p>
       <div class="content"></div>
     </div>
   </main>

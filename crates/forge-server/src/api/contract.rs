@@ -23,6 +23,8 @@ pub(super) enum Route<'a> {
     DeleteReviewDraft,
     Actions,
     SubmitAction,
+    Notifications,
+    AckNotification(&'a str),
     Events,
     OpenApi,
     Repos(crate::hosted_repo::Route<'a>),
@@ -32,6 +34,20 @@ pub(super) fn route<'a>(method: &str, path: &'a str) -> Result<Route<'a>> {
     use Route::*;
     if let Some(route) = crate::hosted_repo::route(method, path) {
         return route.map(Repos);
+    }
+    if let Some(id) = path
+        .strip_prefix("/api/v1/notifications/")
+        .and_then(|rest| rest.strip_suffix("/ack"))
+        .filter(|segment| !segment.is_empty() && !segment.contains('/'))
+    {
+        if method == "POST" {
+            return Ok(AckNotification(id));
+        }
+        return Err(Fault::new(
+            405,
+            "method_not_allowed",
+            "method not supported on this path",
+        ));
     }
     let route = match path {
         "/api/v1/trunk" => Trunk,
@@ -46,6 +62,7 @@ pub(super) fn route<'a>(method: &str, path: &'a str) -> Result<Route<'a>> {
         "/api/v1/reviews/drafts" => ReviewDrafts,
         "/api/v1/actions" if method == "POST" => return Ok(SubmitAction),
         "/api/v1/actions" => Actions,
+        "/api/v1/notifications" => Notifications,
         "/api/v1/events" => Events,
         "/api/v1/openapi.json" => OpenApi,
         path if path

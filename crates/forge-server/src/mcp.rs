@@ -14,6 +14,7 @@ use forge_core::rehearsal::{
     DEFAULT_TIMEOUT_SECS, DerivedFileRuleEntry, RehearsalChange, RehearsalConfig, RehearsalStatus,
     UnrehearsedReason, advise_rehearsal,
 };
+use forge_store::SqliteStore;
 use forge_store::claim::ClaimStore;
 use serde_json::{Value, json};
 
@@ -26,12 +27,13 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_TEXT_BYTES: usize = 4_096;
 
 /// Read-only MCP tool names exposed in F1/F2.
-pub const READ_ONLY_TOOLS: [&str; 5] = [
+pub const READ_ONLY_TOOLS: [&str; 6] = [
     "forge_trunk",
     "forge_next",
     "forge_why",
     "forge_packet",
     "forge_rehearse",
+    "forge_notifications",
 ];
 
 /// Bounded text wrapper for output cut to a maximum byte size.
@@ -89,7 +91,7 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
         "notifications/initialized" => return None,
         "ping" => format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#),
         "tools/list" => format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"forge_trunk","description":"Read-only: report whether the trunk is working, broken, or unknown.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_next","description":"Read-only: return the next step for open changes.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_why","description":"Read-only: explain why one change has not landed.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}}}},"required":["change"]}}}},{{"name":"forge_packet","description":"Read-only: return exact repair work for a change or incident.","inputSchema":{MCP_INPUT_SCHEMA}}},{{"name":"forge_rehearse","description":"Read-only A0: advise deterministic conflict-graph landing order, derived-file rules, and combining suggestions with untrusted IDs and paths isolated.","inputSchema":{{"type":"object","properties":{{"changes":{{"type":"array"}},"conflicts":{{"type":"array"}},"derived_files":{{"type":"array"}},"small_change_threshold":{{"type":"integer"}}}}}}}}]}}}}"#
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"forge_trunk","description":"Read-only: report whether the trunk is working, broken, or unknown.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_next","description":"Read-only: return the next step for open changes.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_why","description":"Read-only: explain why one change has not landed.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}}}},"required":["change"]}}}},{{"name":"forge_packet","description":"Read-only: return exact repair work for a change or incident.","inputSchema":{MCP_INPUT_SCHEMA}}},{{"name":"forge_rehearse","description":"Read-only A0: advise deterministic conflict-graph landing order, derived-file rules, and combining suggestions with untrusted IDs and paths isolated.","inputSchema":{{"type":"object","properties":{{"changes":{{"type":"array"}},"conflicts":{{"type":"array"}},"derived_files":{{"type":"array"}},"small_change_threshold":{{"type":"integer"}}}}}}}},{{"name":"forge_notifications","description":"Read-only: list persisted profile notifications with optional unread filter and untrusted summary isolation.","inputSchema":{{"type":"object","properties":{{"unread":{{"type":"boolean"}},"limit":{{"type":"integer","minimum":1,"maximum":100}}}}}}}}]}}}}"#
         ),
         "tools/call" => {
             let name = mcp_tool_name(trimmed).unwrap_or_default();
@@ -146,6 +148,7 @@ fn dispatch_with_replay(
             ))
         }
         "forge_rehearse" => dispatch_rehearse(request_json),
+        "forge_notifications" => dispatch_notifications(request_json, None),
         other => Err(format!("unknown or disallowed tool: {other}")),
     }
 }
@@ -233,6 +236,11 @@ impl<'a> ClaimSession<'a> {
                     };
                     let envelope = json!({"schema":SCHEMA,"command":command,"ok":ok,"data":data});
                     (envelope.to_string(), !ok)
+                } else if name == "forge_notifications" {
+                    match dispatch_notifications(line, Some(self.store.path())) {
+                        Ok(data) => (data, false),
+                        Err(error) => (error, true),
+                    }
                 } else {
                     match dispatch_with_replay(name, line, self.why_replay.as_ref()) {
                         Ok(data) => (data, false),
@@ -293,6 +301,81 @@ fn untrusted_value(source: &str, raw_text: &str) -> Value {
     let redacted = redact_secrets(raw_text);
     let wrapped = untrusted_json(source, &redacted, MAX_TEXT_BYTES);
     serde_json::from_str(&wrapped).expect("untrusted_json always produces valid JSON")
+}
+
+fn dispatch_notifications(
+    request_json: &str,
+    db_path: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let request = serde_json::from_str::<Value>(request_json).unwrap_or_default();
+    let args = request
+        .get("params")
+        .and_then(|p| p.get("arguments"))
+        .unwrap_or(&request);
+    let unread = args.get("unread").and_then(Value::as_bool).unwrap_or(false);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .map(|v| v.clamp(1, 100))
+        .unwrap_or(100);
+
+    let records = match db_path {
+        Some(path) if path.exists() => SqliteStore::open_readonly(path)
+            .and_then(|store| store.list_notifications(unread))
+            .map_err(|err| {
+                format!(
+                    "could not read notifications: {}",
+                    redact_secrets(&err.to_string())
+                )
+            })?,
+        _ => Vec::new(),
+    };
+    let total = records.len();
+    let items: Vec<Value> = records
+        .into_iter()
+        .take(limit)
+        .map(|record| {
+            let summary_redacted = redact_secrets(&record.summary);
+            let summary_bounded = bound_text(&summary_redacted, MAX_TEXT_BYTES);
+            let key_redacted = redact_secrets(&record.dedup_key);
+            let key_bounded = bound_text(&key_redacted, MAX_TEXT_BYTES);
+            json!({
+                "seq": record.seq,
+                "id": redact_secrets(&record.id),
+                "account": redact_secrets(&record.account),
+                "kind": record.kind,
+                "key": {
+                    "trust": "untrusted",
+                    "source": "notification.key",
+                    "truncated": key_bounded.truncated,
+                    "text": key_bounded.text,
+                },
+                "summary": {
+                    "trust": "untrusted",
+                    "source": "notification.summary",
+                    "truncated": summary_bounded.truncated,
+                    "text": summary_bounded.text,
+                },
+                "created_at_ms": record.created_at_ms,
+                "acknowledged_at_ms": record.acknowledged_at_ms,
+                "unread": record.acknowledged_at_ms.is_none(),
+            })
+        })
+        .collect();
+    let shown = items.len();
+    Ok(json!({
+        "schema": SCHEMA,
+        "command": "notifications",
+        "ok": true,
+        "data": {
+            "items": items,
+            "total": total,
+            "shown": shown,
+            "unread_only": unread,
+        }
+    })
+    .to_string())
 }
 
 fn dispatch_rehearse(request_json: &str) -> Result<String, String> {
@@ -896,5 +979,75 @@ mod tests {
         assert!(packet.contains(r#""revision":null"#));
         assert!(packet.contains(r#""source":"change_id","truncated":true,"text":"pr-""#));
         assert!(!packet.contains("BAD"));
+    }
+
+    #[test]
+    fn forge_notifications_lists_persisted_redacted_and_isolated_notifications() {
+        assert!(READ_ONLY_TOOLS.contains(&"forge_notifications"));
+        let list =
+            handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":10,"method":"tools/list"}"#).unwrap();
+        assert!(list.contains("forge_notifications"));
+
+        let db = std::env::temp_dir().join(format!("sup-mcp-notif-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let mut store = SqliteStore::open(&db).unwrap();
+        store
+            .record_notification_if_new(
+                "github:github.com:42",
+                "new_decision",
+                "dec:99",
+                "Approve fix with ghp_1234567890abcdefghijklmnop1234567890",
+                1_000,
+            )
+            .unwrap();
+        store
+            .record_notification_if_new(
+                "github:github.com:42",
+                "changed_blocker",
+                "blk:1",
+                "Blocked on review",
+                2_000,
+            )
+            .unwrap();
+        store.acknowledge_notification("notif-1", 3_000).unwrap();
+        drop(store);
+
+        let claim_store = SqliteStore::open_claims(&db).unwrap();
+        let mut session = ClaimSession::new(
+            claim_store,
+            Actor {
+                name: "alice",
+                role: forge_core::action::ActorRole::Human,
+            },
+        );
+        let response = session
+            .handle_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"forge_notifications","arguments":{"unread":true,"limit":10}}}"#,
+            )
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(parsed["result"]["isError"], false);
+        let text = parsed["result"]["content"][0]["text"].as_str().unwrap();
+        let envelope: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(envelope["command"], "notifications");
+        assert_eq!(envelope["data"]["items"].as_array().unwrap().len(), 1);
+        assert_eq!(envelope["data"]["items"][0]["id"], "notif-2");
+        assert_eq!(
+            envelope["data"]["items"][0]["summary"]["trust"],
+            "untrusted"
+        );
+        assert_eq!(
+            envelope["data"]["items"][0]["summary"]["text"],
+            "Blocked on review"
+        );
+
+        let all_resp = session
+            .handle_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"forge_notifications","arguments":{"unread":false}}}"#,
+            )
+            .unwrap();
+        assert!(!all_resp.contains("ghp_123456"));
+
+        let _ = std::fs::remove_file(&db);
     }
 }

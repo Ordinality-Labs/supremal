@@ -7,13 +7,50 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { landing, trunk } = require("../fixtures/ui-view.json");
 const messages = require("./messages.js");
-const { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
+const { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, renderNotifications, repositoryRequest, safeText, start, t } = require("./app.js");
 
 const read = path => readFileSync(require.resolve(path), "utf8");
 const index = read("./index.html");
 const css = read("./app.css");
 
 const now = 1798648200000;
+
+test("Notifications shows unread items, acknowledge button, empty states, and escapes untrusted summaries", () => {
+  assert.equal(renderNotifications(undefined), "");
+  assert.match(renderNotifications({ items: [], unread_only: true }), /No unread notifications/);
+  assert.match(renderNotifications({ items: [], unread_only: false }), /No notifications/);
+  const html = renderNotifications({
+    items: [
+      {
+        id: "notif-1",
+        account: "github:github.com:42",
+        kind: "new_incident",
+        key: "ratchet:4568",
+        summary: "Main broken <script>alert(1)</script> \u202Ertl",
+        created_at_ms: now - 120000,
+        unread: true,
+      },
+      {
+        id: "notif-2",
+        account: "github:github.com:42",
+        kind: "new_decision",
+        key: "dec:10",
+        summary: "Approve repair",
+        created_at_ms: now - 60000,
+        unread: false,
+      },
+    ],
+  }, now);
+  assert.match(html, /New incident/);
+  assert.match(html, /New decision/);
+  assert.match(html, /data-notification-id="notif-1"/);
+  assert.doesNotMatch(html, /data-notification-id="notif-2"/);
+  assert.match(html, /&lt;script&gt;/);
+  assert.doesNotMatch(html, /<script>/);
+  assert.match(html, /U\+202E/);
+  assert.match(index, /id="notifications-tab" aria-controls="notifications-panel"/);
+  assert.match(index, /id="notifications-panel" role="tabpanel" aria-labelledby="notifications-tab"/);
+});
 
 test("Repositories shows visibility, lifecycle controls, empty state, and safe descriptions", () => {
   const repo = { id: "a1", owner: "Local", name: "repo", state: "active", visibility: "private", description: "<img onerror='x'>", size_bytes: 42 };
