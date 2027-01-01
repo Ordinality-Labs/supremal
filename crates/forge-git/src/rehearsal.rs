@@ -18,8 +18,8 @@ use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
 
 use crate::sandbox::{SandboxConfig, run_check_in_sandbox};
 use crate::{
-    GitError, ManagedMirror, NEXT_TEMP_ID, ScratchGuard, remove_dir_force, run_git,
-    safe_git_command, validate_safe_rev,
+    GitError, ManagedMirror, NEXT_TEMP_ID, ScratchGuard, null_device, remove_dir_force,
+    require_data_tree, run_git, safe_git_command, validate_safe_rev,
 };
 
 /// A queued change head to include in next-batch rehearsal.
@@ -394,6 +394,8 @@ fn materialize_tree(
     tree_ish: &str,
     dest_dir: &Path,
 ) -> Result<(), GitError> {
+    require_data_tree(mirror_dir, scratch_objects, mirror_objects, tree_ish)?;
+
     if dest_dir.exists() {
         remove_dir_force(dest_dir)?;
     }
@@ -420,7 +422,7 @@ fn materialize_tree(
 
     let mut checkout = safe_git_command(
         None,
-        &["checkout-index", "-a", "-f"],
+        &["-c", "core.symlinks=false", "checkout-index", "-a", "-f"],
         Some((scratch_objects, mirror_objects)),
         false,
     );
@@ -501,13 +503,29 @@ fn run_trusted_check(
     let mut cmd = Command::new(&program);
     cmd.args(&args)
         .current_dir(tool_dir)
+        .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env_remove("GH_TOKEN")
-        .env_remove("GITHUB_TOKEN")
-        .env_remove("GIT_ASKPASS")
-        .env_remove("SSH_ASKPASS");
+        .stderr(Stdio::piped());
+    for key in [
+        "PATH",
+        "SYSTEMROOT",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd.env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null_device())
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,

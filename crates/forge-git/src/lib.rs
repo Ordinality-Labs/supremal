@@ -785,6 +785,84 @@ pub(crate) fn validate_safe_rev(field: &str, value: &str) -> Result<(), GitError
     Ok(())
 }
 
+pub(crate) fn is_safe_tree_path(path: &str) -> bool {
+    !path.contains(['\\', ':', '\0', '\r', '\n'])
+        && path.split('/').all(|part| {
+            !part.is_empty() && !part.ends_with(['.', ' ']) && !part.eq_ignore_ascii_case(".git")
+        })
+}
+
+pub(crate) fn parse_tree_entry(entry: &[u8]) -> Result<(&str, &str, &str), String> {
+    let entry = std::str::from_utf8(entry).map_err(|err| err.to_string())?;
+    let (metadata, path) = entry
+        .split_once('\t')
+        .ok_or_else(|| "invalid Git tree entry".to_owned())?;
+    let mut fields = metadata.split(' ');
+    match (fields.next(), fields.next(), fields.next(), fields.next()) {
+        (Some(mode), Some(_), Some(oid), None) => Ok((mode, oid, path)),
+        _ => Err("invalid Git tree metadata".to_owned()),
+    }
+}
+
+pub(crate) fn validate_data_tree_listing(listing: &[u8]) -> Result<(), String> {
+    let mut spellings = BTreeMap::new();
+    for entry in listing
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+    {
+        let (mode, _, path) = parse_tree_entry(entry)?;
+        if !matches!(mode, "100644" | "100755") || !is_safe_tree_path(path) {
+            return Err(format!("cannot check non-regular or unsafe path {path}"));
+        }
+        if cfg!(windows) {
+            for end in path
+                .match_indices('/')
+                .map(|(index, _)| index)
+                .chain([path.len()])
+            {
+                let name = &path[..end];
+                if let Some(prior) = spellings.insert(name.to_lowercase(), name)
+                    && prior != name
+                {
+                    return Err(format!("case-colliding paths: {prior}, {name}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn require_data_tree(
+    mirror_dir: &Path,
+    scratch_objects: &Path,
+    mirror_objects: &Path,
+    tree_ish: &str,
+) -> Result<(), GitError> {
+    validate_safe_rev("tree", tree_ish)?;
+    let mut cmd = safe_git_command(
+        Some(mirror_dir),
+        &["ls-tree", "-r", "-z", tree_ish],
+        Some((scratch_objects, mirror_objects)),
+        false,
+    );
+    cmd.env_remove("GIT_INDEX_FILE")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_LITERAL_PATHSPECS", "1");
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Err(GitError::CommandFailed {
+            args: vec![
+                "ls-tree".to_owned(),
+                "-r".to_owned(),
+                "-z".to_owned(),
+                tree_ish.to_owned(),
+            ],
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        });
+    }
+    validate_data_tree_listing(&out.stdout).map_err(GitError::InvalidArg)
+}
+
 fn validate_safe_remote(remote: &str) -> Result<(), GitError> {
     if remote.is_empty()
         || remote.starts_with('-')

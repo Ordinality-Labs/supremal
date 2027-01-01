@@ -123,8 +123,5 @@ fn command(value: Option<&Value>, field: &str) -> Result<Vec<String>, String> {
 }
 
 pub(super) fn is_config_path(path: &str) -> bool {
-    !path.contains(['\\', ':', '\0', '\r', '\n'])
-        && path.split('/').all(|part| {
-            !part.is_empty() && !part.ends_with(['.', ' ']) && !part.eq_ignore_ascii_case(".git")
-        })
+    crate::is_safe_tree_path(path)
 }

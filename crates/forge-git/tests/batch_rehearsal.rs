@@ -1,6 +1,7 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use forge_core::check_class::{
     CheckClass, CheckClassification, ClassChangeActor, ClassTransition, PairCheckObservation,
 };
 use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
-use forge_git::{ManagedMirror, QueuedHead, TrunkCheckCommand};
+use forge_git::{GitError, ManagedMirror, QueuedHead, TrunkCheckCommand};
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -571,4 +572,280 @@ fn grandchild_holding_output_pipe_does_not_hang_past_timeout() {
     );
 
     let _ = fs::remove_dir_all(&root);
+}
+
+fn git_ok_stdin(dir: &Path, args: &[&str], input: &[u8]) -> String {
+    let mut child = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn marker_check_cmd(marker: &Path) -> TrunkCheckCommand {
+    TrunkCheckCommand {
+        spec: CandidateCheckSpec {
+            name: String::from("marker-check"),
+            class: CheckClass::WholeTree,
+            fast: true,
+            requires_sandbox: false,
+        },
+        program: String::from(python_exe()),
+        args: vec![
+            String::from("-c"),
+            String::from("import pathlib, sys; pathlib.Path(sys.argv[1]).write_text('ran')"),
+            marker.to_string_lossy().into_owned(),
+        ],
+        checker_paths: Vec::new(),
+        timeout: Duration::from_secs(15),
+        sandbox: None,
+    }
+}
+
+#[test]
+fn rejects_candidate_commit_with_symlink_before_checkout() {
+    let root = temp_dir("reject-symlink");
+    let source = root.join("source");
+    let data = root.join("data");
+    let marker = root.join("check-ran.txt");
+    fs::create_dir_all(&source).unwrap();
+
+    let trunk = init_ratchet_repo(&source);
+
+    git_ok(&source, &["checkout", "-b", "pr-symlink", &trunk]);
+    let target_oid = git_ok_stdin(&source, &["hash-object", "-w", "--stdin"], b"a.txt");
+    git_ok(
+        &source,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "120000",
+            &target_oid,
+            "link.txt",
+        ],
+    );
+    git_ok(&source, &["commit", "-m", "add symlink entry"]);
+    let pr_symlink = git_ok(&source, &["rev-parse", "HEAD"]);
+    git_ok(&source, &["checkout", "-f", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "symlink", &source).unwrap();
+    let err = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[QueuedHead {
+                change_id: 1,
+                revision: pr_symlink,
+            }],
+            &[marker_check_cmd(&marker)],
+        )
+        .unwrap_err();
+
+    match err {
+        GitError::InvalidArg(detail) => {
+            assert!(
+                detail.contains("link.txt"),
+                "expected detail to name symlink path, got: {detail}"
+            );
+        }
+        other => panic!("expected GitError::InvalidArg for symlink, got {other:?}"),
+    }
+    assert!(
+        !marker.exists(),
+        "check must not execute when candidate tree fails validation"
+    );
+    assert_eq!(fs::read_dir(mirror.scratch_dir()).unwrap().count(), 0);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rejects_candidate_commit_with_submodule_before_checkout() {
+    let root = temp_dir("reject-submodule");
+    let source = root.join("source");
+    let data = root.join("data");
+    let marker = root.join("check-ran.txt");
+    fs::create_dir_all(&source).unwrap();
+
+    let trunk = init_ratchet_repo(&source);
+
+    git_ok(&source, &["checkout", "-b", "pr-submodule", &trunk]);
+    git_ok(
+        &source,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000",
+            &trunk,
+            "submod",
+        ],
+    );
+    git_ok(&source, &["commit", "-m", "add submodule gitlink"]);
+    let pr_submodule = git_ok(&source, &["rev-parse", "HEAD"]);
+    git_ok(&source, &["checkout", "-f", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "submodule", &source).unwrap();
+    let err = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[QueuedHead {
+                change_id: 1,
+                revision: pr_submodule,
+            }],
+            &[marker_check_cmd(&marker)],
+        )
+        .unwrap_err();
+
+    match err {
+        GitError::InvalidArg(detail) => {
+            assert!(
+                detail.contains("submod"),
+                "expected detail to name submodule path, got: {detail}"
+            );
+        }
+        other => panic!("expected GitError::InvalidArg for submodule, got {other:?}"),
+    }
+    assert!(
+        !marker.exists(),
+        "check must not execute when candidate tree fails validation"
+    );
+    assert_eq!(fs::read_dir(mirror.scratch_dir()).unwrap().count(), 0);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn trusted_check_clears_host_env_and_strips_sup_and_pythonpath() {
+    let root = temp_dir("env-isolation-parent");
+    let fake_pypath = root.join("host_pypath");
+    fs::create_dir_all(&fake_pypath).unwrap();
+    fs::write(fake_pypath.join("leaked_host_mod.py"), "VALUE = 1\n").unwrap();
+
+    let pid = std::process::id();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "trusted_check_env_isolation_child_process",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("SUP_GITHUB_APP_JWT", format!("jwt-marker-{pid}"))
+        .env("SUP_GITLAB_REPORT_TOKEN", format!("gitlab-marker-{pid}"))
+        .env("SUP_FORGEJO_REPORT_TOKEN", format!("forgejo-marker-{pid}"))
+        .env("SUP_MERGIFY_READ_KEY", format!("mergify-marker-{pid}"))
+        .env("PYTHONPATH", &fake_pypath)
+        .env("SUPREMAL_ENV_TEST_MARKER", "present")
+        .output()
+        .unwrap();
+
+    let _ = fs::remove_dir_all(&root);
+    assert!(
+        child.status.success(),
+        "env isolation child test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr),
+    );
+}
+
+#[test]
+#[ignore = "helper invoked in a child process by trusted_check_clears_host_env_and_strips_sup_and_pythonpath"]
+fn trusted_check_env_isolation_child_process() {
+    if std::env::var_os("SUPREMAL_ENV_TEST_MARKER").is_none() {
+        return;
+    }
+
+    let root = temp_dir("env-isolation-child");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    let trunk = init_ratchet_repo(&source);
+    git_ok(&source, &["checkout", "-b", "pr-1", &trunk]);
+    fs::write(source.join("a.txt"), "a1\na2\n").unwrap();
+    git_ok(&source, &["add", "a.txt"]);
+    git_ok(&source, &["commit", "-m", "small change"]);
+    let pr_1 = git_ok(&source, &["rev-parse", "HEAD"]);
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "env-isolation", &source).unwrap();
+    let probe_script = r#"
+import importlib.util, os, sys
+
+forbidden = [
+    "SUP_GITHUB_APP_JWT",
+    "SUP_GITLAB_REPORT_TOKEN",
+    "SUP_FORGEJO_REPORT_TOKEN",
+    "SUP_MERGIFY_READ_KEY",
+    "PYTHONPATH",
+    "SUPREMAL_ENV_TEST_MARKER",
+]
+leaked = [k for k in forbidden if k in os.environ]
+if leaked:
+    print(f"leaked env vars: {leaked}", file=sys.stderr)
+    sys.exit(1)
+
+if importlib.util.find_spec("leaked_host_mod") is not None:
+    print("PYTHONPATH module was importable", file=sys.stderr)
+    sys.exit(1)
+
+expected = {
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": "NUL" if os.name == "nt" else "/dev/null",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+    "GIT_TERMINAL_PROMPT": "0",
+}
+for key, want in expected.items():
+    got = os.environ.get(key)
+    if got != want:
+        print(f"env {key}: expected {want!r}, got {got!r}", file=sys.stderr)
+        sys.exit(1)
+"#;
+
+    let check = TrunkCheckCommand {
+        spec: CandidateCheckSpec {
+            name: String::from("env-probe"),
+            class: CheckClass::WholeTree,
+            fast: true,
+            requires_sandbox: false,
+        },
+        program: String::from(python_exe()),
+        args: vec![String::from("-c"), String::from(probe_script)],
+        checker_paths: Vec::new(),
+        timeout: Duration::from_secs(15),
+        sandbox: None,
+    };
+
+    let report = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[QueuedHead {
+                change_id: 1,
+                revision: pr_1,
+            }],
+            &[check],
+        )
+        .unwrap();
+
+    let _ = fs::remove_dir_all(&root);
+    assert!(report.complete);
+    assert!(
+        !report.is_flagged(),
+        "env probe failed: {:?}",
+        report.steps[0].checks[0].diagnostic
+    );
+    assert_eq!(report.steps[0].checks[0].verdict, CheckVerdict::Pass);
 }

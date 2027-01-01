@@ -587,36 +587,12 @@ impl CandidateGit<'_> {
     }
 
     fn require_data_tree(&self, tree: &str) -> Result<()> {
-        let listing = self.checked(None, &["ls-tree", "-r", "-z", tree])?;
-        let mut spellings = BTreeMap::new();
-        for entry in listing
-            .split(|byte| *byte == 0)
-            .filter(|entry| !entry.is_empty())
-        {
-            let (mode, _, path) = tree_entry(entry)?;
-            if !matches!(mode, "100644" | "100755") || !is_config_path(path) {
-                return Err(unsafe_candidate(format!(
-                    "cannot check non-regular or unsafe path {path}"
-                )));
+        crate::require_data_tree(self.mirror, self.objects, &self.alternate, tree).map_err(|err| {
+            match err {
+                GitError::InvalidArg(detail) => unsafe_candidate(detail),
+                other => other.into(),
             }
-            if cfg!(windows) {
-                for end in path
-                    .match_indices('/')
-                    .map(|(index, _)| index)
-                    .chain([path.len()])
-                {
-                    let name = &path[..end];
-                    if let Some(prior) = spellings.insert(name.to_lowercase(), name)
-                        && prior != name
-                    {
-                        return Err(unsafe_candidate(format!(
-                            "case-colliding paths: {prior}, {name}"
-                        )));
-                    }
-                }
-            }
-        }
-        Ok(())
+        })
     }
 
     fn checkout(&self, cwd: &Path, tree: &str) -> Result<()> {
@@ -758,14 +734,7 @@ pub(crate) fn host_program(program: &str) -> Option<PathBuf> {
 }
 
 fn tree_entry(entry: &[u8]) -> Result<(&str, &str, &str)> {
-    let (metadata, path) = text(entry)?
-        .split_once('\t')
-        .ok_or_else(|| unsafe_candidate("invalid Git tree entry"))?;
-    let mut fields = metadata.split(' ');
-    match (fields.next(), fields.next(), fields.next(), fields.next()) {
-        (Some(mode), Some(_), Some(oid), None) => Ok((mode, oid, path)),
-        _ => Err(unsafe_candidate("invalid Git tree metadata")),
-    }
+    crate::parse_tree_entry(entry).map_err(unsafe_candidate)
 }
 
 fn parse_table(path: &str, format: Format, bytes: &[u8]) -> Result<Table> {
