@@ -168,13 +168,38 @@ pub struct Views {
 
 impl LandingView {
     pub fn to_json(&self) -> Value {
-        let mut groups = ChangeBucket::ORDER.map(|bucket| (bucket, Vec::new()));
+        let mut groups: [Vec<&ChangeRow>; 4] = Default::default();
         for change in &self.changes {
-            groups[change.bucket as usize].1.push(json!({
-                "change": change.change, "account": change.account, "repository": change.repository,
-                "reason": change.reason, "age": change.age,
-            }));
+            groups[change.bucket as usize].push(change);
         }
+        for rows in &mut groups {
+            rows.sort_by(|a, b| {
+                (a.age.is_none(), a.age, &a.change, &a.repository).cmp(&(
+                    b.age.is_none(),
+                    b.age,
+                    &b.change,
+                    &b.repository,
+                ))
+            });
+        }
+        let groups: Vec<_> = ChangeBucket::ORDER
+            .into_iter()
+            .zip(groups)
+            .map(|(bucket, rows)| {
+                let changes: Vec<_> = rows
+                    .into_iter()
+                    .map(|change| {
+                        json!({
+                            "change": change.change, "account": change.account, "repository": change.repository,
+                            "reason": change.reason, "age": change.age,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "bucket": bucket.as_str(), "count": changes.len(), "changes": changes,
+                })
+            })
+            .collect();
         redaction::redacted(json!({
             "data_status": self.data_status.as_str(),
             "missing_sources": self.missing_sources,
@@ -192,9 +217,7 @@ impl LandingView {
                 "batch": incident.batch, "batch_ran_check": incident.batch_ran_check,
                 "affected_count": incident.affected_count, "age": incident.age,
             })),
-            "groups": groups.map(|(bucket, changes)| json!({
-                "bucket": bucket.as_str(), "count": changes.len(), "changes": changes,
-            })),
+            "groups": groups,
         }))
     }
 }

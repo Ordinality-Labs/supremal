@@ -6,11 +6,14 @@ function t(key, params = {}) {
 }
 
 const BUCKETS = [
-  ["decide", "decide", "!", "caution"],
-  ["repair", "repair", "×", "negative"],
-  ["wait", "wait", "…", "neutral"],
-  ["unknown", "unknownBucket", "?", "neutral"],
+  ["decide", "decide", "bucketDecideShort", "!", "caution"],
+  ["repair", "repair", "bucketRepairShort", "×", "negative"],
+  ["wait", "wait", "bucketWaitShort", "…", "neutral"],
+  ["unknown", "unknownBucket", "bucketUnknownShort", "?", "neutral"],
 ];
+const BUCKET_KEYS = new Set(BUCKETS.map(([key]) => key));
+const BUCKET_PREVIEW_LIMIT = 5;
+const EMPTY_SET = new Set();
 const VERDICTS = new Map([
   ["working", ["working", "✓", "positive"]],
   ["broken", ["broken", "×", "negative"]],
@@ -20,7 +23,7 @@ const VERDICTS = new Map([
   ["not_evaluated", ["notEvaluated", "–", "neutral"]],
 ]);
 const SECTIONS = [
-  ["trunkState", "openIncident", "changes"],
+  ["trunkState", "openIncident", "changes", "decide", "repair", "wait", "unknown"],
   ["verdicts", "breakages", "exposure"],
   ["reviewFile", "outdatedComments"],
   [],
@@ -121,11 +124,91 @@ function sectionHeading(key, className = "") {
   return `<h2 id="${key}-heading" tabindex="-1"${className ? ` class="${className}"` : ""}>${t(key)}</h2>`;
 }
 
-function renderLanding(data, now = Date.now(), options) {
+function filterLandingGroups(data, options = {}) {
+  const groups = new Map((data.groups ?? []).map(group => [group.bucket, group.changes ?? []]));
+  const accountSet = new Set();
+  const repoSet = new Set();
+  let total = 0;
+  for (const [key] of BUCKETS) {
+    for (const row of groups.get(key) ?? []) {
+      total++;
+      if (row.account != null) accountSet.add(row.account);
+      if (row.repository != null) repoSet.add(row.repository);
+    }
+  }
+  const query = String(options.query ?? "");
+  const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const account = options.account ?? "";
+  const repository = options.repository ?? "";
+  const hasFilters = Boolean(terms.length || account || repository);
+  const filtered = new Map();
+  let matching = 0;
+  for (const [key] of BUCKETS) {
+    const rows = (groups.get(key) ?? []).filter(row => {
+      if (account && row.account !== account) return false;
+      if (repository && row.repository !== repository) return false;
+      if (!terms.length) return true;
+      const haystack = [row.change, row.reason, row.account, row.repository]
+        .map(value => String(value ?? ""))
+        .join(" ")
+        .toLocaleLowerCase();
+      return terms.every(term => haystack.includes(term));
+    });
+    filtered.set(key, rows);
+    matching += rows.length;
+  }
+  const accounts = Array.from(accountSet).sort((a, b) => a.localeCompare(b));
+  const repositories = Array.from(repoSet).sort((a, b) => a.localeCompare(b));
+  if (account && !accountSet.has(account)) accounts.push(account);
+  if (repository && !repoSet.has(repository)) repositories.push(repository);
+  return { filtered, accounts, repositories, total, matching, hasFilters, query, account, repository };
+}
+
+function renderLandingSummary(filtered) {
+  return BUCKETS.map(([key, , shortKey, glyph, tone]) => {
+    const count = (filtered.get(key) ?? []).length;
+    return `<button type="button" class="bucket-jump state-${tone}" data-bucket-jump="${key}"><span aria-hidden="true">${glyph}</span> ${t(shortKey)} <span class="summary-count">${t("groupCount", { count })}</span></button>`;
+  }).join("");
+}
+
+function renderLandingBuckets(filtered, now, options = {}, hasFilters = false) {
+  const expandedBuckets = options.expandedBuckets ?? EMPTY_SET;
+  const collapsedBuckets = options.collapsedBuckets ?? EMPTY_SET;
+  return BUCKETS.map(([key, text, , glyph, tone]) => {
+    const rows = filtered.get(key) ?? [];
+    const collapsed = collapsedBuckets.has(key);
+    const expanded = expandedBuckets.has(key);
+    const visibleRows = expanded ? rows : rows.slice(0, BUCKET_PREVIEW_LIMIT);
+    const bodyMarkup = collapsed ? "" : rows.length ? `<ul class="rows" role="list">${visibleRows.map(row => `<li class="change">
+        <div class="change-main">
+          <div class="change-header">
+            <strong>${safeText(row.change)}</strong>
+            <span class="change-meta meta">
+              <span>${t("rowAccount", { account: safeText(row.account) })}</span>
+              <span aria-hidden="true">·</span>
+              <span>${t("rowRepository", { repository: safeText(row.repository) })}</span>
+            </span>
+          </div>
+          <div class="change-reason">${safeText(row.reason)}</div>
+        </div>
+        <div class="change-age meta">${formatAge(row.age, now, options)}</div>
+      </li>`).join("")}</ul>${rows.length > BUCKET_PREVIEW_LIMIT ? `<div class="bucket-footer"><button type="button" class="bucket-more" id="bucket-rows-${key}" data-bucket-expand-rows="${key}" aria-expanded="${String(expanded)}">${expanded ? t("showFewer") : t("showAllChanges", { count: rows.length })}</button></div>` : ""}`
+      : `<p class="muted">${t(hasFilters ? "noMatchingChanges" : "noChanges")}</p>`;
+    return `<section class="card bucket" aria-labelledby="${key}-heading">
+      <div class="bucket-header">
+        <h3 id="${key}-heading" tabindex="-1">${label([text, glyph, tone])}<span class="count">${t("groupCount", { count: rows.length })}</span></h3>
+        <button type="button" class="bucket-toggle" id="bucket-collapse-${key}" data-bucket-collapse="${key}" aria-expanded="${String(!collapsed)}" aria-controls="bucket-body-${key}">${t(collapsed ? "expand" : "collapse")}</button>
+      </div>
+      <div id="bucket-body-${key}" class="bucket-body"${collapsed ? " hidden" : ""}>${bodyMarkup}</div>
+    </section>`;
+  }).join("");
+}
+
+function renderLanding(data, now = Date.now(), options = {}) {
   if (!data || data.data_status === "empty") return "";
   const trunk = data.trunk;
   const incident = data.open_incident;
-  const groups = new Map(data.groups.map(group => [group.bucket, group.changes]));
+  const { filtered, accounts, repositories, hasFilters, query, account, repository } = filterLandingGroups(data, options);
   const summary = trunk ? fields([
     ["branch", code(trunk.branch)], ["commit", code(trunk.commit)],
     ["checks", t("checkTotals", { passed: escapeHtml(trunk.passed), failed: escapeHtml(trunk.failed), notEvaluated: escapeHtml(trunk.not_evaluated) })],
@@ -137,6 +220,10 @@ function renderLanding(data, now = Date.now(), options) {
     ["batchRan", batchRan(incident.batch_ran_check)], ["affected", escapeHtml(incident.affected_count)],
     ["opened", formatAge(incident.age, now, options)],
   ]) : `<p class="muted">${t(data.data_status === "ready" ? "noIncident" : "noKnownIncident")}</p>`;
+  const accountOptions = [`<option value="">${t("accountFilterAll")}</option>`,
+    ...accounts.map(value => `<option value="${encodeURIComponent(value)}" dir="auto"${value === account ? " selected" : ""}>${t("accountFilterOption", { account: escapeHtml(plainText(value)) })}</option>`)].join("");
+  const repoOptions = [`<option value="">${t("repositoryFilterAll")}</option>`,
+    ...repositories.map(value => `<option value="${encodeURIComponent(value)}" dir="auto"${value === repository ? " selected" : ""}>${t("repositoryFilterOption", { repository: escapeHtml(plainText(value)) })}</option>`)].join("");
   return `
     <div class="overview">
       <section class="notice state-${verdict(trunk?.verdict)[2]}" aria-labelledby="trunkState-heading">
@@ -146,18 +233,20 @@ function renderLanding(data, now = Date.now(), options) {
     </div>
     <section aria-labelledby="changes-heading">
       ${sectionHeading("changes", "section-title")}
-      <div class="sections">${BUCKETS.map(([key, text, glyph, tone]) => {
-        const rows = groups.get(key) ?? [];
-        return `<section class="card bucket" aria-labelledby="${key}-heading">
-          <h3 id="${key}-heading">${label([text, glyph, tone])}<span class="count">${t("groupCount", { count: rows.length })}</span></h3>
-          ${rows.length ? `<ul class="rows" role="list">${rows.map(row => `<li class="change">
-            <div><strong>${safeText(row.change)}</strong>
-            <span class="meta">${t("rowAccount", { account: safeText(row.account) })}</span>
-            <span class="meta">${t("rowRepository", { repository: safeText(row.repository) })}</span></div>
-            <div>${safeText(row.reason)}</div><div class="meta">${formatAge(row.age, now, options)}</div>
-          </li>`).join("")}</ul>` : `<p class="muted">${t("noChanges")}</p>`}
-        </section>`;
-      }).join("")}</div>
+      <div id="landing-summary" class="bucket-summary" role="group" aria-label="${escapeHtml(t("bucketSummaryLabel"))}">${renderLandingSummary(filtered)}</div>
+      <div id="landing-filters" class="filter-bar" role="search" aria-label="${escapeHtml(t("filterChanges"))}">
+        <div class="filter-controls">
+          <label class="sr-only" for="landing-search">${t("searchChangesLabel")}</label>
+          <input id="landing-search" class="filter-input" type="search" value="${escapeHtml(query)}" placeholder="${escapeHtml(t("searchChangesPlaceholder"))}" autocomplete="off">
+          <label class="sr-only" for="landing-account-filter">${t("accountFilterLabel")}</label>
+          <select id="landing-account-filter" class="filter-select">${accountOptions}</select>
+          <label class="sr-only" for="landing-repo-filter">${t("repositoryFilterLabel")}</label>
+          <select id="landing-repo-filter" class="filter-select">${repoOptions}</select>
+          <button type="button" id="landing-clear-filters" class="filter-clear"${hasFilters ? "" : " disabled"}>${t("clearFilters")}</button>
+        </div>
+        <span class="sort-indicator meta">${t("sortedOldestFirst")}</span>
+      </div>
+      <div id="landing-buckets" class="sections">${renderLandingBuckets(filtered, now, options, hasFilters)}</div>
     </section>`;
 }
 
@@ -615,9 +704,48 @@ function start() {
   let returnFocusId;
   let results = [];
   let selected = -1;
+  const landingState = {
+    query: "",
+    account: "",
+    repository: "",
+    expandedBuckets: new Set(),
+    collapsedBuckets: new Set(),
+  };
+
+  function landingOptions() {
+    return { showUtc, ...landingState };
+  }
 
   function announce(key, params) {
     announcer.textContent = t(key, params);
+  }
+
+  function updateLandingResults(announceMode = "") {
+    const data = cache.get(0);
+    if (!data || data.data_status === "empty") return;
+    const { filtered, total, matching, hasFilters } = filterLandingGroups(data, landingState);
+    const summaryEl = document.getElementById("landing-summary");
+    const bucketsEl = document.getElementById("landing-buckets");
+    const clearButton = document.getElementById("landing-clear-filters");
+    if (summaryEl) summaryEl.innerHTML = renderLandingSummary(filtered);
+    if (bucketsEl) bucketsEl.innerHTML = renderLandingBuckets(filtered, Date.now(), landingOptions(), hasFilters);
+    if (clearButton) clearButton.disabled = !hasFilters;
+    if (announceMode === "clear") announce("filtersCleared", { total });
+    else if (announceMode === "filter") {
+      if (matching === 0) announce("noFilteredChanges", { total });
+      else if (matching === 1) announce("filteredOneChange", { total });
+      else announce("filteredChanges", { matching, total });
+    }
+  }
+
+  function jumpToBucket(key) {
+    if (landingState.collapsedBuckets.has(key)) {
+      landingState.collapsedBuckets.delete(key);
+      updateLandingResults();
+    }
+    const heading = document.getElementById(`${key}-heading`);
+    heading?.scrollIntoView?.({ block: "nearest" });
+    heading?.focus();
   }
 
   function paint() {
@@ -645,7 +773,9 @@ function start() {
         if (focused) (document.getElementById(focused.id) ?? panel).focus();
       }
     } else {
-      const markupView = repositories ? renderRepositories(data) : renderers[active](data, Date.now(), { showUtc });
+      const markupView = repositories
+        ? renderRepositories(data)
+        : renderers[active](data, Date.now(), active === 0 ? landingOptions() : { showUtc });
       if (content.innerHTML !== markupView) {
         const focused = content.contains(document.activeElement) ? document.activeElement : null;
         content.innerHTML = markupView;
@@ -790,9 +920,10 @@ function start() {
     }));
     const sections = SECTIONS[active].flatMap(key => {
       const id = `${key}-heading`;
+      const labelKey = key === "unknown" ? "unknownBucket" : key;
       return document.getElementById(id) ? [{
-        label: t("jumpTo", { section: t(key) }),
-        run: () => document.getElementById(id)?.focus(),
+        label: t("jumpTo", { section: t(labelKey) }),
+        run: () => BUCKET_KEYS.has(key) ? jumpToBucket(key) : document.getElementById(id)?.focus(),
       }] : [];
     });
     return [...views, ...sections,
@@ -856,6 +987,65 @@ function start() {
     if (!command) return;
     closePalette();
     command.run();
+  }
+
+  const landingPanel = panels[0];
+  if (landingPanel) {
+    landingPanel.addEventListener("input", event => {
+      if (event.target?.id !== "landing-search") return;
+      landingState.query = event.target.value;
+      updateLandingResults("filter");
+    });
+    landingPanel.addEventListener("change", event => {
+      const target = event.target;
+      if (target?.id === "landing-account-filter") {
+        landingState.account = target.value ? decodeURIComponent(target.value) : "";
+        updateLandingResults("filter");
+      } else if (target?.id === "landing-repo-filter") {
+        landingState.repository = target.value ? decodeURIComponent(target.value) : "";
+        updateLandingResults("filter");
+      }
+    });
+    landingPanel.addEventListener("click", event => {
+      const target = event.target;
+      const jump = target?.dataset?.bucketJump ? target : target?.closest?.("[data-bucket-jump]");
+      if (jump?.dataset?.bucketJump) {
+        jumpToBucket(jump.dataset.bucketJump);
+        return;
+      }
+      const collapse = target?.dataset?.bucketCollapse ? target : target?.closest?.("[data-bucket-collapse]");
+      if (collapse?.dataset?.bucketCollapse) {
+        const key = collapse.dataset.bucketCollapse;
+        if (landingState.collapsedBuckets.has(key)) landingState.collapsedBuckets.delete(key);
+        else landingState.collapsedBuckets.add(key);
+        updateLandingResults();
+        document.getElementById(`bucket-collapse-${key}`)?.focus();
+        return;
+      }
+      const expandRows = target?.dataset?.bucketExpandRows ? target : target?.closest?.("[data-bucket-expand-rows]");
+      if (expandRows?.dataset?.bucketExpandRows) {
+        const key = expandRows.dataset.bucketExpandRows;
+        if (landingState.expandedBuckets.has(key)) landingState.expandedBuckets.delete(key);
+        else landingState.expandedBuckets.add(key);
+        updateLandingResults();
+        document.getElementById(`bucket-rows-${key}`)?.focus();
+        return;
+      }
+      const clear = target?.id === "landing-clear-filters" ? target : target?.closest?.("#landing-clear-filters");
+      if (clear?.id === "landing-clear-filters") {
+        landingState.query = "";
+        landingState.account = "";
+        landingState.repository = "";
+        const searchInput = document.getElementById("landing-search");
+        const accountSelect = document.getElementById("landing-account-filter");
+        const repoSelect = document.getElementById("landing-repo-filter");
+        if (searchInput) searchInput.value = "";
+        if (accountSelect) accountSelect.value = "";
+        if (repoSelect) repoSelect.value = "";
+        updateLandingResults("clear");
+        searchInput?.focus();
+      }
+    });
   }
 
   commandsButton.addEventListener("click", openPalette);

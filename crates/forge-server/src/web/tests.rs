@@ -396,6 +396,106 @@ fn landing_prioritizes_groups_and_retains_required_row_data() {
 }
 
 #[test]
+fn landing_sorts_bucket_rows_oldest_first_with_unknown_age_last_and_deterministic_ties() {
+    let landing = LandingView {
+        data_status: DataStatus::Ready,
+        changes: vec![
+            ChangeRow {
+                bucket: ChangeBucket::Decide,
+                change: "PR #300".into(),
+                account: "alice".into(),
+                repository: "org/b".into(),
+                reason: "unknown age b".into(),
+                age: None,
+            },
+            ChangeRow {
+                bucket: ChangeBucket::Decide,
+                change: "PR #210".into(),
+                account: "alice".into(),
+                repository: "org/z".into(),
+                reason: "tie repo z".into(),
+                age: Some(2_000),
+            },
+            ChangeRow {
+                bucket: ChangeBucket::Decide,
+                change: "PR #210".into(),
+                account: "bob".into(),
+                repository: "org/a".into(),
+                reason: "tie repo a".into(),
+                age: Some(2_000),
+            },
+            ChangeRow {
+                bucket: ChangeBucket::Decide,
+                change: "PR #205".into(),
+                account: "carol".into(),
+                repository: "org/c".into(),
+                reason: "tie change earlier".into(),
+                age: Some(2_000),
+            },
+            ChangeRow {
+                bucket: ChangeBucket::Decide,
+                change: "PR #199".into(),
+                account: "dave".into(),
+                repository: "org/a".into(),
+                reason: "oldest".into(),
+                age: Some(1_000),
+            },
+            ChangeRow {
+                bucket: ChangeBucket::Decide,
+                change: "PR #250".into(),
+                account: "erin".into(),
+                repository: "org/a".into(),
+                reason: "unknown age a".into(),
+                age: None,
+            },
+            ChangeRow {
+                bucket: ChangeBucket::Repair,
+                change: "PR #402".into(),
+                account: "alice".into(),
+                repository: "org/a".into(),
+                reason: "newer repair".into(),
+                age: Some(5_000),
+            },
+            ChangeRow {
+                bucket: ChangeBucket::Repair,
+                change: "PR #401".into(),
+                account: "alice".into(),
+                repository: "org/a".into(),
+                reason: "older repair".into(),
+                age: Some(3_000),
+            },
+        ],
+        ..Default::default()
+    };
+    let json = landing.to_json();
+    let decide = json["groups"][0]["changes"].as_array().unwrap();
+    let decide_order: Vec<_> = decide
+        .iter()
+        .map(|row| {
+            (
+                row["change"].as_str().unwrap(),
+                row["repository"].as_str().unwrap(),
+                row["age"].as_i64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        decide_order,
+        vec![
+            ("PR #199", "org/a", Some(1_000)),
+            ("PR #205", "org/c", Some(2_000)),
+            ("PR #210", "org/a", Some(2_000)),
+            ("PR #210", "org/z", Some(2_000)),
+            ("PR #250", "org/a", None),
+            ("PR #300", "org/b", None),
+        ]
+    );
+    let repair = json["groups"][1]["changes"].as_array().unwrap();
+    assert_eq!(repair[0]["change"], "PR #401");
+    assert_eq!(repair[1]["change"], "PR #402");
+}
+
+#[test]
 fn trunk_preserves_verdict_history_breakages_and_exposure() {
     let fixture = snapshot();
     let view = Views::from_json(&fixture).unwrap().trunk.to_json();

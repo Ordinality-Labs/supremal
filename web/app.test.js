@@ -105,7 +105,7 @@ test("untrusted text is escaped in both text and attributes; dates show local ti
   const row = { change: untrusted, account: untrusted, repository: untrusted, reason: untrusted, age: 0 };
   const html = renderLanding({ ...landing, groups: [{ bucket: "decide", changes: [row] }] }, 90000);
   assert.doesNotMatch(html, /<img/);
-  assert.equal(html.split(safe).length - 1, 4);
+  assert.equal(html.split(safe).length - 1, 6);
   const check = { ...trunk.checks[0], name: untrusted, history: [{ commit: untrusted, verdict: "pass", age: 0 }] };
   const trunkHtml = renderTrunk({ ...trunk, checks: [check] });
   assert.ok(trunkHtml.includes(`title="${safe}: Pass"`));
@@ -121,16 +121,28 @@ test("untrusted text is escaped in both text and attributes; dates show local ti
 test("200 changes render in under 1 second p95", t => {
   const groups = landing.groups.map(group => ({ ...group, changes: Array(50).fill(group.changes[0]) }));
   const large = { ...landing, groups };
-  const timings = Array.from({ length: 20 }, () => {
+  const allExpanded = { expandedBuckets: new Set(["decide", "repair", "wait", "unknown"]) };
+  const defaultTimings = Array.from({ length: 20 }, () => {
     const start = performance.now();
     const html = renderLanding(large, now);
+    const elapsed = performance.now() - start;
+    assert.equal(html.match(/class="change"/g).length, 20);
+    assert.equal((html.match(/Show all 50 changes/g) ?? []).length, 4);
+    assert.equal((html.match(/class="summary-count">\(50\)/g) ?? []).length, 4);
+    return elapsed;
+  }).sort((a, b) => a - b);
+  const expandedTimings = Array.from({ length: 20 }, () => {
+    const start = performance.now();
+    const html = renderLanding(large, now, allExpanded);
     const elapsed = performance.now() - start;
     assert.equal(html.match(/class="change"/g).length, 200);
     return elapsed;
   }).sort((a, b) => a - b);
-  const p95 = timings[18];
-  t.diagnostic(`200-change markup p95: ${p95.toFixed(1)} ms`);
-  assert.ok(p95 < 1000);
+  const defaultP95 = defaultTimings[18];
+  const expandedP95 = expandedTimings[18];
+  t.diagnostic(`200-change default capped p95: ${defaultP95.toFixed(1)} ms; expanded p95: ${expandedP95.toFixed(1)} ms`);
+  assert.ok(defaultP95 < 1000);
+  assert.ok(expandedP95 < 1000);
 });
 
 test("bidi controls are visible, escaped and described in RTL and mixed-script text", () => {
@@ -320,15 +332,49 @@ function keyboardFixture(t, views = { landing, trunk }) {
       content.ownerDocument = dom;
       content.append = (...children) => content.children.push(...children);
     }
+    function parseHtmlElements(container, html) {
+      for (const child of container.children) {
+        child.isConnected = false;
+        if (child.id) elements.delete(child.id);
+        for (const nested of child.children ?? []) {
+          nested.isConnected = false;
+          if (nested.id) elements.delete(nested.id);
+        }
+      }
+      const created = [];
+      for (const match of html.matchAll(/<(h[23]|div|input|select|button)\b([^>]*)>/g)) {
+        const [, tag, attrs] = match;
+        const id = attrs.match(/\bid="([^"]+)"/)?.[1] ?? "";
+        const dataJump = attrs.match(/\bdata-bucket-jump="([^"]+)"/)?.[1];
+        const dataCollapse = attrs.match(/\bdata-bucket-collapse="([^"]+)"/)?.[1];
+        const dataExpand = attrs.match(/\bdata-bucket-expand-rows="([^"]+)"/)?.[1];
+        if (!id && !dataJump && !dataCollapse && !dataExpand) continue;
+        const el = new Element(id, container, tag === "input" || tag === "select");
+        el.tagName = tag;
+        el.dataset = {};
+        if (dataJump) el.dataset.bucketJump = dataJump;
+        if (dataCollapse) el.dataset.bucketCollapse = dataCollapse;
+        if (dataExpand) el.dataset.bucketExpandRows = dataExpand;
+        const ariaExpanded = attrs.match(/\baria-expanded="([^"]+)"/)?.[1];
+        if (ariaExpanded != null) el.setAttribute("aria-expanded", ariaExpanded);
+        if (id === "landing-summary" || id === "landing-buckets") {
+          Object.defineProperty(el, "innerHTML", {
+            get: () => el.html ?? "",
+            set(inner) {
+              el.html = inner;
+              el.children = parseHtmlElements(el, inner);
+            },
+          });
+        }
+        created.push(el);
+      }
+      return created;
+    }
     Object.defineProperty(content, "innerHTML", {
       get: () => content.html ?? "",
       set(html) {
         content.html = html;
-        for (const heading of content.children) {
-          heading.isConnected = false;
-          elements.delete(heading.id);
-        }
-        content.children = Array.from(html.matchAll(/<h2 id="([^"]+)"/g), ([, id]) => new Element(id, content));
+        content.children = parseHtmlElements(content, html);
       },
     });
     tab.setAttribute("aria-controls", panel.id);
@@ -394,7 +440,7 @@ test("keyboard palette filters commands, tracks selection, traps focus and runs 
   key(trigger, "k", { ctrlKey: true });
   assert.equal(dialog.open, true);
   assert.equal(document.activeElement, search);
-  assert.equal(matches.textContent, "9 matching commands");
+  assert.equal(matches.textContent, "13 matching commands");
   assert.equal(list.children[0].getAttribute("role"), "option");
   assert.equal(search.getAttribute("aria-activedescendant"), list.children[0].id);
   key(search, "ArrowDown");
@@ -435,6 +481,111 @@ test("keyboard palette filters commands, tracks selection, traps focus and runs 
   assert.equal(dialog.open, false);
   assert.equal(document.activeElement, get("trunkState-heading"));
   assert.equal(get("landing-panel").hidden, false);
+});
+
+test("Landing filters, summary jump strip, capped previews, collapse toggles, and command-palette bucket jumps work end-to-end", async t => {
+  const many = {
+    ...landing,
+    groups: [
+      {
+        bucket: "decide",
+        count: 7,
+        changes: Array.from({ length: 7 }, (_, i) => ({
+          change: `PR #${300 + i}`,
+          account: i % 2 === 0 ? "工程 & QA" : "maintainer",
+          repository: i % 2 === 0 ? "例/forge" : "example/forge",
+          reason: i === 0 ? "Urgent approval needed" : `Routine decision ${i}`,
+          age: now - (7 - i) * 60_000,
+        })),
+      },
+      {
+        bucket: "repair",
+        count: 6,
+        changes: Array.from({ length: 6 }, (_, i) => ({
+          change: `PR #400${i}`,
+          account: "maintainer",
+          repository: "example/forge",
+          reason: `Fix failure ${i}`,
+          age: now - (6 - i) * 60_000,
+        })),
+      },
+      {
+        bucket: "wait",
+        count: 1,
+        changes: [{ change: "PR #500", account: "release-bot", repository: "core/runtime", reason: "Waiting on CI", age: now - 30_000 }],
+      },
+      {
+        bucket: "unknown",
+        count: 1,
+        changes: [{ change: "PR #600", account: "release-bot", repository: "core/runtime", reason: "No observation", age: null }],
+      },
+    ],
+  };
+  const { get, document, key, settle } = keyboardFixture(t, { landing: many, trunk });
+  await settle();
+  const content = get("landing-panel").querySelector(".content");
+  // Initial capped render shows 5 rows in Decide, 5 in Repair, 1 in Wait, 1 in Unknown = 12 rows.
+  assert.equal((content.innerHTML.match(/class="change"/g) ?? []).length, 12);
+  assert.match(content.innerHTML, /Show all 7 changes/);
+  assert.match(content.innerHTML, /Show all 6 changes/);
+  assert.match(content.innerHTML, /Sorted: Oldest stuck first/);
+  assert.equal(get("bucket-collapse-decide").getAttribute("aria-expanded"), "true");
+
+  // Search filters rows, updates summary strip counts, and announces in #live-announcer.
+  const searchInput = get("landing-search");
+  searchInput.value = "Urgent approval";
+  searchInput.dispatch("input");
+  const live = get("live-announcer");
+  assert.equal(live.textContent, "Showing 1 of 15 changes.");
+  assert.match(get("landing-summary").innerHTML, /Decide.*\(1\).*Repair.*\(0\)/s);
+  assert.equal((get("landing-buckets").innerHTML.match(/class="change"/g) ?? []).length, 1);
+
+  // Account filter narrows across buckets, and Show all N preserves active filter.
+  searchInput.value = "";
+  searchInput.dispatch("input");
+  const accountSelect = get("landing-account-filter");
+  accountSelect.value = encodeURIComponent("maintainer");
+  accountSelect.dispatch("change");
+  assert.equal(live.textContent, "Showing 9 of 15 changes.");
+  assert.match(get("landing-summary").innerHTML, /Decide.*\(3\).*Repair.*\(6\).*Wait.*\(0\)/s);
+  assert.equal((get("landing-buckets").innerHTML.match(/class="change"/g) ?? []).length, 8);
+  get("bucket-rows-repair").dispatch("click");
+  assert.equal((get("landing-buckets").innerHTML.match(/class="change"/g) ?? []).length, 9);
+  assert.match(get("landing-buckets").innerHTML, /Show fewer/);
+  assert.equal(document.activeElement, get("bucket-rows-repair"));
+
+  // Clear filters restores all 15 changes and announces.
+  get("landing-clear-filters").dispatch("click");
+  assert.equal(live.textContent, "Filters cleared. Showing all 15 changes.");
+  assert.match(get("landing-summary").innerHTML, /Decide.*\(7\).*Repair.*\(6\).*Wait.*\(1\).*Unknown.*\(1\)/s);
+  assert.equal(document.activeElement, searchInput);
+
+  // Collapse hides bucket rows while keeping header/count visible; command-palette jump expands & focuses heading.
+  get("bucket-collapse-wait").dispatch("click");
+  assert.equal(get("bucket-collapse-wait").getAttribute("aria-expanded"), "false");
+  assert.match(get("landing-buckets").innerHTML, /id="bucket-body-wait" class="bucket-body" hidden>/);
+  assert.doesNotMatch(get("landing-buckets").innerHTML, /Waiting on CI/);
+
+  // Command palette lists jump commands for all 4 buckets and auto-expands collapsed Wait bucket.
+  key(get("commands-button"), "k", { ctrlKey: true });
+  const paletteSearch = get("command-search");
+  paletteSearch.value = "Wait";
+  paletteSearch.dispatch("input");
+  assert.equal(get("command-options").children[0].textContent, "Go to Wait · Blocked or in progress");
+  key(paletteSearch, "Enter");
+  assert.equal(get("bucket-collapse-wait").getAttribute("aria-expanded"), "true");
+  assert.match(get("landing-buckets").innerHTML, /Waiting on CI/);
+  assert.equal(document.activeElement, get("wait-heading"));
+  assert.equal(get("wait-heading").scrolled, true);
+
+  // Summary strip jump button expands collapsed Unknown bucket and focuses its heading.
+  get("bucket-collapse-unknown").dispatch("click");
+  assert.equal(get("bucket-collapse-unknown").getAttribute("aria-expanded"), "false");
+  const unknownJump = get("landing-summary").children.find(el => el.dataset?.bucketJump === "unknown");
+  unknownJump.dispatch("click");
+  assert.equal(get("bucket-collapse-unknown").getAttribute("aria-expanded"), "true");
+  assert.equal(document.activeElement, get("unknown-heading"));
+  assert.equal(get("unknown-heading").scrolled, true);
 });
 
 test("view shortcuts, refresh, UTC, and skip work without stealing editing keys", async t => {
