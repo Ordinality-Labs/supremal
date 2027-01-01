@@ -1,0 +1,74 @@
+{
+  "trunk": {
+    "exit": 0,
+    "response": {
+      "command": "trunk",
+      "data": {
+        "checks": [],
+        "health": "unknown",
+        "host_gate": "unknown",
+        "reason": "no_observations"
+      },
+      "ok": true,
+      "schema": "ordinality.forge.v1"
+    }
+  },
+  "next": {
+    "exit": 0,
+    "response": {
+      "command": "next",
+      "data": {
+        "has_more": false,
+        "items": [],
+        "next_cursor": null,
+        "partial": false,
+        "shown": 0,
+        "total": 0
+      },
+      "ok": true,
+      "schema": "ordinality.forge.v1"
+    }
+  },
+  "incident": {
+    "exit": 0,
+    "response": {
+      "command": "incident",
+      "data": {
+        "has_more": false,
+        "items": [],
+        "next_cursor": null,
+        "open_incidents": []
+      },
+      "ok": true,
+      "schema": "ordinality.forge.v1"
+    }
+  },
+  "mcp_forge_trunk": {
+    "exit": 0,
+    "response": {
+      "schema": "ordinality.forge.v1",
+      "command": "trunk",
+      "ok": true,
+      "data": {
+        "health": "unknown",
+        "host_gate": "unknown",
+        "checks": [],
+        "reason": "no_observations"
+      }
+    }
+  },
+  "http_trunk": {
+    "status": 200,
+    "response": {
+      "command": "trunk",
+      "data": {
+        "checks": [],
+        "health": "unknown",
+        "host_gate": "unknown",
+        "reason": "no_observations"
+      },
+      "ok": true,
+      "schema": "ordinality.forge.v1"
+    }
+  }
+}

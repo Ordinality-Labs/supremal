@@ -1,0 +1,9 @@
+{
+  "schema": "supremal.f1-trial.v1",
+  "repository": null,
+  "supremal_revision": null,
+  "days": [],
+  "mcp": {"agent": null, "feedback": null, "evidence": null},
+  "operator": {"name": null, "keep_running": null, "reason": null, "evidence": null},
+  "staged_breakage": null
+}

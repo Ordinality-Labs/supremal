@@ -26,4 +26,6 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo build --locked --workspace
+      - name: Check F1 live-trial evidence rules
+        run: python -m unittest scripts.test_f1_gate -v
       - run: cargo nextest run --locked --workspace --no-tests fail

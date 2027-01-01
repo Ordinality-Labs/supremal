@@ -5,6 +5,7 @@
 - [Threat model](threat-model.md): assets, trust boundaries, protections, evidence, and security approval gates.
 - [Evidence](evidence.md): the Ordinality replay and what it showed about landing time.
 - [Baseline](baseline.md): the pre-fix time-to-verified-landing baseline and Design section 19 status (ORD-7).
+- [F1 live trial](f1-live-trial.md): seven-day evidence ledger, assessment and current readiness (ORD-20).
 
 See also [Forgejo and Gitea](forgejo-gitea.md), [Azure DevOps](azure-devops.md),
 [merge gate setup](merge-gate.md), [sandboxed checks](sandbox.md), and [export bundle format](export-format.md).
