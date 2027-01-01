@@ -39,6 +39,10 @@ impl Work {
         self.repository.trim().to_ascii_lowercase()
     }
 
+    pub fn normalized_target(&self) -> String {
+        self.target.trim().to_ascii_lowercase()
+    }
+
     pub fn valid(&self) -> bool {
         !self.repository.trim().is_empty() && !self.target.trim().is_empty()
     }
@@ -170,7 +174,7 @@ pub fn authorize_agent(
     if actor.role != ActorRole::Agent
         || actor.name != delegation.agent
         || work.scope != delegation.work.scope
-        || work.target != delegation.work.target
+        || work.normalized_target() != delegation.work.normalized_target()
         || work.normalized_repository() != delegation.work.normalized_repository()
     {
         return Err(Refusal::DelegationMismatch);
@@ -259,5 +263,52 @@ mod tests {
         let err = authorize_agent(actor, &work, Some((&delegation, 0, Some(40))), 50).unwrap_err();
         assert_eq!(err, Refusal::DelegationRevoked);
         assert_eq!(err.code(), "delegation_revoked");
+    }
+
+    #[test]
+    fn work_normalizes_target_by_trimming_and_ascii_lowercasing() {
+        let work = Work {
+            scope: Scope::Incident,
+            repository: " Org/Repo ".into(),
+            target: " INC-42/Café ".into(),
+        };
+        assert_eq!(work.normalized_target(), "inc-42/café");
+    }
+
+    #[test]
+    fn authorize_agent_matches_target_case_and_whitespace_variants() {
+        let actor = Actor {
+            name: "bot",
+            role: ActorRole::Agent,
+        };
+        let delegation = Delegation {
+            id: "d1".into(),
+            agent: "bot".into(),
+            work: Work {
+                scope: Scope::Incident,
+                repository: " Org/Repo ".into(),
+                target: " INC-42 ".into(),
+            },
+            expires_at_ms: 100,
+            max_attempts: 2,
+        };
+        let variant = Work {
+            scope: Scope::Incident,
+            repository: "org/repo".into(),
+            target: "inc-42".into(),
+        };
+        let different = Work {
+            scope: Scope::Incident,
+            repository: "org/repo".into(),
+            target: "inc-43".into(),
+        };
+        assert_eq!(
+            authorize_agent(actor, &variant, Some((&delegation, 0, None)), 10),
+            Ok(100)
+        );
+        assert_eq!(
+            authorize_agent(actor, &different, Some((&delegation, 0, None)), 10),
+            Err(Refusal::DelegationMismatch)
+        );
     }
 }
