@@ -312,14 +312,24 @@ test("both token themes meet AA for all used foregrounds and component boundarie
 
 test("view landmarks, section headings, live regions and accessibility styles are present", () => {
   assert.match(index, /<a class="skip" href="#landing-panel" data-message="skip">.*<header.*role="tablist" data-label="forgeViews".*<main/s);
-  for (const view of ["landing", "trunk", "reviews"]) {
+  for (const view of ["landing", "trunk", "reviews", "repositories"]) {
     assert.match(index, new RegExp(`role="tab" id="${view}-tab" aria-controls="${view}-panel"`));
     assert.match(index, new RegExp(`id="${view}-panel" role="tabpanel" aria-labelledby="${view}-tab" tabindex="0"[^>]*>\\s*<h1 data-message="${view}">`));
   }
   assert.match(index, /id="live-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"/);
   assert.match(index, /id="command-palette" role="dialog" aria-modal="true" aria-labelledby="command-title"/);
+  assert.match(index, /id="repo-confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="repo-confirm-title" aria-describedby="repo-confirm-message"/);
   assert.match(index, /<label for="command-search" data-message="searchCommands">.*role="combobox" aria-expanded="true" aria-controls="command-options".*id="command-matches" role="status".*id="command-options" role="listbox"/s);
-  for (const html of [renderLanding(landing), renderTrunk(trunk)]) {
+  const repoPanel = index.match(/<div id="repositories-panel"[^]*?<\/div>\s*<\/main>/)[0];
+  const repoSample = renderRepositories({
+    actor: "local",
+    items: [{ id: "a1", owner: "local", name: "demo", state: "active", visibility: "private", description: "desc", size_bytes: 10 }],
+  });
+  assert.match(repoSample, /<ul class="repo-list" role="list">/);
+  assert.match(repoSample, /<h3 id="repo-heading-a1" tabindex="-1">/);
+  assert.doesNotMatch(repoSample, /<h2\b/);
+  const repoCombined = repoPanel.replace('<div class="content"></div>', `<div class="content">${repoSample}</div>`);
+  for (const html of [renderLanding(landing), renderTrunk(trunk), repoCombined]) {
     let level = 1;
     for (const [, heading] of html.matchAll(/<h([1-6])\b/g)) {
       assert.ok(Number(heading) <= level + 1);
@@ -331,12 +341,16 @@ test("view landmarks, section headings, live regions and accessibility styles ar
     }
   }
   assert.match(css, /:focus-visible\s*\{\s*outline:/);
+  assert.match(css, /#repositories-panel input:not\(\[type="checkbox"\]\)\s*\{[^}]*min-height:\s*2\.75rem;[^}]*border:\s*1px solid var\(--border\);/s);
+  assert.match(css, /#repositories-panel label\.repo-toggle\s*\{[^}]*min-height:\s*2\.75rem;/s);
+  assert.match(css, /#repositories-panel input\[type="checkbox"\]\s*\{[^}]*width:\s*1\.5rem;[^}]*height:\s*1\.5rem;/s);
+  assert.match(css, /#repositories-panel button, #repo-confirm-dialog button\s*\{[^}]*min-height:\s*2\.75rem;/s);
   assert.match(css, /prefers-reduced-motion: reduce.*animation: none.*transition: none.*scroll-behavior: auto/s);
-  assert.match(css, /prefers-contrast: more.*outline-width: 4px/s);
-  assert.match(css, /forced-colors: active.*outline-color: Highlight.*CanvasText.*ButtonBorder/s);
+  assert.match(css, /prefers-contrast: more[^}]*\.repo-list > li[^}]*#repo-confirm-dialog[^}]*#repositories-panel input[^}]*border-width:\s*2px;.*outline-width: 4px/s);
+  assert.match(css, /forced-colors: active.*outline-color: Highlight.*\.repo-list > li.*#repo-confirm-dialog.*#repositories-panel input.*CanvasText.*ButtonBorder/s);
 });
 
-function keyboardFixture(t, views = { landing, trunk }, { onLine = true, localStorage } = {}) {
+function keyboardFixture(t, views = { landing, trunk }, { onLine = true, localStorage, fetchHandler } = {}) {
   const elements = new Map();
   const calls = [];
   let fail = false;
@@ -350,13 +364,34 @@ function keyboardFixture(t, views = { landing, trunk }, { onLine = true, localSt
       this.children = [];
       this.attributes = new Map();
       this.listeners = new Map();
+      this.dataset = {};
       this.textContent = "";
       this.value = "";
       this.checked = true;
+      this.disabled = false;
       this.innerHTML = "";
       if (id) elements.set(id, this);
     }
-    querySelector(selector) { return this.children.find(child => child.selector === selector); }
+    matches(selector) {
+      if (this.selector === selector) return true;
+      if (selector === '[aria-invalid="true"]') return this.getAttribute("aria-invalid") === "true";
+      if (selector === 'button[type="submit"]') return this.tagName === "button" && this.type === "submit";
+      const inputMatch = selector.match(/^input\[name="([^"]+)"\]$/);
+      if (inputMatch) return this.tagName === "input" && this.name === inputMatch[1];
+      return false;
+    }
+    querySelectorAll(selector) {
+      const matched = [];
+      const visit = node => {
+        for (const child of node.children ?? []) {
+          if (child.matches?.(selector)) matched.push(child);
+          visit(child);
+        }
+      };
+      visit(this);
+      return matched;
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
     contains(target) { return target === this || (!!target?.parent && this.contains(target.parent)); }
     closest(selector) {
       if (selector === "[hidden]") return this.hidden ? this : this.parent?.closest(selector);
@@ -373,15 +408,62 @@ function keyboardFixture(t, views = { landing, trunk }, { onLine = true, localSt
       return event;
     }
     bubble(type, event) { this.listeners.get(type)?.(event); this.parent?.bubble(type, event); }
-    setAttribute(name, value) { this.attributes.set(name, value); }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
     getAttribute(name) { return this.attributes.get(name) ?? null; }
     removeAttribute(name) { this.attributes.delete(name); }
     focus() { document.activeElement = this; }
     showModal() { this.open = true; }
     close() { this.open = false; }
+    reset() {
+      for (const child of this.children) {
+        if (child.tagName === "input") {
+          if (child.type === "checkbox") child.checked = false;
+          else child.value = "";
+        }
+      }
+    }
     replaceChildren(...children) { this.children = children; }
     scrollIntoView() { this.scrolled = true; }
   }
+  const disconnectSubtree = node => {
+    for (const child of node.children) {
+      child.isConnected = false;
+      if (child.id) elements.delete(child.id);
+      disconnectSubtree(child);
+    }
+  };
+  const parseRepoContent = (content, html) => {
+    const parsed = [];
+    for (const [, id] of html.matchAll(/<h3 id="([^"]+)"/g)) {
+      const heading = new Element(id, content);
+      heading.tagName = "h3";
+      parsed.push(heading);
+    }
+    for (const [, attrs, body] of html.matchAll(/<form\s+([^>]+)>([\s\S]*?)<\/form>/g)) {
+      const form = new Element("", content);
+      form.tagName = "form";
+      for (const [, key, val] of attrs.matchAll(/data-([\w-]+)="([^"]*)"/g)) {
+        const camel = key.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        form.dataset[camel] = val;
+      }
+      for (const [, inputAttrs] of body.matchAll(/<input\s+([^>]+)>/g)) {
+        const inputId = inputAttrs.match(/id="([^"]+)"/)?.[1] ?? "";
+        const input = new Element(inputId, form, true);
+        input.tagName = "input";
+        input.name = inputAttrs.match(/name="([^"]+)"/)?.[1] ?? "";
+        form.children.push(input);
+      }
+      for (const [, btnAttrs] of body.matchAll(/<button\s+([^>]+)>/g)) {
+        const btnId = btnAttrs.match(/id="([^"]+)"/)?.[1] ?? "";
+        const btn = new Element(btnId, form);
+        btn.tagName = "button";
+        btn.type = btnAttrs.match(/type="([^"]+)"/)?.[1] ?? "submit";
+        form.children.push(btn);
+      }
+      parsed.push(form);
+    }
+    return parsed;
+  };
   const document = new Element();
   const window = new Element();
   const location = { hash: "#/landing" };
@@ -397,6 +479,46 @@ function keyboardFixture(t, views = { landing, trunk }, { onLine = true, localSt
     status.selector = ".view-status";
     content.selector = ".content";
     panel.children.push(status, content);
+    if (view === "repositories") {
+      for (const id of ["repoCreate-heading", "repoShow-heading", "repoList-heading"]) {
+        const heading = new Element(id, panel);
+        heading.tagName = "h2";
+        panel.children.push(heading);
+      }
+      const createForm = new Element("repo-create-form", panel);
+      createForm.tagName = "form";
+      createForm.dataset = { repoAction: "create" };
+      const createName = new Element("repo-create-name", createForm, true);
+      createName.tagName = "input";
+      createName.name = "name";
+      const createDesc = new Element("repo-description", createForm, true);
+      createDesc.tagName = "input";
+      createDesc.name = "description";
+      const createPublic = new Element("repo-public", createForm, true);
+      createPublic.tagName = "input";
+      createPublic.type = "checkbox";
+      createPublic.name = "public";
+      createPublic.checked = false;
+      const createSubmit = new Element("repo-create-submit", createForm);
+      createSubmit.tagName = "button";
+      createSubmit.type = "submit";
+      createForm.children.push(createName, createDesc, createPublic, createSubmit);
+
+      const showForm = new Element("repo-show-form", panel);
+      showForm.tagName = "form";
+      showForm.dataset = { repoAction: "show" };
+      const findInput = new Element("repo-find", showForm, true);
+      findInput.tagName = "input";
+      findInput.name = "address";
+      const showSubmit = new Element("repo-show-submit", showForm);
+      showSubmit.tagName = "button";
+      showSubmit.type = "submit";
+      showForm.children.push(findInput, showSubmit);
+
+      const result = new Element("repo-result", panel);
+      result.selector = ".repo-result";
+      panel.children.push(createForm, showForm, result);
+    }
     if (view === "reviews") {
       content.ownerDocument = dom;
       content.append = (...children) => content.children.push(...children);
@@ -405,11 +527,12 @@ function keyboardFixture(t, views = { landing, trunk }, { onLine = true, localSt
       get: () => content.html ?? "",
       set(html) {
         content.html = html;
-        for (const heading of content.children) {
-          heading.isConnected = false;
-          elements.delete(heading.id);
+        disconnectSubtree(content);
+        if (view === "repositories") {
+          content.children = parseRepoContent(content, html);
+        } else {
+          content.children = Array.from(html.matchAll(/<h2 id="([^"]+)"/g), ([, id]) => new Element(id, content));
         }
-        content.children = Array.from(html.matchAll(/<h2 id="([^"]+)"/g), ([, id]) => new Element(id, content));
       },
     });
     tab.setAttribute("aria-controls", panel.id);
@@ -421,18 +544,41 @@ function keyboardFixture(t, views = { landing, trunk }, { onLine = true, localSt
   for (const id of ["command-search", "command-options", "command-matches", "command-close", "character-shortcuts"]) {
     new Element(id, dialog, id === "command-search");
   }
+  const confirmDialog = new Element("repo-confirm-dialog", document);
+  for (const id of ["repo-confirm-title", "repo-confirm-message", "repo-confirm-cancel", "repo-confirm-submit"]) {
+    new Element(id, confirmDialog);
+  }
   for (const id of ["live-announcer", "utc-toggle", "commands-button"]) new Element(id, document);
   document.querySelector = () => skip;
   document.querySelectorAll = selector => selector === '[role="tab"]' ? tabs : [];
   document.getElementById = id => elements.get(id) ?? null;
   document.createElement = () => new Element();
-  const fetch = async url => {
+  class MockFormData {
+    constructor(form) {
+      this.entries = new Map();
+      for (const child of form.children ?? []) {
+        if (child.tagName !== "input" || !child.name) continue;
+        if (child.type === "checkbox") {
+          if (child.checked) this.entries.set(child.name, "on");
+        } else {
+          this.entries.set(child.name, child.value);
+        }
+      }
+    }
+    get(name) { return this.entries.get(name) ?? null; }
+    has(name) { return this.entries.has(name); }
+  }
+  const fetch = async (url, options = {}) => {
     calls.push(url);
+    if (fetchHandler) {
+      const handled = await fetchHandler(url, options);
+      if (handled !== undefined) return handled;
+    }
     if (throwError) throw new Error("connection refused");
     const key = url.startsWith("/api/repos?") ? "repositories" : url.split("/").at(-1);
     return { ok: !fail, json: async () => structuredClone(views[key] ?? null) };
   };
-  for (const [key, value] of Object.entries({ document, window, location, history, navigator: { onLine }, fetch, localStorage })) {
+  for (const [key, value] of Object.entries({ document, window, location, history, navigator: { onLine }, fetch, localStorage, FormData: MockFormData })) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value, configurable: true });
     t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key]);
@@ -712,6 +858,323 @@ test("refresh preserves the Reviews workspace when the comparison has not change
   await settle();
   assert.match(get("live-announcer").textContent, /Could not refresh Reviews observations/);
   assert.equal(withClass(root, "review-path")[0].textContent, "changed.rs");
+});
+
+test("Repositories exposes section jumps in Ctrl+K and focuses each section heading", async t => {
+  const views = {
+    landing,
+    trunk,
+    repositories: {
+      data: {
+        actor: "local",
+        items: [{ id: "a1", owner: "local", name: "demo", state: "active", visibility: "private", description: "", size_bytes: 0 }],
+      },
+    },
+  };
+  const { get, document, key, settle } = keyboardFixture(t, views);
+  await settle();
+  key(get("landing-tab"), "4");
+  await settle();
+  assert.equal(get("repositories-panel").hidden, false);
+
+  for (const [query, label, headingId] of [
+    ["Create repository", "Go to Create repository", "repoCreate-heading"],
+    ["Find repository", "Go to Find repository", "repoShow-heading"],
+    ["Repository list", "Go to Repository list", "repoList-heading"],
+  ]) {
+    key(get("repositories-tab"), "k", { ctrlKey: true });
+    const search = get("command-search");
+    const options = get("command-options").children;
+    assert.ok(options.some(option => option.textContent === label), label);
+    search.value = query;
+    search.dispatch("input");
+    assert.equal(get("command-options").children[0].textContent, label);
+    key(search, "Enter");
+    assert.equal(get("command-palette").open, false);
+    assert.equal(document.activeElement, get(headingId));
+  }
+});
+
+test("Repositories delete uses in-page alertdialog with focus trap, shortcut blocking, and focus restoration", async t => {
+  let repo = { id: "r1", owner: "local", name: "alpha", state: "active", visibility: "private", description: "", size_bytes: 12 };
+  const views = {
+    landing,
+    trunk,
+    get repositories() { return { data: { actor: "local", items: [repo] } }; },
+  };
+  let deleteCalls = 0;
+  const { get, document, window, key, settle } = keyboardFixture(t, views, {
+    fetchHandler: async (url, options) => {
+      if (options.method === "DELETE") {
+        deleteCalls++;
+        repo = { ...repo, state: "deleted", purge_after_ms: now };
+        return { ok: true, json: async () => ({ data: repo }) };
+      }
+    },
+  });
+  window.confirm = () => assert.fail("window.confirm must not be called");
+  await settle();
+  key(get("landing-tab"), "4");
+  await settle();
+
+  const deleteBtn = get("repo-delete-r1");
+  const deleteForm = deleteBtn.parent;
+  const confirmDialog = get("repo-confirm-dialog");
+  const cancelBtn = get("repo-confirm-cancel");
+  const submitBtn = get("repo-confirm-submit");
+
+  deleteBtn.focus();
+  deleteForm.dispatch("submit", { submitter: deleteBtn });
+  assert.equal(confirmDialog.open, true);
+  assert.equal(get("repo-confirm-message").textContent, "Delete local/alpha? You can restore it for 30 days.");
+  assert.equal(document.activeElement, cancelBtn);
+  assert.equal(deleteCalls, 0);
+
+  // Global shortcuts must not fire while confirm dialog is open
+  assert.equal(key(cancelBtn, "1").defaultPrevented, false);
+  assert.equal(get("repositories-panel").hidden, false);
+  key(cancelBtn, "k", { ctrlKey: true });
+  assert.equal(get("command-palette").open, undefined);
+
+  // Tab and Shift+Tab trap focus inside the confirm dialog
+  key(cancelBtn, "Tab");
+  assert.equal(document.activeElement, submitBtn);
+  key(submitBtn, "Tab");
+  assert.equal(document.activeElement, cancelBtn);
+  key(cancelBtn, "Tab", { shiftKey: true });
+  assert.equal(document.activeElement, submitBtn);
+
+  // Escape cancels and restores focus to triggering delete button
+  key(submitBtn, "Escape");
+  await settle();
+  assert.equal(confirmDialog.open, false);
+  assert.equal(document.activeElement, deleteBtn);
+  assert.equal(deleteCalls, 0);
+
+  // Cancel button also restores focus to triggering delete button
+  deleteForm.dispatch("submit", { submitter: deleteBtn });
+  assert.equal(confirmDialog.open, true);
+  cancelBtn.dispatch("click");
+  await settle();
+  assert.equal(confirmDialog.open, false);
+  assert.equal(document.activeElement, deleteBtn);
+  assert.equal(deleteCalls, 0);
+
+  // Confirming deletes repository and moves focus to Restore button
+  deleteForm.dispatch("submit", { submitter: deleteBtn });
+  assert.equal(confirmDialog.open, true);
+  submitBtn.dispatch("click");
+  await settle();
+  await settle();
+  assert.equal(confirmDialog.open, false);
+  assert.equal(deleteCalls, 1);
+  assert.equal(document.activeElement, get("repo-restore-r1"));
+});
+
+test("Repositories preserves keyboard focus inside the mutated card across create, archive, unarchive, restore, and rename", async t => {
+  const items = [
+    { id: "r1", owner: "local", name: "alpha", state: "active", visibility: "private", description: "", size_bytes: 12 },
+  ];
+  const views = {
+    landing,
+    trunk,
+    get repositories() { return { data: { actor: "local", items } }; },
+  };
+  const { get, document, key, settle } = keyboardFixture(t, views, {
+    fetchHandler: async (url, options) => {
+      if (url === "/api/repos" && options.method === "POST") {
+        const body = JSON.parse(options.body);
+        const created = { id: "r2", owner: "local", name: body.name, state: "active", visibility: body.visibility, description: body.description, size_bytes: 0 };
+        items.push(created);
+        return { ok: true, json: async () => ({ data: created }) };
+      }
+      if (url.includes("/archive")) {
+        items[0] = { ...items[0], state: "archived" };
+        return { ok: true, json: async () => ({ data: items[0] }) };
+      }
+      if (url.includes("/unarchive")) {
+        items[0] = { ...items[0], state: "active" };
+        return { ok: true, json: async () => ({ data: items[0] }) };
+      }
+      if (url.includes("/rename")) {
+        const body = JSON.parse(options.body);
+        items[0] = { ...items[0], name: body.new_name };
+        return { ok: true, json: async () => ({ data: items[0] }) };
+      }
+      if (options.method === "DELETE") {
+        items[0] = { ...items[0], state: "deleted", purge_after_ms: now };
+        return { ok: true, json: async () => ({ data: items[0] }) };
+      }
+      if (url.includes("/restore")) {
+        items[0] = { ...items[0], state: "active", purge_after_ms: null };
+        return { ok: true, json: async () => ({ data: items[0] }) };
+      }
+    },
+  });
+  await settle();
+  key(get("landing-tab"), "4");
+  await settle();
+
+  // Create focuses new card heading
+  get("repo-create-name").value = "beta";
+  get("repo-create-form").dispatch("submit");
+  await settle();
+  await settle();
+  assert.equal(document.activeElement, get("repo-heading-r2"));
+
+  // Archive focuses Unarchive button
+  const archiveBtn = get("repo-archive-r1");
+  archiveBtn.focus();
+  archiveBtn.parent.dispatch("submit");
+  await settle();
+  await settle();
+  assert.equal(document.activeElement, get("repo-unarchive-r1"));
+
+  // Unarchive focuses Archive button
+  const unarchiveBtn = get("repo-unarchive-r1");
+  unarchiveBtn.focus();
+  unarchiveBtn.parent.dispatch("submit");
+  await settle();
+  await settle();
+  assert.equal(document.activeElement, get("repo-archive-r1"));
+
+  // Rename keeps focus on Rename input in the same card
+  const renameInput = get("rename-name-r1");
+  renameInput.value = "alpha-two";
+  renameInput.focus();
+  renameInput.parent.dispatch("submit");
+  await settle();
+  await settle();
+  assert.equal(document.activeElement, get("rename-name-r1"));
+
+  // Delete -> Restore moves focus to Rename input
+  const deleteBtn = get("repo-delete-r1");
+  deleteBtn.focus();
+  deleteBtn.parent.dispatch("submit", { submitter: deleteBtn });
+  get("repo-confirm-submit").dispatch("click");
+  await settle();
+  await settle();
+  assert.equal(document.activeElement, get("repo-restore-r1"));
+
+  const restoreBtn = get("repo-restore-r1");
+  restoreBtn.parent.dispatch("submit");
+  await settle();
+  await settle();
+  assert.equal(document.activeElement, get("rename-name-r1"));
+});
+
+test("Repositories sets aria-busy, disables submit controls, and announces progress while requests are pending", async t => {
+  const views = {
+    landing,
+    trunk,
+    repositories: { data: { actor: "local", items: [] } },
+  };
+  let deferred;
+  let createCalls = 0;
+  const { get, key, settle } = keyboardFixture(t, views, {
+    fetchHandler: async (url, options) => {
+      if (url === "/api/repos" && options.method === "POST") {
+        createCalls++;
+        deferred = Promise.withResolvers();
+        return deferred.promise;
+      }
+    },
+  });
+  await settle();
+  key(get("landing-tab"), "4");
+  await settle();
+
+  const createForm = get("repo-create-form");
+  const submitBtn = get("repo-create-submit");
+  const result = get("repo-result");
+  get("repo-create-name").value = "busy-repo";
+
+  createForm.dispatch("submit");
+  assert.equal(createForm.getAttribute("aria-busy"), "true");
+  assert.equal(submitBtn.disabled, true);
+  assert.equal(result.textContent, "Updating repository…");
+  assert.equal(createCalls, 1);
+
+  // Submitting again while pending announces progress instead of failing silently
+  result.textContent = "";
+  createForm.dispatch("submit");
+  assert.equal(result.textContent, "Updating repository…");
+  assert.equal(createCalls, 1);
+
+  deferred.resolve({
+    ok: true,
+    json: async () => ({
+      data: { id: "r9", owner: "local", name: "busy-repo", state: "active", visibility: "private", description: "", size_bytes: 0 },
+    }),
+  });
+  await settle();
+  await settle();
+  assert.equal(createForm.getAttribute("aria-busy"), null);
+  assert.equal(submitBtn.disabled, false);
+  assert.equal(result.textContent, "Repository updated: local/busy-repo.");
+});
+
+test("Repositories links validation and API errors with aria-invalid and aria-describedby and clears them on input or success", async t => {
+  const views = {
+    landing,
+    trunk,
+    repositories: { data: { actor: "local", items: [] } },
+  };
+  let failCreate = true;
+  const { get, document, key, settle } = keyboardFixture(t, views, {
+    fetchHandler: async (url, options) => {
+      if (url === "/api/repos" && options.method === "POST") {
+        if (failCreate) {
+          return { ok: false, json: async () => ({ error: { message: "Repository name already exists." } }) };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            data: { id: "r3", owner: "local", name: "fresh", state: "active", visibility: "private", description: "", size_bytes: 0 },
+          }),
+        };
+      }
+    },
+  });
+  await settle();
+  key(get("landing-tab"), "4");
+  await settle();
+
+  // Client-side invalid address in Find
+  const findInput = get("repo-find");
+  const showForm = get("repo-show-form");
+  const result = get("repo-result");
+  findInput.value = "not-an-address";
+  showForm.dispatch("submit");
+  assert.equal(result.textContent, "Enter a repository address as owner/name.");
+  assert.equal(findInput.getAttribute("aria-invalid"), "true");
+  assert.equal(findInput.getAttribute("aria-describedby"), "repo-result");
+  assert.equal(document.activeElement, findInput);
+
+  // Typing in the input clears aria-invalid and aria-describedby
+  findInput.dispatch("input");
+  assert.equal(findInput.getAttribute("aria-invalid"), null);
+  assert.equal(findInput.getAttribute("aria-describedby"), null);
+
+  // API error on Create marks input invalid and focuses it
+  const createInput = get("repo-create-name");
+  const createForm = get("repo-create-form");
+  createInput.value = "taken";
+  createForm.dispatch("submit");
+  await settle();
+  assert.equal(result.textContent, "Repository name already exists.");
+  assert.equal(createInput.getAttribute("aria-invalid"), "true");
+  assert.equal(createInput.getAttribute("aria-describedby"), "repo-result");
+  assert.equal(document.activeElement, createInput);
+
+  // Successful submission clears aria-invalid and aria-describedby
+  failCreate = false;
+  createInput.value = "fresh";
+  createForm.dispatch("submit");
+  await settle();
+  await settle();
+  assert.equal(createInput.getAttribute("aria-invalid"), null);
+  assert.equal(createInput.getAttribute("aria-describedby"), null);
 });
 
 class Element {

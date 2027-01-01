@@ -40,10 +40,33 @@ main { padding-block: var(--space-5) var(--space-7); }
 [role="tabpanel"], .diff { min-width: 0; overflow-wrap: anywhere; }
 .content, .sections { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); }
 .view-status:not(:empty) { margin-block-end: var(--space-4); }
-.repo-list { display: grid; gap: var(--space-4); padding: 0; list-style: none; }
-.repo-list > li { padding: var(--space-4); background: var(--surface); border: 1px solid var(--border); border-radius: var(--corner); }
+#repositories-panel > section + section { margin-block-start: var(--space-4); }
+.repo-list { display: grid; gap: var(--space-4); margin: 0; padding: 0; list-style: none; }
+.repo-list > li { display: grid; gap: var(--space-2); padding: var(--space-4); background: var(--surface); border: 1px solid var(--border); border-radius: var(--corner); }
 #repositories-panel form { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-block: var(--space-2); }
 #repositories-panel input { max-width: 100%; font: inherit; }
+#repositories-panel input:not([type="checkbox"]) {
+  min-width: 0;
+  min-height: 2.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--corner);
+  color: var(--text);
+  background: var(--inset);
+  padding: var(--space-1) var(--space-2);
+}
+#repositories-panel input[aria-invalid="true"] { border-color: var(--negative); border-width: 2px; }
+#repositories-panel label.repo-toggle { display: inline-flex; align-items: center; gap: var(--space-2); min-height: 2.75rem; cursor: pointer; }
+#repositories-panel input[type="checkbox"] { width: 1.5rem; height: 1.5rem; flex-shrink: 0; margin: 0; cursor: pointer; }
+#repositories-panel button, #repo-confirm-dialog button {
+  border: 1px solid currentColor;
+  border-radius: var(--corner);
+  color: var(--accent);
+  background: var(--surface);
+  padding: var(--space-1) var(--space-3);
+  min-height: 2.75rem;
+  cursor: pointer;
+}
+#repositories-panel button:disabled, #repo-confirm-dialog button:disabled { opacity: .65; cursor: not-allowed; }
 .repo-result:not(:empty) { margin-block: var(--space-3); }
 
 .card, .notice {
@@ -121,6 +144,21 @@ dd { margin: 0; }
 #command-options [role="option"] { padding: var(--space-2); min-height: 2.75rem; border: 2px solid transparent; cursor: pointer; }
 #command-options [aria-selected="true"] { border-color: var(--accent); background: var(--inset); font-weight: 700; }
 
+#repo-confirm-dialog {
+  width: min(calc(100% - 2rem), 28rem);
+  max-height: calc(100% - 2rem);
+  border: 1px solid var(--border);
+  padding: var(--space-4);
+  border-radius: var(--corner);
+  background: var(--surface);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+#repo-confirm-dialog::backdrop { background: rgb(0 0 0 / 65%); }
+#repo-confirm-dialog p { margin-block: var(--space-3); color: var(--muted); }
+.dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); margin-block-start: var(--space-4); }
+#repo-confirm-dialog #repo-confirm-submit { color: var(--negative); }
+
 .diff h3, .diff > .diff-lines { margin-block-start: var(--space-2); }
 .diff > .diff-lines { padding: 0; list-style: none; }
 .diff-line {
@@ -176,14 +214,14 @@ dd { margin: 0; }
 }
 
 @media (prefers-contrast: more) {
-  .card, [role="option"], .bidi-mark, #command-search, #command-palette, .review-controls select { border-width: 2px; }
+  .card, .repo-list > li, [role="option"], .bidi-mark, #command-search, #command-palette, #repo-confirm-dialog, #repositories-panel input, .review-controls select { border-width: 2px; }
   :focus-visible { outline-width: 4px; }
 }
 
 @media (forced-colors: active) {
   :focus-visible { outline-color: Highlight; }
   .skip { color: LinkText; }
-  .card, #command-search, #command-palette, .review-controls select { background: Canvas; color: CanvasText; border-color: ButtonBorder; }
+  .card, .repo-list > li, #command-search, #command-palette, #repo-confirm-dialog, #repositories-panel input, .review-controls select { background: Canvas; color: CanvasText; border-color: ButtonBorder; }
   button, .status, .meta, .bidi-mark, .history-mark, .notice, .diff-line { color: CanvasText; border-color: ButtonBorder; }
   [role="tab"][aria-selected="true"], .toolbar button[aria-pressed="true"] { color: ButtonText; border-block-end: 3px solid Highlight; }
   #command-options [aria-selected="true"] { border-color: Highlight; }

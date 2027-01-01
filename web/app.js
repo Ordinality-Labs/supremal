@@ -23,7 +23,7 @@ const SECTIONS = [
   ["trunkState", "openIncident", "changes"],
   ["verdicts", "breakages", "exposure"],
   ["reviewFile", "outdatedComments"],
-  [],
+  ["repoCreate", "repoShow", "repoList"],
 ];
 const LOCAL_TIME = new Intl.DateTimeFormat(undefined, {
   year: "numeric", month: "short", day: "numeric",
@@ -583,7 +583,7 @@ function repoSettings(repo) {
 function renderRepositories(data) {
   if (!data) return "";
   if (!data.items.length) return `<p>${t("repoEmpty")}</p>`;
-  return `<ul class="repo-list">${data.items.map(repo => {
+  return `<ul class="repo-list" role="list">${data.items.map(repo => {
     const settings = repoSettings(repo);
     const name = safeText(settings.repo);
     const id = escapeHtml(repo.id);
@@ -601,9 +601,19 @@ function renderRepositories(data) {
       : form("rename", "repoRename", field("rename-name", "repoNewName", true)) +
         (repo.state === "archived" ? form("unarchive", "repoUnarchive") : form("archive", "repoArchive")) +
         form("delete", "repoDelete");
-    return `<li><h2>${name}</h2><p>${escapeHtml(t("repoSettings", settings))}</p>
+    return `<li><h3 id="repo-heading-${id}" tabindex="-1">${name}</h3><p>${escapeHtml(t("repoSettings", settings))}</p>
       ${repo.description ? `<p>${safeText(repo.description)}</p>` : ""}${deadline}${actions}</li>`;
   }).join("")}</ul>`;
+}
+
+function repositoryFocusTargets(action, id) {
+  if (!id) return [];
+  if (action === "archive") return [`repo-unarchive-${id}`, `repo-heading-${id}`];
+  if (action === "unarchive") return [`repo-archive-${id}`, `repo-heading-${id}`];
+  if (action === "delete") return [`repo-restore-${id}`, `repo-heading-${id}`];
+  if (action === "restore" || action === "rename") return [`rename-name-${id}`, `repo-rename-${id}`, `repo-heading-${id}`];
+  if (action === "create") return [`repo-heading-${id}`, `rename-name-${id}`, `repo-rename-${id}`];
+  return [];
 }
 
 function repositoryRequest(action, fields, repo) {
@@ -638,6 +648,11 @@ function start() {
   const matches = document.getElementById("command-matches");
   const closeButton = document.getElementById("command-close");
   const characterShortcuts = document.getElementById("character-shortcuts");
+  const confirmDialog = document.getElementById("repo-confirm-dialog");
+  const confirmMessage = document.getElementById("repo-confirm-message");
+  const confirmCancel = document.getElementById("repo-confirm-cancel");
+  const confirmSubmit = document.getElementById("repo-confirm-submit");
+  const confirmFocus = [confirmCancel, confirmSubmit].filter(Boolean);
   const paletteFocus = [search, characterShortcuts, closeButton];
   const cache = new Map();
   const pending = new Map();
@@ -645,6 +660,10 @@ function start() {
   const renderers = [renderLanding, renderTrunk];
   const repoIndex = tabs.findIndex(tab => tab.dataset.view === "repositories");
   let repositoryRequestPending = false;
+  let pendingRepoFocus = null;
+  let confirmResolve = null;
+  let confirmReturnFocus = null;
+  let confirmReturnFocusId = null;
   let renderedReview = Symbol();
   let cachedReviewSnapshot;
   let active = 0;
@@ -693,7 +712,15 @@ function start() {
       if (content.innerHTML !== markupView) {
         const focused = content.contains(document.activeElement) ? document.activeElement : null;
         content.innerHTML = markupView;
-        if (focused) (document.getElementById(focused.id) ?? panel).focus();
+        const nextFocus = repositories && pendingRepoFocus && !pending.has(active)
+          ? pendingRepoFocus.map(id => document.getElementById(id)).find(Boolean)
+          : null;
+        if (nextFocus) {
+          pendingRepoFocus = null;
+          nextFocus.focus();
+        } else if (focused) {
+          (document.getElementById(focused.id) ?? panel).focus();
+        }
       }
     }
   }
@@ -744,20 +771,124 @@ function start() {
     }
   }
 
+  function closeConfirm(confirmed) {
+    if (!confirmResolve) return;
+    const resolve = confirmResolve;
+    const previous = confirmReturnFocus;
+    const previousId = confirmReturnFocusId;
+    confirmResolve = null;
+    confirmReturnFocus = null;
+    confirmReturnFocusId = null;
+    confirmDialog.close();
+    if (!confirmed) {
+      const candidate = previous?.isConnected ? previous : document.getElementById(previousId);
+      const fallback = repoIndex >= 0 ? panels[repoIndex] : commandsButton;
+      const target = candidate && !candidate.closest("[hidden]") ? candidate : fallback;
+      target?.focus();
+    }
+    resolve(confirmed);
+  }
+
+  function confirmDelete(message, trigger) {
+    if (!confirmDialog || confirmDialog.open) return Promise.resolve(false);
+    confirmReturnFocus = trigger ?? document.activeElement;
+    confirmReturnFocusId = confirmReturnFocus?.id ?? null;
+    confirmMessage.textContent = message;
+    confirmDialog.showModal();
+    confirmCancel?.focus();
+    return new Promise(resolve => { confirmResolve = resolve; });
+  }
+
+  if (confirmDialog) {
+    confirmCancel?.addEventListener("click", () => closeConfirm(false));
+    confirmSubmit?.addEventListener("click", () => closeConfirm(true));
+    confirmDialog.addEventListener("cancel", event => {
+      event.preventDefault();
+      closeConfirm(false);
+    });
+    confirmDialog.addEventListener("keydown", event => {
+      if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (event.key === "Tab" && confirmFocus.length) {
+        event.preventDefault();
+        const index = confirmFocus.indexOf(document.activeElement);
+        const next = index < 0 ? 0 : (index + (event.shiftKey ? -1 : 1) + confirmFocus.length) % confirmFocus.length;
+        confirmFocus[next].focus();
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        closeConfirm(false);
+      }
+    });
+  }
+
   if (repoIndex >= 0) {
     const panel = panels[repoIndex];
+    const result = panel.querySelector(".repo-result");
+    const resultId = result?.id || "repo-result";
+
+    function repoErrorInput(form, action) {
+      if (action === "create") return form.querySelector('input[name="name"]') ?? document.getElementById("repo-create-name");
+      if (action === "show") return form.querySelector('input[name="address"]') ?? document.getElementById("repo-find");
+      if (action === "rename" || action === "restore") return form.querySelector('input[name="new_name"]');
+      return null;
+    }
+
+    function clearInvalidInput(input) {
+      if (!input) return;
+      input.removeAttribute("aria-invalid");
+      if (input.getAttribute("aria-describedby") === resultId) input.removeAttribute("aria-describedby");
+    }
+
+    function clearFormErrors(container) {
+      if (!container) return;
+      for (const input of container.querySelectorAll?.('[aria-invalid="true"]') ?? []) clearInvalidInput(input);
+    }
+
+    function markRepoError(form, action, message) {
+      result.textContent = message;
+      const input = repoErrorInput(form, action);
+      if (input) {
+        input.setAttribute("aria-invalid", "true");
+        input.setAttribute("aria-describedby", resultId);
+        input.focus();
+      } else {
+        form.querySelector('button[type="submit"]')?.focus();
+      }
+    }
+
+    panel.addEventListener("input", event => {
+      const target = event.target;
+      if (target?.getAttribute?.("aria-invalid") === "true") clearInvalidInput(target);
+    });
+
     panel.addEventListener("submit", async event => {
       const form = event.target;
-      const action = form.dataset.repoAction;
+      const action = form.dataset?.repoAction;
       if (!action) return;
       event.preventDefault();
-      if (repositoryRequestPending) return;
-      const result = panel.querySelector(".repo-result");
+      if (repositoryRequestPending) {
+        result.textContent = t("repoPending");
+        return;
+      }
+      clearFormErrors(panel);
       const request = repositoryRequest(action, new FormData(form), form.dataset);
-      if (!request) { result.textContent = t("repoInvalidAddress"); return; }
+      if (!request) {
+        markRepoError(form, action, t("repoInvalidAddress"));
+        return;
+      }
       const [url, method, payload] = request;
-      if (action === "delete" && !window.confirm(t("repoConfirmDelete", { repo: `${form.dataset.owner}/${form.dataset.name}` }))) return;
+      if (action === "delete") {
+        const trigger = event.submitter ?? form.querySelector('button[type="submit"]') ?? document.activeElement;
+        const confirmed = await confirmDelete(
+          t("repoConfirmDelete", { repo: `${form.dataset.owner}/${form.dataset.name}` }),
+          trigger,
+        );
+        if (!confirmed) return;
+      }
       repositoryRequestPending = true;
+      form.setAttribute("aria-busy", "true");
+      const submitButtons = Array.from(form.querySelectorAll?.('button[type="submit"]') ?? [form.querySelector('button[type="submit"]')].filter(Boolean));
+      for (const button of submitButtons) button.disabled = true;
+      result.textContent = t("repoPending");
       try {
         const options = { method, cache: "no-store" };
         if (payload) {
@@ -767,7 +898,7 @@ function start() {
         const response = await fetch(url, options);
         const value = await response.json();
         if (!response.ok) {
-          result.textContent = value.error?.message ?? t("repoError");
+          markRepoError(form, action, value.error?.message ?? t("repoError"));
           return;
         }
         if (action === "show") {
@@ -775,15 +906,25 @@ function start() {
           result.textContent = value.data.redirected_from
             ? `${found} ${t("repoRedirected", { name: value.data.redirected_from })}` : found;
         } else {
-          form.reset();
+          const targetId = value.data?.id ?? form.dataset.id;
+          pendingRepoFocus = repositoryFocusTargets(action, targetId);
+          form.reset?.();
           await pending.get(repoIndex);
           await load(repoIndex, true);
+          if (pendingRepoFocus) {
+            const target = pendingRepoFocus.map(id => document.getElementById(id)).find(Boolean);
+            pendingRepoFocus = null;
+            target?.focus();
+          }
           result.textContent = t("repoUpdated", repoSettings(value.data));
         }
       } catch {
-        result.textContent = t("repoError");
+        markRepoError(form, action, t("repoError"));
       } finally {
+        pendingRepoFocus = null;
         repositoryRequestPending = false;
+        form.removeAttribute("aria-busy");
+        for (const button of submitButtons) button.disabled = false;
       }
     });
   }
@@ -883,7 +1024,7 @@ function start() {
   }
 
   function openPalette() {
-    if (dialog.open) return;
+    if (dialog.open || confirmDialog?.open) return;
     returnFocus = document.activeElement;
     returnFocusId = returnFocus?.id;
     search.value = "";
@@ -941,7 +1082,7 @@ function start() {
     }
   });
   document.addEventListener("keydown", event => {
-    if (dialog.open || event.repeat) return;
+    if (dialog.open || confirmDialog?.open || event.repeat) return;
     const shortcut = globalShortcut(event);
     if (!shortcut || (shortcut !== "palette" && !characterShortcuts.checked)) return;
     event.preventDefault();

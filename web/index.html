@@ -45,21 +45,30 @@
     <div id="repositories-panel" role="tabpanel" aria-labelledby="repositories-tab" tabindex="0" hidden>
       <h1 data-message="repositories"></h1>
       <div class="view-status"></div>
-      <form data-repo-action="create">
-        <label for="repo-create-name" data-message="repoName"></label>
-        <input id="repo-create-name" name="name" required maxlength="100">
-        <label for="repo-description" data-message="repoDescription"></label>
-        <input id="repo-description" name="description" maxlength="1000">
-        <label><input type="checkbox" name="public"> <span data-message="repoPublic"></span></label>
-        <button type="submit" data-message="repoCreate"></button>
-      </form>
-      <form data-repo-action="show">
-        <label for="repo-find" data-message="repoAddress"></label>
-        <input id="repo-find" name="address" required maxlength="201">
-        <button type="submit" data-message="repoShow"></button>
-      </form>
-      <p class="repo-result" role="status" aria-live="polite" aria-atomic="true"></p>
-      <div class="content"></div>
+      <section class="card" aria-labelledby="repoCreate-heading">
+        <h2 id="repoCreate-heading" tabindex="-1" data-message="repoCreate"></h2>
+        <form data-repo-action="create">
+          <label for="repo-create-name" data-message="repoName"></label>
+          <input id="repo-create-name" name="name" required maxlength="100">
+          <label for="repo-description" data-message="repoDescription"></label>
+          <input id="repo-description" name="description" maxlength="1000">
+          <label class="repo-toggle"><input id="repo-public" type="checkbox" name="public"> <span data-message="repoPublic"></span></label>
+          <button type="submit" data-message="repoCreate"></button>
+        </form>
+      </section>
+      <section class="card" aria-labelledby="repoShow-heading">
+        <h2 id="repoShow-heading" tabindex="-1" data-message="repoShow"></h2>
+        <form data-repo-action="show">
+          <label for="repo-find" data-message="repoAddress"></label>
+          <input id="repo-find" name="address" required maxlength="201">
+          <button type="submit" data-message="repoShow"></button>
+        </form>
+      </section>
+      <p id="repo-result" class="repo-result" role="status" aria-live="polite" aria-atomic="true"></p>
+      <section aria-labelledby="repoList-heading">
+        <h2 id="repoList-heading" tabindex="-1" class="section-title" data-message="repoList"></h2>
+        <div class="content"></div>
+      </section>
     </div>
   </main>
   <div id="live-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -71,6 +80,14 @@
     <ul id="command-options" role="listbox" data-label="matchingCommands"></ul>
     <label class="command-toggle"><input id="character-shortcuts" type="checkbox" checked> <span data-message="enableCharacterShortcuts"></span></label>
     <button type="button" id="command-close" data-message="close"></button>
+  </dialog>
+  <dialog id="repo-confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="repo-confirm-title" aria-describedby="repo-confirm-message">
+    <h2 id="repo-confirm-title" data-message="repoDeleteConfirmTitle"></h2>
+    <p id="repo-confirm-message"></p>
+    <div class="dialog-actions">
+      <button type="button" id="repo-confirm-cancel" data-message="cancel"></button>
+      <button type="button" id="repo-confirm-submit" data-message="repoDelete"></button>
+    </div>
   </dialog>
 </body>
 </html>
