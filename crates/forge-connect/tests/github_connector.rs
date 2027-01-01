@@ -1,10 +1,12 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use forge_connect::{
-    CheckEntry, DEFAULT_HOURLY_BUDGET, FetchOutcome, GitHubConnector, GraphQlTransport,
-    OPEN_CHANGES_POLL_INTERVAL_MS, RateBudget, RateLimitSnapshot, RevisionRecord,
-    TRUNK_POLL_INTERVAL_MS, TransportError, merge_revisions, stale_from_cache,
+    CheckEntry, DEFAULT_BACKGROUND_REMOTE_FLOOR, DEFAULT_FOREGROUND_REMOTE_FLOOR,
+    DEFAULT_HOURLY_BUDGET, FetchOutcome, GitHubConnector, GraphQlTransport,
+    OPEN_CHANGES_POLL_INTERVAL_MS, REMOTE_LOW_THRESHOLD, RateBudget, RateBudgetKey,
+    RateBudgetState, RateBudgetStore, RateLimitSnapshot, RequestPriority, RevisionRecord,
+    TRUNK_POLL_INTERVAL_MS, TransportError, merge_revisions, parse_rfc3339_ms, stale_from_cache,
     with_offline_fallback,
 };
 
@@ -481,4 +483,693 @@ fn polling_200_open_changes_stays_under_1000_points_per_hour_and_backs_off() {
     assert_eq!(budget.slowdown_factor(), 2);
     assert_eq!(budget.next_trunk_poll_ms(), 60_000);
     assert_eq!(budget.next_open_changes_poll_ms(), 120_000);
+}
+
+#[test]
+fn parses_rfc3339_timestamps_accurately() {
+    assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:00Z"), Some(0));
+    assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:00.25Z"), Some(250));
+    assert_eq!(parse_rfc3339_ms("1970-01-01T01:00:00+01:00"), Some(0));
+    assert_eq!(
+        parse_rfc3339_ms("1970-01-01T00:00:00-01:30"),
+        Some(5_400_000)
+    );
+    // 2024 is a leap year; 2026 is not.
+    assert!(parse_rfc3339_ms("2024-02-29T12:00:00Z").is_some());
+    assert_eq!(parse_rfc3339_ms("2026-02-29T12:00:00Z"), None);
+    // 2026-12-31T04:00:00Z = 1798689600 seconds since Unix epoch.
+    assert_eq!(
+        parse_rfc3339_ms("2026-12-31T04:00:00Z"),
+        Some(1_798_689_600_000)
+    );
+    assert_eq!(parse_rfc3339_ms("not-a-timestamp"), None);
+    assert_eq!(parse_rfc3339_ms("2026-13-01T00:00:00Z"), None);
+    assert_eq!(parse_rfc3339_ms("2026-12-31T04:00:00Zextra"), None);
+}
+
+#[test]
+fn rate_budget_aligns_resets_with_reset_at_and_clears_stale_remote_remaining() {
+    let reset_raw = "2026-12-31T04:00:00Z";
+    let reset_ms = parse_rfc3339_ms(reset_raw).unwrap();
+    let start_ms = reset_ms - 1_800_000; // 30 minutes before reset
+
+    let mut budget = RateBudget::default_at(start_ms);
+    budget.record(
+        &RateLimitSnapshot {
+            cost: 1_000,
+            remaining: 250,
+            limit: 5_000,
+            reset_at: Some(reset_raw.to_owned()),
+        },
+        start_ms,
+    );
+
+    assert_eq!(budget.reset_at_ms(), Some(reset_ms));
+    assert_eq!(budget.reset_at_raw(), Some(reset_raw));
+    assert_eq!(budget.remote_limit(), Some(5_000));
+    assert!(!budget.can_spend(1, reset_ms - 1));
+
+    // Once now_ms >= reset_at_ms, spent and stale last_remaining reset.
+    assert!(budget.can_spend(1, reset_ms));
+    assert_eq!(budget.spent(), 0);
+    assert_eq!(budget.last_remaining(), None);
+    assert_eq!(budget.reset_at_ms(), None);
+    assert_eq!(budget.reset_at_raw(), None);
+}
+
+#[test]
+fn rate_budget_falls_back_to_local_hour_window_when_reset_at_is_absent() {
+    let mut budget = RateBudget::new(10, 1_000);
+    budget.record(
+        &RateLimitSnapshot {
+            cost: 10,
+            remaining: 4_000,
+            limit: 5_000,
+            reset_at: None,
+        },
+        1_000,
+    );
+    assert!(!budget.can_spend(1, 3_600_999));
+    assert!(budget.can_spend(1, 3_601_000));
+    assert_eq!(budget.spent(), 0);
+    assert_eq!(budget.last_remaining(), None);
+}
+
+#[test]
+fn rate_budget_gates_shared_login_by_background_and_foreground_safety_floors() {
+    let reset_raw = "2026-12-31T04:00:00Z";
+    let reset_ms = parse_rfc3339_ms(reset_raw).unwrap();
+    let now_ms = reset_ms - 600_000;
+
+    let mut budget = RateBudget::default_at(now_ms);
+    assert_eq!(
+        budget.background_remote_floor(),
+        DEFAULT_BACKGROUND_REMOTE_FLOOR
+    );
+    assert_eq!(
+        budget.foreground_remote_floor(),
+        DEFAULT_FOREGROUND_REMOTE_FLOOR
+    );
+
+    // Other agents on the shared login drove remaining down to 300 (<= 500 background floor, > 100 foreground floor).
+    budget.record(
+        &RateLimitSnapshot {
+            cost: 1,
+            remaining: 300,
+            limit: 5_000,
+            reset_at: Some(reset_raw.to_owned()),
+        },
+        now_ms,
+    );
+
+    assert!(!budget.can_spend(1, now_ms));
+    assert!(!budget.can_spend_for(1, RequestPriority::Background, now_ms));
+    assert!(budget.can_spend_for(1, RequestPriority::Foreground, now_ms));
+
+    // Drop to foreground floor (100): both background and foreground are blocked.
+    budget.record(
+        &RateLimitSnapshot {
+            cost: 1,
+            remaining: 100,
+            limit: 5_000,
+            reset_at: Some(reset_raw.to_owned()),
+        },
+        now_ms + 1_000,
+    );
+    assert!(!budget.can_spend_for(1, RequestPriority::Background, now_ms + 1_000));
+    assert!(!budget.can_spend_for(1, RequestPriority::Foreground, now_ms + 1_000));
+
+    // Custom safety floor works as configured.
+    let mut custom = budget.clone().with_remote_floors(800, 200);
+    assert!(!custom.can_spend_for(1, RequestPriority::Foreground, now_ms + 1_000));
+    assert!(custom.can_spend_for(1, RequestPriority::Background, reset_ms));
+}
+
+#[derive(Default)]
+struct MemoryBudgetStore {
+    rows: HashMap<RateBudgetKey, (RateBudgetState, i64)>,
+}
+
+impl RateBudgetStore for MemoryBudgetStore {
+    type Error = ();
+
+    fn load_budget(&self, key: &RateBudgetKey) -> Result<Option<RateBudgetState>, Self::Error> {
+        Ok(self.rows.get(key).map(|(state, _)| state.clone()))
+    }
+
+    fn save_budget(
+        &mut self,
+        key: &RateBudgetKey,
+        state: &RateBudgetState,
+        updated_at_ms: i64,
+    ) -> Result<(), Self::Error> {
+        self.rows
+            .insert(key.clone(), (state.clone(), updated_at_ms));
+        Ok(())
+    }
+}
+
+#[test]
+fn rate_budget_store_persists_spend_across_process_restarts() {
+    let reset_raw = "2026-12-31T04:00:00Z";
+    let reset_ms = parse_rfc3339_ms(reset_raw).unwrap();
+    let t1 = reset_ms - 1_200_000;
+    let key = RateBudgetKey::new("github", "github.com", "acct-42");
+    let mut store = MemoryBudgetStore::default();
+
+    // Process 1 spends 600 points and persists.
+    let mut p1 = RateBudget::load_or_default(&store, &key, t1).unwrap();
+    p1.record(
+        &RateLimitSnapshot {
+            cost: 600,
+            remaining: 4_400,
+            limit: 5_000,
+            reset_at: Some(reset_raw.to_owned()),
+        },
+        t1,
+    );
+    p1.persist(&mut store, &key, t1).unwrap();
+
+    // Process 2 starts 10 minutes later and resumes from 600 spent:
+    // background can spend up to 200 (respecting the 200-pt foreground reserve),
+    // while foreground can spend up to 400 (the full remaining hourly cap).
+    let t2 = t1 + 600_000;
+    let mut p2 = RateBudget::load_or_default(&store, &key, t2).unwrap();
+    assert_eq!(p2.spent(), 600);
+    assert_eq!(p2.reset_at_raw(), Some(reset_raw));
+    assert!(!p2.can_spend(500, t2));
+    assert!(!p2.can_spend(201, t2));
+    assert!(p2.can_spend(200, t2));
+    assert!(p2.can_spend_for(400, RequestPriority::Foreground, t2));
+
+    // Process 3 starts at reset_at and gets a fresh window.
+    let mut p3 = RateBudget::load_or_default(&store, &key, reset_ms).unwrap();
+    assert_eq!(p3.spent(), 0);
+    assert_eq!(p3.last_remaining(), None);
+    assert!(p3.can_spend(500, reset_ms));
+}
+
+#[test]
+fn connector_propagates_reset_at_on_local_and_remote_rate_limiting() {
+    let reset_raw = "2026-12-31T04:00:00Z";
+    let reset_ms = parse_rfc3339_ms(reset_raw).unwrap();
+    let now_ms = reset_ms - 300_000;
+
+    // Case 1: Remote safety floor blocks background polling but allows foreground request.
+    let low_remote_trunk = serde_json::json!({
+        "data": {
+            "rateLimit": {
+                "cost": 1,
+                "remaining": 300,
+                "limit": 5000,
+                "resetAt": reset_raw
+            },
+            "repository": {
+                "ref": {
+                    "target": {
+                        "oid": "abc123",
+                        "committedDate": "2026-12-31T03:00:00Z",
+                        "statusCheckRollup": {
+                            "contexts": {
+                                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                "nodes": []
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(low_remote_trunk.clone()), Ok(low_remote_trunk)]),
+        RateBudget::default_at(now_ms),
+    );
+
+    // First call succeeds and observes remaining=300, resetAt=reset_raw.
+    assert!(
+        connector
+            .fetch_trunk_tip("o", "r", "main", now_ms)
+            .is_complete()
+    );
+
+    // Second background call is blocked locally and carries reset_at.
+    let bg_outcome = connector.fetch_open_changes("o", "r", now_ms + 1_000);
+    assert!(
+        matches!(
+            bg_outcome,
+            FetchOutcome::RateLimited {
+                remaining: 300,
+                reset_at: Some(ref r),
+                ..
+            } if r == reset_raw
+        ),
+        "expected RateLimited with reset_at={reset_raw}, got {bg_outcome:?}"
+    );
+
+    // Foreground call still succeeds while remaining (300) > foreground floor (100).
+    let fg_outcome = connector.fetch_trunk_tip_with_priority(
+        "o",
+        "r",
+        "main",
+        RequestPriority::Foreground,
+        now_ms + 2_000,
+    );
+    assert!(fg_outcome.is_complete(), "got {fg_outcome:?}");
+
+    // Case 2: Local hourly budget exhaustion also propagates stored reset_at.
+    let mut local_exhausted = RateBudget::new(1, now_ms);
+    local_exhausted.record(
+        &RateLimitSnapshot {
+            cost: 1,
+            remaining: 4_999,
+            limit: 5_000,
+            reset_at: Some(reset_raw.to_owned()),
+        },
+        now_ms,
+    );
+    let mut connector2 = GitHubConnector::new(MockTransport::from_responses([]), local_exhausted);
+    let outcome = connector2.fetch_trunk_tip("o", "r", "main", now_ms + 1_000);
+    assert!(
+        matches!(
+            outcome,
+            FetchOutcome::RateLimited {
+                remaining: 0,
+                reset_at: Some(ref r),
+                ..
+            } if r == reset_raw
+        ),
+        "expected local RateLimited with reset_at={reset_raw}, got {outcome:?}"
+    );
+}
+
+fn rate_limit_json(cost: u32, remaining: u32) -> serde_json::Value {
+    serde_json::json!({
+        "cost": cost,
+        "remaining": remaining,
+        "limit": 5_000,
+        "resetAt": "2026-12-31T04:00:00Z",
+    })
+}
+
+fn trunk_page_with_rate(next_cursor: Option<&str>, cost: u32, remaining: u32) -> String {
+    serde_json::json!({
+        "data": {
+            "rateLimit": rate_limit_json(cost, remaining),
+            "repository": {
+                "ref": {
+                    "target": {
+                        "oid": "trunk-sha",
+                        "statusCheckRollup": check_rollup("trunk-ci", next_cursor),
+                    }
+                }
+            }
+        }
+    })
+    .to_string()
+}
+
+fn pr_page_with_rate(
+    number: u64,
+    rollup: serde_json::Value,
+    next_cursor: Option<&str>,
+    cost: u32,
+    remaining: u32,
+) -> String {
+    serde_json::json!({
+        "data": {
+            "rateLimit": rate_limit_json(cost, remaining),
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": next_cursor.is_some(), "endCursor": next_cursor},
+                    "nodes": [{
+                        "number": number,
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": format!("pr-head-{number}"),
+                                    "statusCheckRollup": rollup,
+                                }
+                            }]
+                        }
+                    }],
+                }
+            }
+        }
+    })
+    .to_string()
+}
+
+#[test]
+fn rate_budget_default_floors_and_clamping_of_invalid_thresholds() {
+    let default_budget = RateBudget::default_at(0);
+    assert_eq!(default_budget.hourly_limit(), 1_000);
+    assert_eq!(default_budget.foreground_reserve(), 200);
+    assert_eq!(default_budget.history_floor(), 350);
+    assert_eq!(default_budget.reserve_floor(RequestPriority::Foreground), 0);
+    assert_eq!(
+        default_budget.reserve_floor(RequestPriority::Background),
+        200
+    );
+    assert_eq!(default_budget.reserve_floor(RequestPriority::History), 350);
+
+    // Reserves larger than hourly_limit clamp to hourly_limit without panicking.
+    let clamped_high = RateBudget::with_reserves(1_000, 0, 1_500, 2_000);
+    assert_eq!(clamped_high.foreground_reserve(), 1_000);
+    assert_eq!(clamped_high.history_floor(), 1_000);
+
+    // History floor lower than foreground reserve clamps up to foreground reserve.
+    let clamped_order = RateBudget::with_reserves(1_000, 0, 400, 150);
+    assert_eq!(clamped_order.foreground_reserve(), 400);
+    assert_eq!(clamped_order.history_floor(), 400);
+
+    // Zero hourly limit clamps cleanly and denies all spends.
+    let mut zero = RateBudget::with_reserves(0, 0, 200, 350);
+    assert_eq!(zero.foreground_reserve(), 0);
+    assert_eq!(zero.history_floor(), 0);
+    assert!(!zero.can_spend_for(1, RequestPriority::Foreground, 0));
+    assert!(!zero.can_spend_for(1, RequestPriority::Background, 0));
+    assert!(!zero.can_spend_for(1, RequestPriority::History, 0));
+}
+
+#[test]
+fn closed_history_stops_at_history_floor_leaving_350_points_untouched() {
+    // 651 pages of cost 1: page 650 brings remaining to 350; page 651 must be blocked.
+    let mut responses = Vec::new();
+    for i in 1..=650_u64 {
+        responses.push(Ok(pr_page_with_rate(
+            i,
+            check_rollup("ci", None),
+            Some(&format!("cur-{i}")),
+            1,
+            4_500,
+        )));
+    }
+    responses.push(Ok(pr_page_with_rate(
+        651,
+        check_rollup("ci", None),
+        None,
+        1,
+        4_500,
+    )));
+
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses(responses),
+        RateBudget::default_at(0),
+    );
+
+    let outcome = connector.fetch_closed_history("o", "r", 1_000, 1_000);
+    let FetchOutcome::Partial { value, reason, .. } = outcome else {
+        panic!("expected Partial when History floor stops a later page, got {outcome:?}");
+    };
+    assert_eq!(value.len(), 650);
+    assert!(
+        reason.contains("reserved for higher-priority requests"),
+        "unexpected partial reason: {reason}"
+    );
+    assert_eq!(connector.budget.spent(), 650);
+    assert_eq!(connector.budget.remaining_budget(), 350);
+
+    // A subsequent closed-history call is blocked on the first page with RateLimited.
+    let second = connector.fetch_closed_history("o", "r", 10, 1_000);
+    let FetchOutcome::RateLimited {
+        remaining, message, ..
+    } = second
+    else {
+        panic!("expected RateLimited on first page at History floor, got {second:?}");
+    };
+    assert_eq!(remaining, 350);
+    assert!(
+        message.contains("reserved for higher-priority requests"),
+        "unexpected rate-limited message: {message}"
+    );
+}
+
+#[test]
+fn background_calls_stop_at_background_floor_and_foreground_still_succeeds() {
+    let mut budget = RateBudget::default_at(0);
+    budget.record(
+        &RateLimitSnapshot {
+            cost: 799,
+            remaining: 4_000,
+            limit: 5_000,
+            reset_at: None,
+        },
+        0,
+    );
+
+    // 1) Background open-changes fetches page 1 (spending 1 -> 800), then stops before page 2.
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(pr_page_with_rate(
+                10,
+                check_rollup("ci", None),
+                Some("next-pr"),
+                1,
+                3_999,
+            )),
+            Ok(trunk_page_with_rate(None, 1, 3_998)),
+            Ok(pr_page_with_rate(
+                11,
+                check_rollup("ci", None),
+                None,
+                1,
+                3_997,
+            )),
+        ]),
+        budget,
+    );
+
+    let bg_open =
+        connector.fetch_open_changes_with_priority("o", "r", RequestPriority::Background, 1_000);
+    let FetchOutcome::Partial { value, reason, .. } = bg_open else {
+        panic!("expected Partial for background open changes at floor, got {bg_open:?}");
+    };
+    assert_eq!(value.len(), 1);
+    assert!(reason.contains("reserved for higher-priority requests"));
+    assert_eq!(connector.budget.remaining_budget(), 200);
+
+    // 2) Background trunk tip and background open changes are now blocked on first page.
+    let bg_trunk = connector.fetch_trunk_tip_with_priority(
+        "o",
+        "r",
+        "main",
+        RequestPriority::Background,
+        1_000,
+    );
+    let FetchOutcome::RateLimited {
+        remaining, message, ..
+    } = bg_trunk
+    else {
+        panic!("expected RateLimited for background trunk tip, got {bg_trunk:?}");
+    };
+    assert_eq!(remaining, 200);
+    assert!(message.contains("reserved for higher-priority requests"));
+
+    let bg_open_blocked =
+        connector.fetch_open_changes_with_priority("o", "r", RequestPriority::Background, 1_000);
+    assert!(matches!(
+        bg_open_blocked,
+        FetchOutcome::RateLimited { remaining: 200, .. }
+    ));
+
+    // 3) Foreground trunk tip and open changes succeed immediately using reserved headroom.
+    let fg_trunk = connector.fetch_trunk_tip_with_priority(
+        "o",
+        "r",
+        "main",
+        RequestPriority::Foreground,
+        1_000,
+    );
+    assert!(fg_trunk.is_complete(), "expected foreground trunk Complete");
+    assert_eq!(connector.budget.remaining_budget(), 199);
+
+    let fg_open =
+        connector.fetch_open_changes_with_priority("o", "r", RequestPriority::Foreground, 1_000);
+    assert!(fg_open.is_complete(), "expected foreground open Complete");
+    assert_eq!(connector.budget.remaining_budget(), 198);
+
+    // 4) Foreground never exceeds hourly_limit.
+    connector.budget.record(
+        &RateLimitSnapshot {
+            cost: 198,
+            remaining: 3_500,
+            limit: 5_000,
+            reset_at: None,
+        },
+        1_000,
+    );
+    assert_eq!(connector.budget.spent(), DEFAULT_HOURLY_BUDGET);
+    let fg_exhausted = connector.fetch_trunk_tip_with_priority(
+        "o",
+        "r",
+        "main",
+        RequestPriority::Foreground,
+        1_000,
+    );
+    let FetchOutcome::RateLimited {
+        remaining, message, ..
+    } = fg_exhausted
+    else {
+        panic!("expected RateLimited when hourly cap exhausted, got {fg_exhausted:?}");
+    };
+    assert_eq!(remaining, 0);
+    assert_eq!(message, "local hourly API budget exhausted");
+}
+
+#[test]
+fn priority_propagates_to_remaining_checks_and_trunk_check_pages() {
+    // At 799 spent, background open-changes spends 1 on the PR page (hitting 800),
+    // then must stop before fetching remaining checks for the PR.
+    let mut budget = RateBudget::default_at(0);
+    budget.record(
+        &RateLimitSnapshot {
+            cost: 799,
+            remaining: 4_000,
+            limit: 5_000,
+            reset_at: None,
+        },
+        0,
+    );
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(pr_page_with_rate(
+            7,
+            check_rollup("first-check", Some("check-cur")),
+            None,
+            1,
+            3_999,
+        ))]),
+        budget.clone(),
+    );
+
+    let outcome =
+        connector.fetch_open_changes_with_priority("o", "r", RequestPriority::Background, 1_000);
+    let FetchOutcome::Partial { value, reason, .. } = outcome else {
+        panic!("expected Partial when remaining checks hit Background floor, got {outcome:?}");
+    };
+    assert_eq!(value.len(), 1);
+    assert!(!value[0].checks_complete);
+    assert!(
+        reason.contains("reserved for higher-priority requests"),
+        "unexpected reason: {reason}"
+    );
+    assert_eq!(connector.budget.remaining_budget(), 200);
+
+    // Same for trunk tip second check page under Background priority.
+    let mut trunk_connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(trunk_page_with_rate(Some("check-cur"), 1, 3_999))]),
+        budget,
+    );
+    let trunk_outcome = trunk_connector.fetch_trunk_tip_with_priority(
+        "o",
+        "r",
+        "main",
+        RequestPriority::Background,
+        1_000,
+    );
+    let FetchOutcome::Partial { value, reason, .. } = trunk_outcome else {
+        panic!(
+            "expected Partial when trunk check page hits Background floor, got {trunk_outcome:?}"
+        );
+    };
+    assert!(!value.checks_complete);
+    assert!(reason.contains("reserved for higher-priority requests"));
+    assert_eq!(trunk_connector.budget.remaining_budget(), 200);
+}
+
+#[test]
+fn remote_low_blocks_background_and_history_while_foreground_proceeds() {
+    let mut budget = RateBudget::default_at(0);
+    // Above REMOTE_LOW_THRESHOLD (501) allows a 1-point spend without crossing the 500 safety floor.
+    budget.record(
+        &RateLimitSnapshot {
+            cost: 10,
+            remaining: REMOTE_LOW_THRESHOLD + 1,
+            limit: 5_000,
+            reset_at: None,
+        },
+        0,
+    );
+    assert!(budget.can_spend_for(1, RequestPriority::Background, 0));
+    assert!(budget.can_spend_for(1, RequestPriority::History, 0));
+
+    // Page 1 returns remaining = 499 (< 500); page 2 of background open-changes must stop with Partial.
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(pr_page_with_rate(
+                1,
+                check_rollup("ci", None),
+                Some("next-page"),
+                1,
+                REMOTE_LOW_THRESHOLD - 1,
+            )),
+            Ok(trunk_page_with_rate(None, 1, REMOTE_LOW_THRESHOLD - 2)),
+        ]),
+        budget,
+    );
+
+    let bg_partial =
+        connector.fetch_open_changes_with_priority("o", "r", RequestPriority::Background, 1_000);
+    let FetchOutcome::Partial { value, reason, .. } = bg_partial else {
+        panic!("expected Partial when remote remaining drops below 500, got {bg_partial:?}");
+    };
+    assert_eq!(value.len(), 1);
+    assert!(reason.contains("reserved for higher-priority requests"));
+
+    // Subsequent Background and History calls are blocked on page 1 with RateLimited.
+    let bg_blocked = connector.fetch_trunk_tip_with_priority(
+        "o",
+        "r",
+        "main",
+        RequestPriority::Background,
+        1_000,
+    );
+    let FetchOutcome::RateLimited { message, .. } = bg_blocked else {
+        panic!("expected RateLimited for background under remote-low, got {bg_blocked:?}");
+    };
+    assert!(message.contains("reserved for higher-priority requests"));
+
+    let history_blocked = connector.fetch_closed_history("o", "r", 50, 1_000);
+    let FetchOutcome::RateLimited { message, .. } = history_blocked else {
+        panic!("expected RateLimited for history under remote-low, got {history_blocked:?}");
+    };
+    assert!(message.contains("reserved for higher-priority requests"));
+
+    // Foreground still succeeds while within local hourly_limit and above foreground remote floor.
+    let fg_ok = connector.fetch_trunk_tip_with_priority(
+        "o",
+        "r",
+        "main",
+        RequestPriority::Foreground,
+        1_000,
+    );
+    assert!(
+        fg_ok.is_complete(),
+        "expected foreground Complete under remote-low"
+    );
+}
+
+#[test]
+fn steady_state_background_polling_stays_above_reserve_floors() {
+    let mut budget = RateBudget::default_at(0);
+    for minute in 0..60_i64 {
+        let now_ms = minute * 60_000;
+        for _ in 0..6 {
+            assert!(budget.can_spend_for(1, RequestPriority::Background, now_ms));
+            budget.record(
+                &RateLimitSnapshot {
+                    cost: 1,
+                    remaining: 4_500,
+                    limit: 5_000,
+                    reset_at: None,
+                },
+                now_ms,
+            );
+        }
+    }
+    assert_eq!(budget.spent(), 360);
+    assert_eq!(budget.remaining_budget(), 640);
+    assert!(budget.can_spend_for(1, RequestPriority::Background, 3_540_000));
+    assert!(budget.can_spend_for(1, RequestPriority::History, 3_540_000));
 }

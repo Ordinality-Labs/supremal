@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "ord-forge doctor",
+  "title": "sup doctor",
   "type": "object",
   "required": ["schema", "command", "ok", "data"],
   "properties": {
@@ -9,10 +9,23 @@
     "ok": { "type": "boolean" },
     "data": {
       "type": "object",
-      "required": ["telemetry", "endpoints_contacted", "findings"],
+      "required": ["telemetry", "endpoints_contacted", "findings", "storage"],
       "properties": {
         "telemetry": { "const": false },
         "endpoints_contacted": { "type": "array" },
+        "storage": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["role", "backend", "authoritative", "guarantees"],
+            "properties": {
+              "role": { "enum": ["records", "git_data", "files", "relationships", "search", "secrets"] },
+              "backend": { "type": "string" },
+              "authoritative": { "type": "boolean" },
+              "guarantees": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        },
         "findings": {
           "type": "array",
           "items": {

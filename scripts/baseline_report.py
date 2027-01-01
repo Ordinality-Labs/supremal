@@ -9,6 +9,7 @@ and supports optional date filtering (--from / --to) and versioned JSON output
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import sys
 from collections import defaultdict
@@ -148,6 +149,7 @@ def compute_baseline_report(
     from_ts: int | None = None,
     to_ts: int | None = None,
     source: str = str(WINDOW),
+    refreshes=(),
 ) -> dict[str, Any]:
     """Build the structured baseline report from an ordered event iterable."""
     main_events: list[tuple[int, dict[str, Any]]] = []
@@ -208,7 +210,10 @@ def compute_baseline_report(
             conflicts_by_pr[event["number"]].append(event.get("reported_at", at))
         elif kind == "pr_review":
             reviews_seen += 1
-        elif kind == "landing_replay":
+        elif kind in ("landing_replay", "pairwise_conflict"):
+            # Rehearsal annotations are not PR lifecycle/check observations.
+            # They share the recorded stream but cannot establish a landing,
+            # first-green timestamp, or failed check for this baseline.
             pass
         else:
             raise ValueError(f"unexpected event kind: {kind}")
@@ -414,7 +419,27 @@ def compute_baseline_report(
     )
     main_span = max(1, main_end - main_start)
 
+    recorded_refreshes = []
+    for row in refreshes:
+        at = int(row["at"])
+        if effective_start <= at <= effective_end:
+            recorded_refreshes.append(dict(row, at=at, number=int(row["number"])))
+    refresh_reasons = {}
+    for row in recorded_refreshes:
+        reason = row["reason"]
+        refresh_reasons[reason] = refresh_reasons.get(reason, 0) + 1
+    unnecessary = [row for row in recorded_refreshes if row["reason"] == "clean_text_merge"]
+
     data = {
+        "branch_refreshes": {
+            "recorded_made": len(recorded_refreshes),
+            "recorded_made_by_rehearsal_result": refresh_reasons,
+            "would_avoid": len(unnecessary),
+            "unnecessary_recorded_refreshes": unnecessary,
+            "limits": "Counts observed merges from first-parent main into recorded PR heads, not all pushes. "
+                      "A clean text rehearsal would have avoided the refresh; a conflict does not establish "
+                      "queue proximity or incident state. Commit time stands in for push time.",
+        },
         "source": source,
         "window": {
             "from": fmt_utc(effective_start),
@@ -544,10 +569,19 @@ def render_text(envelope: dict[str, Any]) -> str:
     b = d["breakdown"]
     u = d["unmerged"]
     d2 = d["d2_evaluation"]
+    refreshes = d["branch_refreshes"]
 
     lines = [
         f"Baseline Report: Time to Verified Landing ({d['source']})",
         f"Window: {w['from']} -> {w['to']} ({w['days']} days, {w['main_commits']} main commits)",
+        "",
+        "Branch Refreshes",
+        f"  Recorded merges from main: {refreshes['recorded_made']}",
+        f"  Rehearsal results: {', '.join(f'{reason}={count}' for reason, count in refreshes['recorded_made_by_rehearsal_result'].items()) or 'none'}",
+        f"  Would avoid: {refreshes['would_avoid']}",
+        f"  {refreshes['limits']}",
+        *[f"  Unnecessary: PR #{row['number']} at {row['refresh']} ({row['reason']})"
+          for row in refreshes["unnecessary_recorded_refreshes"]],
         "",
         "Volume & Queue",
         f"  Landed PRs: {v['landed_prs']}",
@@ -610,11 +644,17 @@ def main(argv: list[str] | None = None) -> int:
     if from_ts is not None and to_ts is not None and from_ts > to_ts:
         parser.error("--from must be earlier than or equal to --to")
 
+    refresh_path = args.directory / "refreshes.csv"
+    refreshes = []
+    if refresh_path.is_file():
+        with refresh_path.open(encoding="utf-8", newline="") as stream:
+            refreshes = list(csv.DictReader(stream))
     envelope = compute_baseline_report(
         read_events(args.directory),
         from_ts=from_ts,
         to_ts=to_ts,
         source=str(args.directory),
+        refreshes=refreshes,
     )
     if args.json:
         print(json.dumps(envelope, indent=2))
