@@ -223,7 +223,8 @@ fn filesystem_publishes_once_and_detects_corruption() {
     fs::write(root.0.join(digest.as_str()), b"bad").unwrap();
     assert!(!files.verify_checksum(&digest).unwrap());
     assert!(files.put_once(b"abc").is_err());
-    assert_eq!(files.get(&digest).unwrap(), b"bad");
+    assert!(files.get(&digest).is_err());
+    assert!(files.read_range(&digest, 0, 1).is_err());
 }
 
 #[test]

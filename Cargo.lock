@@ -222,6 +222,7 @@ name = "forge-store"
 version = "0.1.0"
 dependencies = [
  "forge-core",
+ "forge-git",
  "rusqlite",
  "serde_json",
 ]
