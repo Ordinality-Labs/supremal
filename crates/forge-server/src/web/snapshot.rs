@@ -1,7 +1,7 @@
 use super::{
     BreakageView, ChangeBucket, ChangeRow, CheckHistoryEntry, CheckVerdict, DataStatus,
-    ExposureView, LandingView, OpenIncidentView, TrunkCheckView, TrunkHealth, TrunkSummary,
-    TrunkView, Value, Views,
+    ExposureView, LandingView, OpenIncidentView, SnapshotFreshness, TrunkCheckView, TrunkHealth,
+    TrunkSummary, TrunkView, Value, Views,
 };
 
 type Parsed<T> = Result<T, &'static str>;
@@ -10,11 +10,22 @@ impl Views {
     /// Read an explicit local snapshot in the same shape returned by `to_json`.
     pub fn from_json(value: &Value) -> Parsed<Self> {
         Ok(Self {
+            freshness: optional(&value["freshness"], parse_freshness)?,
             landing: parse_landing(&value["landing"])?,
             trunk: parse_trunk(&value["trunk"])?,
             diff: optional(&value["diff"], parse_diff)?,
         })
     }
+}
+
+fn parse_freshness(value: &Value) -> Parsed<SnapshotFreshness> {
+    Ok(SnapshotFreshness {
+        data_status: data_status(&value["data_status"])?,
+        missing_sources: optional(&value["missing_sources"], |sources| array(sources, string))?
+            .unwrap_or_default(),
+        observed_at_ms: age(&value["observed_at_ms"])?,
+        staleness_reason: optional(&value["staleness_reason"], string)?,
+    })
 }
 
 fn parse_diff(value: &Value) -> Parsed<Value> {

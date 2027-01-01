@@ -450,3 +450,87 @@ fn builds_and_serializes_200_rows_under_budget() {
         "200-row build and serialization p95: {p95:?}"
     );
 }
+
+#[test]
+fn freshness_round_trips_propagates_to_all_views_and_redacts_secrets() {
+    let secret = concat!("ghp_", "freshnessSecretToken0123456789abcdef");
+    let mut view = snapshot();
+    view["freshness"] = json!({
+        "data_status": "offline",
+        "missing_sources": ["queue", format!("source {secret}")],
+        "observed_at_ms": 1_798_647_360_000_i64,
+        "staleness_reason": format!("Local cache only ({secret})"),
+    });
+    view["diff"] = json!({
+        "base_rev": "main",
+        "head_rev": "review",
+        "files": [],
+        "comments": [],
+    });
+
+    let parsed = Views::from_json(&view).unwrap();
+    let freshness = parsed.freshness.as_ref().unwrap();
+    assert_eq!(freshness.data_status, DataStatus::Offline);
+    assert_eq!(freshness.observed_at_ms, Some(1_798_647_360_000));
+    assert_eq!(freshness.missing_sources.len(), 2);
+
+    let serialized = parsed.to_json();
+    let expected_freshness = json!({
+        "data_status": "offline",
+        "missing_sources": ["queue", "source [REDACTED]"],
+        "observed_at_ms": 1_798_647_360_000_i64,
+        "staleness_reason": "Local cache only ([REDACTED])",
+    });
+    assert_eq!(serialized["freshness"], expected_freshness);
+    assert_eq!(Views::from_json(&serialized).unwrap().to_json(), serialized);
+
+    let server = WebServer::bind(0, &parsed).unwrap();
+    let auth = format!("Authorization: Bearer {}\r\n", server.session_token());
+    for path in [
+        "/api/v1/views/landing",
+        "/api/v1/views/trunk",
+        "/api/v1/views/reviews",
+        "/api/diff",
+        "/api/views",
+    ] {
+        let response = request(&server, path, &auth);
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{path}");
+        assert!(!response.contains(secret), "{path}");
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        let payload: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(payload["freshness"], expected_freshness, "{path}");
+        if matches!(path, "/api/v1/views/reviews" | "/api/diff") {
+            assert_eq!(payload["data_status"], "offline", "{path}");
+            assert_eq!(
+                payload["missing_sources"],
+                json!(["queue", "source [REDACTED]"]),
+                "{path}"
+            );
+            assert_eq!(payload["observed_at_ms"], 1_798_647_360_000_i64, "{path}");
+            assert_eq!(
+                payload["staleness_reason"], "Local cache only ([REDACTED])",
+                "{path}"
+            );
+        } else if matches!(path, "/api/v1/views/landing" | "/api/v1/views/trunk") {
+            assert_eq!(payload["observed_at_ms"], 1_798_647_360_000_i64, "{path}");
+            assert_eq!(
+                payload["staleness_reason"], "Local cache only ([REDACTED])",
+                "{path}"
+            );
+        }
+    }
+
+    let mut invalid = snapshot();
+    invalid["freshness"] = json!({ "data_status": "bogus" });
+    assert_eq!(
+        Views::from_json(&invalid).unwrap_err(),
+        "invalid data status"
+    );
+    invalid["freshness"] = json!({ "data_status": "offline", "observed_at_ms": "not-a-number" });
+    assert_eq!(
+        Views::from_json(&invalid).unwrap_err(),
+        "expected Unix milliseconds"
+    );
+    invalid["freshness"] = json!({ "data_status": "partial", "staleness_reason": 42 });
+    assert_eq!(Views::from_json(&invalid).unwrap_err(), "expected a string");
+}

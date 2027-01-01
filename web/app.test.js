@@ -7,7 +7,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { landing, trunk } = require("../fixtures/ui-view.json");
 const messages = require("./messages.js");
-const { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
+const { escapeHtml, formatAge, appendAge, updateTimeElement, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
 
 const read = path => readFileSync(require.resolve(path), "utf8");
 const index = read("./index.html");
@@ -276,6 +276,16 @@ function keyboardFixture(t, views = { landing, trunk }) {
       if (id) elements.set(id, this);
     }
     querySelector(selector) { return this.children.find(child => child.selector === selector); }
+    querySelectorAll(selector) {
+      if (selector !== "time[data-timestamp]") return [];
+      const found = [];
+      const visit = el => {
+        if (el.tagName === "time" && el.getAttribute?.("data-timestamp") != null) found.push(el);
+        for (const child of el.children ?? []) visit(child);
+      };
+      visit(this);
+      return found;
+    }
     contains(target) { return target === this || (!!target?.parent && this.contains(target.parent)); }
     closest(selector) {
       if (selector === "[hidden]") return this.hidden ? this : this.parent?.closest(selector);
@@ -320,6 +330,37 @@ function keyboardFixture(t, views = { landing, trunk }) {
       content.ownerDocument = dom;
       content.append = (...children) => content.children.push(...children);
     }
+    Object.defineProperty(status, "innerHTML", {
+      get: () => status.html ?? "",
+      set(html) {
+        status.html = html;
+        status.children = Array.from(
+          html.matchAll(/<time datetime="([^"]+)" data-timestamp="([^"]+)" title="([^"]+)"><span class="age-local">([^<]*)<\/span><span class="sr-only">([^<]*)<\/span>(?:<span class="utc" aria-hidden="true">([^<]*)<\/span>)?<\/time>/g),
+          ([, datetime, timestamp, title, local, srOnly, utc]) => {
+            const el = dom.createElement("time");
+            el.setAttribute("datetime", datetime);
+            el.setAttribute("data-timestamp", timestamp);
+            el.setAttribute("title", title);
+            const localSpan = dom.createElement("span");
+            localSpan.className = "age-local";
+            localSpan.textContent = local;
+            el.append(localSpan);
+            const srSpan = dom.createElement("span");
+            srSpan.className = "sr-only";
+            srSpan.textContent = srOnly;
+            el.append(srSpan);
+            if (utc !== undefined) {
+              const utcSpan = dom.createElement("span");
+              utcSpan.className = "utc";
+              utcSpan.setAttribute("aria-hidden", "true");
+              utcSpan.textContent = utc;
+              el.append(utcSpan);
+            }
+            return el;
+          },
+        );
+      },
+    });
     Object.defineProperty(content, "innerHTML", {
       get: () => content.html ?? "",
       set(html) {
@@ -328,7 +369,34 @@ function keyboardFixture(t, views = { landing, trunk }) {
           heading.isConnected = false;
           elements.delete(heading.id);
         }
-        content.children = Array.from(html.matchAll(/<h2 id="([^"]+)"/g), ([, id]) => new Element(id, content));
+        content.children = [
+          ...Array.from(html.matchAll(/<h2 id="([^"]+)"/g), ([, id]) => new Element(id, content)),
+          ...Array.from(
+            html.matchAll(/<time datetime="([^"]+)" data-timestamp="([^"]+)" title="([^"]+)"><span class="age-local">([^<]*)<\/span><span class="sr-only">([^<]*)<\/span>(?:<span class="utc" aria-hidden="true">([^<]*)<\/span>)?<\/time>/g),
+            ([, datetime, timestamp, title, local, srOnly, utc]) => {
+              const el = dom.createElement("time");
+              el.setAttribute("datetime", datetime);
+              el.setAttribute("data-timestamp", timestamp);
+              el.setAttribute("title", title);
+              const localSpan = dom.createElement("span");
+              localSpan.className = "age-local";
+              localSpan.textContent = local;
+              el.append(localSpan);
+              const srSpan = dom.createElement("span");
+              srSpan.className = "sr-only";
+              srSpan.textContent = srOnly;
+              el.append(srSpan);
+              if (utc !== undefined) {
+                const utcSpan = dom.createElement("span");
+                utcSpan.className = "utc";
+                utcSpan.setAttribute("aria-hidden", "true");
+                utcSpan.textContent = utc;
+                el.append(utcSpan);
+              }
+              return el;
+            },
+          ),
+        ];
       },
     });
     tab.setAttribute("aria-controls", panel.id);
@@ -355,10 +423,12 @@ function keyboardFixture(t, views = { landing, trunk }) {
     Object.defineProperty(globalThis, key, { value, configurable: true });
     t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key]);
   }
+  document.hidden = false;
   tabs[0].focus();
-  start();
+  const stop = start();
+  t.after(stop);
   return {
-    get: document.getElementById, document, skip, calls, location,
+    get: document.getElementById, document, window, skip, calls, location,
     makeEditable: () => new Element("", document, true),
     rejectNext: () => { fail = true; },
     settle: () => new Promise(resolve => setImmediate(resolve)),
@@ -560,6 +630,7 @@ class Element {
   set innerHTML(_) { assert.fail("Reviews must not parse HTML"); }
   insertAdjacentHTML() { assert.fail("Reviews must not parse HTML"); }
   setAttribute(name, value) { this.attributes.set(name, String(value)); }
+  getAttribute(name) { return this.attributes.get(name) ?? null; }
   set src(value) { this.setAttribute("src", value); }
   get src() { return this.attributes.get("src"); }
   addEventListener(name, callback) { this.listeners.set(name, callback); }
@@ -763,4 +834,176 @@ test("500 files and 10,000 lines mount bounded windows in under one second p95",
     t.diagnostic(`${name} DOM projection p95: ${p95.toFixed(1)} ms`);
     assert.ok(p95 < 1000);
   }
+});
+
+test("status banner renders observation age, escaped staleness cause, connectivity loss, and Time unknown fallback", () => {
+  const observedAt = now - 14 * 60_000;
+  const offlineBanner = renderStatus({
+    data_status: "offline",
+    observed_at_ms: observedAt,
+    staleness_reason: "Local cache <only>\u202E",
+  }, { now, showUtc: false });
+  assert.match(offlineBanner, /×<\/span> Offline/);
+  assert.match(offlineBanner, /Observed <time datetime="[^"]+" data-timestamp="1798647360000"/);
+  assert.match(offlineBanner, /14m ago/);
+  assert.match(offlineBanner, /Local cache &lt;only&gt;.*U\+202E/);
+  assert.doesNotMatch(offlineBanner, /\u202E|<only>/);
+  assert.match(offlineBanner, /Retry/);
+
+  const networkLost = renderStatus({
+    data_status: "ready",
+    observed_at_ms: observedAt,
+  }, { offline: true, now, showUtc: true });
+  assert.match(networkLost, /14m ago/);
+  assert.match(networkLost, /class="utc"/);
+  assert.match(networkLost, /Network unreachable/);
+
+  const noTimestamp = renderStatus({ data_status: "offline" }, { now });
+  assert.match(noTimestamp, /Observed Time unknown/);
+  assert.match(noTimestamp, /Local cache only/);
+
+  const partial = renderStatus({
+    data_status: "partial",
+    missing_sources: ["queue"],
+    observed_at_ms: observedAt,
+    staleness_reason: "Rate limited",
+  }, { now });
+  assert.match(partial, /Partial data.*Missing or stale: <bdi dir="auto">queue<\/bdi>.*14m ago.*Rate limited/);
+});
+
+test("Reviews renders diff observation age and inline/outdated comment ages via DOM without innerHTML", () => {
+  const root = dom.createElement("main");
+  const observedAt = now - 14 * 60_000;
+  const inlineAt = now - 12 * 60_000;
+  const outdatedAt = now - 2 * 3600_000;
+  renderReviews(root, comparison([textFile("a.rs", movedLines)], {
+    observed_at_ms: observedAt,
+    comments: [
+      { author: "Inline reviewer", body: "check token", created_at_ms: inlineAt, placement: { kind: "current", path: "a.rs", line: 5, side: "new" } },
+      { author: "Old reviewer", body: "move loop", age: outdatedAt, placement: { kind: "outdated", original_revision: "old-oid", original_path: "old.rs", original_line: 6, reason: "ambiguous" } },
+    ],
+  }), now, { showUtc: false });
+
+  assert.match(withClass(root, "review-observed")[0].textContent, /Diff observed 14m ago/);
+  const comments = withClass(root, "review-comment");
+  assert.match(comments[0].textContent, /new line 5 · Inline reviewer: check token · 12m ago/);
+  assert.match(comments[1].textContent, /Old reviewer: move loop · 2h ago/);
+
+  const times = nodes(root, el => el.tagName === "time");
+  assert.equal(times.length, 3);
+  assert.deepEqual(times.map(el => el.getAttribute("data-timestamp")), [
+    String(observedAt), String(inlineAt), String(outdatedAt),
+  ]);
+  for (const timeEl of times) updateTimeElement(timeEl, now + 60_000, { showUtc: true });
+  assert.match(withClass(root, "review-observed")[0].textContent, /Diff observed 15m ago/);
+  assert.equal(withClass(root, "utc").length, 3);
+
+  const fallbackRoot = dom.createElement("main");
+  appendAge(fallbackRoot, null, now);
+  assert.equal(fallbackRoot.textContent, "Time unknown");
+});
+
+test("Reviews shows offline banner, toggles UTC in place, and advances 30s ticker without teardown or fetch", async t => {
+  const realDateNow = Date.now;
+  const realSetInterval = globalThis.setInterval;
+  const realClearInterval = globalThis.clearInterval;
+  let fakeNow = now;
+  let intervalCallback = null;
+  let cleared = 0;
+  Date.now = () => fakeNow;
+  globalThis.setInterval = (fn, ms) => {
+    assert.equal(ms, 30_000);
+    intervalCallback = fn;
+    return 42;
+  };
+  globalThis.clearInterval = id => {
+    if (id === 42) {
+      cleared++;
+      intervalCallback = null;
+    }
+  };
+  t.after(() => {
+    Date.now = realDateNow;
+    globalThis.setInterval = realSetInterval;
+    globalThis.clearInterval = realClearInterval;
+  });
+
+  const observedAt = now - 30_000;
+  const commentAt = now - 30_000;
+  const views = {
+    landing: { ...landing, freshness: { data_status: "offline", missing_sources: [], observed_at_ms: observedAt, staleness_reason: "Local cache only" } },
+    trunk,
+    reviews: comparison([
+      textFile("first.rs", movedLines),
+      textFile("derived.rs", movedLines, { collapsed_by_default: true }),
+    ], {
+      data_status: "offline",
+      observed_at_ms: observedAt,
+      staleness_reason: "Local cache only",
+      comments: [
+        { author: "Reviewer", body: "Check age", created_at_ms: commentAt, placement: { kind: "current", path: "first.rs", line: 5, side: "new" } },
+      ],
+    }),
+  };
+
+  const { get, document, key, settle, calls } = keyboardFixture(t, views);
+  await settle();
+  assert.match(get("landing-panel").querySelector(".view-status").innerHTML, /Offline.*Just now.*Local cache only.*Retry/);
+
+  key(get("landing-tab"), "3");
+  await settle();
+  const reviewsPanel = get("reviews-panel");
+  const statusEl = reviewsPanel.querySelector(".view-status");
+  const content = reviewsPanel.querySelector(".content");
+  const root = { get children() { return content.children; }, className: "" };
+
+  assert.match(statusEl.innerHTML, /Offline.*Just now.*Local cache only.*Retry/);
+  assert.match(withClass(root, "review-observed")[0].textContent, /Diff observed Just now/);
+  assert.match(withClass(root, "review-comment")[0].textContent, /Just now/);
+
+  // Modify Reviews UI state before UTC toggle & ticker ticks
+  const select = nodes(root, el => el.tagName === "select")[0];
+  select.value = "1";
+  select.onchange();
+  button(root, "Split").onclick();
+  button(root, "Expand").onclick();
+  const scroller = withClass(root, "diff-scroll")[0];
+  scroller.scrollTop = 56;
+  const focusedBefore = document.activeElement;
+  const callsBefore = calls.length;
+
+  // Toggle UTC in Reviews
+  key(get("reviews-tab"), "u");
+  assert.match(statusEl.innerHTML, /class="utc"/);
+  assert.ok(withClass(root, "utc").length >= 1);
+  assert.equal(nodes(root, el => el.tagName === "select")[0], select);
+  assert.equal(select.value, "1");
+  assert.equal(button(root, "Split").attributes.get("aria-pressed"), "true");
+  assert.equal(button(root, "Collapse").attributes.get("aria-expanded"), "true");
+  assert.equal(withClass(root, "diff-scroll")[0], scroller);
+  assert.equal(scroller.scrollTop, 56);
+
+  // Advance 30s ticker (observedAt becomes 60s old -> "1m ago")
+  assert.ok(intervalCallback, "30-second ticker should be registered");
+  fakeNow += 30_000;
+  intervalCallback();
+  assert.equal(calls.length, callsBefore, "ticker must not trigger fetch");
+  assert.equal(document.activeElement, focusedBefore, "ticker must not move focus");
+  assert.match(withClass(root, "review-observed")[0].textContent, /Diff observed 1m ago/);
+  assert.match(statusEl.querySelectorAll("time[data-timestamp]")[0].textContent, /1m ago/);
+  assert.equal(nodes(root, el => el.tagName === "select")[0], select);
+  assert.equal(scroller.scrollTop, 56);
+
+  // Hide document -> pauses ticker; unhide -> refreshes immediately and resumes
+  document.hidden = true;
+  document.dispatch("visibilitychange");
+  assert.equal(cleared, 1);
+  assert.equal(intervalCallback, null);
+
+  fakeNow += 60_000; // now 2m ago
+  document.hidden = false;
+  document.dispatch("visibilitychange");
+  assert.ok(intervalCallback, "ticker should resume when visible");
+  assert.match(withClass(root, "review-observed")[0].textContent, /Diff observed 2m ago/);
+  assert.equal(calls.length, callsBefore, "visibilitychange refresh must not fetch");
 });

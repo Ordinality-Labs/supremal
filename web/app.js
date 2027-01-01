@@ -61,19 +61,75 @@ function code(value) {
   return value == null ? t("unknown") : `<code>${safeText(value)}</code>`;
 }
 
-function formatAge(timestamp, now = Date.now(), { showUtc = false } = {}) {
-  if (!Number.isFinite(timestamp)) return t("timeUnknown");
+const AGE_TICK_MS = 30_000;
+
+function ageParts(timestamp, now = Date.now()) {
+  if (!Number.isFinite(timestamp)) return null;
   const date = new Date(timestamp);
-  if (!Number.isFinite(date.getTime())) return t("timeUnknown");
+  if (!Number.isFinite(date.getTime())) return null;
   const seconds = Math.max(0, Math.floor((now - timestamp) / 1000));
   let age = t("justNow");
   if (seconds >= 86400) age = t("daysAgo", { count: Math.floor(seconds / 86400) });
   else if (seconds >= 3600) age = t("hoursAgo", { count: Math.floor(seconds / 3600) });
   else if (seconds >= 60) age = t("minutesAgo", { count: Math.floor(seconds / 60) });
   const utc = date.toISOString();
-  const detail = escapeHtml(t("utcTime", { time: utc }));
-  const local = escapeHtml(t("localAge", { age, time: LOCAL_TIME.format(date) }));
-  return `<time datetime="${utc}" title="${detail}">${local}<span class="sr-only">${t("timeDetail", { utc: detail })}</span>${showUtc ? `<span class="utc" aria-hidden="true"> · ${detail}</span>` : ""}</time>`;
+  const detail = t("utcTime", { time: utc });
+  const local = t("localAge", { age, time: LOCAL_TIME.format(date) });
+  return { timestamp, utc, detail, local };
+}
+
+function formatAge(timestamp, now = Date.now(), { showUtc = false } = {}) {
+  const parts = ageParts(timestamp, now);
+  if (!parts) return t("timeUnknown");
+  const detail = escapeHtml(parts.detail);
+  const local = escapeHtml(parts.local);
+  return `<time datetime="${parts.utc}" data-timestamp="${parts.timestamp}" title="${detail}"><span class="age-local">${local}</span><span class="sr-only">${t("timeDetail", { utc: detail })}</span>${showUtc ? `<span class="utc" aria-hidden="true"> · ${detail}</span>` : ""}</time>`;
+}
+
+function formatAgePlain(timestamp, now = Date.now(), { showUtc = false } = {}) {
+  const parts = ageParts(timestamp, now);
+  if (!parts) return t("timeUnknown");
+  return showUtc ? `${parts.local} · ${parts.detail}` : parts.local;
+}
+
+function appendAge(parent, timestamp, now = Date.now(), { showUtc = false } = {}) {
+  const parts = ageParts(timestamp, now);
+  if (!parts) return node(parent, "span", "", t("timeUnknown"));
+  const time = node(parent, "time", "");
+  time.setAttribute("datetime", parts.utc);
+  time.setAttribute("data-timestamp", String(parts.timestamp));
+  time.setAttribute("title", parts.detail);
+  node(time, "span", "age-local", parts.local);
+  node(time, "span", "sr-only", t("timeDetail", { utc: parts.detail }));
+  if (showUtc) {
+    const utcNode = node(time, "span", "utc", ` · ${parts.detail}`);
+    utcNode.setAttribute("aria-hidden", "true");
+  }
+  return time;
+}
+
+function updateTimeElement(timeEl, now = Date.now(), { showUtc = false } = {}) {
+  const raw = timeEl.getAttribute?.("data-timestamp");
+  if (raw == null) return;
+  const parts = ageParts(Number(raw), now);
+  if (!parts) return;
+  const children = Array.isArray(timeEl.children) ? timeEl.children : Array.from(timeEl.children ?? []);
+  const localEl = children.find(child => child.className === "age-local") ?? timeEl.querySelector?.(".age-local");
+  if (localEl && localEl.textContent !== parts.local) localEl.textContent = parts.local;
+  const inSrOnly = typeof timeEl.closest === "function" && Boolean(timeEl.closest(".sr-only"));
+  const utcEl = children.find(child => child.className === "utc") ?? timeEl.querySelector?.(".utc");
+  if (showUtc && !inSrOnly) {
+    if (!utcEl) {
+      const created = node(timeEl, "span", "utc", ` · ${parts.detail}`);
+      created.setAttribute("aria-hidden", "true");
+    }
+  } else if (utcEl) {
+    if (typeof utcEl.remove === "function") utcEl.remove();
+    else if (Array.isArray(timeEl.children)) {
+      const idx = timeEl.children.indexOf(utcEl);
+      if (idx >= 0) timeEl.children.splice(idx, 1);
+    }
+  }
 }
 
 function label([key, glyph, tone]) {
@@ -96,18 +152,57 @@ function notice(key, glyph, tone, detail, retry = false) {
   return `<div class="notice state-${tone}">${label([key, glyph, tone])}<p>${detail}</p>${retry ? `<button type="button" class="retry">${t("retry")}</button>` : ""}</div>`;
 }
 
-function viewStatus(data, { offline = false, loading = false } = {}, formatSource = safeText) {
-  if (offline || data?.data_status === "offline") {
-    const lastKnown = data && data.data_status !== "empty";
-    return ["offline", "×", "negative", t(lastKnown ? "offlineCached" : "offlineEmpty"), true];
+function freshnessOf(data) {
+  const nested = data?.freshness;
+  let status = data?.data_status ?? nested?.data_status;
+  if (data?.data_status === "offline" || nested?.data_status === "offline") status = "offline";
+  else if (status === "ready" && nested?.data_status && nested.data_status !== "ready") status = nested.data_status;
+  const missingSources = Array.isArray(data?.missing_sources) && data.missing_sources.length
+    ? data.missing_sources
+    : (Array.isArray(nested?.missing_sources) ? nested.missing_sources : []);
+  const observedAtMs = data?.observed_at_ms ?? nested?.observed_at_ms ?? null;
+  const stalenessReason = data?.staleness_reason ?? nested?.staleness_reason ?? null;
+  return {
+    data_status: status,
+    missing_sources: missingSources,
+    observed_at_ms: observedAtMs,
+    staleness_reason: stalenessReason,
+  };
+}
+
+function viewStatus(
+  data,
+  { offline = false, loading = false, now = Date.now(), showUtc = false } = {},
+  formatSource = safeText,
+  formatTime = formatSource === plainText ? formatAgePlain : formatAge,
+) {
+  const freshness = freshnessOf(data);
+  if (offline || freshness.data_status === "offline") {
+    const lastKnown = data && freshness.data_status !== "empty";
+    if (!lastKnown) return ["offline", "×", "negative", t("offlineEmpty"), true];
+    const causes = [];
+    if (freshness.staleness_reason) causes.push(formatSource(freshness.staleness_reason));
+    if (offline) causes.push(t("offlineNetworkCause"));
+    else if (!causes.length) causes.push(t("offlineLocalCache"));
+    const detail = [
+      t("offlineCached"),
+      t("observedAt", { age: formatTime(freshness.observed_at_ms, now, { showUtc }) }),
+      causes.join(", "),
+    ].filter(Boolean).join(" · ");
+    return ["offline", "×", "negative", detail, true];
   }
   if (loading && !data) return ["loading", "…", "neutral", t("reading")];
-  if (data?.data_status === "empty") {
+  if (freshness.data_status === "empty") {
     return ["noObservations", "○", "neutral", t("emptyObservations")];
   }
-  if (data?.data_status === "partial") {
-    const sources = data.missing_sources.map(formatSource).join(", ");
-    return ["partial", "!", "caution", sources ? t("missingSources", { sources }) : t("unknownSources")];
+  if (freshness.data_status === "partial") {
+    const sources = freshness.missing_sources.map(formatSource).join(", ");
+    const parts = [sources ? t("missingSources", { sources }) : t("unknownSources")];
+    if (freshness.observed_at_ms != null) {
+      parts.push(t("observedAt", { age: formatTime(freshness.observed_at_ms, now, { showUtc }) }));
+    }
+    if (freshness.staleness_reason) parts.push(formatSource(freshness.staleness_reason));
+    return ["partial", "!", "caution", parts.join(" · ")];
   }
   return null;
 }
@@ -290,13 +385,18 @@ function diffPath(file, format) {
   return { old: format(file.old_path), path: format(file.path), similarity: file.similarity ?? 0 };
 }
 
-function renderReviews(root, diff) {
+function renderReviews(root, diff, now = Date.now(), options = {}) {
   root.replaceChildren();
   if (!diff) {
     node(root, "p", "muted", t("noReviewDiff"));
     return;
   }
-  appendMessage(node(root, "p", "review-revisions"), "revisions", { base: diff.base_rev, head: diff.head_rev });
+  const header = node(root, "div", "review-header");
+  appendMessage(node(header, "p", "review-revisions"), "revisions", { base: diff.base_rev, head: diff.head_rev });
+  const observedAt = diff.observed_at_ms ?? diff.freshness?.observed_at_ms ?? null;
+  appendMessage(node(header, "p", "meta review-observed"), "diffObserved", {
+    age: parent => appendAge(parent, observedAt, now, options),
+  });
   const sinceReview = diff.trunk_changes_removed || diff.compared_against_rev;
   if (sinceReview) {
     node(root, "p", "review-badge", t(diff.trunk_changes_removed ? "sinceReviewWithoutTrunk" : "sinceReview"));
@@ -318,7 +418,7 @@ function renderReviews(root, diff) {
         revision: placement.original_revision ?? "", path: placement.original_path ?? "",
         line: placement.original_line ?? "", reason: placement.reason ?? "",
       });
-      appendComment(node(outdated, "p", "review-comment"), comment);
+      appendComment(node(outdated, "p", "review-comment"), comment, now, options);
     } else if (placement?.kind === "current") {
       const byLine = comments.get(placement.path) ?? new Map();
       const key = `${placement.side}:${placement.line}`;
@@ -392,7 +492,7 @@ function renderReviews(root, diff) {
       const deletions = file.deletions ?? 0;
       node(body, "p", "", t("diffSummary", { additions, deletions }));
       const rows = reviewRows(file, mode, comments.get(file.path));
-      if (rows.length) windowRows(body, rows, mode);
+      if (rows.length) windowRows(body, rows, mode, now, options);
       else node(body, "p", "muted", t("noTextChanges"));
     }
   }
@@ -423,8 +523,13 @@ function renderImage(parent, label, blob, bytes) {
   node(figure, "figcaption", "", label);
 }
 
-function appendComment(parent, comment) {
+function appendComment(parent, comment, now = Date.now(), options = {}) {
   appendMessage(parent, "reviewComment", { author: comment.author ?? t("reviewer"), body: comment.body ?? "" });
+  const timestamp = comment.created_at_ms ?? comment.age;
+  if (timestamp !== undefined) {
+    node(parent, "span", "meta", " · ");
+    appendAge(node(parent, "span", "meta"), timestamp, now, options);
+  }
 }
 
 function splitRows(lines) {
@@ -473,7 +578,7 @@ function reviewRows(file, mode, comments) {
   return rows;
 }
 
-function windowRows(parent, rows, mode) {
+function windowRows(parent, rows, mode, now = Date.now(), options = {}) {
   const scroller = node(parent, "div", "diff-scroll");
   scroller.tabIndex = 0;
   scroller.setAttribute("role", "region");
@@ -494,7 +599,7 @@ function windowRows(parent, rows, mode) {
       const row = rows[i];
       if ("header" in row) isolated(row.header)(node(window, "h3", "diff-row diff-heading"));
       else if (row.comment) appendMessage(node(window, "div", "diff-row review-comment"), "anchoredComment", {
-        anchor: row.anchor, comment: parent => appendComment(parent, row.comment),
+        anchor: row.anchor, comment: parent => appendComment(parent, row.comment, now, options),
       });
       else {
         const line = node(window, "div", "diff-row diff-lines");
@@ -611,6 +716,8 @@ function start() {
   let cachedReviewSnapshot;
   let active = 0;
   let showUtc = false;
+  const reviewOptions = { showUtc: false };
+  let tickerId = null;
   let returnFocus;
   let returnFocusId;
   let results = [];
@@ -620,7 +727,35 @@ function start() {
     announcer.textContent = t(key, params);
   }
 
+  function refreshTimestamps(now = Date.now(), targetPanels = panels) {
+    for (const panel of targetPanels) {
+      const times = typeof panel.querySelectorAll === "function"
+        ? panel.querySelectorAll("time[data-timestamp]")
+        : [];
+      for (const timeEl of times) updateTimeElement(timeEl, now, { showUtc });
+    }
+  }
+
+  function stopTicker() {
+    if (tickerId == null) return;
+    clearInterval(tickerId);
+    tickerId = null;
+  }
+
+  function startTicker() {
+    if (tickerId != null || document.hidden) return;
+    tickerId = setInterval(() => {
+      if (document.hidden) {
+        stopTicker();
+        return;
+      }
+      refreshTimestamps(Date.now());
+    }, AGE_TICK_MS);
+  }
+
   function paint() {
+    const now = Date.now();
+    reviewOptions.showUtc = showUtc;
     const panel = panels[active];
     const data = cache.get(active);
     const status = panel.querySelector(".view-status");
@@ -628,9 +763,11 @@ function start() {
     const retryWasFocused = oldRetry && document.activeElement === oldRetry;
     const reviews = tabs[active].dataset.view === "reviews";
     const repositories = active === repoIndex;
-    const markup = renderStatus((reviews || repositories) && data ? { data_status: "ready" } : data, {
+    const markup = renderStatus(repositories && data ? { data_status: "ready" } : data, {
       offline: !navigator.onLine || failures.has(active),
       loading: pending.has(active),
+      now,
+      showUtc,
     });
     if (status.innerHTML !== markup) status.innerHTML = markup;
     const retry = status.querySelector(".retry");
@@ -640,12 +777,14 @@ function start() {
     if (reviews) {
       if (renderedReview !== data) {
         const focused = content.contains(document.activeElement) ? document.activeElement : null;
-        renderReviews(content, data);
+        renderReviews(content, data, now, reviewOptions);
         renderedReview = data;
         if (focused) (document.getElementById(focused.id) ?? panel).focus();
+      } else {
+        refreshTimestamps(now, [panel]);
       }
     } else {
-      const markupView = repositories ? renderRepositories(data) : renderers[active](data, Date.now(), { showUtc });
+      const markupView = repositories ? renderRepositories(data) : renderers[active](data, now, { showUtc });
       if (content.innerHTML !== markupView) {
         const focused = content.contains(document.activeElement) ? document.activeElement : null;
         content.innerHTML = markupView;
@@ -684,9 +823,9 @@ function start() {
         paint();
         const data = cache.get(index);
         const offline = !navigator.onLine || failures.has(index);
-        const status = viewStatus(data, { offline }, plainText);
+        const status = viewStatus(data, { offline, now: Date.now(), showUtc }, plainText, formatAgePlain);
         const view = t(tabs[index].dataset.view);
-        const complete = t(offline || data?.data_status === "offline"
+        const complete = t(offline || freshnessOf(data).data_status === "offline"
           ? (refresh ? "viewRefreshFailed" : "viewLoadFailed")
           : (refresh ? "viewRefreshed" : "viewLoaded"), { view });
         if (status) {
@@ -920,8 +1059,19 @@ function start() {
   window.addEventListener("hashchange", fromHash);
   window.addEventListener("offline", paint);
   window.addEventListener("online", () => load(active));
+  window.addEventListener("pagehide", stopTicker);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      stopTicker();
+    } else {
+      refreshTimestamps(Date.now());
+      startTicker();
+    }
+  });
   fromHash();
+  startTicker();
+  return stopTicker;
 }
 
-if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
+if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, appendAge, updateTimeElement, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
 else start();

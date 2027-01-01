@@ -159,8 +159,28 @@ pub struct TrunkView {
     pub exposure: Vec<ExposureView>,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SnapshotFreshness {
+    pub data_status: DataStatus,
+    pub missing_sources: Vec<String>,
+    pub observed_at_ms: Option<i64>,
+    pub staleness_reason: Option<String>,
+}
+
+impl SnapshotFreshness {
+    pub fn to_json(&self) -> Value {
+        redaction::redacted(json!({
+            "data_status": self.data_status.as_str(),
+            "missing_sources": self.missing_sources,
+            "observed_at_ms": self.observed_at_ms,
+            "staleness_reason": self.staleness_reason,
+        }))
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Views {
+    pub freshness: Option<SnapshotFreshness>,
     pub landing: LandingView,
     pub trunk: TrunkView,
     pub diff: Option<Value>,
@@ -243,11 +263,38 @@ impl TrunkView {
 impl Views {
     pub fn to_json(&self) -> Value {
         let mut value = json!({ "landing": self.landing.to_json(), "trunk": self.trunk.to_json() });
+        if let Some(freshness) = &self.freshness {
+            value["freshness"] = freshness.to_json();
+        }
         if let Some(diff) = &self.diff {
             value["diff"] = diff.clone();
         }
         redaction::redacted(value)
     }
+}
+
+fn attach_freshness(view: &Value, freshness: Option<&Value>) -> Value {
+    let Some(Value::Object(freshness_map)) = freshness else {
+        return view.clone();
+    };
+    let Value::Object(mut map) = view.clone() else {
+        return view.clone();
+    };
+    map.entry("freshness".to_owned())
+        .or_insert_with(|| Value::Object(freshness_map.clone()));
+    for key in [
+        "data_status",
+        "missing_sources",
+        "observed_at_ms",
+        "staleness_reason",
+    ] {
+        if !map.contains_key(key)
+            && let Some(value) = freshness_map.get(key)
+        {
+            map.insert(key.to_owned(), value.clone());
+        }
+    }
+    Value::Object(map)
 }
 
 pub struct WebServer {
@@ -281,6 +328,10 @@ impl WebServer {
         let session_token = token::generate()?;
         let session_cookie_name = format!("sup_session_{}", address.port());
         let payload = views.to_json();
+        let freshness = payload.get("freshness");
+        let landing = attach_freshness(&payload["landing"], freshness);
+        let trunk = attach_freshness(&payload["trunk"], freshness);
+        let diff = attach_freshness(&payload["diff"], freshness);
         Ok(Self {
             listener,
             port: address.port(),
@@ -289,9 +340,9 @@ impl WebServer {
             session_token,
             session_cookie_name,
             database,
-            landing: payload["landing"].to_string(),
-            trunk: payload["trunk"].to_string(),
-            diff: payload["diff"].to_string(),
+            landing: landing.to_string(),
+            trunk: trunk.to_string(),
+            diff: diff.to_string(),
             views: payload.to_string(),
         })
     }
