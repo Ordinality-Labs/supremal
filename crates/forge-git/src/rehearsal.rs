@@ -377,10 +377,10 @@ fn trial_merge_and_commit_in_scratch(
         0 => {
             let Some(tree_oid) = out
                 .stdout
-                .split(|&byte| byte == b'\0')
+                .split(|byte| *byte == 0)
                 .next()
-                .filter(|s| !s.is_empty())
-                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .filter(|tree| !tree.is_empty())
+                .map(|tree| String::from_utf8_lossy(tree).into_owned())
             else {
                 return Err(GitError::CommandFailed {
                     args: vec!["merge-tree".to_owned(), base.to_owned(), head.to_owned()],
@@ -425,7 +425,7 @@ fn trial_merge_and_commit_in_scratch(
             })
         }
         1 => {
-            let mut fields = out.stdout.split(|&byte| byte == b'\0');
+            let mut fields = out.stdout.split(|byte| *byte == 0);
             let _tree_oid = fields.next();
             let paths = fields
                 .take_while(|path| !path.is_empty())
