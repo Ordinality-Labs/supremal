@@ -45,19 +45,39 @@
     <div id="repositories-panel" role="tabpanel" aria-labelledby="repositories-tab" tabindex="0" hidden>
       <h1 data-message="repositories"></h1>
       <div class="view-status"></div>
-      <form data-repo-action="create">
-        <label for="repo-create-name" data-message="repoName"></label>
-        <input id="repo-create-name" name="name" required maxlength="100">
-        <label for="repo-description" data-message="repoDescription"></label>
-        <input id="repo-description" name="description" maxlength="1000">
-        <label><input type="checkbox" name="public"> <span data-message="repoPublic"></span></label>
-        <button type="submit" data-message="repoCreate"></button>
-      </form>
-      <form data-repo-action="show">
-        <label for="repo-find" data-message="repoAddress"></label>
-        <input id="repo-find" name="address" required maxlength="201">
-        <button type="submit" data-message="repoShow"></button>
-      </form>
+      <div class="overview repo-forms">
+        <section class="card" aria-labelledby="repo-create-heading">
+          <h2 id="repo-create-heading" data-message="repoCreate"></h2>
+          <form class="repo-form" data-repo-action="create">
+            <div class="repo-fields">
+              <div class="repo-field">
+                <label for="repo-create-name" data-message="repoName"></label>
+                <input id="repo-create-name" name="name" required maxlength="100">
+              </div>
+              <div class="repo-field">
+                <label for="repo-description" data-message="repoDescription"></label>
+                <input id="repo-description" name="description" maxlength="1000">
+              </div>
+            </div>
+            <div class="repo-form-footer">
+              <label class="repo-checkbox"><input type="checkbox" name="public"> <span data-message="repoPublic"></span></label>
+              <button type="submit" data-message="repoCreate"></button>
+            </div>
+          </form>
+        </section>
+        <section class="card" aria-labelledby="repo-find-heading">
+          <h2 id="repo-find-heading" data-message="repoShow"></h2>
+          <form class="repo-form" data-repo-action="show">
+            <div class="repo-field">
+              <label for="repo-find" data-message="repoAddress"></label>
+              <div class="repo-find-row">
+                <input id="repo-find" name="address" required maxlength="201">
+                <button type="submit" data-message="repoShow"></button>
+              </div>
+            </div>
+          </form>
+        </section>
+      </div>
       <p class="repo-result" role="status" aria-live="polite" aria-atomic="true"></p>
       <div class="content"></div>
     </div>

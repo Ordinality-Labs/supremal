@@ -15,25 +15,38 @@ const css = read("./app.css");
 
 const now = 1798648200000;
 
-test("Repositories shows visibility, lifecycle controls, empty state, and safe descriptions", () => {
+test("Repositories shows visibility, status badges, lifecycle controls, empty state, and safe descriptions", () => {
   const repo = { id: "a1", owner: "Local", name: "repo", state: "active", visibility: "private", description: "<img onerror='x'>", size_bytes: 42 };
   assert.equal(renderRepositories(undefined), "");
-  assert.match(renderRepositories({ items: [] }), /No repositories/);
+  assert.match(renderRepositories({ items: [] }), /<p class="muted">No repositories\.<\/p>/);
   const render = (item, actor = "local") => renderRepositories({ actor, items: [item] });
   const html = render(repo);
-  assert.match(html, /Private · Active · 42 bytes/);
-  assert.match(html, /&lt;img/);
+  assert.match(html, /<li class="card"><div class="repo-header"><h2><bdi dir="auto">Local\/repo<\/bdi><\/h2><span class="status state-positive"><span aria-hidden="true">✓<\/span> Active<\/span><\/div>/);
+  assert.match(html, /<p class="meta">Private · Active · 42 bytes<\/p>/);
+  assert.match(html, /<p class="repo-description"><bdi dir="auto">&lt;img/);
   assert.doesNotMatch(html, /<img/);
+  assert.match(html, /<div class="repo-actions">/);
   assert.match(html, /<label for="rename-name-a1">New name/);
   for (const action of ["rename", "archive", "delete"]) assert.match(html, new RegExp(`data-repo-action="${action}"`));
-  assert.doesNotMatch(render({ ...repo, visibility: "public" }, "other"), /data-repo-action/);
-  assert.match(render({ ...repo, state: "archived" }), /data-repo-action="unarchive"/);
+  const other = render({ ...repo, visibility: "public" }, "other");
+  assert.doesNotMatch(other, /data-repo-action/);
+  assert.doesNotMatch(other, /class="repo-actions"/);
+  const archived = render({ ...repo, state: "archived" });
+  assert.match(archived, /<span class="status state-caution"><span aria-hidden="true">!<\/span> Archived<\/span>/);
+  assert.match(archived, /data-repo-action="unarchive"/);
   const deleted = render({ ...repo, state: "deleted", purge_after_ms: now });
-  assert.match(deleted, /Recoverable until.*data-repo-action="restore"/s);
+  assert.match(deleted, /<span class="status state-negative"><span aria-hidden="true">×<\/span> Deleted<\/span>/);
+  assert.match(deleted, /<p class="meta">Recoverable until.*<div class="repo-actions">.*data-repo-action="restore"/s);
   assert.doesNotMatch(deleted, /data-repo-action="delete"/);
   assert.match(index, /id="repositories-tab" aria-controls="repositories-panel"/);
   assert.match(index, /id="repositories-panel" role="tabpanel" aria-labelledby="repositories-tab"/);
+  assert.match(index, /<div class="overview repo-forms">.*<section class="card" aria-labelledby="repo-create-heading">.*<h2 id="repo-create-heading" data-message="repoCreate"><\/h2>.*<form class="repo-form" data-repo-action="create">.*<section class="card" aria-labelledby="repo-find-heading">.*<h2 id="repo-find-heading" data-message="repoShow"><\/h2>.*<form class="repo-form" data-repo-action="show">/s);
   assert.match(index, /class="repo-result" role="status" aria-live="polite"/);
+  assert.match(css, /#repositories-panel input:not\(\[type="checkbox"\]\)\s*\{[^}]*min-height:\s*2\.75rem/s);
+  assert.match(css, /#repositories-panel button\s*\{[^}]*min-height:\s*2\.75rem/s);
+  assert.match(css, /#repositories-panel form\[data-repo-action="delete"\] button\s*\{\s*color:\s*var\(--negative\);\s*\}/);
+  assert.match(css, /prefers-contrast: more.*#repositories-panel input:not\(\[type="checkbox"\]\).*#repositories-panel button/s);
+  assert.match(css, /forced-colors: active.*\.repo-list > li.*#repositories-panel input:not\(\[type="checkbox"\]\).*#repositories-panel form\[data-repo-action="delete"\] button/s);
 });
 
 test("Repository controls issue the corresponding local API requests", () => {
@@ -316,6 +329,11 @@ function keyboardFixture(t, views = { landing, trunk }) {
     status.selector = ".view-status";
     content.selector = ".content";
     panel.children.push(status, content);
+    if (view === "repositories") {
+      const result = new Element("", panel);
+      result.selector = ".repo-result";
+      panel.children.push(result);
+    }
     if (view === "reviews") {
       content.ownerDocument = dom;
       content.append = (...children) => content.children.push(...children);
@@ -365,6 +383,31 @@ function keyboardFixture(t, views = { landing, trunk }) {
     key: (target, key, options) => target.dispatch("keydown", { key, ...options }),
   };
 }
+
+test("Repository form submissions set notice status classes on .repo-result", async t => {
+  const repo = { id: "a1", owner: "local", name: "forge", state: "active", visibility: "private", description: "core", size_bytes: 89 };
+  const { get, rejectNext, settle } = keyboardFixture(t, { landing, trunk, forge: { data: { repo } } });
+  const prevFormData = Object.getOwnPropertyDescriptor(globalThis, "FormData");
+  Object.defineProperty(globalThis, "FormData", { value: class { constructor(form) { return form.values; } }, configurable: true });
+  t.after(() => prevFormData ? Object.defineProperty(globalThis, "FormData", prevFormData) : delete globalThis.FormData);
+  await settle();
+  const panel = get("repositories-panel");
+  const result = panel.querySelector(".repo-result");
+  const submit = (action, entries) => panel.dispatch("submit", { target: { dataset: { repoAction: action }, values: new Map(entries), reset() {} } });
+  submit("show", [["address", "invalid"]]);
+  await settle();
+  assert.equal(result.className, "repo-result notice state-negative");
+  assert.equal(result.textContent, messages.repoInvalidAddress);
+  submit("show", [["address", "local/forge"]]);
+  await settle();
+  assert.equal(result.className, "repo-result notice state-positive");
+  assert.match(result.textContent, /Found local\/forge/);
+  rejectNext();
+  submit("show", [["address", "local/forge"]]);
+  await settle();
+  assert.equal(result.className, "repo-result notice state-negative");
+  assert.equal(result.textContent, messages.repoError);
+});
 
 test("loading and refreshing announce empty, partial, and offline observations", async t => {
   const views = { landing: { data_status: "empty" }, trunk };

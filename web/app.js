@@ -530,12 +530,20 @@ function windowRows(parent, rows, mode) {
   update();
 }
 
-const REPO_STATES = { active: "repoStateActive", archived: "repoStateArchived", deleted: "repoStateDeleted" };
+const REPO_STATES = new Map([
+  ["active", ["repoStateActive", "✓", "positive"]],
+  ["archived", ["repoStateArchived", "!", "caution"]],
+  ["deleted", ["repoStateDeleted", "×", "negative"]],
+]);
+
+function repoState(state) {
+  return REPO_STATES.get(state) ?? ["unknown", "?", "neutral"];
+}
 
 function repoSettings(repo) {
   return {
     repo: `${repo.owner}/${repo.name}`,
-    state: t(REPO_STATES[repo.state] ?? "unknown"),
+    state: t(repoState(repo.state)[0]),
     visibility: t(repo.visibility === "public" ? "repoVisibilityPublic" : "repoVisibilityPrivate"),
     size: repo.size_bytes,
     description: repo.description,
@@ -544,7 +552,7 @@ function repoSettings(repo) {
 
 function renderRepositories(data) {
   if (!data) return "";
-  if (!data.items.length) return `<p>${t("repoEmpty")}</p>`;
+  if (!data.items.length) return `<p class="muted">${t("repoEmpty")}</p>`;
   return `<ul class="repo-list">${data.items.map(repo => {
     const settings = repoSettings(repo);
     const name = safeText(settings.repo);
@@ -557,14 +565,16 @@ function renderRepositories(data) {
     const deleted = repo.state === "deleted";
     const own = repo.owner.toLowerCase() === data.actor.toLowerCase();
     const deadline = deleted && Number.isFinite(repo.purge_after_ms)
-      ? `<p>${escapeHtml(t("repoRecoverUntil", { date: LOCAL_TIME.format(repo.purge_after_ms) }))}</p>` : "";
-    const actions = !own ? "" : deleted
+      ? `<p class="meta">${escapeHtml(t("repoRecoverUntil", { date: LOCAL_TIME.format(repo.purge_after_ms) }))}</p>` : "";
+    const actionForms = !own ? "" : deleted
       ? form("restore", "repoRestore", field("restore-name", "repoRestoreName", false))
       : form("rename", "repoRename", field("rename-name", "repoNewName", true)) +
         (repo.state === "archived" ? form("unarchive", "repoUnarchive") : form("archive", "repoArchive")) +
         form("delete", "repoDelete");
-    return `<li><h2>${name}</h2><p>${escapeHtml(t("repoSettings", settings))}</p>
-      ${repo.description ? `<p>${safeText(repo.description)}</p>` : ""}${deadline}${actions}</li>`;
+    const actions = actionForms ? `<div class="repo-actions">${actionForms}</div>` : "";
+    return `<li class="card"><div class="repo-header"><h2>${name}</h2>${label(repoState(repo.state))}</div>
+      <p class="meta">${escapeHtml(t("repoSettings", settings))}</p>
+      ${repo.description ? `<p class="repo-description">${safeText(repo.description)}</p>` : ""}${deadline}${actions}</li>`;
   }).join("")}</ul>`;
 }
 
@@ -709,8 +719,12 @@ function start() {
       event.preventDefault();
       if (repositoryRequestPending) return;
       const result = panel.querySelector(".repo-result");
+      const showResult = (text, tone) => {
+        result.className = `repo-result notice state-${tone}`;
+        result.textContent = text;
+      };
       const request = repositoryRequest(action, new FormData(form), form.dataset);
-      if (!request) { result.textContent = t("repoInvalidAddress"); return; }
+      if (!request) { showResult(t("repoInvalidAddress"), "negative"); return; }
       const [url, method, payload] = request;
       if (action === "delete" && !window.confirm(t("repoConfirmDelete", { repo: `${form.dataset.owner}/${form.dataset.name}` }))) return;
       repositoryRequestPending = true;
@@ -723,21 +737,21 @@ function start() {
         const response = await fetch(url, options);
         const value = await response.json();
         if (!response.ok) {
-          result.textContent = value.error?.message ?? t("repoError");
+          showResult(value.error?.message ?? t("repoError"), "negative");
           return;
         }
         if (action === "show") {
           const found = t("repoFound", repoSettings(value.data.repo));
-          result.textContent = value.data.redirected_from
-            ? `${found} ${t("repoRedirected", { name: value.data.redirected_from })}` : found;
+          showResult(value.data.redirected_from
+            ? `${found} ${t("repoRedirected", { name: value.data.redirected_from })}` : found, "positive");
         } else {
           form.reset();
           await pending.get(repoIndex);
           await load(repoIndex, true);
-          result.textContent = t("repoUpdated", repoSettings(value.data));
+          showResult(t("repoUpdated", repoSettings(value.data)), "positive");
         }
       } catch {
-        result.textContent = t("repoError");
+        showResult(t("repoError"), "negative");
       } finally {
         repositoryRequestPending = false;
       }
