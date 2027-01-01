@@ -775,9 +775,13 @@ fn validate_safe_name(field: &str, value: &str) -> Result<(), GitError> {
 }
 
 pub(crate) fn validate_safe_rev(field: &str, value: &str) -> Result<(), GitError> {
-    if value.is_empty() || value.starts_with('-') || value.contains('\0') {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value.contains("..")
+        || value.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
         return Err(GitError::InvalidArg(format!(
-            "{field} must not be empty or start with '-'"
+            "{field} must not be empty, start with '-', contain '..', or contain whitespace/control characters"
         )));
     }
     Ok(())
