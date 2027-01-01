@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = DELEGATION_LIMITS_SCHEMA_VERSION;
 
+pub const DELEGATION_LIMITS_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -496,6 +497,43 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
                 CREATE INDEX IF NOT EXISTS hosted_repo_redirect_targets ON hosted_repo_redirects (repo_id);
                 INSERT OR IGNORE INTO schema_migrations (version) VALUES (23);
                 PRAGMA user_version = 23;",
+            )?;
+            tx.commit()
+        }
+        DELEGATION_LIMITS_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            let has_column = |table: &str, column: &str| -> rusqlite::Result<bool> {
+                tx.query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1)"
+                    ),
+                    [column],
+                    |row| row.get(0),
+                )
+            };
+            if !has_column("delegations", "money_limit")? {
+                tx.execute_batch(
+                    "ALTER TABLE delegations ADD COLUMN money_limit INTEGER CHECK (money_limit > 0);",
+                )?;
+            }
+            if !has_column("delegations", "minute_limit")? {
+                tx.execute_batch(
+                    "ALTER TABLE delegations ADD COLUMN minute_limit INTEGER CHECK (minute_limit > 0);",
+                )?;
+            }
+            if !has_column("spending_jobs", "delegation_id")? {
+                tx.execute_batch(
+                    "ALTER TABLE spending_jobs ADD COLUMN delegation_id TEXT REFERENCES delegations(id);",
+                )?;
+            }
+            if !has_column("actions", "claim_id")? {
+                tx.execute_batch("ALTER TABLE actions ADD COLUMN claim_id INTEGER;")?;
+            }
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS spending_jobs_delegation ON spending_jobs (delegation_id)
+                    WHERE delegation_id IS NOT NULL AND state IN ('reserved', 'settled');
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                PRAGMA user_version = 24;",
             )?;
             tx.commit()
         }
@@ -1211,6 +1249,38 @@ mod tests {
             );
         }
         drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_four_adds_delegation_limits_and_links_preserving_existing_rows() {
+        let db = crate::tests::temp_db("migration-twenty-four");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=HOSTED_REPOS_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO delegations (id, agent, scope, repository, target, issued_by, issued_at_ms, expires_at_ms, max_attempts)
+             VALUES ('del-v23', 'bot', 'incident', 'org/repo', '1', 'oncall', 10, 100, 2);
+             INSERT INTO spending_jobs (id, day, repository, provider, agent, account, state)
+             VALUES ('job-v23', 1, 'org/repo', 'ci', 'bot', 'acct', 'reserved');
+             INSERT INTO actions (id, idempotency_key, action_class, state, actor, account, payload, created_at_ms, updated_at_ms)
+             VALUES ('act-v23', 'key-v23', 'A1', 'confirmed', 'bot', 'acct', '{}', 10, 10);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let del = store.get_delegation("del-v23").unwrap().unwrap();
+        assert_eq!(del.delegation.limits, forge_core::budget::Limits::default());
+        let act = store.get_action("act-v23").unwrap().unwrap();
+        assert_eq!(act.claim_id, None);
+        drop(store);
         crate::tests::cleanup(&db);
     }
 }

@@ -5,11 +5,13 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use forge_core::budget::{
-    Comparison, Cost, Credit, DAY_MS, Estimate, Limits, Reason, Scope, Usage, approval_reasons,
+    Comparison, Cost, Credit, DAY_MS, DelegationCheck, Estimate, Limits, Reason, Scope, Usage,
+    approval_reasons,
 };
+use forge_core::claim::normalize_repository;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use crate::{SqliteStore, StoreError};
+use crate::{SqliteStore, StoreError, claim::read_delegation};
 
 pub use forge_core::budget::Period;
 
@@ -72,6 +74,7 @@ pub struct JobRequest<'a> {
     pub provider: &'a str,
     pub agent: &'a str,
     pub account: &'a str,
+    pub delegation_id: Option<&'a str>,
     pub list_money: Option<u64>,
     pub minutes: Option<u64>,
     pub quota_minutes: Option<u64>,
@@ -85,6 +88,7 @@ pub struct Job {
     pub provider: String,
     pub agent: String,
     pub account: String,
+    pub delegation_id: Option<String>,
     pub state: JobState,
     pub estimate: Estimate,
     pub credit_expires_at_ms: Option<i64>,
@@ -229,6 +233,9 @@ impl BudgetStore {
         for value in [job.id, job.repository, job.provider, job.agent, job.account] {
             validate_name(value)?;
         }
+        if let Some(delegation_id) = job.delegation_id {
+            validate_name(delegation_id)?;
+        }
         let (estimate_money, estimate_minutes) = sql_limits(Limits {
             money: job.list_money,
             minutes: job.minutes,
@@ -239,6 +246,25 @@ impl BudgetStore {
         if read_job(&tx, job.id)?.is_some() {
             return Err(invalid("job ID already exists; check its status"));
         }
+        let delegation_check = if let Some(delegation_id) = job.delegation_id {
+            let record = read_delegation(&tx, delegation_id)?
+                .ok_or_else(|| invalid("unknown delegation ID"))?;
+            let delegation = record.delegation;
+            if delegation.agent != job.agent
+                || delegation.work.normalized_repository() != normalize_repository(job.repository)
+            {
+                return Err(invalid("delegation does not match job agent or repository"));
+            }
+            let used = delegation_usage(&tx, delegation_id)?;
+            Some(DelegationCheck {
+                expires_at_ms: delegation.expires_at_ms,
+                now_ms,
+                limits: delegation.limits,
+                used,
+            })
+        } else {
+            None
+        };
         let credit = read_credit(&tx, job.provider, job.account)?;
         let held = account_holds(&tx, job.provider, job.account)?;
         let estimate = Estimate::new(
@@ -274,25 +300,27 @@ impl BudgetStore {
             held.minutes,
             credit.is_some(),
             matching,
+            delegation_check,
         );
         let (state, reason, money, minutes) = if reasons.is_empty() {
             (JobState::Reserved, None, estimate_money, estimate_minutes)
         } else {
+            let state = if reasons.iter().any(|reason| reason.is_delegation_refusal()) {
+                JobState::Denied
+            } else {
+                JobState::PendingApproval
+            };
             let reasons: Vec<_> = reasons.into_iter().map(reason_text).collect();
-            (
-                JobState::PendingApproval,
-                Some(reasons.join("; ")),
-                None,
-                None,
-            )
+            (state, Some(reasons.join("; ")), None, None)
         };
         tx.execute(
             "INSERT INTO spending_jobs (
-                id, day, repository, provider, agent, account, state, estimate_money,
+                id, day, repository, provider, agent, account, delegation_id, state, estimate_money,
                 estimate_minutes, estimate_net, credit_expiry, reason, reserved_money, reserved_minutes
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![job.id, day, job.repository, job.provider, job.agent, job.account,
-                    state.as_str(), estimate_money, estimate_minutes, estimate.net_money.map(sql_amount).transpose()?,
+                    job.delegation_id, state.as_str(), estimate_money, estimate_minutes,
+                    estimate.net_money.map(sql_amount).transpose()?,
                     credit.map(|credit| credit.expires_at_ms), reason, money, minutes],
         )?;
         finish(tx, job.id)
@@ -471,15 +499,35 @@ fn account_holds(conn: &Connection, provider: &str, account: &str) -> Result<Usa
     Ok(held)
 }
 
+pub(crate) fn delegation_usage(
+    conn: &Connection,
+    delegation_id: &str,
+) -> Result<Usage, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(actual_money, reserved_money), COALESCE(actual_minutes, reserved_minutes)
+         FROM spending_jobs
+         WHERE delegation_id = ?1 AND state IN ('reserved', 'settled')",
+    )?;
+    let mut rows = stmt.query([delegation_id])?;
+    let mut usage = Usage::default();
+    while let Some(row) = rows.next()? {
+        usage.add(Cost {
+            money: required_amount(row, 0)?,
+            minutes: required_amount(row, 1)?,
+        });
+    }
+    Ok(usage)
+}
+
 fn read_job(conn: &Connection, id: &str) -> Result<Option<Job>, StoreError> {
     Ok(conn.query_row(
-        "SELECT id, day, repository, provider, agent, account, state, estimate_money,
+        "SELECT id, day, repository, provider, agent, account, delegation_id, state, estimate_money,
                 estimate_minutes, estimate_net, credit_expiry, reason, reserved_money, reserved_minutes,
                 actual_money, actual_minutes, actual_net
          FROM spending_jobs WHERE id = ?1",
         [id],
         |row| {
-            let state = match row.get_ref(6)?.as_str()? {
+            let state = match row.get_ref(7)?.as_str()? {
                 "pending_approval" => JobState::PendingApproval,
                 "reserved" => JobState::Reserved,
                 "denied" => JobState::Denied,
@@ -494,17 +542,18 @@ fn read_job(conn: &Connection, id: &str) -> Result<Option<Job>, StoreError> {
                 provider: row.get(3)?,
                 agent: row.get(4)?,
                 account: row.get(5)?,
+                delegation_id: row.get(6)?,
                 state,
                 estimate: Estimate {
-                    list_money: optional_amount(row, 7)?,
-                    minutes: optional_amount(row, 8)?,
-                    net_money: optional_amount(row, 9)?,
+                    list_money: optional_amount(row, 8)?,
+                    minutes: optional_amount(row, 9)?,
+                    net_money: optional_amount(row, 10)?,
                 },
-                credit_expires_at_ms: row.get(10)?,
-                reason: row.get(11)?,
-                authorization: read_cost(row, 12)?,
-                actual: read_cost(row, 14)?,
-                actual_net_money: optional_amount(row, 16)?,
+                credit_expires_at_ms: row.get(11)?,
+                reason: row.get(12)?,
+                authorization: read_cost(row, 13)?,
+                actual: read_cost(row, 15)?,
+                actual_net_money: optional_amount(row, 17)?,
             })
         },
     ).optional()?)
@@ -617,6 +666,13 @@ fn reason_text(reason: Reason) -> String {
         Reason::OverMinutes { budget, excess } => {
             format!("budget {budget} exceeded by {excess} minutes")
         }
+        Reason::DelegationExpired => "delegation has expired".into(),
+        Reason::DelegationOverMoney { excess } => {
+            format!("delegation budget exceeded by {excess} USD microdollars")
+        }
+        Reason::DelegationOverMinutes { excess } => {
+            format!("delegation budget exceeded by {excess} minutes")
+        }
     }
 }
 
@@ -646,6 +702,7 @@ mod tests {
             provider: "ci",
             agent: "bot",
             account: "account",
+            delegation_id: None,
             list_money: Some(10),
             minutes: Some(7),
             quota_minutes: Some(1000),
@@ -1173,6 +1230,152 @@ mod tests {
                 .state,
             JobState::PendingApproval
         );
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn delegation_expiry_limits_and_concurrent_reservations_are_enforced() {
+        use forge_core::action::ActorRole;
+        use forge_core::claim::{Actor, Delegation, Scope as ClaimScope, Work};
+
+        let db = temp_db("budget-delegation");
+        let mut claims = SqliteStore::open_claims(&db).unwrap();
+        let human = Actor {
+            name: "oncall",
+            role: ActorRole::Human,
+        };
+        let del = Delegation {
+            id: "del-budget".into(),
+            agent: "bot".into(),
+            work: Work {
+                scope: ClaimScope::Incident,
+                repository: " Org/Repo ".into(),
+                target: "7".into(),
+            },
+            expires_at_ms: NOW + 100,
+            max_attempts: 2,
+            limits: Limits {
+                money: Some(50),
+                minutes: Some(35),
+            },
+        };
+        claims.issue_delegation(human, &del, || NOW).unwrap();
+        drop(claims);
+
+        let mut store = BudgetStore::open(&db).unwrap();
+        store
+            .set_credit("ci", "account", credit(0, NOW + 100), &[])
+            .unwrap();
+
+        // Wrong agent or wrong repository is rejected
+        assert!(
+            store
+                .reserve(
+                    JobRequest {
+                        agent: "other-bot",
+                        delegation_id: Some("del-budget"),
+                        ..job("wrong-agent")
+                    },
+                    || Ok(NOW),
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .reserve(
+                    JobRequest {
+                        repository: "org/other",
+                        delegation_id: Some("del-budget"),
+                        ..job("wrong-repo")
+                    },
+                    || Ok(NOW),
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .reserve(
+                    JobRequest {
+                        delegation_id: Some("missing-del"),
+                        ..job("missing-del-job")
+                    },
+                    || Ok(NOW),
+                )
+                .is_err()
+        );
+
+        // Expired delegation blocks admission as Denied with refusal reason and no reservation
+        let expired = store
+            .reserve(
+                JobRequest {
+                    repository: "ORG/REPO",
+                    delegation_id: Some("del-budget"),
+                    ..job("expired-del")
+                },
+                || Ok(NOW + 100),
+            )
+            .unwrap();
+        assert_eq!(expired.state, JobState::Denied);
+        assert_eq!(expired.delegation_id.as_deref(), Some("del-budget"));
+        assert!(expired.authorization.is_none());
+        assert!(
+            expired
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("delegation has expired")
+        );
+        assert!(store.approve("expired-del", LIMITS, || Ok(NOW)).is_err());
+
+        // 20 concurrent reservations of (money=10, minutes=7) against delegation cap (50, 35)
+        // must admit at most 5 and deny the rest without overbooking.
+        let barrier = Barrier::new(20);
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..20)
+                .map(|i| {
+                    let db = &db;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        let mut conn = BudgetStore::open(db).unwrap();
+                        barrier.wait();
+                        let id = format!("del-race-{i}");
+                        conn.reserve(
+                            JobRequest {
+                                id: &id,
+                                repository: " Org/Repo ",
+                                delegation_id: Some("del-budget"),
+                                ..job(&id)
+                            },
+                            || Ok(NOW + 1),
+                        )
+                        .unwrap()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            results
+                .iter()
+                .filter(|j| j.state == JobState::Reserved)
+                .count(),
+            5
+        );
+        for denied in results.iter().filter(|j| j.state != JobState::Reserved) {
+            assert_eq!(denied.state, JobState::Denied);
+            assert!(denied.authorization.is_none());
+            assert!(
+                denied
+                    .reason
+                    .as_deref()
+                    .unwrap()
+                    .contains("delegation budget exceeded")
+            );
+        }
         drop(store);
         cleanup(&db);
     }

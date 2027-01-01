@@ -21,7 +21,7 @@ const USAGE: &str = "Usage: sup budget <command> [--store PATH] [--json]
   credit --provider PROVIDER --account ACCOUNT
       [--balance USD_MICROS --expires-at-ms UNIX_MS [--billed-job JOB]...]
   reserve --id JOB --repository REPO --provider PROVIDER --account ACCOUNT --agent AGENT
-      [--money USD_MICROS] [--minutes MINUTES] [--quota-minutes MINUTES]
+      [--delegation-id ID] [--money USD_MICROS] [--minutes MINUTES] [--quota-minutes MINUTES]
   status|deny|cancel --id JOB
   approve --id JOB [--money USD_MICROS] [--minutes MINUTES]
   settle --id JOB --money USD_MICROS --minutes MINUTES --net-money USD_MICROS";
@@ -135,6 +135,7 @@ fn parse<'a>(command: &str, flags: &'a [String]) -> Option<(Request<'a>, &'a str
             provider: opts.remove("provider")?,
             account: opts.remove("account")?,
             agent: opts.remove("agent")?,
+            delegation_id: opts.remove("delegation-id"),
             list_money: number(&mut opts, "money")?,
             minutes: number(&mut opts, "minutes")?,
             quota_minutes: number(&mut opts, "quota-minutes")?,

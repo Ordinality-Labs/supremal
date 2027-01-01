@@ -204,6 +204,7 @@ fn prepare(input: Input, identity: &ActionIdentity, key: &str) -> Result<ActionR
         id: format!("api-{}", forge_store::sha256_hex(key.as_bytes())),
         preview,
         grant_id: input.grant_id,
+        claim_id: None,
         approval: None,
         actors: ActionActors {
             initiator: identity.actor.clone(),

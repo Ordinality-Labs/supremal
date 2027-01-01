@@ -1,8 +1,13 @@
 use crate::action::ActorRole;
+use crate::budget::{Limits, Usage};
 use alloc::string::String;
 
 pub const DEFAULT_MAX_CONCURRENT_REPAIRS: u32 = 3;
 pub const DEFAULT_MAX_ATTEMPTS_PER_INCIDENT: u32 = 2;
+
+pub fn normalize_repository(repository: &str) -> String {
+    repository.trim().to_ascii_lowercase()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -36,7 +41,7 @@ pub struct Work {
 
 impl Work {
     pub fn normalized_repository(&self) -> String {
-        self.repository.trim().to_ascii_lowercase()
+        normalize_repository(&self.repository)
     }
 
     pub fn valid(&self) -> bool {
@@ -73,6 +78,7 @@ pub struct Delegation {
     pub work: Work,
     pub expires_at_ms: i64,
     pub max_attempts: u32,
+    pub limits: Limits,
 }
 
 impl Delegation {
@@ -83,10 +89,22 @@ impl Delegation {
             || !self.work.valid()
             || self.expires_at_ms <= now_ms
             || self.max_attempts == 0
+            || self.limits.money == Some(0)
+            || self.limits.minutes == Some(0)
         {
             return Err(Refusal::InvalidInput);
         }
         Ok(())
+    }
+
+    pub fn is_budget_exceeded(&self, used: Usage) -> bool {
+        self.limits
+            .money
+            .is_some_and(|limit| used.money >= u128::from(limit))
+            || self
+                .limits
+                .minutes
+                .is_some_and(|limit| used.minutes >= u128::from(limit))
     }
 }
 
@@ -119,6 +137,7 @@ pub enum Refusal {
     DelegationMismatch,
     DelegationExpired,
     DelegationExhausted,
+    DelegationBudgetExceeded,
     DelegationExists,
     Held,
     Inactive,
@@ -136,6 +155,7 @@ impl Refusal {
             Self::DelegationMismatch => "delegation_mismatch",
             Self::DelegationExpired => "delegation_expired",
             Self::DelegationExhausted => "delegation_exhausted",
+            Self::DelegationBudgetExceeded => "delegation_budget_exceeded",
             Self::DelegationExists => "delegation_exists",
             Self::Held => "claim_held",
             Self::Inactive => "claim_inactive",
@@ -227,5 +247,61 @@ mod tests {
         assert_eq!(lease_expiry(10, 2), Ok(12));
         assert_eq!(lease_expiry(10, 0), Err(Refusal::InvalidInput));
         assert_eq!(lease_expiry(i64::MAX, 1), Err(Refusal::InvalidInput));
+    }
+
+    #[test]
+    fn delegation_limits_reject_zero_and_detect_exhaustion() {
+        let human = Actor {
+            name: "oncall",
+            role: ActorRole::Human,
+        };
+        let mut delegation = Delegation {
+            id: "del-1".into(),
+            agent: "bot".into(),
+            work: Work {
+                scope: Scope::Incident,
+                repository: "Org/Repo".into(),
+                target: "42".into(),
+            },
+            expires_at_ms: 100,
+            max_attempts: 2,
+            limits: Limits {
+                money: Some(50),
+                minutes: Some(10),
+            },
+        };
+        assert_eq!(delegation.validate_issue(human, 0), Ok(()));
+        assert!(!delegation.is_budget_exceeded(Usage {
+            money: 49,
+            minutes: 9
+        }));
+        assert!(delegation.is_budget_exceeded(Usage {
+            money: 50,
+            minutes: 0
+        }));
+        assert!(delegation.is_budget_exceeded(Usage {
+            money: 0,
+            minutes: 10
+        }));
+
+        delegation.limits.money = Some(0);
+        assert_eq!(
+            delegation.validate_issue(human, 0),
+            Err(Refusal::InvalidInput)
+        );
+        delegation.limits = Limits {
+            money: None,
+            minutes: Some(0),
+        };
+        assert_eq!(
+            delegation.validate_issue(human, 0),
+            Err(Refusal::InvalidInput)
+        );
+        delegation.limits = Limits::default();
+        assert_eq!(delegation.validate_issue(human, 0), Ok(()));
+        assert!(!delegation.is_budget_exceeded(Usage {
+            money: 999,
+            minutes: 999
+        }));
     }
 }

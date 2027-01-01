@@ -355,6 +355,44 @@ fn create_grant(store: &mut SqliteStore, id: &str, kinds: Vec<ActionKind>) {
         created_at_ms: NOW,
     };
     store.save_grant(&record).unwrap();
+    let mut claims = SqliteStore::open_claims(store.path()).unwrap();
+    if claims.delegation("del-router").unwrap().is_none() {
+        let work = forge_core::claim::Work {
+            scope: forge_core::claim::Scope::Change,
+            repository: REPO.into(),
+            target: REF.into(),
+        };
+        let delegation = forge_core::claim::Delegation {
+            id: "del-router".into(),
+            agent: "agent:router".into(),
+            work: work.clone(),
+            expires_at_ms: NOW + 3_600_000,
+            max_attempts: 10,
+            limits: forge_core::budget::Limits::default(),
+        };
+        claims
+            .issue_delegation(
+                forge_core::claim::Actor {
+                    name: "human:daniel",
+                    role: ActorRole::Human,
+                },
+                &delegation,
+                || NOW - 10,
+            )
+            .unwrap();
+        claims
+            .claim(
+                forge_core::claim::Actor {
+                    name: "agent:router",
+                    role: ActorRole::Agent,
+                },
+                &work,
+                &delegation.id,
+                3_600_000,
+                || NOW,
+            )
+            .unwrap();
+    }
 }
 
 fn runner_dest(
@@ -428,6 +466,7 @@ fn sample_request(action_id: &str, grant_id: Option<&str>) -> WorkflowDispatchRe
         preferred_order: vec!["ord-local".into()],
         actors: actors(),
         grant_id: grant_id.map(str::to_owned),
+        claim_id: Some(1),
         now_ms: NOW,
         policy_allowed: true,
     }
@@ -707,6 +746,7 @@ fn cancelling_superseded_runs_stops_older_work_and_records_minutes_used() {
                 NEW_SHA,
                 &actors(),
                 Some("grant-ci"),
+                Some(1),
                 NOW + 80_000,
             )
             .unwrap()

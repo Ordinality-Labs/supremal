@@ -107,6 +107,7 @@ pub struct ActionRequest {
     pub preview: ActionPreview,
     pub actors: ActionActors,
     pub grant_id: Option<String>,
+    pub claim_id: Option<i64>,
     pub approval: Option<HumanApproval>,
 }
 
@@ -116,6 +117,7 @@ impl ActionRequest {
             && record.idempotency_key == self.preview.idempotency_key
             && record.payload == intent_payload(self)
             && record.grant_id == self.grant_id
+            && record.claim_id == self.claim_id
     }
 }
 
@@ -263,6 +265,7 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
                     actor: request.actors.requesting_actor().to_owned(),
                     account: request.actors.account.clone(),
                     grant_id: request.grant_id.clone(),
+                    claim_id: request.claim_id,
                     payload: payload.clone(),
                     outcome: None,
                     created_at_ms: now,
@@ -398,6 +401,28 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
             )?,
             None => 0,
         };
+        let (claim, delegation, delegation_usage) =
+            if request.actors.agent.is_some() && request.preview.action_class != ActionClass::A0 {
+                let claim = request
+                    .claim_id
+                    .map(|id| self.store.get_claim(id))
+                    .transpose()?
+                    .flatten();
+                let delegation = claim
+                    .as_ref()
+                    .and_then(|claim| claim.delegation_id.as_deref())
+                    .map(|id| self.store.get_delegation(id))
+                    .transpose()?
+                    .flatten()
+                    .map(|record| record.delegation);
+                let delegation_usage = delegation
+                    .as_ref()
+                    .map(|delegation| self.store.delegation_usage(&delegation.id))
+                    .transpose()?;
+                (claim, delegation, delegation_usage)
+            } else {
+                (None, None, None)
+            };
         Ok(authorize_and_recheck(
             &AuthorizationCheck {
                 automation_stopped: self.store.is_automation_stopped()?,
@@ -405,6 +430,9 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
                 actors: &request.actors,
                 grant: grant.as_ref(),
                 approval: request.approval.as_ref(),
+                claim: claim.as_ref(),
+                delegation: delegation.as_ref(),
+                delegation_usage,
                 now_ms: conditions.now_ms,
                 recent_grant_actions,
                 permission_allowed: conditions.permission_allowed,
@@ -485,7 +513,7 @@ fn intent_payload(request: &ActionRequest) -> String {
         "expected_revision": preview.expected_revision, "effect": preview.effect, "cost": preview.cost,
         "account": preview.account, "actor_account": request.actors.account,
         "initiator": request.actors.initiator, "agent": request.actors.agent,
-        "executor": request.actors.executor,
+        "executor": request.actors.executor, "claim_id": request.claim_id,
         "approval": request.approval.as_ref().map(|approval| serde_json::json!({
             "approver": approval.approver, "at_ms": approval.approved_at_ms,
             "human": approval.approver_role == ActorRole::Human, "same_preview": approval.preview == *preview,

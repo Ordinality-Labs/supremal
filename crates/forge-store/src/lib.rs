@@ -502,6 +502,21 @@ impl SqliteStore {
             .map_err(StoreError::from)
     }
 
+    pub fn get_claim(&self, id: i64) -> Result<Option<forge_core::claim::Claim>, StoreError> {
+        Ok(claim::read_claim_by_id(&self.conn, id)?)
+    }
+
+    pub fn get_delegation(&self, id: &str) -> Result<Option<claim::DelegationRecord>, StoreError> {
+        Ok(claim::read_delegation(&self.conn, id)?)
+    }
+
+    pub fn delegation_usage(
+        &self,
+        delegation_id: &str,
+    ) -> Result<forge_core::budget::Usage, StoreError> {
+        budget::delegation_usage(&self.conn, delegation_id)
+    }
+
     pub fn save_grant(&mut self, grant: &GrantRecord) -> Result<(), StoreError> {
         self.save_grant_for_generation(grant, self.automation_generation()?)
     }
@@ -729,7 +744,7 @@ impl SqliteStore {
 }
 
 const ACTION_SELECT: &str =
-    "SELECT id, idempotency_key, action_class, state, actor, account, grant_id, payload,
+    "SELECT id, idempotency_key, action_class, state, actor, account, grant_id, claim_id, payload,
             outcome, created_at_ms, updated_at_ms FROM actions";
 
 const GRANT_SELECT: &str =
@@ -760,10 +775,11 @@ fn action_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ActionRecord> {
         actor: row.get(4)?,
         account: row.get(5)?,
         grant_id: row.get(6)?,
-        payload: row.get(7)?,
-        outcome: row.get(8)?,
-        created_at_ms: row.get(9)?,
-        updated_at_ms: row.get(10)?,
+        claim_id: row.get(7)?,
+        payload: row.get(8)?,
+        outcome: row.get(9)?,
+        created_at_ms: row.get(10)?,
+        updated_at_ms: row.get(11)?,
     })
 }
 
@@ -790,9 +806,9 @@ fn insert_action(conn: &Connection, action: &NewAction) -> Result<(), StoreError
     }
     conn.execute(
         "INSERT INTO actions
-            (id, idempotency_key, action_class, state, actor, account, grant_id, payload,
+            (id, idempotency_key, action_class, state, actor, account, grant_id, claim_id, payload,
              outcome, created_at_ms, updated_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             action.id,
             action.idempotency_key,
@@ -801,6 +817,7 @@ fn insert_action(conn: &Connection, action: &NewAction) -> Result<(), StoreError
             action.actor,
             action.account,
             action.grant_id,
+            action.claim_id,
             action.payload,
             action.outcome,
             action.created_at_ms,
@@ -950,6 +967,7 @@ mod tests {
                 actor: "daniel".to_owned(),
                 account: "acct-1".to_owned(),
                 grant_id: Some("grant-1".to_owned()),
+                claim_id: None,
                 payload: "{}".to_owned(),
                 outcome: Some("ok".to_owned()),
                 created_at_ms: 30,

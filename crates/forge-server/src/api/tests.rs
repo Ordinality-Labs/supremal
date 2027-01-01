@@ -661,6 +661,7 @@ fn claim_keyset_pages_preserve_order_and_validate_queries() {
             work: work.clone(),
             expires_at_ms: i64::MAX,
             max_attempts: 1,
+            limits: forge_core::budget::Limits::default(),
         };
         store
             .issue_delegation(human, &delegation, claims::now_ms)

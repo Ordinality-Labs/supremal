@@ -414,6 +414,7 @@ pub struct WorkflowDispatchRequest {
     pub preferred_order: Vec<String>,
     pub actors: ActionActors,
     pub grant_id: Option<String>,
+    pub claim_id: Option<i64>,
     pub now_ms: i64,
     pub policy_allowed: bool,
 }
@@ -712,6 +713,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             preview,
             actors: request.actors.clone(),
             grant_id: request.grant_id.clone(),
+            claim_id: request.claim_id,
             approval: None,
         };
 
@@ -949,6 +951,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
 
     /// Cancel active dispatched runs for `(repository, target_ref)` that a newer
     /// revision has made pointless, recording the minutes used for each cancelled run.
+    #[allow(clippy::too_many_arguments)]
     pub fn cancel_superseded(
         &mut self,
         repository: &str,
@@ -956,6 +959,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         current_revision: &str,
         actors: &ActionActors,
         grant_id: Option<&str>,
+        claim_id: Option<i64>,
         now_ms: i64,
     ) -> Result<Vec<CancelledRunOutcome>, DispatchError> {
         validate_repo(repository)?;
@@ -1006,6 +1010,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
                 preview,
                 actors: actors.clone(),
                 grant_id: grant_id.map(str::to_owned),
+                claim_id,
                 approval: None,
             };
             let adapter = CancelRunActionAdapter {

@@ -119,6 +119,14 @@ pub struct Comparison {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DelegationCheck {
+    pub expires_at_ms: i64,
+    pub now_ms: i64,
+    pub limits: Limits,
+    pub used: Usage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     UnknownPrice,
     UnknownMinutes,
@@ -129,6 +137,20 @@ pub enum Reason {
     MissingMinuteLimit,
     OverMoney { budget: i64, excess: u128 },
     OverMinutes { budget: i64, excess: u128 },
+    DelegationExpired,
+    DelegationOverMoney { excess: u128 },
+    DelegationOverMinutes { excess: u128 },
+}
+
+impl Reason {
+    pub const fn is_delegation_refusal(self) -> bool {
+        matches!(
+            self,
+            Self::DelegationExpired
+                | Self::DelegationOverMoney { .. }
+                | Self::DelegationOverMinutes { .. }
+        )
+    }
 }
 
 pub fn approval_reasons(
@@ -137,6 +159,7 @@ pub fn approval_reasons(
     held_minutes: u128,
     credit_known: bool,
     budgets: impl IntoIterator<Item = (i64, Limits, Usage)>,
+    delegation: Option<DelegationCheck>,
 ) -> Vec<Reason> {
     let mut reasons = Vec::new();
     if estimate.list_money.is_none() {
@@ -175,6 +198,27 @@ pub fn approval_reasons(
             let excess = (used.minutes + u128::from(cost)).saturating_sub(u128::from(limit));
             if excess > 0 {
                 reasons.push(Reason::OverMinutes { budget, excess });
+            }
+        }
+    }
+    if let Some(delegation) = delegation {
+        money_limited |= delegation.limits.money.is_some();
+        minutes_limited |= delegation.limits.minutes.is_some();
+        if delegation.expires_at_ms <= delegation.now_ms {
+            reasons.push(Reason::DelegationExpired);
+        }
+        if let Some(limit) = delegation.limits.money {
+            let projected = delegation.used.money + u128::from(estimate.list_money.unwrap_or(0));
+            let excess = projected.saturating_sub(u128::from(limit));
+            if excess > 0 {
+                reasons.push(Reason::DelegationOverMoney { excess });
+            }
+        }
+        if let Some(limit) = delegation.limits.minutes {
+            let projected = delegation.used.minutes + u128::from(estimate.minutes.unwrap_or(0));
+            let excess = projected.saturating_sub(u128::from(limit));
+            if excess > 0 {
+                reasons.push(Reason::DelegationOverMinutes { excess });
             }
         }
     }
@@ -275,13 +319,13 @@ mod tests {
     #[test]
     fn any_unknown_blocks_admission_but_known_zero_is_not_unknown() {
         let free = Estimate::new(Some(0), Some(0), Some(0));
-        assert!(approval_reasons(free, Some(0), 0, true, []).is_empty());
+        assert!(approval_reasons(free, Some(0), 0, true, [], None).is_empty());
         assert_eq!(
-            approval_reasons(free, None, 0, true, []),
+            approval_reasons(free, None, 0, true, [], None),
             [Reason::UnknownQuota]
         );
         assert_eq!(
-            approval_reasons(free, Some(0), 0, false, []),
+            approval_reasons(free, Some(0), 0, false, [], None),
             [Reason::UnknownCredit]
         );
         assert_eq!(
@@ -293,7 +337,8 @@ mod tests {
                 Some(0),
                 0,
                 true,
-                []
+                [],
+                None,
             ),
             [Reason::UnknownPrice],
         );
@@ -306,7 +351,8 @@ mod tests {
                 Some(0),
                 0,
                 true,
-                []
+                [],
+                None,
             ),
             [Reason::UnknownMinutes],
         );
@@ -342,7 +388,8 @@ mod tests {
                         },
                         used
                     ),
-                ]
+                ],
+                None,
             ),
             [
                 Reason::InsufficientQuota { excess: 1 },
@@ -357,8 +404,43 @@ mod tests {
             ],
         );
         assert_eq!(
-            approval_reasons(estimate, Some(5), 0, true, []),
+            approval_reasons(estimate, Some(5), 0, true, [], None),
             [Reason::MissingMoneyLimit, Reason::MissingMinuteLimit],
+        );
+    }
+
+    #[test]
+    fn checks_delegation_expiry_and_money_and_minute_caps() {
+        let estimate = Estimate::new(Some(10), Some(5), Some(10));
+        let check = DelegationCheck {
+            expires_at_ms: 100,
+            now_ms: 99,
+            limits: Limits {
+                money: Some(20),
+                minutes: Some(10),
+            },
+            used: Usage {
+                money: 10,
+                minutes: 5,
+            },
+        };
+        assert!(approval_reasons(estimate, Some(10), 0, true, [], Some(check)).is_empty());
+
+        let expired_and_over = DelegationCheck {
+            now_ms: 100,
+            used: Usage {
+                money: 12,
+                minutes: 7,
+            },
+            ..check
+        };
+        assert_eq!(
+            approval_reasons(estimate, Some(10), 0, true, [], Some(expired_and_over)),
+            [
+                Reason::DelegationExpired,
+                Reason::DelegationOverMoney { excess: 2 },
+                Reason::DelegationOverMinutes { excess: 2 },
+            ]
         );
     }
 }

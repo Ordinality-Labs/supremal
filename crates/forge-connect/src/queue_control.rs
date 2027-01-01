@@ -293,6 +293,7 @@ impl QueueAttempt {
                 actor: observation.actor.to_owned(),
                 account: log.account.clone(),
                 grant_id: None,
+                claim_id: None,
                 payload,
                 outcome: None,
                 created_at_ms: observation.now_ms,

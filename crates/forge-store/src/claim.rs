@@ -1,13 +1,14 @@
 use std::path::{Path, PathBuf};
 
 use forge_core::action::ActorRole;
+use forge_core::budget::Limits;
 use forge_core::claim::{
     Actor, Claim, Delegation, Refusal, Scope, Work, authorize_agent, check_claim_limits,
     lease_expiry,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use crate::{SqliteStore, StoreError, automation::is_stopped};
+use crate::{SqliteStore, StoreError, automation::is_stopped, budget::delegation_usage};
 
 pub struct ClaimStore(Connection, PathBuf);
 
@@ -74,16 +75,38 @@ impl ClaimStore {
         let tx = self.write()?;
         let now_ms = clock();
         delegation.validate_issue(issuer, now_ms)?;
+        let money_limit = delegation
+            .limits
+            .money
+            .map(|value| i64::try_from(value).map_err(|_| Refusal::InvalidInput))
+            .transpose()?;
+        let minute_limit = delegation
+            .limits
+            .minutes
+            .map(|value| i64::try_from(value).map_err(|_| Refusal::InvalidInput))
+            .transpose()?;
         let mut delegation = delegation.clone();
         delegation.work.repository = delegation.work.normalized_repository();
         if tx.execute(
             "INSERT INTO delegations
-             (id, agent, scope, repository, target, issued_by, issued_at_ms, expires_at_ms, max_attempts)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(id) DO NOTHING",
-            params![delegation.id, delegation.agent, delegation.work.scope.as_str(),
-                    delegation.work.repository, delegation.work.target, issuer.name, now_ms,
-                    delegation.expires_at_ms, delegation.max_attempts],
-        )? == 0 {
+             (id, agent, scope, repository, target, issued_by, issued_at_ms, expires_at_ms,
+              max_attempts, money_limit, minute_limit)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT(id) DO NOTHING",
+            params![
+                delegation.id,
+                delegation.agent,
+                delegation.work.scope.as_str(),
+                delegation.work.repository,
+                delegation.work.target,
+                issuer.name,
+                now_ms,
+                delegation.expires_at_ms,
+                delegation.max_attempts,
+                money_limit,
+                minute_limit
+            ],
+        )? == 0
+        {
             return Err(Refusal::DelegationExists.into());
         }
         tx.commit()?;
@@ -148,6 +171,12 @@ impl ClaimStore {
             };
         check_claim_limits(work.scope, held, active_repairs, attempts)?;
         let expires_at_ms = expiry.min(authorize_agent(actor, &work, record, now)?);
+        if let Some((delegation, _)) = record {
+            let used = delegation_usage(&tx, &delegation.id).map_err(ClaimError::Store)?;
+            if delegation.is_budget_exceeded(used) {
+                return Err(Refusal::DelegationBudgetExceeded.into());
+            }
+        }
         tx.execute(
             "INSERT INTO claims (scope, repository, target, owner, owner_role, delegation_id,
              expires_at_ms, heartbeat_at_ms) VALUES (?1, ?2, ?3, ?4, 'agent', ?5, ?6, ?7)",
@@ -199,6 +228,13 @@ impl ClaimStore {
         let expiry = lease_expiry(now, ttl_ms)?;
         let requested_expiry = if let Some(delegation_id) = &claim.delegation_id {
             let record = read_delegation(&tx, delegation_id)?.ok_or(Refusal::DelegationRequired)?;
+            if record.delegation.expires_at_ms <= now {
+                return Err(Refusal::DelegationExpired.into());
+            }
+            let used = delegation_usage(&tx, delegation_id).map_err(ClaimError::Store)?;
+            if record.delegation.is_budget_exceeded(used) {
+                return Err(Refusal::DelegationBudgetExceeded.into());
+            }
             expiry.min(record.delegation.expires_at_ms)
         } else {
             expiry
@@ -282,6 +318,11 @@ impl ClaimStore {
 const CLAIM_SELECT: &str = "SELECT id, scope, repository, target, owner, owner_role, delegation_id,
      expires_at_ms, heartbeat_at_ms FROM claims";
 
+pub(crate) fn read_claim_by_id(conn: &Connection, id: i64) -> rusqlite::Result<Option<Claim>> {
+    conn.query_row(&format!("{CLAIM_SELECT} WHERE id = ?1"), [id], read_claim)
+        .optional()
+}
+
 fn active_claim(conn: &Connection, id: i64, now: i64) -> Result<Claim, ClaimError> {
     conn.query_row(
         &format!("{CLAIM_SELECT} WHERE id = ?1 AND expires_at_ms > ?2"),
@@ -317,12 +358,29 @@ fn read_work(row: &Row<'_>, offset: usize) -> rusqlite::Result<Work> {
     })
 }
 
-fn read_delegation(conn: &Connection, id: &str) -> rusqlite::Result<Option<DelegationRecord>> {
+pub(crate) fn read_delegation(
+    conn: &Connection,
+    id: &str,
+) -> rusqlite::Result<Option<DelegationRecord>> {
     conn.query_row(
         "SELECT id, agent, scope, repository, target, issued_by, issued_at_ms, expires_at_ms,
-         max_attempts, attempts_used FROM delegations WHERE id = ?1",
+         max_attempts, attempts_used, money_limit, minute_limit FROM delegations WHERE id = ?1",
         [id],
         |row| {
+            let money = row
+                .get::<_, Option<i64>>(10)?
+                .map(|value| {
+                    u64::try_from(value)
+                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(10, value))
+                })
+                .transpose()?;
+            let minutes = row
+                .get::<_, Option<i64>>(11)?
+                .map(|value| {
+                    u64::try_from(value)
+                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(11, value))
+                })
+                .transpose()?;
             Ok(DelegationRecord {
                 delegation: Delegation {
                     id: row.get(0)?,
@@ -330,6 +388,7 @@ fn read_delegation(conn: &Connection, id: &str) -> rusqlite::Result<Option<Deleg
                     work: read_work(row, 2)?,
                     expires_at_ms: row.get(7)?,
                     max_attempts: row.get(8)?,
+                    limits: Limits { money, minutes },
                 },
                 issued_by: row.get(5)?,
                 issued_at_ms: row.get(6)?,
@@ -380,6 +439,7 @@ mod tests {
             work: work.clone(),
             expires_at_ms: 100,
             max_attempts,
+            limits: Limits::default(),
         }
     }
 
@@ -642,5 +702,152 @@ mod tests {
         ));
         store.release(owner, held[0].id, || 1).unwrap();
         assert!(store.claim(owner, &fourth, &id, 10, || 1).is_ok());
+    }
+
+    #[test]
+    fn delegation_limits_persist_and_heartbeat_refuses_once_budget_is_exhausted() {
+        use crate::budget::{BudgetStore, JobRequest};
+        use forge_core::budget::{Cost, Credit, DAY_MS};
+
+        let temp = TestDb::new("claim-delegation-budget");
+        let mut claims = SqliteStore::open_claims(&temp.0).unwrap();
+        let owner = agent("repair-bot");
+        let work = work(Scope::Incident, "42");
+
+        // Reject zero money or minute limits
+        let mut invalid = delegation(owner, &work, 2);
+        invalid.expires_at_ms = DAY_MS + 1000;
+        invalid.limits = Limits {
+            money: Some(0),
+            minutes: Some(10),
+        };
+        assert!(matches!(
+            claims.issue_delegation(HUMAN, &invalid, || DAY_MS),
+            Err(ClaimError::Refused(Refusal::InvalidInput))
+        ));
+        invalid.limits = Limits {
+            money: Some(100),
+            minutes: Some(0),
+        };
+        assert!(matches!(
+            claims.issue_delegation(HUMAN, &invalid, || DAY_MS),
+            Err(ClaimError::Refused(Refusal::InvalidInput))
+        ));
+        invalid.limits = Limits {
+            money: Some(u64::MAX),
+            minutes: None,
+        };
+        assert!(matches!(
+            claims.issue_delegation(HUMAN, &invalid, || DAY_MS),
+            Err(ClaimError::Refused(Refusal::InvalidInput))
+        ));
+
+        // Issue valid delegation with money and minute limits
+        let mut valid = delegation(owner, &work, 2);
+        valid.expires_at_ms = DAY_MS + 1000;
+        valid.limits = Limits {
+            money: Some(50),
+            minutes: Some(10),
+        };
+        let issued = claims.issue_delegation(HUMAN, &valid, || DAY_MS).unwrap();
+        assert_eq!(issued.delegation.limits, valid.limits);
+        assert_eq!(
+            claims
+                .delegation(&valid.id)
+                .unwrap()
+                .unwrap()
+                .delegation
+                .limits,
+            valid.limits
+        );
+
+        let claim = claims
+            .claim(owner, &work, &valid.id, 100, || DAY_MS + 10)
+            .unwrap();
+        // Heartbeat succeeds while under budget
+        let renewed = claims
+            .heartbeat(owner, claim.id, 100, || DAY_MS + 20)
+            .unwrap();
+        assert_eq!(renewed.heartbeat_at_ms, DAY_MS + 20);
+
+        // Exhaust delegation budget via BudgetStore (settled + reserved)
+        let mut budgets = BudgetStore::open(&temp.0).unwrap();
+        budgets
+            .set_credit(
+                "ci",
+                "acct",
+                Credit {
+                    balance: 0,
+                    expires_at_ms: DAY_MS + 1000,
+                },
+                &[],
+            )
+            .unwrap();
+        let job1 = budgets
+            .reserve(
+                JobRequest {
+                    id: "job-1",
+                    repository: "Org/Repo",
+                    provider: "ci",
+                    agent: "repair-bot",
+                    account: "acct",
+                    delegation_id: Some(&valid.id),
+                    list_money: Some(30),
+                    minutes: Some(4),
+                    quota_minutes: Some(100),
+                },
+                || Ok(DAY_MS + 25),
+            )
+            .unwrap();
+        assert_eq!(job1.state, crate::budget::JobState::Reserved);
+        budgets
+            .settle(
+                "job-1",
+                Cost {
+                    money: 30,
+                    minutes: 4,
+                },
+                30,
+            )
+            .unwrap();
+        // Still under budget (30/50 money, 4/10 minutes) -> heartbeat allowed
+        assert!(
+            claims
+                .heartbeat(owner, claim.id, 100, || DAY_MS + 30)
+                .is_ok()
+        );
+
+        // Reserve remaining 20 money -> total 50/50 exhausts delegation budget
+        let job2 = budgets
+            .reserve(
+                JobRequest {
+                    id: "job-2",
+                    repository: "org/repo",
+                    provider: "ci",
+                    agent: "repair-bot",
+                    account: "acct",
+                    delegation_id: Some(&valid.id),
+                    list_money: Some(20),
+                    minutes: Some(2),
+                    quota_minutes: Some(100),
+                },
+                || Ok(DAY_MS + 35),
+            )
+            .unwrap();
+        assert_eq!(job2.state, crate::budget::JobState::Reserved);
+
+        // Heartbeat must now refuse with DelegationBudgetExceeded
+        assert!(matches!(
+            claims.heartbeat(owner, claim.id, 100, || DAY_MS + 40),
+            Err(ClaimError::Refused(Refusal::DelegationBudgetExceeded))
+        ));
+
+        // Canceling job-2 brings usage back under budget -> heartbeat allowed again
+        budgets.cancel("job-2").unwrap();
+        assert!(
+            claims
+                .heartbeat(owner, claim.id, 100, || DAY_MS + 45)
+                .is_ok()
+        );
     }
 }

@@ -86,6 +86,7 @@ fn seed_reference_workload(root: &Path) -> (String, String) {
             actor: "human:daniel".into(),
             account: "acct-1".into(),
             grant_id: None,
+            claim_id: None,
             payload: r#"{"kind":"merge","pr":42}"#.into(),
             outcome: Some(r#"{"merged":true}"#.into()),
             created_at_ms: 1_700_000_001_000,

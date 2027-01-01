@@ -1,4 +1,5 @@
 use forge_core::action::ActorRole;
+use forge_core::budget::Limits;
 use forge_core::claim::{Actor, Claim, Delegation, Scope, Work};
 use forge_store::claim::{ClaimError, ClaimStore, DelegationRecord};
 use serde_json::{Value, json};
@@ -125,6 +126,20 @@ pub fn dispatch(
         "delegate" => {
             let ttl = integer("ttl_ms")?;
             let now = clock();
+            let optional_limit = |key| -> Result<Option<u64>, RequestError> {
+                match args.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(value) => {
+                        let raw = value.as_i64().ok_or(RequestError::Usage)?;
+                        if raw <= 0 {
+                            return Err(RequestError::Claim(ClaimError::Refused(
+                                forge_core::claim::Refusal::InvalidInput,
+                            )));
+                        }
+                        Ok(Some(raw as u64))
+                    }
+                }
+            };
             let delegation = Delegation {
                 id: text("delegation_id")?.into(),
                 agent: text("agent")?.into(),
@@ -133,6 +148,10 @@ pub fn dispatch(
                 max_attempts: integer("max_attempts")?
                     .try_into()
                     .map_err(|_| RequestError::Usage)?,
+                limits: Limits {
+                    money: optional_limit("money_limit")?,
+                    minutes: optional_limit("minute_limit")?,
+                },
             };
             Ok(delegation_json(store.issue_delegation(
                 actor,

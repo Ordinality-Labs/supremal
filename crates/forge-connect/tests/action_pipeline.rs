@@ -10,10 +10,15 @@ use forge_connect::action::{
     Dispatch, GitHubSubject,
 };
 use forge_core::action::{
-    ActionActors, ActionKind, ActionPreview, ActionState, ActorRole, Grant, GrantError,
-    HumanApproval,
+    ActionActors, ActionDenial, ActionKind, ActionPreview, ActionState, ActorRole, Grant,
+    GrantError, HumanApproval,
 };
-use forge_store::SqliteStore;
+use forge_core::budget::{Cost, Credit, DAY_MS, Limits};
+use forge_core::claim::{Actor, Delegation, Scope as ClaimScope, Work};
+use forge_store::{
+    SqliteStore,
+    budget::{BudgetStore, JobRequest},
+};
 
 #[test]
 fn stop_reads_back_uncertain_sends_and_stays_stopped_after_restart() {
@@ -203,8 +208,43 @@ fn request(id: &str, kind: ActionKind) -> ActionRequest {
             account: "github-login".to_owned(),
         },
         grant_id: Some("grant".to_owned()),
+        claim_id: Some(1),
         approval: None,
     }
+}
+
+fn install_claim(store: &SqliteStore, limits: Limits) -> i64 {
+    let mut claims = SqliteStore::open_claims(store.path()).unwrap();
+    let human = Actor {
+        name: "person",
+        role: ActorRole::Human,
+    };
+    let bot = Actor {
+        name: "agent",
+        role: ActorRole::Agent,
+    };
+    let work = Work {
+        scope: ClaimScope::Incident,
+        repository: "org/repo".into(),
+        target: "27".into(),
+    };
+    let delegation = Delegation {
+        id: "del-agent".into(),
+        agent: "agent".into(),
+        work: work.clone(),
+        expires_at_ms: NOW + 20,
+        max_attempts: 2,
+        limits,
+    };
+    if claims.delegation(&delegation.id).unwrap().is_none() {
+        claims
+            .issue_delegation(human, &delegation, || NOW - 10)
+            .unwrap();
+    }
+    claims
+        .claim(bot, &work, &delegation.id, 20, || NOW)
+        .unwrap()
+        .id
 }
 
 fn grant(kinds: Vec<ActionKind>) -> Grant {
@@ -234,6 +274,7 @@ fn install(store: &mut SqliteStore, host: &Host) {
     ActionPipeline::new(store, host)
         .create_grant(&grant(vec![ActionKind::AddLabel]), NOW)
         .unwrap();
+    install_claim(store, Limits::default());
 }
 
 fn execute(store: &mut SqliteStore, host: &Host, request: &ActionRequest) -> ActionState {
@@ -533,6 +574,7 @@ fn grants_obey_scope_and_the_rate_limit() {
     ActionPipeline::new(&mut store, &host)
         .create_grant(&grant, NOW)
         .unwrap();
+    install_claim(&store, Limits::default());
     let mut out_of_scope = request("out-of-scope", ActionKind::AddLabel);
     out_of_scope.preview.target.repository = "org/another-repo".to_owned();
     assert_eq!(
@@ -616,6 +658,7 @@ fn every_a3_action_requires_approval_of_its_exact_preview_by_a_person() {
     ActionPipeline::new(&mut store, &host)
         .create_grant(&grant(kinds.to_vec()), NOW)
         .unwrap();
+    install_claim(&store, Limits::default());
     for kind in kinds {
         let req = request(kind.as_str(), kind);
         assert_eq!(execute(&mut store, &host, &req), ActionState::Refused);
@@ -658,6 +701,7 @@ fn incomplete_a2_preview_is_refused_even_with_a_grant() {
     ActionPipeline::new(&mut store, &host)
         .create_grant(&grant(vec![ActionKind::PushBranch]), NOW)
         .unwrap();
+    install_claim(&store, Limits::default());
     let mut req = request("missing-revision", ActionKind::PushBranch);
     req.preview.expected_revision.clear();
     assert_eq!(execute(&mut store, &host, &req), ActionState::Refused);
@@ -676,6 +720,7 @@ fn branch_push_requires_a_grant_and_supersedes_when_the_head_moves() {
     ActionPipeline::new(&mut store, &host)
         .create_grant(&grant(vec![ActionKind::PushBranch]), NOW)
         .unwrap();
+    install_claim(&store, Limits::default());
     host.revision_changed.set(true);
     let req = request("moved-push", ActionKind::PushBranch);
     assert_eq!(execute(&mut store, &host, &req), ActionState::Superseded);
@@ -685,4 +730,189 @@ fn branch_push_requires_a_grant_and_supersedes_when_the_head_moves() {
     let req = request("rehearsed-push", ActionKind::PushBranch);
     assert_eq!(execute(&mut store, &host, &req), ActionState::Confirmed);
     assert_eq!(host.sends.get(), 1);
+}
+
+#[test]
+fn agent_actions_refuse_pre_approval_without_active_claim_or_valid_delegation() {
+    let db = Database::new();
+    let mut store = db.open();
+    let host = Host::default();
+    ActionPipeline::new(&mut store, &host)
+        .create_grant(&grant(vec![ActionKind::AddLabel]), NOW)
+        .unwrap();
+
+    // Missing claim -> Refused with ClaimInactive
+    let mut missing = request("missing-claim", ActionKind::AddLabel);
+    missing.claim_id = None;
+    let rec = ActionPipeline::new(&mut store, &host)
+        .execute(&missing, conditions)
+        .unwrap();
+    assert_eq!(rec.state, "refused");
+    assert_eq!(
+        rec.outcome.as_deref(),
+        Some(ActionDenial::ClaimInactive.reason())
+    );
+    assert_eq!(host.sends.get(), 0);
+
+    // Human-initiated action with valid human grant needs no claim
+    let mut human_grant = grant(vec![ActionKind::AddLabel]);
+    human_grant.id = "human-grant".into();
+    human_grant.actor = "person".into();
+    ActionPipeline::new(&mut store, &host)
+        .create_grant(&human_grant, NOW)
+        .unwrap();
+    let mut human_req = request("human-action", ActionKind::AddLabel);
+    human_req.actors.agent = None;
+    human_req.grant_id = Some("human-grant".into());
+    human_req.claim_id = None;
+    assert_eq!(
+        execute(&mut store, &host, &human_req),
+        ActionState::Confirmed
+    );
+    assert_eq!(host.sends.get(), 1);
+
+    // Agent A0 action needs no claim or grant
+    let mut a0_req = request("agent-a0", ActionKind::Read);
+    a0_req.grant_id = None;
+    a0_req.claim_id = None;
+    assert_eq!(execute(&mut store, &host, &a0_req), ActionState::Confirmed);
+    assert_eq!(host.sends.get(), 2);
+}
+
+#[test]
+fn agent_actions_supersede_pre_send_on_takeover_claim_expiry_delegation_expiry_and_budget() {
+    for case in ["takeover", "claim_expiry", "delegation_expiry", "budget"] {
+        let db = Database::new();
+        let mut store = db.open();
+        let host = Host::default();
+        let mut long_grant = grant(vec![ActionKind::AddLabel]);
+        long_grant.expires_at_ms = DAY_MS + 10_000;
+        ActionPipeline::new(&mut store, &host)
+            .create_grant(&long_grant, DAY_MS)
+            .unwrap();
+
+        let mut claims = SqliteStore::open_claims(store.path()).unwrap();
+        let human = Actor {
+            name: "person",
+            role: ActorRole::Human,
+        };
+        let bot = Actor {
+            name: "agent",
+            role: ActorRole::Agent,
+        };
+        let work = Work {
+            scope: ClaimScope::Incident,
+            repository: "Org/Repo".into(),
+            target: "27".into(),
+        };
+        let delegation_expiry = if case == "delegation_expiry" {
+            DAY_MS + 50
+        } else {
+            DAY_MS + 5_000
+        };
+        let claim_ttl = if case == "claim_expiry" { 30 } else { 5_000 };
+        let delegation = Delegation {
+            id: format!("del-{case}"),
+            agent: "agent".into(),
+            work: work.clone(),
+            expires_at_ms: delegation_expiry,
+            max_attempts: 2,
+            limits: Limits {
+                money: Some(100),
+                minutes: Some(10),
+            },
+        };
+        claims
+            .issue_delegation(human, &delegation, || DAY_MS)
+            .unwrap();
+        let claim = claims
+            .claim(bot, &work, &delegation.id, claim_ttl, || DAY_MS)
+            .unwrap();
+
+        let mut req = request(&format!("pre-send-{case}"), ActionKind::AddLabel);
+        req.claim_id = Some(claim.id);
+
+        let path = store.path().to_owned();
+        let del_id = delegation.id.clone();
+        let mut reads = 0;
+        let rec = ActionPipeline::new(&mut store, &host)
+            .execute(&req, |_| {
+                reads += 1;
+                let mut now_ms = DAY_MS + 10;
+                if reads == 4 {
+                    match case {
+                        "takeover" => {
+                            let mut c = SqliteStore::open_claims(&path).unwrap();
+                            c.takeover(human, claim.id, 1000, || DAY_MS + 15).unwrap();
+                        }
+                        "claim_expiry" => {
+                            now_ms = DAY_MS + 30;
+                        }
+                        "delegation_expiry" => {
+                            // Claim is still valid past delegation_expiry only if we advance past both,
+                            // or we test with a claim whose expires_at_ms > delegation_expiry is impossible
+                            // via ClaimStore, so check that advancing clock past delegation_expiry supersedes.
+                            now_ms = DAY_MS + 50;
+                        }
+                        "budget" => {
+                            let mut b = BudgetStore::open(&path).unwrap();
+                            b.set_credit(
+                                "ci",
+                                "acct",
+                                Credit {
+                                    balance: 0,
+                                    expires_at_ms: DAY_MS + 5_000,
+                                },
+                                &[],
+                            )
+                            .unwrap();
+                            let j = b
+                                .reserve(
+                                    JobRequest {
+                                        id: "spend-1",
+                                        repository: "org/repo",
+                                        provider: "ci",
+                                        agent: "agent",
+                                        account: "acct",
+                                        delegation_id: Some(&del_id),
+                                        list_money: Some(100),
+                                        minutes: Some(5),
+                                        quota_minutes: Some(100),
+                                    },
+                                    || Ok(DAY_MS + 15),
+                                )
+                                .unwrap();
+                            assert_eq!(j.state, forge_store::budget::JobState::Reserved);
+                            b.settle(
+                                "spend-1",
+                                Cost {
+                                    money: 100,
+                                    minutes: 5,
+                                },
+                                100,
+                            )
+                            .unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                Ok(ActionConditions {
+                    now_ms,
+                    permission_allowed: true,
+                    policy_allowed: true,
+                })
+            })
+            .unwrap();
+        assert_eq!(rec.state, "superseded", "{case}");
+        assert_eq!(rec.claim_id, Some(claim.id), "{case}");
+        assert_eq!(host.sends.get(), 0, "{case}");
+        let expected_reason = match case {
+            "takeover" | "claim_expiry" | "delegation_expiry" => {
+                ActionDenial::ClaimInactive.reason()
+            }
+            "budget" => ActionDenial::DelegationBudgetExceeded.reason(),
+            _ => unreachable!(),
+        };
+        assert_eq!(rec.outcome.as_deref(), Some(expected_reason), "{case}");
+    }
 }
