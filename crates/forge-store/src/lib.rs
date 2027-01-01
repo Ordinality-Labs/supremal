@@ -49,7 +49,7 @@ pub use records::{
 };
 pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
 pub use sqlite_roles::{SqliteRelationshipStore, SqliteSearchStore};
-pub use storage_config::{RoleStatus, StorageConfig};
+pub use storage_config::{RoleStatus, StorageConfig, registered_backends};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteBoundary {

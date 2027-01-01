@@ -2,6 +2,10 @@
 members = [
     "crates/forge-core",
     "crates/forge-store",
+    "crates/forge-store-mongodb",
+    "crates/forge-store-postgres",
+    "crates/forge-store-s3",
+    "crates/forge-store-cognodb",
     "crates/forge-git",
     "crates/forge-connect",
     "crates/forge-server",

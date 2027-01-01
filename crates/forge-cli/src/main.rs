@@ -27,6 +27,7 @@ mod runner;
 mod runner_report;
 mod serve;
 mod stop;
+mod storage;
 mod suggest;
 mod web;
 mod why;
@@ -65,6 +66,7 @@ fn main() -> ExitCode {
         "mirror" => return mirror::run(&args[1..]),
         "profile" => return profile::run(&args[1..]),
         "stop" => return stop::run(&args[1..]),
+        "storage" => return storage::run(&args[1..]),
         "resume" => return stop::resume(&args[1..]),
         "result" => return result::run(&args[1..]),
         "repo" => return repo::run(&args[1..]),
