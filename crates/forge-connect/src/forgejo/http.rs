@@ -57,6 +57,37 @@ pub(crate) fn request(
     body: Option<&Value>,
     authorization: Option<&str>,
 ) -> Result<ForgejoHttpResponse, TransportError> {
+    let mut command = build_curl_command(method, url, authorization)?;
+    let mut child = command
+        .spawn()
+        .map_err(|_| failed("could not start curl"))?;
+    let config_result = write_curl_config(&mut child, authorization, body);
+    let output = child
+        .wait_with_output()
+        .map_err(|_| failed("could not wait for curl"))?;
+    finish_curl_output(output.status, &output.stdout, config_result)
+}
+
+pub(crate) fn request_dispatched(
+    method: &str,
+    url: &str,
+    body: Option<&Value>,
+    authorization: Option<&str>,
+    dispatch: &crate::action::Dispatch<'_>,
+) -> Result<ForgejoHttpResponse, TransportError> {
+    let mut command = build_curl_command(method, url, authorization)?;
+    let mut child =
+        dispatch.start(|| command.spawn().map_err(|_| failed("could not start curl")))?;
+    let config_result = write_curl_config(&mut child, authorization, body);
+    let (status, stdout) = dispatch.wait_for_child(child)?;
+    finish_curl_output(status, &stdout, config_result)
+}
+
+fn build_curl_command(
+    method: &str,
+    url: &str,
+    authorization: Option<&str>,
+) -> Result<Command, TransportError> {
     if authorization.is_some_and(|header| {
         !header
             .bytes()
@@ -64,7 +95,8 @@ pub(crate) fn request(
     }) {
         return Err(failed("invalid authorization header"));
     }
-    let mut child = Command::new("curl")
+    let mut command = Command::new("curl");
+    command
         .args([
             "--disable",
             "--silent",
@@ -86,36 +118,44 @@ pub(crate) fn request(
         .arg(method)
         .arg("--url")
         .arg(url)
+        .env_remove("SSLKEYLOGFILE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| failed("could not start curl"))?;
-    let config_result = (|| {
-        let mut config = child
-            .stdin
-            .take()
-            .ok_or_else(|| failed("missing curl stdin"))?;
-        let config_error = |_| failed("could not configure curl request");
-        if let Some(authorization) = authorization {
-            writeln!(config, "header = \"Authorization: {authorization}\"")
-                .map_err(config_error)?;
-        }
-        if let Some(body) = body {
-            let body = body.to_string().replace('\\', "\\\\").replace('"', "\\\"");
-            writeln!(
-                config,
-                "header = \"Content-Type: application/json\"\ndata-binary = \"{body}\""
-            )
-            .map_err(config_error)?;
-        }
-        Ok(())
-    })();
-    let output = child
-        .wait_with_output()
-        .map_err(|_| failed("could not wait for curl"))?;
-    if !output.status.success() {
-        return Err(match output.status.code() {
+        .stderr(Stdio::null());
+    Ok(command)
+}
+
+fn write_curl_config(
+    child: &mut std::process::Child,
+    authorization: Option<&str>,
+    body: Option<&Value>,
+) -> Result<(), TransportError> {
+    let mut config = child
+        .stdin
+        .take()
+        .ok_or_else(|| failed("missing curl stdin"))?;
+    let config_error = |_| failed("could not configure curl request");
+    if let Some(authorization) = authorization {
+        writeln!(config, "header = \"Authorization: {authorization}\"").map_err(config_error)?;
+    }
+    if let Some(body) = body {
+        let body = body.to_string().replace('\\', "\\\\").replace('"', "\\\"");
+        writeln!(
+            config,
+            "header = \"Content-Type: application/json\"\ndata-binary = \"{body}\""
+        )
+        .map_err(config_error)?;
+    }
+    Ok(())
+}
+
+fn finish_curl_output(
+    status: std::process::ExitStatus,
+    stdout: &[u8],
+    config_result: Result<(), TransportError>,
+) -> Result<ForgejoHttpResponse, TransportError> {
+    if !status.success() {
+        return Err(match status.code() {
             Some(code @ (5 | 6 | 7 | 28 | 52 | 55 | 56)) => {
                 TransportError::Offline(format!("curl exit code {code}"))
             }
@@ -124,7 +164,7 @@ pub(crate) fn request(
         });
     }
     config_result?;
-    parse_response(&output.stdout)
+    parse_response(stdout)
 }
 
 fn parse_response(bytes: &[u8]) -> Result<ForgejoHttpResponse, TransportError> {

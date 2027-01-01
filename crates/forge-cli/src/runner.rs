@@ -44,7 +44,7 @@ pub fn run(args: &[String]) -> ExitCode {
     if let Some((command, args)) = args.split_first()
         && command == "report"
     {
-        return crate::runner_report::run(parse_options(args), json);
+        return crate::runner_report::run(args, json);
     }
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
         println!("{USAGE}");

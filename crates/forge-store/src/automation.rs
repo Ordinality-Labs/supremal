@@ -21,6 +21,8 @@ impl Drop for AutomationFence {
 pub struct StopStoreSummary {
     pub revoked_grants: usize,
     pub revoked_claims: usize,
+    pub stopped_runner_leases: usize,
+    pub stopped_runner_deliveries: usize,
 }
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
@@ -140,10 +142,30 @@ fn persist_stop(
          WHERE state IN ('drafted', 'previewed', 'approved')",
         params![at_ms, reason],
     )?;
+    let schema_version = crate::migrations::read_user_version(&tx)?;
+    let stopped_runner_leases = if schema_version >= crate::migrations::RUNNER_SCHEMA_VERSION {
+        crate::runner::expire_all_active_leases(&tx)?
+    } else {
+        0
+    };
+    let stopped_runner_deliveries =
+        if schema_version >= crate::migrations::RUNNER_REPORT_SCHEMA_VERSION {
+            let stop_error = format!("automation stopped: {reason}");
+            tx.execute(
+                "UPDATE runner_report_deliveries
+                 SET last_error = ?1
+                 WHERE delivered = 0 AND (last_error IS NULL OR last_error != ?1)",
+                params![stop_error],
+            )?
+        } else {
+            0
+        };
     tx.commit()?;
     Ok(StopStoreSummary {
         revoked_grants,
         revoked_claims,
+        stopped_runner_leases,
+        stopped_runner_deliveries,
     })
 }
 
@@ -506,6 +528,179 @@ mod tests {
         let claims = store.list_view_records(RecordKind::Claim).unwrap();
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].id, "new");
+        drop(store);
+        let _ = fs::remove_file(sidecar(&db, ".dispatch.lock"));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn stop_expires_active_runner_leases_blocks_deliveries_and_guards_mutations() {
+        use crate::runner::{LeaseClaim, RunnerStoreError};
+        use forge_core::routing::TrustClass;
+        use forge_core::runner::{
+            JobBudget, JobOutcome, JobResultSubmission, JobSpec, JobStatus, LogChunk, LogStream,
+            RunnerConstraints, RunnerRecord, RunnerStatus, TrunkPolicy, resolve_job_policy,
+        };
+
+        let db = crate::tests::temp_db("stop-runners");
+        let mut store = SqliteStore::open(&db).unwrap();
+        let capabilities = RunnerConstraints {
+            platform: "linux".into(),
+            arch: "x86_64".into(),
+            tools: vec!["cargo".into()],
+        };
+        store
+            .register_runner(RunnerRecord {
+                id: "r1".into(),
+                status: RunnerStatus::Pending,
+                trust_class: TrustClass::Trusted,
+                capabilities: capabilities.clone(),
+            })
+            .unwrap();
+        store.approve_runner("r1").unwrap();
+        store
+            .register_runner(RunnerRecord {
+                id: "r-pub".into(),
+                status: RunnerStatus::Pending,
+                trust_class: TrustClass::Protected,
+                capabilities: capabilities.clone(),
+            })
+            .unwrap();
+        store.approve_runner("r-pub").unwrap();
+        store
+            .register_runner(RunnerRecord {
+                id: "r2".into(),
+                status: RunnerStatus::Pending,
+                trust_class: TrustClass::Trusted,
+                capabilities: capabilities.clone(),
+            })
+            .unwrap();
+
+        let make_job = |id: &str, publishes: bool| JobSpec {
+            id: id.into(),
+            repository: "owner/repo".into(),
+            policy: resolve_job_policy(
+                &TrunkPolicy {
+                    checks: vec!["build".into()],
+                    trust_class: if publishes {
+                        TrustClass::Protected
+                    } else {
+                        TrustClass::Trusted
+                    },
+                    runner: capabilities.clone(),
+                    budget: JobBudget {
+                        max_duration_secs: 60,
+                        max_cost_micro_usd: 1000,
+                    },
+                    secrets: vec![],
+                },
+                &Default::default(),
+                false,
+            ),
+            publishes,
+            protected_approved: publishes,
+        };
+        store
+            .enqueue_runner_job(make_job("job-plain", false))
+            .unwrap();
+        store.enqueue_runner_job(make_job("job-pub", true)).unwrap();
+
+        let leased_plain = store.lease_runner_job("r1", 10, 5_000).unwrap().unwrap();
+        let leased_pub = store.lease_runner_job("r-pub", 10, 5_000).unwrap().unwrap();
+        let claim = LeaseClaim {
+            job_id: &leased_plain.spec.id,
+            runner_id: "r1",
+            fence: leased_plain.current_fence,
+        };
+
+        store
+            .start_runner_delivery("stream-1", 1, "payload-1")
+            .unwrap();
+
+        let summary = SqliteStore::stop_at_path(&db, 100, "operator", "incident")
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.stopped_runner_leases, 2);
+        assert_eq!(summary.stopped_runner_deliveries, 1);
+
+        // Active leases were expired according to publishes flag.
+        let plain_after = store.get_runner_job("job-plain").unwrap().unwrap();
+        assert_eq!(plain_after.status, JobStatus::Queued);
+        assert!(plain_after.lease.is_none());
+        let pub_after = store.get_runner_job("job-pub").unwrap().unwrap();
+        assert_eq!(pub_after.status, JobStatus::Uncertain);
+        assert!(pub_after.lease.is_none());
+        let _ = leased_pub;
+
+        // Pending delivery marked blocked with stop reason.
+        let delivery = store.latest_runner_delivery("stream-1").unwrap().unwrap();
+        assert!(!delivery.delivered);
+        assert_eq!(
+            delivery.last_error.as_deref(),
+            Some("automation stopped: incident")
+        );
+
+        // All runner and runner_report mutations fail with StoreError::AutomationStopped.
+        assert!(matches!(
+            store.register_runner(RunnerRecord {
+                id: "r3".into(),
+                status: RunnerStatus::Pending,
+                trust_class: TrustClass::Trusted,
+                capabilities: capabilities.clone(),
+            }),
+            Err(RunnerStoreError::Store(StoreError::AutomationStopped))
+        ));
+        assert!(matches!(
+            store.approve_runner("r2"),
+            Err(RunnerStoreError::Store(StoreError::AutomationStopped))
+        ));
+        assert!(matches!(
+            store.enqueue_runner_job(make_job("job-new", false)),
+            Err(RunnerStoreError::Store(StoreError::AutomationStopped))
+        ));
+        assert!(matches!(
+            store.lease_runner_job("r1", 200, 5_000),
+            Err(RunnerStoreError::Store(StoreError::AutomationStopped))
+        ));
+        assert!(matches!(
+            store.renew_runner_lease(claim, 200, 5_000),
+            Err(RunnerStoreError::Store(StoreError::AutomationStopped))
+        ));
+        assert!(matches!(
+            store.append_runner_log(
+                claim,
+                200,
+                &LogChunk {
+                    stream: LogStream::Stdout,
+                    text: "hi".into(),
+                }
+            ),
+            Err(RunnerStoreError::Store(StoreError::AutomationStopped))
+        ));
+        assert!(matches!(
+            store.submit_runner_result(
+                claim,
+                200,
+                JobResultSubmission {
+                    outcome: JobOutcome::Passed,
+                    artifacts: vec![],
+                }
+            ),
+            Err(RunnerStoreError::Store(StoreError::AutomationStopped))
+        ));
+        assert!(matches!(
+            store.runner_blobs(claim, 200),
+            Err(RunnerStoreError::Store(StoreError::AutomationStopped))
+        ));
+        assert!(matches!(
+            store.start_runner_delivery("stream-2", 1, "payload-2"),
+            Err(StoreError::AutomationStopped)
+        ));
+        assert!(matches!(
+            store.finish_runner_delivery("stream-1", 1, None),
+            Err(StoreError::AutomationStopped)
+        ));
+
         drop(store);
         let _ = fs::remove_file(sidecar(&db, ".dispatch.lock"));
         crate::tests::cleanup(&db);

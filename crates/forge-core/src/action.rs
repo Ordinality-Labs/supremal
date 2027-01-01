@@ -36,6 +36,7 @@ named_enum! {
         ApproveReview => "approve_review", RequestChanges => "request_changes",
         ResumeQueue => "resume_queue", ChangePriority => "change_priority", RerunJob => "rerun_job",
         DispatchJob => "dispatch_job", CancelJob => "cancel_job",
+        ReportRunnerResult => "report_runner_result",
         PushBranch => "push_branch", OpenOrEditPr => "open_or_edit_pr",
         Merge => "merge", Publish => "publish", Spend => "spend", ChangePolicy => "change_policy",
         Delete => "delete", SwitchAuthority => "switch_authority",
@@ -57,7 +58,8 @@ impl ActionKind {
             | Self::ChangePriority
             | Self::RerunJob
             | Self::DispatchJob
-            | Self::CancelJob => ActionClass::A1,
+            | Self::CancelJob
+            | Self::ReportRunnerResult => ActionClass::A1,
             Self::PushBranch | Self::OpenOrEditPr => ActionClass::A2,
             Self::Merge
             | Self::Publish

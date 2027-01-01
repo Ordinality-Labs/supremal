@@ -83,6 +83,9 @@ type Result<T> = std::result::Result<T, RunnerStoreError>;
 
 impl SqliteStore {
     pub fn register_runner(&mut self, mut runner: RunnerRecord) -> Result<RunnerRecord> {
+        if self.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped.into());
+        }
         if runner.id.is_empty() || !valid_constraints(&runner.capabilities) {
             return Err(RunnerError::IneligibleRunner.into());
         }
@@ -104,6 +107,9 @@ impl SqliteStore {
     }
 
     pub fn approve_runner(&mut self, id: &str) -> Result<RunnerRecord> {
+        if self.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped.into());
+        }
         self.transition_runner(id, RunnerStatus::Approved)
     }
 
@@ -117,6 +123,9 @@ impl SqliteStore {
 
     fn transition_runner(&mut self, id: &str, next: RunnerStatus) -> Result<RunnerRecord> {
         let tx = self.conn.transaction()?;
+        if next == RunnerStatus::Approved && crate::automation::is_stopped(&tx, &self.path)? {
+            return Err(StoreError::AutomationStopped.into());
+        }
         let mut runner = get_runner(&tx, id)?.ok_or(RunnerError::UnknownRunner)?;
         if !runner.status.permits_transition(next) {
             return Err(RunnerError::InvalidTransition.into());
@@ -147,6 +156,9 @@ impl SqliteStore {
     }
 
     pub fn enqueue_runner_job(&mut self, spec: JobSpec) -> Result<RunnerJob> {
+        if self.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped.into());
+        }
         let policy = &spec.policy.effective;
         if spec.id.is_empty()
             || spec.repository.is_empty()
@@ -198,7 +210,13 @@ impl SqliteStore {
         now_ms: u64,
         duration_ms: u64,
     ) -> Result<Option<RunnerJob>> {
+        if self.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped.into());
+        }
         let tx = self.conn.transaction()?;
+        if crate::automation::is_stopped(&tx, &self.path)? {
+            return Err(StoreError::AutomationStopped.into());
+        }
         let runner = get_runner(&tx, runner_id)?.ok_or(RunnerError::UnknownRunner)?;
         if runner.status != RunnerStatus::Approved {
             return Err(RunnerError::IneligibleRunner.into());
@@ -262,7 +280,13 @@ impl SqliteStore {
         now_ms: u64,
         duration_ms: u64,
     ) -> Result<JobLease> {
+        if self.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped.into());
+        }
         let tx = self.conn.transaction()?;
+        if crate::automation::is_stopped(&tx, &self.path)? {
+            return Err(StoreError::AutomationStopped.into());
+        }
         let (job, mut lease) = active_lease(&tx, claim, now_ms)?;
         let expires = lease_deadline(
             lease.leased_at_ms,
@@ -285,7 +309,13 @@ impl SqliteStore {
         now_ms: u64,
         chunk: &LogChunk,
     ) -> Result<()> {
+        if self.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped.into());
+        }
         let tx = self.conn.transaction()?;
+        if crate::automation::is_stopped(&tx, &self.path)? {
+            return Err(StoreError::AutomationStopped.into());
+        }
         active_lease(&tx, claim, now_ms)?;
         tx.execute(
             "INSERT INTO runner_job_logs (job_id, fence, stream, text) VALUES (?1, ?2, ?3, ?4)",
@@ -336,8 +366,14 @@ impl SqliteStore {
         result: JobResultSubmission,
     ) -> Result<RunnerJob> {
         use forge_core::runner::JobOutcome;
+        if self.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped.into());
+        }
         let root = self.runner_blob_root();
         let tx = self.conn.transaction()?;
+        if crate::automation::is_stopped(&tx, &self.path)? {
+            return Err(StoreError::AutomationStopped.into());
+        }
         let (mut job, lease) = active_lease(&tx, claim, now_ms)?;
         let blobs = IsolatedBlobStore::new(root, &job.spec, lease.fence);
         for artifact in &result.artifacts {
@@ -369,6 +405,9 @@ impl SqliteStore {
         claim: LeaseClaim<'_>,
         now_ms: u64,
     ) -> Result<IsolatedBlobStore<'_>> {
+        if self.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped.into());
+        }
         if self._writer_lock.is_none() {
             return Err(
                 StoreError::InvalidInput("runner blobs require a writer store".into()).into(),
@@ -423,6 +462,20 @@ fn read_logs(conn: &Connection, job_id: &str, fence: u64) -> Result<Vec<LogChunk
             })
         })?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn expire_all_active_leases(
+    conn: &Connection,
+) -> std::result::Result<usize, StoreError> {
+    let uncertain = wire::job_status(expired_job_status(true));
+    let queued = wire::job_status(expired_job_status(false));
+    Ok(conn.execute(
+        &format!(
+            "UPDATE runner_jobs SET status = CASE WHEN publishes THEN '{uncertain}' ELSE '{queued}' END,
+             runner_id = NULL, leased_at_ms = NULL, expires_at_ms = NULL WHERE status = 'leased'"
+        ),
+        [],
+    )?)
 }
 
 fn expire_timed_out_leases(conn: &Connection, now_ms: u64) -> Result<()> {

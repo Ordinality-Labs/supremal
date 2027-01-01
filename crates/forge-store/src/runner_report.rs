@@ -51,6 +51,9 @@ impl SqliteStore {
         attempt: u32,
         payload_id: &str,
     ) -> Result<StartDelivery, StoreError> {
+        if self.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped);
+        }
         if let Some(latest) = self.latest_runner_delivery(stream_id)? {
             if latest.attempt > attempt {
                 return Ok(StartDelivery::Superseded);
@@ -81,6 +84,9 @@ impl SqliteStore {
         attempt: u32,
         error: Option<&str>,
     ) -> Result<(), StoreError> {
+        if self.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped);
+        }
         let changed = self.conn.execute(
             "UPDATE runner_report_deliveries SET delivered = ?3, last_error = ?4
               WHERE stream_id = ?1 AND attempt = ?2 AND delivered = 0",
