@@ -21,8 +21,19 @@ const TOKENS: &str = include_str!("../../../docs/prototypes/tokens.css");
 const CSS: &str = include_str!("../../../web/app.css");
 const MESSAGES: &str = include_str!("../../../web/messages.js");
 const SCRIPT: &str = include_str!("../../../web/app.js");
-const CSP: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+pub(crate) const CSP: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(crate) fn static_asset(path: &str) -> Option<(&'static str, &'static str)> {
+    Some(match path {
+        "/" | "/index.html" => ("text/html; charset=utf-8", INDEX),
+        "/tokens.css" => ("text/css; charset=utf-8", TOKENS),
+        "/app.css" => ("text/css; charset=utf-8", CSS),
+        "/messages.js" => ("text/javascript; charset=utf-8", MESSAGES),
+        "/app.js" => ("text/javascript; charset=utf-8", SCRIPT),
+        _ => return None,
+    })
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum DataStatus {

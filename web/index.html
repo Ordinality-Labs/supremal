@@ -15,14 +15,15 @@
     <div class="frame masthead-inner">
       <div class="wordmark"><span aria-hidden="true">◆</span> <strong data-message="brand"></strong></div>
       <div role="tablist" data-label="forgeViews">
-        <button type="button" role="tab" id="landing-tab" aria-controls="landing-panel" aria-selected="true" data-view="landing" data-message="landing"></button>
-        <button type="button" role="tab" id="trunk-tab" aria-controls="trunk-panel" aria-selected="false" data-view="trunk" data-message="trunk" tabindex="-1"></button>
-        <button type="button" role="tab" id="reviews-tab" aria-controls="reviews-panel" aria-selected="false" data-view="reviews" data-message="reviews" tabindex="-1"></button>
-        <button type="button" role="tab" id="repositories-tab" aria-controls="repositories-panel" aria-selected="false" data-view="repositories" data-message="repositories" tabindex="-1"></button>
+        <button type="button" role="tab" id="landing-tab" aria-controls="landing-panel" aria-selected="true" data-view="landing" aria-keyshortcuts="1"><span data-message="landing"></span> <kbd aria-hidden="true">1</kbd></button>
+        <button type="button" role="tab" id="trunk-tab" aria-controls="trunk-panel" aria-selected="false" data-view="trunk" aria-keyshortcuts="2" tabindex="-1"><span data-message="trunk"></span> <kbd aria-hidden="true">2</kbd></button>
+        <button type="button" role="tab" id="reviews-tab" aria-controls="reviews-panel" aria-selected="false" data-view="reviews" aria-keyshortcuts="3" tabindex="-1"><span data-message="reviews"></span> <kbd aria-hidden="true">3</kbd></button>
+        <button type="button" role="tab" id="repositories-tab" aria-controls="repositories-panel" aria-selected="false" data-view="repositories" aria-keyshortcuts="4" tabindex="-1"><span data-message="repositories"></span> <kbd aria-hidden="true">4</kbd></button>
       </div>
       <div class="toolbar" role="group" data-label="viewControls">
-        <button type="button" id="commands-button" aria-haspopup="dialog" aria-controls="command-palette" aria-keyshortcuts="Control+K Meta+K" data-message="commands"></button>
-        <button type="button" id="utc-toggle" aria-pressed="false" data-message="showUtc"></button>
+        <button type="button" id="refresh-button" aria-keyshortcuts="R"><span data-message="refreshShort"></span> <kbd aria-hidden="true">R</kbd></button>
+        <button type="button" id="commands-button" aria-haspopup="dialog" aria-controls="command-palette" aria-keyshortcuts="Control+K Meta+K"><span data-message="commands"></span> <kbd aria-hidden="true">Ctrl+K</kbd></button>
+        <button type="button" id="utc-toggle" aria-pressed="false" aria-keyshortcuts="U"><span data-message="showUtc"></span> <kbd aria-hidden="true">U</kbd></button>
       </div>
     </div>
   </header>
@@ -40,6 +41,7 @@
     <div id="reviews-panel" role="tabpanel" aria-labelledby="reviews-tab" tabindex="0" hidden>
       <h1 data-message="reviews"></h1>
       <div class="view-status"></div>
+      <div class="review-workspace"></div>
       <div class="content"></div>
     </div>
     <div id="repositories-panel" role="tabpanel" aria-labelledby="repositories-tab" tabindex="0" hidden>
@@ -69,8 +71,27 @@
     <input id="command-search" type="text" role="combobox" aria-expanded="true" aria-controls="command-options" aria-autocomplete="list" autocomplete="off">
     <p id="command-matches" role="status" aria-live="polite" aria-atomic="true"></p>
     <ul id="command-options" role="listbox" data-label="matchingCommands"></ul>
+    <p class="meta shortcut-legend" data-message="shortcutHints"></p>
     <label><input id="character-shortcuts" type="checkbox" checked> <span data-message="enableCharacterShortcuts"></span></label>
     <button type="button" id="command-close" data-message="close"></button>
+  </dialog>
+  <dialog id="action-dialog" role="dialog" aria-modal="true" aria-labelledby="action-dialog-title">
+    <h2 id="action-dialog-title" data-message="actionDialogTitle"></h2>
+    <form id="action-preview-form" class="action-form">
+      <label><span data-message="actionKind"></span><input id="action-kind" name="kind" value="add_label" readonly></label>
+      <label><span data-message="actionRepository"></span><input id="action-repository" name="repository" required></label>
+      <label><span data-message="actionSubject"></span><input id="action-subject" name="subject" required></label>
+      <label><span data-message="actionRevision"></span><input id="action-revision" name="expected_revision" required></label>
+      <label><span data-message="actionLabel"></span><input id="action-label" name="label" required></label>
+      <label><span data-message="actionGrant"></span><input id="action-grant" name="grant_id"></label>
+      <div class="action-buttons">
+        <button type="submit" id="action-preview-submit" data-message="runPreview"></button>
+        <button type="button" id="action-confirm-submit" disabled data-message="confirmSubmit"></button>
+        <button type="button" id="action-dialog-close" data-message="close"></button>
+      </div>
+    </form>
+    <div id="action-preview-output" class="action-preview-output" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="action-cli-handoff" class="cli-handoff"></div>
   </dialog>
 </body>
 </html>

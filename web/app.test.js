@@ -7,7 +7,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { landing, trunk } = require("../fixtures/ui-view.json");
 const messages = require("./messages.js");
-const { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
+const { cliCommandFor, escapeHtml, formatAge, parseSubject, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderReviewWorkspace, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
 
 const read = path => readFileSync(require.resolve(path), "utf8");
 const index = read("./index.html");
@@ -394,8 +394,11 @@ test("keyboard palette filters commands, tracks selection, traps focus and runs 
   key(trigger, "k", { ctrlKey: true });
   assert.equal(dialog.open, true);
   assert.equal(document.activeElement, search);
-  assert.equal(matches.textContent, "9 matching commands");
+  assert.equal(matches.textContent, "16 matching commands");
   assert.equal(list.children[0].getAttribute("role"), "option");
+  assert.ok(list.children.some(option => option.textContent.includes("(1)")));
+  assert.ok(list.children.some(option => option.textContent.includes("(R)")));
+  assert.ok(list.children.some(option => option.textContent.includes("(U)")));
   assert.equal(search.getAttribute("aria-activedescendant"), list.children[0].id);
   key(search, "ArrowDown");
   for (const keyName of ["Home", "End"]) {
@@ -472,7 +475,8 @@ test("view shortcuts, refresh, UTC, and skip work without stealing editing keys"
   const search = get("command-search");
   assert.equal(document.activeElement, search);
   assert.ok(get("command-options").children.some(option => option.textContent === "Go to Exposure report"));
-  assert.ok(!get("command-options").children.some(option => option.textContent === "Go to Trunk state"));
+  assert.ok(get("command-options").children.some(option => option.textContent === "Go to Trunk state"));
+  assert.ok(get("command-options").children.some(option => option.textContent === "Go to Review inbox"));
   key(search, "Tab");
   assert.equal(document.activeElement, get("character-shortcuts"));
   get("character-shortcuts").checked = false;
@@ -763,4 +767,107 @@ test("500 files and 10,000 lines mount bounded windows in under one second p95",
     t.diagnostic(`${name} DOM projection p95: ${p95.toFixed(1)} ms`);
     assert.ok(p95 < 1000);
   }
+});
+
+test("partial data offers Retry and empty states offer copyable CLI hints and snapshot loading", () => {
+  const emptyHtml = renderStatus({ data_status: "empty" });
+  assert.match(emptyHtml, /sup ui --input fixtures\/ui-view\.json/);
+  assert.match(emptyHtml, /class="copy-cli"/);
+  assert.match(emptyHtml, /class="snapshot-button".*Load snapshot JSON/);
+  const partialHtml = renderStatus({ ...landing, data_status: "partial", missing_sources: ["Checks"] });
+  assert.match(partialHtml, /class="retry">Retry<\/button>/);
+  const root = dom.createElement("main");
+  renderReviews(root, null);
+  assert.match(root.textContent, /sup diff --json/);
+  assert.ok(button(root, "Copy CLI"));
+});
+
+test("Landing and Trunk expose action preview and CLI handoff helpers", () => {
+  assert.equal(parseSubject("PR #223"), "pull/223");
+  assert.equal(parseSubject("pull/42"), "pull/42");
+  assert.equal(parseSubject("issue #19"), "issue/19");
+  assert.equal(parseSubject("#7"), "pull/7");
+  assert.equal(parseSubject("invalid"), "");
+  assert.equal(cliCommandFor("landing-change", { repository: "org/repo", change: "PR #5" }), "sup why 'org/repo#PR #5'");
+  assert.equal(cliCommandFor("landing-incident"), "sup incident --json");
+  const landingHtml = renderLanding(landing, now);
+  assert.match(landingHtml, /data-action-source="landing-change" data-bucket="decide" data-index="0"/);
+  assert.match(landingHtml, /data-action-source="landing-change" data-bucket="repair" data-index="0"/);
+  assert.match(landingHtml, /data-action-source="landing-incident"/);
+  const trunkHtml = renderTrunk(trunk, now);
+  assert.match(trunkHtml, /data-action-source="trunk-breakage" data-index="0"/);
+  assert.match(index, /id="action-dialog" role="dialog" aria-modal="true" aria-labelledby="action-dialog-title"/);
+  assert.match(index, /<kbd aria-hidden="true">1<\/kbd>.*<kbd aria-hidden="true">2<\/kbd>.*<kbd aria-hidden="true">3<\/kbd>.*<kbd aria-hidden="true">R<\/kbd>.*<kbd aria-hidden="true">Ctrl\+K<\/kbd>.*<kbd aria-hidden="true">U<\/kbd>/s);
+});
+
+test("Ctrl+K jumps across tabs and focuses the target section heading", async t => {
+  const { get, document, key, settle } = keyboardFixture(t);
+  await settle();
+  key(get("landing-tab"), "k", { ctrlKey: true });
+  const search = get("command-search");
+  search.value = "exposure report";
+  search.dispatch("input");
+  assert.equal(get("command-options").children[0].textContent, "Go to Exposure report");
+  key(search, "Enter");
+  await settle();
+  assert.equal(get("trunk-panel").hidden, false);
+  assert.equal(document.activeElement, get("exposure-heading"));
+});
+
+test("Review workspace renders inbox selector and draft save, check, and delete controls safely", () => {
+  const root = dom.createElement("div");
+  const events = [];
+  const item = {
+    id: "rev-1",
+    provider: "github",
+    instance: "github.com",
+    account: "alice",
+    repository: "org/repo",
+    change: "pr-7",
+    title: "<script>alert(1)</script>\u202E",
+    next_action: "review",
+    host_says: { approval_state: "pending" },
+    supremal_saw: { revision: "rev-new" },
+    allowed_now: ["add_label"],
+  };
+  const draft = {
+    id: "draft-1",
+    provider: "github",
+    instance: "github.com",
+    account: "alice",
+    repository: "org/repo",
+    change: "pr-7",
+    revision: "rev-old",
+    body: "Needs tests",
+  };
+  renderReviewWorkspace(root, {
+    inbox: [item],
+    drafts: [draft],
+    selectedId: "rev-1",
+    status: { tone: "caution", text: "Stale draft draft-1: targets rev-old, but current revision is rev-new." },
+  }, {
+    onSelectItem: id => events.push(["select", id]),
+    onSaveDraft: payload => events.push(["save", payload.id, payload.body]),
+    onCheckDraft: (id, rev) => events.push(["check", id, rev]),
+    onDeleteDraft: id => events.push(["delete", id]),
+    onEditDraft: payload => events.push(["edit", payload.id]),
+  });
+  assert.equal(nodes(root, el => el.tagName === "script").length, 0);
+  assert.match(root.textContent, /Stale draft draft-1/);
+  assert.doesNotMatch(root.textContent, /\u202E/);
+  const select = root.querySelector("select");
+  select.value = "rev-1";
+  select.onchange();
+  const form = root.querySelector("form");
+  form.listeners.get("submit")({ preventDefault() {} });
+  button(root, "Check revision").onclick();
+  button(root, "Delete draft").onclick();
+  button(root, "Edit").onclick();
+  assert.deepEqual(events, [
+    ["select", "rev-1"],
+    ["save", "draft-rev-1", ""],
+    ["check", "draft-rev-1", "rev-new"],
+    ["delete", "draft-rev-1"],
+    ["edit", "draft-1"],
+  ]);
 });

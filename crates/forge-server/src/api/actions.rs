@@ -9,7 +9,7 @@ use forge_connect::action::{
     GhCliActionTransport, GitHubSubject,
 };
 use forge_core::account::AccountId;
-use forge_core::action::{ActionActors, ActionState};
+use forge_core::action::{ActionActors, ActionKind, ActionState};
 use forge_store::profile::Profile;
 use forge_store::{ActionRecord, SqliteStore};
 use serde_json::{Value, json};
@@ -32,6 +32,10 @@ pub(super) struct Actions {
 impl Actions {
     pub fn actor(&self) -> &str {
         &self.identity.actor
+    }
+
+    pub fn account(&self) -> &str {
+        &self.identity.account
     }
 
     pub fn github(mut identity: ActionIdentity, db: &Path) -> io::Result<Self> {
@@ -108,6 +112,52 @@ impl Input {
     }
 }
 
+pub(super) fn preview(
+    state: &State,
+    request: &Request,
+    stream: &mut TcpStream,
+    buffered: Vec<u8>,
+) -> Result<(u16, Value)> {
+    let input = Input::parse(request.body(stream, buffered)?)?;
+    let subject = validate_input(&input)?;
+    let (actions_enabled, actor, account) = match state.actions.as_ref() {
+        Some(actions) => (
+            true,
+            Some(views::redact_secrets(actions.actor())),
+            Some(views::redact_secrets(actions.account())),
+        ),
+        None => (false, None, None),
+    };
+    let preview_account = account.as_deref().unwrap_or("unconfigured");
+    let preview = AddLabelAction {
+        repository: input.repository.clone(),
+        subject,
+        label: input.label.clone(),
+    }
+    .preview(preview_account, &input.expected_revision, "preview");
+    Ok((
+        200,
+        views::envelope(
+            "actions preview",
+            true,
+            json!({
+                "kind": ActionKind::AddLabel.as_str(),
+                "class": ActionKind::AddLabel.class().as_str(),
+                "repository": input.repository,
+                "subject": input.subject,
+                "expected_revision": input.expected_revision,
+                "label": input.label,
+                "grant_id": input.grant_id.as_deref().map(views::redact_secrets),
+                "effect": preview.effect,
+                "actor": actor,
+                "account": account,
+                "actions_enabled": actions_enabled,
+                "dry_run": true,
+            }),
+        ),
+    ))
+}
+
 pub(super) fn submit(
     state: &State,
     request: &Request,
@@ -161,7 +211,7 @@ pub(super) fn submit(
     result(&record)
 }
 
-fn prepare(input: Input, identity: &ActionIdentity, key: &str) -> Result<ActionRequest> {
+fn validate_input(input: &Input) -> Result<GitHubSubject> {
     let invalid = || Fault::bad_request("invalid action target or preview");
     let (kind, number) = input.subject.split_once('/').ok_or_else(invalid)?;
     let number = super::http::sequence(number)?
@@ -194,6 +244,11 @@ fn prepare(input: Input, identity: &ActionIdentity, key: &str) -> Result<ActionR
     if input.subject != format!("{kind}/{number}") {
         return Err(invalid());
     }
+    Ok(subject)
+}
+
+fn prepare(input: Input, identity: &ActionIdentity, key: &str) -> Result<ActionRequest> {
+    let subject = validate_input(&input)?;
     let preview = AddLabelAction {
         repository: input.repository,
         subject,

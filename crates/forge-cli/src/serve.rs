@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, BufReader, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -10,10 +11,11 @@ use forge_server::api::{ActionIdentity, Server};
 use forge_server::git_http::{
     GitHttpConfig, GitHttpServer, GitTokenStore, TlsConfig, jsonl_access_log, jsonl_access_writer,
 };
+use forge_server::web::Views;
 use forge_store::SqliteStore;
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 pub fn run(args: &[String]) -> ExitCode {
     if args.iter().any(|arg| arg == "--git") {
@@ -21,6 +23,7 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     let mut bind = None;
     let mut db = None;
+    let mut input = None;
     let mut actor = None;
     let mut account = None;
     let mut json = false;
@@ -33,6 +36,7 @@ pub fn run(args: &[String]) -> ExitCode {
         let slot = match arg.as_str() {
             "--bind" => &mut bind,
             "--db" => &mut db,
+            "--input" => &mut input,
             "--actor" => &mut actor,
             "--account" => &mut account,
             _ => return usage(),
@@ -54,53 +58,73 @@ pub fn run(args: &[String]) -> ExitCode {
     else {
         return usage();
     };
+    let views = if let Some(path) = input {
+        let Ok(file) = File::open(path) else {
+            return serve_error(json, "cannot read view snapshot", EXIT_UNREADABLE);
+        };
+        match serde_json::from_reader::<_, Value>(BufReader::new(file)) {
+            Ok(value) => match Views::from_json(&value) {
+                Ok(views) => views,
+                Err(message) => return serve_error(json, message, EXIT_FAILED),
+            },
+            Err(err) if err.is_io() => {
+                return serve_error(json, "cannot read view snapshot", EXIT_UNREADABLE);
+            }
+            Err(_) => return serve_error(json, "invalid snapshot JSON", EXIT_FAILED),
+        }
+    } else {
+        Views::default()
+    };
     let db = db
         .map(PathBuf::from)
         .or_else(SqliteStore::configured_path)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
     let server = match (actor, account) {
-        (None, None) => Server::bind(addr, db),
-        (Some(actor), Some(account)) => Server::bind_with_actions(
+        (None, None) => Server::bind_with_views(addr, db, &views),
+        (Some(actor), Some(account)) => Server::bind_with_actions_and_views(
             addr,
             db,
             ActionIdentity {
                 actor: actor.clone(),
                 account: account.clone(),
             },
+            &views,
         ),
         _ => return usage(),
     };
     let server = match server {
         Ok(server) => server,
-        Err(error) => {
-            if json {
-                emit_json(
-                    "serve",
-                    false,
-                    &json!({"error":error.to_string()}).to_string(),
-                );
-            } else {
-                eprintln!("sup serve: {error}");
-            }
-            return ExitCode::from(EXIT_UNREADABLE);
-        }
+        Err(error) => return serve_error(json, &error.to_string(), EXIT_UNREADABLE),
     };
     let address = server.local_addr();
     let token = server.session_token();
+    let url = server.url();
     if json {
         emit_json(
             "serve",
             true,
-            &json!({"address":address.to_string(), "session_token":token}).to_string(),
+            &json!({"address": address.to_string(), "url": url, "session_token": token})
+                .to_string(),
         );
     } else {
-        println!("Supremal API: http://{address}/api/v1\nSession token: {token}");
+        println!(
+            "Supremal Web: {url}\nSupremal API: http://{address}/api/v1\nSession token: {token}"
+        );
     }
     if let Err(error) = io::stdout().flush().and_then(|()| server.wait()) {
         eprintln!("sup serve: {error}");
         return ExitCode::from(EXIT_UNREADABLE);
     }
     ExitCode::from(EXIT_OK)
+}
+
+fn serve_error(json: bool, message: &str, code: u8) -> ExitCode {
+    if json {
+        emit_json("serve", false, &json!({"error": message}).to_string());
+    } else {
+        eprintln!("sup serve: {message}");
+    }
+    ExitCode::from(code)
 }
 
 fn run_git(args: &[String]) -> ExitCode {
@@ -240,7 +264,7 @@ fn scaled(value: &str, factor: u64) -> Option<u64> {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage: sup serve [--bind 127.0.0.1:0] [--db PATH] [--actor NAME --account PROVIDER:HOST:USER-ID] [--json]"
+        "Usage: sup serve [--bind 127.0.0.1:0] [--db PATH] [--input FILE] [--actor NAME --account PROVIDER:HOST:USER-ID] [--json]"
     );
     ExitCode::from(EXIT_USAGE)
 }

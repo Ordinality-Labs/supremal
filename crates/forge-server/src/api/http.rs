@@ -261,6 +261,42 @@ pub(crate) fn json_reply(stream: &mut TcpStream, status: u16, value: &Value) -> 
     stream.write_all(body.as_bytes())
 }
 
+pub(crate) fn raw_json_reply(stream: &mut TcpStream, status: u16, body: &str) -> io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nContent-Security-Policy: {}\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len(),
+        crate::web::CSP
+    )?;
+    stream.write_all(body.as_bytes())
+}
+
+pub(crate) fn static_reply(
+    stream: &mut TcpStream,
+    content_type: &str,
+    body: &str,
+) -> io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nContent-Security-Policy: {}\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len(),
+        crate::web::CSP
+    )?;
+    stream.write_all(body.as_bytes())
+}
+
+pub(crate) fn session_redirect(
+    stream: &mut TcpStream,
+    cookie_name: &str,
+    token: &str,
+) -> io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 303 See Other\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\nContent-Security-Policy: {}\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\nLocation: /\r\nSet-Cookie: {cookie_name}={token}; HttpOnly; SameSite=Strict; Path=/\r\n\r\n",
+        crate::web::CSP
+    )
+}
+
 pub(super) fn headers(
     stream: &mut TcpStream,
     status: u16,

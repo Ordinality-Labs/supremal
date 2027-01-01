@@ -41,6 +41,9 @@
     "/v1/repos/id/{id}/restore": {
       "post": { "operationId": "restoreHostedRepositoryById", "description": "Restores the permanent ID; optionally provide JSON new_name.", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{32}$" } }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
     },
+    "/api/v1/session": {
+      "get": { "operationId": "session", "description": "Reports whether interactive session actions are enabled for this sup serve launch.", "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
     "/api/v1/trunk": {
       "get": { "operationId": "trunk", "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
     },
@@ -102,6 +105,22 @@
         "operationId": "deleteReviewDraft",
         "parameters": [{ "in": "query", "name": "id", "required": true, "schema": { "type": "string", "minLength": 1 } }],
         "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "404": { "$ref": "#/components/responses/Error" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/api/v1/reviews/drafts/check": {
+      "post": {
+        "operationId": "checkReviewDraft",
+        "description": "Checks whether a saved local review draft matches the supplied current revision.",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReviewDraftCheck" } } } },
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "404": { "$ref": "#/components/responses/Error" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/api/v1/actions/preview": {
+      "post": {
+        "operationId": "previewAction",
+        "description": "Returns a dry-run action preview without mutating SQLite or contacting the host.",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ActionRequest" } } } },
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
       }
     },
     "/api/v1/actions": {
@@ -180,6 +199,15 @@
           "change": { "type": "string", "minLength": 1 },
           "revision": { "type": "string", "minLength": 1 },
           "body": { "type": "string", "minLength": 1 }
+        }
+      },
+      "ReviewDraftCheck": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "revision"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "revision": { "type": "string", "minLength": 1 }
         }
       },
       "Envelope": {

@@ -42,6 +42,33 @@ fn serve_and_cli_json_agree_including_store_doctor_warnings() {
     assert_eq!(startup["ok"], true);
     let addr = startup["data"]["address"].as_str().unwrap();
     let token = startup["data"]["session_token"].as_str().unwrap();
+    let url = startup["data"]["url"].as_str().unwrap();
+    assert_eq!(url, format!("http://{addr}/?token={token}"));
+
+    // Bootstrap browser cookie from printed URL and load the web workbench HTML.
+    let mut boot = TcpStream::connect(addr).unwrap();
+    boot.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write!(boot, "GET /?token={token} HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+    let mut boot_raw = String::new();
+    boot.read_to_string(&mut boot_raw).unwrap();
+    assert!(boot_raw.starts_with("HTTP/1.1 303 See Other\r\n"));
+    let cookie = boot_raw
+        .lines()
+        .find_map(|line| line.strip_prefix("Set-Cookie: "))
+        .and_then(|value| value.split(';').next())
+        .unwrap();
+    let mut page = TcpStream::connect(addr).unwrap();
+    page.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write!(
+        page,
+        "GET / HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\n\r\n"
+    )
+    .unwrap();
+    let mut page_raw = String::new();
+    page.read_to_string(&mut page_raw).unwrap();
+    assert!(page_raw.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(page_raw.contains("Content-Type: text/html; charset=utf-8\r\n"));
+    assert!(page_raw.contains("<title>Supremal</title>"));
 
     for (target, args) in [
         ("trunk", &["trunk"][..]),

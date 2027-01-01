@@ -289,7 +289,12 @@ fn openapi_matches_served_spec_and_every_dispatched_operation() {
                 status,
                 match (method.as_str(), path.as_str()) {
                     ("post", "/api/v1/actions") | ("delete", "/api/v1/reviews/drafts") => 400,
-                    ("post", "/api/v1/reviews/drafts") => 415,
+                    (
+                        "post",
+                        "/api/v1/reviews/drafts"
+                        | "/api/v1/reviews/drafts/check"
+                        | "/api/v1/actions/preview",
+                    ) => 415,
                     ("post", "/v1/repos" | "/v1/repos/local/missing/rename") => 415,
                     (_, path) if path.starts_with("/v1/repos/") => 404,
                     _ => 200,
@@ -817,4 +822,207 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(sends.load(Ordering::Relaxed), 3);
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn browser_cookie_auth_serves_web_assets_and_enforces_mutating_origin_checks() {
+    let db = Database::new();
+    let snapshot: Value =
+        serde_json::from_str(include_str!("../../../../fixtures/ui-view.json")).unwrap();
+    let views = web::Views::from_json(&snapshot).unwrap();
+    let server = Server::bind_with_views("127.0.0.1:0".parse().unwrap(), &db.0, &views).unwrap();
+    let addr = server.local_addr();
+    let token = server.session_token();
+    let url = server.url();
+    let bootstrap_path = url.strip_prefix(&format!("http://{addr}")).unwrap();
+
+    // Wrong token is rejected without Set-Cookie.
+    let (status, headers, _) = request(
+        &server,
+        &format!("GET /?token=wrong HTTP/1.1\r\nHost: {addr}\r\n\r\n"),
+    );
+    assert_eq!(status, 401);
+    assert!(!headers.contains("Set-Cookie:"));
+
+    // Valid token redirects and sets HttpOnly SameSite=Strict cookie.
+    let (status, headers, _) = request(
+        &server,
+        &format!("GET {bootstrap_path} HTTP/1.1\r\nHost: {addr}\r\n\r\n"),
+    );
+    assert_eq!(status, 303);
+    assert!(headers.contains("Location: /\r\n"));
+    assert!(headers.contains(&format!(
+        "Set-Cookie: sup_session_{}={token}; HttpOnly; SameSite=Strict; Path=/",
+        addr.port()
+    )));
+    assert!(headers.contains(&format!("Content-Security-Policy: {}\r\n", web::CSP)));
+
+    let cookie = format!("Cookie: sup_session_{}={token}\r\n", addr.port());
+    for (path, media) in [
+        ("/", "text/html; charset=utf-8"),
+        ("/tokens.css", "text/css; charset=utf-8"),
+        ("/app.css", "text/css; charset=utf-8"),
+        ("/messages.js", "text/javascript; charset=utf-8"),
+        ("/app.js", "text/javascript; charset=utf-8"),
+        ("/api/v1/views/landing", "application/json"),
+        ("/api/v1/views/trunk", "application/json"),
+        ("/api/v1/views/reviews", "application/json"),
+    ] {
+        let (status, headers, _) = request(
+            &server,
+            &format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{cookie}\r\n"),
+        );
+        assert_eq!(status, 200, "{path}");
+        assert!(headers.contains(&format!("Content-Type: {media}\r\n")));
+        assert!(headers.contains(&format!("Content-Security-Policy: {}\r\n", web::CSP)));
+    }
+
+    // Session endpoint reports interactive mode with actions disabled by default.
+    let (status, _, body) = request(
+        &server,
+        &format!("GET /api/v1/session HTTP/1.1\r\nHost: {addr}\r\n{cookie}\r\n"),
+    );
+    assert_eq!(status, 200);
+    let session: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(session["data"]["interactive"], true);
+    assert_eq!(session["data"]["actions_enabled"], false);
+
+    // Mutating cookie request rejects cross-origin or Sec-Fetch-Site: none.
+    let draft = json!({
+        "id": "d1", "provider": "github", "instance": "github.com",
+        "account": "alice", "repository": "org/repo", "change": "pr-1",
+        "revision": "rev1", "body": "looks good"
+    })
+    .to_string();
+    for bad_header in [
+        "Origin: http://evil.example\r\n",
+        "Sec-Fetch-Site: cross-site\r\n",
+        "Sec-Fetch-Site: none\r\n",
+    ] {
+        let (status, _, _) = request(
+            &server,
+            &format!(
+                "POST /api/v1/reviews/drafts HTTP/1.1\r\nHost: {addr}\r\n{cookie}{bad_header}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{draft}",
+                draft.len()
+            ),
+        );
+        assert_eq!(status, 403, "{bad_header}");
+    }
+
+    // Same-origin cookie POST succeeds.
+    let (status, _, body) = request(
+        &server,
+        &format!(
+            "POST /api/v1/reviews/drafts HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\n{cookie}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{draft}",
+            draft.len()
+        ),
+    );
+    assert_eq!(status, 200, "{body}");
+}
+
+#[test]
+fn action_preview_is_dry_run_without_mutating_store_or_calling_transport() {
+    let db = Database::new();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let server = Server::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        Some(actions::Actions::new(
+            ActionIdentity {
+                actor: "operator".into(),
+                account: "github:github.com:42".into(),
+            },
+            Box::new(Mock(Arc::clone(&sends))),
+        )),
+    )
+    .unwrap();
+    let payload = json!({
+        "kind": "add_label",
+        "repository": "org/repo",
+        "subject": "pull/42",
+        "expected_revision": "abc123",
+        "label": "ready",
+        "grant_id": "grant-1"
+    })
+    .to_string();
+    let (status, _, body) = request(
+        &server,
+        &format!(
+            "{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+            head(&server, "POST", "/api/v1/actions/preview"),
+            payload.len()
+        ),
+    );
+    assert_eq!(status, 200, "{body}");
+    let reply: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["command"], "actions preview");
+    assert_eq!(reply["data"]["kind"], "add_label");
+    assert_eq!(reply["data"]["repository"], "org/repo");
+    assert_eq!(reply["data"]["subject"], "pull/42");
+    assert_eq!(reply["data"]["expected_revision"], "abc123");
+    assert_eq!(reply["data"]["label"], "ready");
+    assert_eq!(reply["data"]["actions_enabled"], true);
+    assert_eq!(reply["data"]["dry_run"], true);
+    assert_eq!(sends.load(Ordering::Relaxed), 0);
+    assert_eq!(get(&server, "/api/v1/actions")["data"]["items"], json!([]));
+}
+
+#[test]
+fn review_draft_check_detects_current_stale_and_missing_drafts() {
+    let db = Database::new();
+    let server = db.bind();
+    let draft = json!({
+        "id": "draft-1",
+        "provider": "github",
+        "instance": "github.com",
+        "account": "alice",
+        "repository": "org/repo",
+        "change": "pr-7",
+        "revision": "rev-old",
+        "body": "Please add a test"
+    })
+    .to_string();
+    let (status, _, _) = request(
+        &server,
+        &format!(
+            "{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{draft}",
+            head(&server, "POST", "/api/v1/reviews/drafts"),
+            draft.len()
+        ),
+    );
+    assert_eq!(status, 200);
+
+    let check = |id: &str, revision: &str| {
+        let body = json!({"id": id, "revision": revision}).to_string();
+        let (status, _, raw) = request(
+            &server,
+            &format!(
+                "{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                head(&server, "POST", "/api/v1/reviews/drafts/check"),
+                body.len()
+            ),
+        );
+        (status, serde_json::from_str::<Value>(&raw).unwrap())
+    };
+
+    let (status, current) = check("draft-1", "rev-old");
+    assert_eq!(status, 200);
+    assert_eq!(current["data"]["status"], "current");
+
+    let (status, stale) = check("draft-1", "rev-new");
+    assert_eq!(status, 200);
+    assert_eq!(stale["data"]["status"], "stale");
+    assert_eq!(stale["data"]["draft_revision"], "rev-old");
+    assert_eq!(stale["data"]["current_revision"], "rev-new");
+    assert!(
+        stale["data"]["warning"]
+            .as_str()
+            .unwrap()
+            .contains("target revision changed")
+    );
+
+    let (status, missing) = check("no-such-draft", "rev-new");
+    assert_eq!(status, 404);
+    assert_eq!(missing["error"]["code"], "not_found");
 }

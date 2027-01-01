@@ -16,11 +16,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ctutils::CtEq;
+use forge_core::review::{DraftRevisionStatus, check_draft_revision};
 use forge_store::review::{parse_review_draft, review_draft_json, review_item_json};
 use forge_store::{SqliteStore, StorageConfig};
 use serde_json::{Value, json};
 
-use crate::{claims, views};
+use crate::{claims, views, web};
 use http::{Fault, Request, Result, decode};
 
 pub use actions::ActionIdentity;
@@ -42,15 +43,28 @@ struct State {
     host: String,
     origin: String,
     token: String,
+    session_cookie_name: String,
     db: PathBuf,
     storage: StorageConfig,
     stop: AtomicBool,
     actions: Option<actions::Actions>,
+    landing: String,
+    trunk: String,
+    diff: String,
+    views_json: String,
 }
 
 impl Server {
     pub fn bind(addr: SocketAddr, db: impl AsRef<Path>) -> io::Result<Self> {
-        Self::start(addr, db.as_ref(), None)
+        Self::start_with_views(addr, db.as_ref(), None, &web::Views::default())
+    }
+
+    pub fn bind_with_views(
+        addr: SocketAddr,
+        db: impl AsRef<Path>,
+        views: &web::Views,
+    ) -> io::Result<Self> {
+        Self::start_with_views(addr, db.as_ref(), None, views)
     }
 
     /// Bind a write-enabled session to a trusted, launch-time actor and account.
@@ -59,11 +73,35 @@ impl Server {
         db: impl AsRef<Path>,
         identity: ActionIdentity,
     ) -> io::Result<Self> {
-        let db = db.as_ref();
-        Self::start(addr, db, Some(actions::Actions::github(identity, db)?))
+        Self::bind_with_actions_and_views(addr, db, identity, &web::Views::default())
     }
 
+    pub fn bind_with_actions_and_views(
+        addr: SocketAddr,
+        db: impl AsRef<Path>,
+        identity: ActionIdentity,
+        views: &web::Views,
+    ) -> io::Result<Self> {
+        let db = db.as_ref();
+        Self::start_with_views(
+            addr,
+            db,
+            Some(actions::Actions::github(identity, db)?),
+            views,
+        )
+    }
+
+    #[cfg(test)]
     fn start(addr: SocketAddr, db: &Path, actions: Option<actions::Actions>) -> io::Result<Self> {
+        Self::start_with_views(addr, db, actions, &web::Views::default())
+    }
+
+    fn start_with_views(
+        addr: SocketAddr,
+        db: &Path,
+        actions: Option<actions::Actions>,
+        views: &web::Views,
+    ) -> io::Result<Self> {
         if !addr.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -83,15 +121,22 @@ impl Server {
                 write!(token, "{byte:02x}").expect("write to String");
                 token
             });
+        let session_cookie_name = format!("sup_session_{}", addr.port());
+        let payload = views.to_json();
         drop(SqliteStore::open(db).map_err(io::Error::other)?);
         let state = Arc::new(State {
             host: addr.to_string(),
             origin: format!("http://{addr}"),
             token,
+            session_cookie_name,
             db: db.to_owned(),
             storage,
             stop: AtomicBool::new(false),
             actions,
+            landing: payload["landing"].to_string(),
+            trunk: payload["trunk"].to_string(),
+            diff: payload["diff"].to_string(),
+            views_json: payload.to_string(),
         });
         let thread = {
             let state = Arc::clone(&state);
@@ -112,6 +157,10 @@ impl Server {
 
     pub fn session_token(&self) -> &str {
         &self.state.token
+    }
+
+    pub fn url(&self) -> String {
+        format!("{}/?token={}", self.state.origin, self.state.token)
     }
 
     pub fn wait(mut self) -> io::Result<()> {
@@ -212,11 +261,53 @@ fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let handled: Result<io::Result<()>> = (|| {
         let (request, buffered) = Request::head(&mut stream)?;
+        check_origin(&request, state)?;
+        if let Some(token) = request.target.strip_prefix("/?token=") {
+            if request.method == "GET" && bool::from(token.as_bytes().ct_eq(state.token.as_bytes()))
+            {
+                return Ok(http::session_redirect(
+                    &mut stream,
+                    &state.session_cookie_name,
+                    &state.token,
+                ));
+            }
+            return Err(Fault::new(
+                401,
+                "invalid_token",
+                "valid session token required",
+            ));
+        }
         check_access(&request, state)?;
         let (path, query) = request
             .target
             .split_once('?')
             .unwrap_or((&request.target, ""));
+        if let Some((content_type, body)) = web::static_asset(path) {
+            if request.method != "GET" {
+                return Err(Fault::new(
+                    405,
+                    "method_not_allowed",
+                    "method not supported on this path",
+                ));
+            }
+            if !query.is_empty() {
+                return Err(Fault::bad_request("unknown query parameter"));
+            }
+            return Ok(http::static_reply(&mut stream, content_type, body));
+        }
+        if let Some(body) = view_snapshot(path, state) {
+            if request.method != "GET" {
+                return Err(Fault::new(
+                    405,
+                    "method_not_allowed",
+                    "method not supported on this path",
+                ));
+            }
+            if !query.is_empty() {
+                return Err(Fault::bad_request("unknown query parameter"));
+            }
+            return Ok(http::raw_json_reply(&mut stream, 200, body));
+        }
         let route = contract::route(&request.method, path)?;
         let params = http::Query::parse(query)?;
         if route == contract::Route::Events {
@@ -251,7 +342,17 @@ fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
     }
 }
 
-fn check_access(request: &Request, state: &State) -> Result<()> {
+fn view_snapshot<'a>(path: &str, state: &'a State) -> Option<&'a str> {
+    match path {
+        "/api/v1/views/landing" => Some(&state.landing),
+        "/api/v1/views/trunk" => Some(&state.trunk),
+        "/api/v1/views/reviews" | "/api/diff" => Some(&state.diff),
+        "/api/views" => Some(&state.views_json),
+        _ => None,
+    }
+}
+
+fn check_origin(request: &Request, state: &State) -> Result<()> {
     if request.header("host") != Some(&state.host)
         || request
             .header("origin")
@@ -267,14 +368,40 @@ fn check_access(request: &Request, state: &State) -> Result<()> {
             "request is not from the loopback origin",
         ));
     }
-    let token = request
+    Ok(())
+}
+
+fn check_access(request: &Request, state: &State) -> Result<()> {
+    let bearer = request
         .header("authorization")
-        .and_then(|value| value.strip_prefix("Bearer "));
-    if !token.is_some_and(|token| bool::from(token.as_bytes().ct_eq(state.token.as_bytes()))) {
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|token| bool::from(token.as_bytes().ct_eq(state.token.as_bytes())));
+    let cookie = request.header("cookie").is_some_and(|value| {
+        value.split(';').any(|entry| {
+            entry.trim().split_once('=').is_some_and(|(name, token)| {
+                name == state.session_cookie_name
+                    && bool::from(token.as_bytes().ct_eq(state.token.as_bytes()))
+            })
+        })
+    });
+    if !bearer && !cookie {
         return Err(Fault::new(
             401,
             "invalid_token",
             "valid session bearer token required",
+        ));
+    }
+    if cookie
+        && !bearer
+        && request.method != "GET"
+        && request
+            .header("sec-fetch-site")
+            .is_some_and(|site| site != "same-origin")
+    {
+        return Err(Fault::new(
+            403,
+            "forbidden_origin",
+            "request is not from the loopback origin",
         ));
     }
     Ok(())
@@ -311,6 +438,26 @@ fn reply(
         }
     };
     let value = match route {
+        Session => {
+            let (actions_enabled, actor, account) = match state.actions.as_ref() {
+                Some(actions) => (
+                    true,
+                    Some(views::redact_secrets(actions.actor())),
+                    Some(views::redact_secrets(actions.account())),
+                ),
+                None => (false, None, None),
+            };
+            views::envelope(
+                "session",
+                true,
+                json!({
+                    "interactive": true,
+                    "actions_enabled": actions_enabled,
+                    "actor": actor,
+                    "account": account,
+                }),
+            )
+        }
         Trunk => views::trunk(),
         Next => views::next(page.map(|page| page.limit)),
         Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
@@ -368,6 +515,45 @@ fn reply(
             store.save_review_draft(&draft).map_err(Fault::store)?;
             views::envelope("reviews draft save", true, review_draft_json(&draft))
         }
+        CheckReviewDraft => {
+            let body = request.body(stream, buffered)?;
+            let Value::Object(fields) = body else {
+                return Err(Fault::bad_request("invalid draft check payload"));
+            };
+            let id = fields
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| Fault::bad_request("review draft id is required"))?;
+            let revision = fields
+                .get("revision")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| Fault::bad_request("current revision is required"))?;
+            if fields.len() != 2 {
+                return Err(Fault::bad_request("unexpected draft check field"));
+            }
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            let Some(draft) = store.get_review_draft(id).map_err(Fault::store)? else {
+                return Err(Fault::new(404, "not_found", "unknown review draft"));
+            };
+            let data = match check_draft_revision(&draft, revision) {
+                DraftRevisionStatus::Current => json!({
+                    "id": draft.id,
+                    "status": "current",
+                    "draft_revision": draft.revision,
+                    "current_revision": revision,
+                }),
+                DraftRevisionStatus::Stale => json!({
+                    "id": draft.id,
+                    "status": "stale",
+                    "draft_revision": draft.revision,
+                    "current_revision": revision,
+                    "warning": "target revision changed; update the draft before sending",
+                }),
+            };
+            views::envelope("reviews draft check", true, data)
+        }
         DeleteReviewDraft => {
             let id = params
                 .get("id")
@@ -391,6 +577,7 @@ fn reply(
                 .map(|item| (item.id.clone(), actions::action_json(&item)));
             views::envelope("actions", true, page.expect("actions page").apply(items))
         }
+        PreviewAction => return actions::preview(state, request, stream, buffered),
         SubmitAction => return actions::submit(state, request, stream, buffered),
         Events | Repos(_) => unreachable!(),
     };
