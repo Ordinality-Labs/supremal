@@ -4,6 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use forge_connect::{
+    FetchOutcome, GhCliTransport, GitHubConnector, GraphQlTransport, RateBudget, RequestPriority,
+};
+use forge_core::account::AccountId;
 use forge_core::next_step::{Actor, ChangeState, NextStep, NextStepEvidence, decide_next_step};
 use forge_core::vcs::{
     DisagreementKind, GitBackendLoss, PairVerdict, RehearsalDisagreement, RehearsalOutcome,
@@ -13,9 +17,10 @@ use forge_git::jujutsu::JujutsuAdapter;
 use forge_git::ordinality::OrdinalityAdapter;
 use forge_git::vcs::{VcsAdapter, VcsError, detect_adapter, pair_verdict};
 use forge_git::{
-    CacheKey, Comparison, MergeKind, Rehearsal, RehearsalCache, RehearsalLimits, TrialMergeResult,
-    safe_git_command,
+    CacheKey, Comparison, ManagedMirror, MergeKind, Rehearsal, RehearsalCache, RehearsalLimits,
+    RemoteAuth, TrialMergeResult, safe_git_command,
 };
+use forge_store::profile::Profile;
 use forge_store::{CachedMerge, RehearsalKey, RehearsalKind, SqliteStore};
 use serde_json::{Value, json};
 
@@ -29,6 +34,11 @@ struct Options<'a> {
     repo: &'a Path,
     trunk: Option<&'a str>,
     heads: Vec<&'a str>,
+    prs: Vec<u64>,
+    open_prs: bool,
+    remote: Option<&'a str>,
+    profile: Option<&'a str>,
+    data_dir: Option<PathBuf>,
     limits: RehearsalLimits,
     db: Option<PathBuf>,
     landing_order: bool,
@@ -42,6 +52,11 @@ impl<'a> Options<'a> {
             repo: Path::new("."),
             trunk: None,
             heads: Vec::new(),
+            prs: Vec::new(),
+            open_prs: false,
+            remote: None,
+            profile: None,
+            data_dir: None,
             limits: RehearsalLimits::default(),
             db: None,
             landing_order: false,
@@ -51,9 +66,10 @@ impl<'a> Options<'a> {
         while let Some(arg) = args.next() {
             match arg {
                 "--json" => options.json = true,
+                "--open-prs" => options.open_prs = true,
                 "--landing-order" if command == "rehearse" => options.landing_order = true,
-                "--repo" | "--trunk" | "--head" | "--db" | "--max-heads" | "--timeout-secs"
-                | "--limit" => {
+                "--repo" | "--trunk" | "--head" | "--pr" | "--remote" | "--profile"
+                | "--data-dir" | "--db" | "--max-heads" | "--timeout-secs" | "--limit" => {
                     let value = args
                         .next()
                         .filter(|value| !value.starts_with('-') && !value.is_empty())
@@ -63,6 +79,17 @@ impl<'a> Options<'a> {
                         "--repo" => options.repo = Path::new(value),
                         "--trunk" => options.trunk = Some(value),
                         "--head" => options.heads.push(value),
+                        "--pr" => {
+                            let number = value
+                                .parse::<u64>()
+                                .ok()
+                                .filter(|n| *n > 0)
+                                .ok_or_else(invalid)?;
+                            options.prs.push(number);
+                        }
+                        "--remote" => options.remote = Some(value),
+                        "--profile" => options.profile = Some(value),
+                        "--data-dir" => options.data_dir = Some(PathBuf::from(value)),
                         "--db" => options.db = Some(PathBuf::from(value)),
                         "--max-heads" => {
                             options.limits.max_heads = value.parse().map_err(|_| invalid())?
@@ -86,7 +113,14 @@ impl<'a> Options<'a> {
                 _ => return Err(format!("Unsupported option {}", redact_secrets(arg))),
             }
         }
+        if options.open_prs && options.profile.is_none() {
+            return Err("--open-prs requires --profile <name>".into());
+        }
         Ok(options)
+    }
+
+    fn is_remote_pr_mode(&self) -> bool {
+        !self.prs.is_empty() || self.open_prs
     }
 }
 
@@ -143,10 +177,29 @@ fn run_local(
     } else {
         None
     };
-    let (trunk, heads, labels) = match inputs(git_repo, &options, default_trunk.as_deref()) {
-        Ok(inputs) => inputs,
-        Err(error) => return failure(command, options.json, EXIT_UNREADABLE, &error.to_string()),
+    let remote_mode = options.is_remote_pr_mode();
+    let (mirror, trunk, heads, labels, missing_prs) = if remote_mode {
+        match prepare_remote_rehearsal(git_repo, &options, default_trunk.as_deref()) {
+            Ok(prepared) => (
+                Some(prepared.mirror),
+                prepared.trunk,
+                prepared.heads,
+                prepared.labels,
+                prepared.missing_prs,
+            ),
+            Err(error) => return failure(command, options.json, EXIT_FAILED, &error),
+        }
+    } else {
+        match inputs(git_repo, &options, default_trunk.as_deref()) {
+            Ok((trunk, heads, labels)) => (None, trunk, heads, labels, Vec::new()),
+            Err(error) => {
+                return failure(command, options.json, EXIT_UNREADABLE, &error.to_string());
+            }
+        }
     };
+    let rehearsal_repo = mirror
+        .as_ref()
+        .map_or(git_repo, |mirror| mirror.mirror_dir());
     let mut cache = match options.db.as_ref().map(SqliteStore::open).transpose() {
         Ok(store) => store.map(PersistentCache::new),
         Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
@@ -156,7 +209,7 @@ fn run_local(
         ..options.limits
     };
     let result = forge_git::rehearse(
-        git_repo,
+        rehearsal_repo,
         &trunk,
         &heads,
         limits,
@@ -173,9 +226,22 @@ fn run_local(
         return failure(command, options.json, EXIT_FAILED, &error.to_string());
     }
     if command == "next" {
-        return output_next(&options, &heads, &labels, &report, backend.as_ref());
+        return output_next(
+            &options,
+            &heads,
+            &labels,
+            &report,
+            &missing_prs,
+            remote_mode,
+            backend.as_ref(),
+        );
     }
-    let ord = match ord_rehearsal(options.repo, &trunk, &heads, &report, ord, remaining()) {
+    let ord_repo = if remote_mode {
+        rehearsal_repo
+    } else {
+        options.repo
+    };
+    let ord = match ord_rehearsal(ord_repo, &trunk, &heads, &report, ord, remaining()) {
         Ok(ord) => ord,
         Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
     };
@@ -184,6 +250,8 @@ fn run_local(
         &trunk,
         &labels,
         &report,
+        &missing_prs,
+        remote_mode,
         ord.as_ref(),
         backend.as_ref(),
     )
@@ -355,21 +423,340 @@ fn compare_ordinality_rehearsal(
 type Labels = HashMap<String, String>;
 type Inputs = (String, Vec<String>, Labels);
 
+struct RemoteRehearsalInputs {
+    mirror: ManagedMirror,
+    trunk: String,
+    heads: Vec<String>,
+    labels: Labels,
+    missing_prs: Vec<u64>,
+}
+
+fn resolve_data_root(data_dir: Option<&Path>, db: Option<&Path>) -> PathBuf {
+    if let Some(dir) = data_dir {
+        return dir.to_path_buf();
+    }
+    if let Some(dir) = std::env::var_os("SUP_DATA_DIR").filter(|value| !value.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(parent) = db
+        .and_then(Path::parent)
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        return parent.to_path_buf();
+    }
+    PathBuf::from(".supremal")
+}
+
+fn mirror_repo_id(repo: &Path) -> String {
+    let canonical = repo
+        .canonicalize()
+        .or_else(|_| std::path::absolute(repo))
+        .unwrap_or_else(|_| repo.to_path_buf());
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in canonical.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("rehearse-{hash:016x}")
+}
+
+fn is_url_or_scp_remote(raw: &str) -> bool {
+    if raw.contains("://") {
+        return true;
+    }
+    if let Some((prefix, rest)) = raw.split_once(':') {
+        let is_windows_drive = prefix.len() == 1
+            && prefix.as_bytes()[0].is_ascii_alphabetic()
+            && rest.starts_with(['/', '\\']);
+        if !is_windows_drive && !prefix.is_empty() && !prefix.contains(['/', '\\']) {
+            return true;
+        }
+    }
+    false
+}
+
+fn git_remote_url(repo: &Path, name: &str) -> Result<Option<String>, String> {
+    let out = safe_git_command(Some(repo), &["remote", "get-url", "--", name], None, false)
+        .output()
+        .map_err(|err| format!("failed to inspect git remote '{name}': {err}"))?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let url = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if url.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(url))
+}
+
+fn absolutize_local_remote(base_dir: Option<&Path>, raw: &str) -> String {
+    if is_url_or_scp_remote(raw) {
+        return raw.to_owned();
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return raw.to_owned();
+    }
+    let joined = match base_dir {
+        Some(base) => base.join(path),
+        None => path.to_path_buf(),
+    };
+    std::path::absolute(&joined)
+        .unwrap_or(joined)
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn resolve_remote_target(git_repo: &Path, requested: Option<&str>) -> Result<String, String> {
+    let remote = requested.unwrap_or("origin");
+    if let Some(url) = git_remote_url(git_repo, remote)? {
+        return Ok(absolutize_local_remote(Some(git_repo), &url));
+    }
+    let looks_like_direct_target = is_url_or_scp_remote(remote)
+        || remote.contains(['/', '\\'])
+        || remote.ends_with(".git")
+        || Path::new(remote).exists();
+    if requested.is_some() && looks_like_direct_target {
+        return Ok(absolutize_local_remote(None, remote));
+    }
+    Err(format!(
+        "remote '{}' is not configured in {}",
+        redact_secrets(remote),
+        git_repo.display()
+    ))
+}
+
+fn parse_github_remote(raw: &str) -> Option<(String, String, String)> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.starts_with("file://") {
+        return None;
+    }
+    let (host_part, path_part) = if let Some((_, rest)) = raw.split_once("://") {
+        let (authority, path) = rest.split_once('/')?;
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let host = host_port
+            .split_once(':')
+            .map_or(host_port, |(h, _)| h)
+            .trim();
+        (host, path)
+    } else if is_url_or_scp_remote(raw) {
+        let (host_part, path) = raw.split_once(':')?;
+        let host = host_part.rsplit_once('@').map_or(host_part, |(_, h)| h);
+        (host.trim(), path)
+    } else {
+        return None;
+    };
+    if host_part.is_empty()
+        || !host_part.contains('.')
+        || host_part.contains(['/', '\\', ' ', '\t'])
+    {
+        return None;
+    }
+    let path = path_part.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let mut parts = path.split('/');
+    let owner = parts.next()?.trim();
+    let repo = parts.next()?.trim();
+    if owner.is_empty() || repo.is_empty() || parts.next().is_some() {
+        return None;
+    }
+    Some((
+        host_part.to_ascii_lowercase(),
+        owner.to_owned(),
+        repo.to_owned(),
+    ))
+}
+
+fn resolve_github_coordinates(
+    git_repo: &Path,
+    fetch_remote: &str,
+) -> Option<(String, String, String)> {
+    if let Some(coords) = parse_github_remote(fetch_remote) {
+        return Some(coords);
+    }
+    git_remote_url(git_repo, "origin")
+        .ok()
+        .flatten()
+        .and_then(|url| parse_github_remote(&url))
+}
+
+fn discover_open_pr_numbers<T: GraphQlTransport>(
+    connector: &mut GitHubConnector<T>,
+    owner: &str,
+    repo: &str,
+    now_ms: i64,
+) -> Result<Vec<u64>, String> {
+    match connector.fetch_open_changes_with_priority(
+        owner,
+        repo,
+        RequestPriority::Foreground,
+        now_ms,
+    ) {
+        FetchOutcome::Complete { value, .. } => Ok(value.into_iter().map(|pr| pr.number).collect()),
+        FetchOutcome::Empty { .. } => Ok(Vec::new()),
+        FetchOutcome::Partial { reason, .. } => Err(format!(
+            "incomplete open pull request list from GitHub: {reason}"
+        )),
+        FetchOutcome::Denied { message, .. } => Err(format!(
+            "GitHub open pull request discovery denied: {message}"
+        )),
+        FetchOutcome::Deleted {
+            target, message, ..
+        } => Err(format!("GitHub repository {target} unavailable: {message}")),
+        FetchOutcome::RateLimited { message, .. } => Err(format!(
+            "GitHub open pull request discovery rate limited: {message}"
+        )),
+        FetchOutcome::Stale { reason, .. } => Err(format!(
+            "GitHub open pull request discovery returned stale data: {reason}"
+        )),
+    }
+}
+
+fn select_remote_auth(profile_config_dir: Option<PathBuf>, has_profile: bool) -> RemoteAuth {
+    if has_profile {
+        return RemoteAuth::GhCli {
+            config_dir: profile_config_dir,
+        };
+    }
+    const AMBIENT_AUTH_VARS: [&str; 5] = [
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "SSH_AUTH_SOCK",
+    ];
+    if AMBIENT_AUTH_VARS
+        .iter()
+        .any(|var| std::env::var_os(var).is_some_and(|value| !value.is_empty()))
+    {
+        RemoteAuth::InheritEnv
+    } else {
+        RemoteAuth::Anonymous
+    }
+}
+
+fn prepare_remote_rehearsal(
+    git_repo: &Path,
+    options: &Options<'_>,
+    default_trunk: Option<&str>,
+) -> Result<RemoteRehearsalInputs, String> {
+    let data_root = resolve_data_root(options.data_dir.as_deref(), options.db.as_deref());
+    let fetch_remote = resolve_remote_target(git_repo, options.remote)?;
+    let github_coords = resolve_github_coordinates(git_repo, &fetch_remote);
+
+    let mut pr_numbers = Vec::new();
+    let mut seen_prs = HashSet::new();
+    let mut profile_config_dir = None;
+
+    if let Some(profile_name) = options.profile {
+        let profile = Profile::new(&data_root, profile_name)
+            .map_err(|err| format!("invalid profile '{profile_name}': {err}"))?;
+        if options.open_prs {
+            let (host, owner, repo) = github_coords.ok_or_else(|| {
+                "could not determine GitHub owner/repo from remote URL for --open-prs".to_owned()
+            })?;
+            let host_id = AccountId::new("github", &host, "0")
+                .ok_or_else(|| format!("invalid GitHub host '{host}'"))?;
+            let repo_slug = format!("{owner}/{repo}");
+            let account = SqliteStore::open_readonly(profile.database())
+                .map_err(|err| format!("could not open profile '{profile_name}': {err}"))?
+                .resolve_repository_account(&host_id, &repo_slug)
+                .map_err(|err| format!("could not resolve account for {repo_slug}: {err}"))?;
+            profile_config_dir = Some(profile.gh_config(&account));
+            let transport = GhCliTransport::new(profile, account)
+                .map_err(|err| format!("could not initialize GitHub transport: {err}"))?;
+            let now_ms = cache_timestamp_ms().unwrap_or(0);
+            let mut connector = GitHubConnector::new(transport, RateBudget::default_at(now_ms));
+            for pr in discover_open_pr_numbers(&mut connector, &owner, &repo, now_ms)? {
+                if seen_prs.insert(pr) {
+                    pr_numbers.push(pr);
+                }
+            }
+        } else if let Some((host, owner, repo)) = &github_coords
+            && let Some(host_id) = AccountId::new("github", host, "0")
+            && let Ok(store) = SqliteStore::open_readonly(profile.database())
+            && let Ok(account) =
+                store.resolve_repository_account(&host_id, &format!("{owner}/{repo}"))
+        {
+            profile_config_dir = Some(profile.gh_config(&account));
+        }
+    }
+
+    for &pr in &options.prs {
+        if seen_prs.insert(pr) {
+            pr_numbers.push(pr);
+        }
+    }
+
+    let auth = select_remote_auth(profile_config_dir, options.profile.is_some());
+    let repo_id = mirror_repo_id(git_repo);
+    let mirror = ManagedMirror::ensure_from_local(&data_root, &repo_id, git_repo)
+        .map_err(|err| format!("could not prepare managed mirror: {err}"))?;
+    let fetch_result = mirror
+        .fetch_remote_pr_heads(&fetch_remote, &pr_numbers, &auth)
+        .map_err(|err| format!("could not fetch remote pull request heads: {err}"))?;
+
+    let mirror_dir = mirror.mirror_dir();
+    let trunk_ref = resolve_trunk_ref(mirror_dir, options.trunk, default_trunk)
+        .map_err(|err| err.to_string())?;
+    let mut revs = vec![trunk_ref];
+    revs.extend(&options.heads);
+    let commits = forge_git::resolve_commits(mirror_dir, &revs).map_err(|err| err.to_string())?;
+    let mut commits = commits.into_iter();
+    let trunk = commits.next().expect("trunk");
+
+    let mut candidates: Vec<(String, String)> = options
+        .heads
+        .iter()
+        .map(|head| (*head).to_owned())
+        .zip(commits)
+        .collect();
+    for pr in &pr_numbers {
+        if let Some(oid) = fetch_result.fetched.get(pr) {
+            candidates.push((format!("pr#{pr}"), oid.clone()));
+        }
+    }
+
+    let mut heads = Vec::new();
+    let mut labels = HashMap::new();
+    for (label, oid) in candidates {
+        if let std::collections::hash_map::Entry::Vacant(entry) = labels.entry(oid) {
+            heads.push(entry.key().clone());
+            entry.insert(redact_secrets(&label));
+        }
+    }
+
+    Ok(RemoteRehearsalInputs {
+        mirror,
+        trunk,
+        heads,
+        labels,
+        missing_prs: fetch_result.missing,
+    })
+}
+
+fn resolve_trunk_ref<'a>(
+    repo: &Path,
+    explicit: Option<&'a str>,
+    default_trunk: Option<&'a str>,
+) -> Result<&'a str, forge_git::GitError> {
+    if let Some(trunk) = explicit.or(default_trunk) {
+        return Ok(trunk);
+    }
+    let branches = forge_git::local_heads(repo, None)?;
+    if branches.iter().any(|(name, _)| name == "refs/heads/main") {
+        Ok("refs/heads/main")
+    } else {
+        Ok("HEAD")
+    }
+}
+
 fn inputs(
     repo: &Path,
     options: &Options<'_>,
     default_trunk: Option<&str>,
 ) -> Result<Inputs, forge_git::GitError> {
-    let trunk_ref = if let Some(trunk) = options.trunk.or(default_trunk) {
-        trunk
-    } else {
-        let branches = forge_git::local_heads(repo, None)?;
-        if branches.iter().any(|(name, _)| name == "refs/heads/main") {
-            "refs/heads/main"
-        } else {
-            "HEAD"
-        }
-    };
+    let trunk_ref = resolve_trunk_ref(repo, options.trunk, default_trunk)?;
     let mut revs = vec![trunk_ref];
     revs.extend(&options.heads);
     let commits = forge_git::resolve_commits(repo, &revs)?;
@@ -417,16 +804,20 @@ fn failure(command: &str, json: bool, code: u8, error: &str) -> ExitCode {
     ExitCode::from(code)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn output_rehearsal(
     json: bool,
     trunk: &str,
     labels: &Labels,
     report: &Rehearsal,
+    missing_prs: &[u64],
+    remote_mode: bool,
     ord: Option<&OrdRehearsal>,
     jj: Option<&JujutsuGitBackend>,
 ) -> ExitCode {
     let coverage = &report.coverage;
-    let complete = coverage.complete() && ord.is_none_or(|ord| ord.complete);
+    let coverage_complete = coverage.complete() && missing_prs.is_empty();
+    let complete = coverage_complete && ord.is_none_or(|ord| ord.complete);
     let conflicts = report
         .trunk
         .iter()
@@ -461,11 +852,14 @@ fn output_rehearsal(
                 "heads_total": coverage.heads_total, "heads_checked": coverage.heads_checked,
                 "pairs_total": coverage.pairs_total, "pairs_checked": coverage.pairs_checked,
                 "hit_head_limit": coverage.hit_head_limit, "hit_time_limit": coverage.hit_time_limit,
-                "complete": coverage.complete(),
+                "complete": coverage_complete,
             },
             "trunk": report.trunk.iter().map(|row| comparison(row, None, Some(&labels[&row.right_commit]))).collect::<Vec<_>>(),
             "pairs": report.pairs.iter().map(|row| comparison(row, Some(&labels[&row.left_commit]), Some(&labels[&row.right_commit]))).collect::<Vec<_>>(),
         });
+        if remote_mode || !missing_prs.is_empty() {
+            data["missing_prs"] = json!(missing_prs);
+        }
         if let Some(landing) = &report.landing_order {
             data["landing_order"] = json!({
                 "direct_conflicts": landing.direct_conflicts,
@@ -526,6 +920,12 @@ fn output_rehearsal(
         }
         if coverage.hit_time_limit {
             println!("Time limit reached.");
+        }
+        if !missing_prs.is_empty() {
+            println!(
+                "Missing pull request refs: {}.",
+                format_missing_prs(missing_prs)
+            );
         }
         for row in report.trunk.iter().filter(|row| !row.result.clean) {
             println!("Trunk vs {}: {}", labels[&row.right_commit], paths(row));
@@ -681,11 +1081,21 @@ fn evidence_json(evidence: NextStepEvidence<'_>) -> Value {
     }
 }
 
+fn format_missing_prs(missing_prs: &[u64]) -> String {
+    missing_prs
+        .iter()
+        .map(|pr| format!("pr#{pr}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn output_next(
     options: &Options<'_>,
     heads: &[String],
     labels: &Labels,
     report: &Rehearsal,
+    missing_prs: &[u64],
+    remote_mode: bool,
     jj: Option<&JujutsuGitBackend>,
 ) -> ExitCode {
     if !options.json
@@ -736,7 +1146,8 @@ fn output_next(
         })
         .collect();
     let shown = options.output_limit.unwrap_or(heads.len()).min(heads.len());
-    let partial = shown < heads.len() || !report.coverage.complete();
+    let coverage_complete = report.coverage.complete() && missing_prs.is_empty();
+    let partial = shown < heads.len() || !coverage_complete;
     let items: Vec<_> = heads
         .iter()
         .take(shown)
@@ -754,9 +1165,8 @@ fn output_next(
             let sibling_paths: Vec<&str> = sibling_entry
                 .map(|(_, paths)| paths.iter().map(String::as_str).collect())
                 .unwrap_or_default();
-            let data_missing_or_stale = !report.coverage.complete()
-                && !conflicts_with_trunk
-                && !conflicts_with_change_ahead;
+            let data_missing_or_stale =
+                !coverage_complete && !conflicts_with_trunk && !conflicts_with_change_ahead;
             let decision = decide_next_step(&ChangeState {
                 data_missing_or_stale,
                 missing_source: data_missing_or_stale.then_some("rehearsal"),
@@ -796,11 +1206,20 @@ fn output_next(
         let mut data = json!({
             "items": items, "total": heads.len(), "shown": shown, "partial": partial,
         });
+        if remote_mode || !missing_prs.is_empty() {
+            data["missing_prs"] = json!(missing_prs);
+        }
         if let Some(jj) = jj {
             data["jujutsu_git_backend"] = jj.json();
         }
         emit_json("next", !partial, &data.to_string());
     } else {
+        if !missing_prs.is_empty() {
+            println!(
+                "Missing pull request refs: {}.",
+                format_missing_prs(missing_prs)
+            );
+        }
         println!(
             "Next steps: {shown} of {} open changes (partial: {partial}).",
             heads.len()
@@ -1011,6 +1430,11 @@ mod tests {
             repo,
             trunk: None,
             heads: Vec::new(),
+            prs: Vec::new(),
+            open_prs: false,
+            remote: None,
+            profile: None,
+            data_dir: None,
             limits: RehearsalLimits {
                 max_duration,
                 ..RehearsalLimits::default()
@@ -1116,5 +1540,163 @@ mod tests {
             ExitCode::from(EXIT_INCOMPLETE)
         );
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn parse_accepts_remote_pr_flags_and_rejects_invalid_combinations() {
+        let args: Vec<String> = [
+            "--repo",
+            "/tmp/repo",
+            "--pr",
+            "12",
+            "--pr",
+            "15",
+            "--open-prs",
+            "--remote",
+            "origin",
+            "--profile",
+            "work",
+            "--data-dir",
+            "/tmp/data",
+            "--json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = Options::parse("rehearse", &args).unwrap();
+        assert!(parsed.json);
+        assert_eq!(parsed.repo, Path::new("/tmp/repo"));
+        assert_eq!(parsed.prs, vec![12, 15]);
+        assert!(parsed.open_prs);
+        assert_eq!(parsed.remote, Some("origin"));
+        assert_eq!(parsed.profile, Some("work"));
+        assert_eq!(parsed.data_dir, Some(PathBuf::from("/tmp/data")));
+        assert!(parsed.is_remote_pr_mode());
+
+        // --open-prs without --profile fails with a clear usage error.
+        let missing_profile: Vec<String> = ["--open-prs"].into_iter().map(String::from).collect();
+        assert!(
+            Options::parse("rehearse", &missing_profile)
+                .err()
+                .unwrap()
+                .contains("--profile")
+        );
+
+        // --pr 0 and non-numeric --pr fail.
+        for bad in ["0", "abc"] {
+            let bad_args = vec!["--pr".to_owned(), bad.to_owned()];
+            assert!(Options::parse("rehearse", &bad_args).is_err());
+        }
+    }
+
+    #[test]
+    fn parse_github_remote_handles_https_ssh_scp_and_non_github_paths() {
+        assert_eq!(
+            parse_github_remote("https://github.com/Ordinality-Labs/supremal.git"),
+            Some((
+                "github.com".to_owned(),
+                "Ordinality-Labs".to_owned(),
+                "supremal".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_github_remote("git@github.com:Ordinality-Labs/supremal.git"),
+            Some((
+                "github.com".to_owned(),
+                "Ordinality-Labs".to_owned(),
+                "supremal".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_github_remote("ssh://git@GHE.Example.com:22/org/repo"),
+            Some((
+                "ghe.example.com".to_owned(),
+                "org".to_owned(),
+                "repo".to_owned()
+            ))
+        );
+        assert_eq!(parse_github_remote("/tmp/remote.git"), None);
+        assert_eq!(parse_github_remote("file:///tmp/remote.git"), None);
+        assert_eq!(parse_github_remote("https://github.com/only-owner"), None);
+    }
+
+    #[test]
+    fn select_remote_auth_uses_gh_cli_when_profile_is_configured() {
+        let dir = PathBuf::from("/tmp/gh-profile-config");
+        assert_eq!(
+            select_remote_auth(Some(dir.clone()), true),
+            RemoteAuth::GhCli {
+                config_dir: Some(dir),
+            }
+        );
+        assert_eq!(
+            select_remote_auth(None, true),
+            RemoteAuth::GhCli { config_dir: None }
+        );
+    }
+
+    struct StubGraphQl(Vec<Result<String, forge_connect::TransportError>>);
+
+    impl GraphQlTransport for StubGraphQl {
+        fn execute(&mut self, _query: &str) -> Result<String, forge_connect::TransportError> {
+            self.0.remove(0)
+        }
+    }
+
+    #[test]
+    fn discover_open_pr_numbers_maps_graphql_outcomes() {
+        let response = json!({
+            "data": {
+                "rateLimit": { "cost": 1, "remaining": 4999, "limit": 5000, "resetAt": "2027-01-01T12:00:00Z" },
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                        "nodes": [
+                            {
+                                "id": "PR_1",
+                                "number": 12,
+                                "title": "First",
+                                "state": "OPEN",
+                                "url": "https://github.com/example/repo/pull/12",
+                                "baseRefName": "main",
+                                "updatedAt": "2027-01-01T00:00:00Z",
+                                "headRefOid": "1111111111111111111111111111111111111111",
+                                "commits": { "nodes": [] }
+                            },
+                            {
+                                "id": "PR_2",
+                                "number": 15,
+                                "title": "Second",
+                                "state": "OPEN",
+                                "url": "https://github.com/example/repo/pull/15",
+                                "baseRefName": "main",
+                                "updatedAt": "2027-01-01T00:00:00Z",
+                                "headRefOid": "2222222222222222222222222222222222222222",
+                                "commits": { "nodes": [] }
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let mut connector = GitHubConnector::new(
+            StubGraphQl(vec![Ok(response.to_string())]),
+            RateBudget::default_at(0),
+        );
+        assert_eq!(
+            discover_open_pr_numbers(&mut connector, "example", "repo", 0).unwrap(),
+            vec![12, 15]
+        );
+
+        let denied = StubGraphQl(vec![Err(forge_connect::TransportError::Failed(
+            "bad credentials".into(),
+        ))]);
+        let mut connector = GitHubConnector::new(denied, RateBudget::default_at(0));
+        assert!(
+            discover_open_pr_numbers(&mut connector, "example", "repo", 0)
+                .err()
+                .unwrap()
+                .contains("denied")
+        );
     }
 }

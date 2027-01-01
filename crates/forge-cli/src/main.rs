@@ -131,7 +131,7 @@ fn main() -> ExitCode {
         return web::run(rest);
     }
     if (command == "rehearse" && rest.iter().any(|arg| is_git_rehearsal_arg(arg)))
-        || (command == "next" && rest.iter().any(|arg| arg == "--head"))
+        || (command == "next" && rest.iter().any(|arg| is_next_rehearsal_arg(arg)))
     {
         return rehearsal::run(command, rest);
     }
@@ -266,6 +266,18 @@ fn is_git_rehearsal_arg(arg: &str) -> bool {
             | "--max-heads"
             | "--timeout-secs"
             | "--landing-order"
+            | "--pr"
+            | "--open-prs"
+            | "--remote"
+            | "--profile"
+            | "--data-dir"
+    )
+}
+
+fn is_next_rehearsal_arg(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--head" | "--pr" | "--open-prs" | "--remote" | "--profile" | "--data-dir"
     )
 }
 

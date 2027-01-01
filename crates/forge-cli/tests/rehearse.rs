@@ -474,3 +474,511 @@ fn rehearsal_distinguishes_clean_incomplete_and_errors() {
     }
     run(&repo.0.join("absent"), "rehearse", &[], 74);
 }
+
+struct RemoteFixture {
+    root: PathBuf,
+    source: PathBuf,
+    remote: PathBuf,
+    data_dir: PathBuf,
+}
+
+impl RemoteFixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "sup-cli-remote-pr-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let source = root.join("source");
+        let remote = root.join("remote.git");
+        let fork = root.join("fork");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&source).unwrap();
+
+        let git = |dir: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?} in {}: {}",
+                args,
+                dir.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+
+        git(&source, &["init", "-b", "main"]);
+        git(&source, &["config", "user.name", "Test"]);
+        git(&source, &["config", "user.email", "test@example.invalid"]);
+        fs::write(source.join("trunk_file.txt"), "base\n").unwrap();
+        fs::write(source.join("shared.txt"), "base\n").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-m", "Base"]);
+        let base = git(&source, &["rev-parse", "HEAD"]);
+
+        // Advance main on source so PR 11 (based on `base`) will conflict with trunk.
+        fs::write(source.join("trunk_file.txt"), "trunk-update\n").unwrap();
+        git(&source, &["add", "trunk_file.txt"]);
+        git(&source, &["commit", "-m", "Trunk advance"]);
+
+        git(
+            &root,
+            &[
+                "clone",
+                "--bare",
+                source.to_str().unwrap(),
+                remote.to_str().unwrap(),
+            ],
+        );
+        git(
+            &source,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+
+        // Clone a separate fork and publish PRs only as refs/pull/<n>/head on the remote.
+        git(
+            &root,
+            &["clone", remote.to_str().unwrap(), fork.to_str().unwrap()],
+        );
+        git(&fork, &["config", "user.name", "Fork Author"]);
+        git(&fork, &["config", "user.email", "fork@example.invalid"]);
+
+        // PR 11: conflicts with trunk on trunk_file.txt.
+        git(&fork, &["checkout", "-b", "pr-11", &base]);
+        fs::write(fork.join("trunk_file.txt"), "pr-11-change\n").unwrap();
+        git(&fork, &["add", "trunk_file.txt"]);
+        git(&fork, &["commit", "-m", "PR 11"]);
+        git(&fork, &["push", "origin", "HEAD:refs/pull/11/head"]);
+
+        // PR 12: clean against trunk, conflicts with PR 13 on shared.txt.
+        git(&fork, &["checkout", "-b", "pr-12", "main"]);
+        fs::write(fork.join("shared.txt"), "from-pr-12\n").unwrap();
+        git(&fork, &["add", "shared.txt"]);
+        git(&fork, &["commit", "-m", "PR 12"]);
+        git(&fork, &["push", "origin", "HEAD:refs/pull/12/head"]);
+
+        // PR 13: clean against trunk, conflicts with PR 12 on shared.txt.
+        git(&fork, &["checkout", "-b", "pr-13", "main"]);
+        fs::write(fork.join("shared.txt"), "from-pr-13\n").unwrap();
+        git(&fork, &["add", "shared.txt"]);
+        git(&fork, &["commit", "-m", "PR 13"]);
+        git(&fork, &["push", "origin", "HEAD:refs/pull/13/head"]);
+
+        // PR 14: independent file, clean against trunk and all other PRs.
+        git(&fork, &["checkout", "-b", "pr-14", "main"]);
+        fs::write(fork.join("extra.txt"), "from-pr-14\n").unwrap();
+        git(&fork, &["add", "extra.txt"]);
+        git(&fork, &["commit", "-m", "PR 14"]);
+        git(&fork, &["push", "origin", "HEAD:refs/pull/14/head"]);
+
+        Self {
+            root,
+            source,
+            remote,
+            data_dir,
+        }
+    }
+
+    fn show_refs(&self) -> String {
+        let out = Command::new("git")
+            .current_dir(&self.source)
+            .args(["show-ref"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    }
+}
+
+impl Drop for RemoteFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn remote_pr_rehearsal_fetches_fork_prs_detects_conflicts_caches_and_preserves_source_repo() {
+    let fixture = RemoteFixture::new();
+    let refs_before = fixture.show_refs();
+    let db = fixture.root.join("rehearsal.db");
+    let data_dir = fixture.data_dir.to_str().unwrap();
+    let db_str = db.to_str().unwrap();
+
+    // Named remote `origin` resolves to fixture.remote without touching source checkout.
+    let args = [
+        "--pr",
+        "11",
+        "--pr",
+        "12",
+        "--pr",
+        "13",
+        "--pr",
+        "14",
+        "--remote",
+        "origin",
+        "--data-dir",
+        data_dir,
+        "--db",
+        db_str,
+        "--json",
+    ];
+    let data = json(
+        &run(&fixture.source, "rehearse", &args, 0),
+        "rehearse",
+        true,
+    );
+    assert_eq!(data["status"], "conflicts");
+    assert_eq!(data["coverage"]["heads_checked"], 4);
+    assert_eq!(data["coverage"]["complete"], true);
+    assert_eq!(data["missing_prs"], serde_json::json!([]));
+
+    let trunk_rows = data["trunk"].as_array().unwrap();
+    let pr11 = trunk_rows
+        .iter()
+        .find(|row| row["right"] == "pr#11")
+        .unwrap();
+    assert_eq!(pr11["clean"], false);
+    assert_eq!(
+        pr11["conflict_paths"],
+        serde_json::json!(["trunk_file.txt"])
+    );
+
+    let pair_rows = data["pairs"].as_array().unwrap();
+    let conflict_pair = pair_rows
+        .iter()
+        .find(|row| {
+            (row["left"] == "pr#12" && row["right"] == "pr#13")
+                || (row["left"] == "pr#13" && row["right"] == "pr#12")
+        })
+        .unwrap();
+    assert_eq!(conflict_pair["clean"], false);
+    assert_eq!(
+        conflict_pair["conflict_paths"],
+        serde_json::json!(["shared.txt"])
+    );
+
+    // Re-running with the same SQLite --db reuses cached rehearsal verdicts identically.
+    assert_eq!(
+        data,
+        json(
+            &run(&fixture.source, "rehearse", &args, 0),
+            "rehearse",
+            true
+        )
+    );
+
+    // Human-readable output labels PRs as pr#<N>.
+    let text_args = [
+        "--pr",
+        "11",
+        "--pr",
+        "12",
+        "--pr",
+        "13",
+        "--remote",
+        "origin",
+        "--data-dir",
+        data_dir,
+    ];
+    let text = String::from_utf8(run(&fixture.source, "rehearse", &text_args, 0).stdout).unwrap();
+    assert!(text.contains("Rehearsal: conflicts."));
+    assert!(text.contains("Trunk vs pr#11: trunk_file.txt"));
+    assert!(text.contains("shared.txt"));
+
+    // Source repository refs remain completely untouched.
+    assert_eq!(refs_before, fixture.show_refs());
+}
+
+#[test]
+fn missing_remote_pr_ref_reports_missing_and_exits_incomplete() {
+    let fixture = RemoteFixture::new();
+    let remote = fixture.remote.to_str().unwrap();
+    let data_dir = fixture.data_dir.to_str().unwrap();
+
+    let json_args = [
+        "--pr",
+        "12",
+        "--pr",
+        "999",
+        "--remote",
+        remote,
+        "--data-dir",
+        data_dir,
+        "--json",
+    ];
+    let data = json(
+        &run(&fixture.source, "rehearse", &json_args, 2),
+        "rehearse",
+        false,
+    );
+    assert_eq!(data["status"], "incomplete");
+    assert_eq!(data["coverage"]["complete"], false);
+    assert_eq!(data["missing_prs"], serde_json::json!([999]));
+
+    let text_args = [
+        "--pr",
+        "12",
+        "--pr",
+        "999",
+        "--remote",
+        remote,
+        "--data-dir",
+        data_dir,
+    ];
+    let text = String::from_utf8(run(&fixture.source, "rehearse", &text_args, 2).stdout).unwrap();
+    assert!(text.contains("Rehearsal: incomplete."));
+    assert!(text.contains("Missing pull request refs: pr#999."));
+
+    // `sup next` also reports missing PR refs and exits EXIT_INCOMPLETE (2).
+    let next_data = json(&run(&fixture.source, "next", &json_args, 2), "next", false);
+    assert_eq!(next_data["partial"], true);
+    assert_eq!(next_data["missing_prs"], serde_json::json!([999]));
+    let next_text = String::from_utf8(run(&fixture.source, "next", &text_args, 2).stdout).unwrap();
+    assert!(next_text.contains("Missing pull request refs: pr#999."));
+}
+
+#[test]
+fn next_routes_remote_pr_flags_and_ranks_with_local_candidates() {
+    let fixture = RemoteFixture::new();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&fixture.source)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    };
+    git(&["checkout", "-b", "local-a", "main"]);
+    fs::write(fixture.source.join("shared.txt"), "from-local-a\n").unwrap();
+    git(&["add", "shared.txt"]);
+    git(&["commit", "-m", "local-a"]);
+    git(&["checkout", "main"]);
+
+    let remote = fixture.remote.to_str().unwrap();
+    let data_dir = fixture.data_dir.to_str().unwrap();
+    let args = [
+        "--head",
+        "local-a",
+        "--pr",
+        "12",
+        "--pr",
+        "14",
+        "--remote",
+        remote,
+        "--data-dir",
+        data_dir,
+        "--json",
+    ];
+    let data = json(&run(&fixture.source, "next", &args, 0), "next", true);
+    assert_eq!(data["total"], 3);
+    assert_eq!(data["partial"], false);
+    assert_eq!(data["missing_prs"], serde_json::json!([]));
+    assert_eq!(data["items"][0]["change"], "local-a");
+    assert_eq!(data["items"][0]["reason_code"], "queued_or_running");
+    assert_eq!(data["items"][1]["change"], "pr#12");
+    assert_eq!(data["items"][1]["reason_code"], "queued_sibling_conflict");
+    assert_eq!(data["items"][1]["do_not_push"], true);
+    assert_eq!(data["items"][2]["change"], "pr#14");
+    assert_eq!(data["items"][2]["reason_code"], "queued_or_running");
+
+    // Also verify `sup next --pr <n> --remote <remote>` works without `--head`.
+    let remote_only = [
+        "--pr",
+        "12",
+        "--pr",
+        "13",
+        "--remote",
+        remote,
+        "--data-dir",
+        data_dir,
+        "--json",
+    ];
+    let data = json(&run(&fixture.source, "next", &remote_only, 0), "next", true);
+    assert_eq!(data["items"][0]["change"], "pr#12");
+    assert_eq!(data["items"][1]["change"], "pr#13");
+    assert_eq!(data["items"][1]["reason_code"], "queued_sibling_conflict");
+}
+
+#[test]
+fn remote_pr_errors_fail_cleanly_and_redact_credentials() {
+    let fixture = RemoteFixture::new();
+    let data_dir = fixture.data_dir.to_str().unwrap();
+
+    // --open-prs without --profile is a usage error (64).
+    let data = json(
+        &run(&fixture.source, "rehearse", &["--open-prs", "--json"], 64),
+        "rehearse",
+        false,
+    );
+    assert!(data["error"].as_str().unwrap().contains("--profile"));
+
+    // Invalid PR number is a usage error (64).
+    let _ = json(
+        &run(&fixture.source, "rehearse", &["--pr", "0", "--json"], 64),
+        "rehearse",
+        false,
+    );
+
+    // Fetch error with synthetic credential in URL fails (1) and redacts the token.
+    let synthetic_token = format!("{}{}", "ghp_", "0123456789abcdef0123456789abcdef0123");
+    let bad_remote = format!("https://user:{synthetic_token}@127.0.0.1:1/example/repo.git");
+    let out = run(
+        &fixture.source,
+        "rehearse",
+        &[
+            "--pr",
+            "12",
+            "--remote",
+            &bad_remote,
+            "--data-dir",
+            data_dir,
+            "--json",
+        ],
+        1,
+    );
+    let data = json(&out, "rehearse", false);
+    let error = data["error"].as_str().unwrap();
+    assert!(!error.is_empty());
+    assert!(!error.contains(&synthetic_token));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn open_prs_discovers_via_github_connector_and_rehearses_via_mirror() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = RemoteFixture::new();
+    // Point `origin` at a GitHub URL so `--open-prs` resolves (github.com, example, repo),
+    // while `--remote <fixture.remote>` supplies the local bare Git fixture without network.
+    let set_origin = Command::new("git")
+        .current_dir(&fixture.source)
+        .args([
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/example/repo.git",
+        ])
+        .output()
+        .unwrap();
+    assert!(set_origin.status.success());
+
+    let profile = forge_store::profile::Profile::new(&fixture.data_dir, "work").unwrap();
+    let account = forge_core::account::AccountId::new("github", "github.com", "4242").unwrap();
+    let mut store = forge_store::SqliteStore::open(profile.database()).unwrap();
+    let _cred_ref = store.prepare_account_credential(&account).unwrap();
+    store.activate_account(&account).unwrap();
+    store.bind_repository("example/repo", &account).unwrap();
+    drop(store);
+
+    let bin_dir = fixture.root.join("fake-bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    // Mock `secret-tool` returning a synthetic test credential value.
+    let keyring_shim = bin_dir.join("secret-tool");
+    fs::write(
+        &keyring_shim,
+        "#!/bin/sh\nif [ \"$1\" = \"lookup\" ]; then printf '%s' 'test-credential-value'; exit 0; fi\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&keyring_shim, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Mock `gh` responding to `api --hostname github.com user` and `api graphql`.
+    let gh_script = bin_dir.join("gh");
+    let graphql_payload = serde_json::json!({
+        "data": {
+            "rateLimit": { "cost": 1, "remaining": 4999, "limit": 5000, "resetAt": "2027-01-01T12:00:00Z" },
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": [
+                        {
+                            "id": "PR_12",
+                            "number": 12,
+                            "title": "PR 12",
+                            "state": "OPEN",
+                            "url": "https://github.com/example/repo/pull/12",
+                            "baseRefName": "main",
+                            "updatedAt": "2027-01-01T00:00:00Z",
+                            "headRefOid": "1111111111111111111111111111111111111111",
+                            "commits": { "nodes": [] }
+                        },
+                        {
+                            "id": "PR_13",
+                            "number": 13,
+                            "title": "PR 13",
+                            "state": "OPEN",
+                            "url": "https://github.com/example/repo/pull/13",
+                            "baseRefName": "main",
+                            "updatedAt": "2027-01-01T00:00:00Z",
+                            "headRefOid": "2222222222222222222222222222222222222222",
+                            "commits": { "nodes": [] }
+                        }
+                    ]
+                }
+            }
+        }
+    });
+    fs::write(
+        fixture.root.join("graphql.json"),
+        graphql_payload.to_string(),
+    )
+    .unwrap();
+    let gh_body = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"api\" ] && [ \"$2\" = \"graphql\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nif [ \"$1\" = \"api\" ]; then\n  printf '{{\"id\":4242}}'\n  exit 0\nfi\nexit 0\n",
+        fixture.root.join("graphql.json").display()
+    );
+    fs::write(&gh_script, gh_body).unwrap();
+    fs::set_permissions(&gh_script, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run_open_prs = |extra: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+            .arg("rehearse")
+            .arg("--repo")
+            .arg(&fixture.source)
+            .arg("--open-prs")
+            .arg("--profile")
+            .arg("work")
+            .arg("--remote")
+            .arg(&fixture.remote)
+            .arg("--data-dir")
+            .arg(&fixture.data_dir)
+            .args(extra)
+            .env("PATH", &path_env)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stdout: {}; stderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    let data = json(&run_open_prs(&["--json"]), "rehearse", true);
+    assert_eq!(data["status"], "conflicts");
+    assert_eq!(data["coverage"]["heads_checked"], 2);
+    assert_eq!(data["coverage"]["pairs_checked"], 1);
+    assert_eq!(data["missing_prs"], serde_json::json!([]));
+    assert_eq!(data["pairs"][0]["clean"], false);
+    assert_eq!(
+        data["pairs"][0]["conflict_paths"],
+        serde_json::json!(["shared.txt"])
+    );
+
+    let text = String::from_utf8(run_open_prs(&[]).stdout).unwrap();
+    assert!(text.contains("Rehearsal: conflicts."));
+    assert!(text.contains("pr#12"));
+    assert!(text.contains("pr#13"));
+    assert!(text.contains("shared.txt"));
+}
