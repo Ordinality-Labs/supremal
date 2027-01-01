@@ -60,6 +60,9 @@ cargo run -p forge-cli -- --version --json
 
 See [merge gate setup](docs/merge-gate.md) for the required checks and repository settings.
 
+See [storage conformance](docs/storage-conformance.md) for the reusable backend
+qualification suites, fault-driver contract, and seeded reports.
+
 ## Serve Git
 
 `sup serve --git` serves bare repositories to ordinary Git clients. An
