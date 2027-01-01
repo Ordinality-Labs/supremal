@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use forge_core::hosted_repo::{HostedRepoId, RepoLimits, RepoVisibility, validate_owner};
 use forge_server::hosted_repo::{lookup_json, repo_json};
-use forge_store::SqliteStore;
+use forge_store::StorageBundle;
 use forge_store::hosted_repo::{HostedRepoError, NewHostedRepo, RestoreTarget};
 use serde_json::{Value, json};
 
@@ -81,7 +81,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
     }
     let db = store
         .map(PathBuf::from)
-        .or_else(SqliteStore::configured_path)
+        .or_else(StorageBundle::configured_records_path)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
     let mut limits = RepoLimits::default();
     if let Some(max) = max_repos {
@@ -100,7 +100,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
                     Err(HostedRepoError::NotFound)
                 };
             }
-            let store = SqliteStore::open_readonly(&db)?;
+            let store = StorageBundle::open_for_database(&db)?.open_hosted_repos_readonly()?;
             return if command == "list" {
                 Ok(json!(
                     store
@@ -114,7 +114,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             };
         }
         let now = forge_server::claims::now_ms();
-        let mut store = SqliteStore::open(db)?;
+        let mut store = StorageBundle::open_for_database(db)?.open_hosted_repos()?;
         let repo = match command {
             "create" => store.create_hosted_repo(
                 actor,

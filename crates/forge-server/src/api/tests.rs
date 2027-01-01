@@ -112,7 +112,10 @@ fn hosted_repo_reads_allow_session_actor_names_with_spaces() {
     .unwrap();
     assert_eq!(get(&server, "/v1/repos")["data"]["items"], json!([]));
 
-    let mut store = SqliteStore::open(profile.database()).unwrap();
+    let mut store = StorageBundle::open_for_database(profile.database())
+        .unwrap()
+        .open_hosted_repos()
+        .unwrap();
     for (name, visibility) in [
         ("Public", RepoVisibility::Public),
         ("Private", RepoVisibility::Private),
@@ -339,7 +342,9 @@ fn hosted_repository_lifecycle_and_private_lookup() {
         (status, serde_json::from_str::<Value>(&body).unwrap())
     };
     assert_eq!(get(&server, "/v1/repos")["data"]["items"], json!([]));
-    SqliteStore::open(&db.0)
+    StorageBundle::open_for_database(&db.0)
+        .unwrap()
+        .open_hosted_repos()
         .unwrap()
         .create_hosted_repo(
             "alice",
@@ -449,7 +454,10 @@ fn hosted_repository_lifecycle_and_private_lookup() {
 #[test]
 fn reviews_keep_four_facts_and_foreign_approval_context_separate() {
     let db = Database::new();
-    let mut store = SqliteStore::open(&db.0).unwrap();
+    let mut store = StorageBundle::open_for_database(&db.0)
+        .unwrap()
+        .open_reviews()
+        .unwrap();
     let source = ReviewAccount {
         provider: "git".into(),
         instance: "forge-b.example".into(),
@@ -549,7 +557,7 @@ fn review_drafts_are_saved_listed_and_deleted_locally() {
     assert_eq!(get(&server, path)["data"]["items"], json!([]));
 }
 
-fn append(store: &mut SqliteStore, id: &str) {
+fn append(store: &mut dyn forge_store::roles::RecordsStore, id: &str) {
     store
         .append_observation(&ObservationInput {
             provider: "test".into(),
@@ -574,9 +582,12 @@ fn event_ids(body: &str) -> Vec<i64> {
 #[test]
 fn events_catch_up_follow_disconnect_resume_and_shutdown() {
     let db = Database::new();
-    let mut store = SqliteStore::open(&db.0).unwrap();
-    append(&mut store, "one");
-    append(&mut store, "two");
+    let mut store = StorageBundle::open_for_database(&db.0)
+        .unwrap()
+        .open_records()
+        .unwrap();
+    append(&mut *store, "one");
+    append(&mut *store, "two");
     drop(store);
     let server = db.bind();
     let once = |path, headers| {
@@ -598,8 +609,11 @@ fn events_catch_up_follow_disconnect_resume_and_shutdown() {
             head(&server, "GET", "/api/v1/events")
         ),
     ));
-    let mut store = SqliteStore::open(&db.0).unwrap();
-    append(&mut store, "three");
+    let mut store = StorageBundle::open_for_database(&db.0)
+        .unwrap()
+        .open_records()
+        .unwrap();
+    append(&mut *store, "three");
     let mut line = String::new();
     loop {
         line.clear();
@@ -611,8 +625,8 @@ fn events_catch_up_follow_disconnect_resume_and_shutdown() {
     assert_eq!(line, "id: 3\n");
     live.get_ref().shutdown(Shutdown::Both).unwrap();
     drop(live);
-    append(&mut store, "four");
-    append(&mut store, "five");
+    append(&mut *store, "four");
+    append(&mut *store, "five");
     for (target, headers) in [
         ("/api/v1/events?once=1&after=3", ""),
         ("/api/v1/events?once=1&after=0", "Last-Event-ID: 3\r\n"),
@@ -640,7 +654,10 @@ fn claim_keyset_pages_preserve_order_and_validate_queries() {
     let db = Database::new();
     let server = db.bind();
     assert_eq!(get(&server, "/api/v1/claims")["data"]["items"], json!([]));
-    let mut store = SqliteStore::open_claims(&db.0).unwrap();
+    let mut store = StorageBundle::open_for_database(&db.0)
+        .unwrap()
+        .open_claims()
+        .unwrap();
     let human = Actor {
         name: "owner",
         role: ActorRole::Human,
@@ -663,10 +680,10 @@ fn claim_keyset_pages_preserve_order_and_validate_queries() {
             max_attempts: 1,
         };
         store
-            .issue_delegation(human, &delegation, claims::now_ms)
+            .issue_delegation(human, &delegation, &mut claims::now_ms)
             .unwrap();
         store
-            .claim(bot, &work, &delegation.id, 30000, claims::now_ms)
+            .claim_work(bot, &work, &delegation.id, 30000, &mut claims::now_ms)
             .unwrap();
     }
     let first = get(&server, "/api/v1/claims?limit=9");
@@ -759,7 +776,10 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     let mut input = json!({"kind":"add_label","repository":"org/repo","subject":"pull/42","expected_revision":"head","label":"ready"});
     assert_eq!(post(&server, "no-grant", &input).0, 403);
     assert_eq!(sends.load(Ordering::Relaxed), 0);
-    let mut store = SqliteStore::open(&db.0).unwrap();
+    let mut store = StorageBundle::open_for_database(&db.0)
+        .unwrap()
+        .open_records()
+        .unwrap();
     forge_connect::action::ActionPipeline::new(&mut store, &Mock(Arc::clone(&sends)))
         .create_grant(
             &Grant {

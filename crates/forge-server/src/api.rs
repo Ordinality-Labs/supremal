@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 
 use ctutils::CtEq;
 use forge_store::review::{parse_review_draft, review_draft_json, review_item_json};
-use forge_store::{SqliteStore, StorageConfig};
+use forge_store::roles::ApiEventStore;
+use forge_store::{StorageBundle, StorageConfig};
 use serde_json::{Value, json};
 
 use crate::{claims, views};
@@ -43,7 +44,7 @@ struct State {
     origin: String,
     token: String,
     db: PathBuf,
-    storage: StorageConfig,
+    bundle: StorageBundle,
     stop: AtomicBool,
     actions: Option<actions::Actions>,
 }
@@ -70,8 +71,7 @@ impl Server {
                 "API bind address must be loopback",
             ));
         }
-        let storage =
-            StorageConfig::load(&StorageConfig::data_root(Some(db))).map_err(io::Error::other)?;
+        let bundle = StorageBundle::open_for_database(db).map_err(io::Error::other)?;
         let listener = TcpListener::bind(addr)?;
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -83,13 +83,13 @@ impl Server {
                 write!(token, "{byte:02x}").expect("write to String");
                 token
             });
-        drop(SqliteStore::open(db).map_err(io::Error::other)?);
+        drop(bundle.open_records().map_err(io::Error::other)?);
         let state = Arc::new(State {
             host: addr.to_string(),
             origin: format!("http://{addr}"),
             token,
             db: db.to_owned(),
-            storage,
+            bundle,
             stop: AtomicBool::new(false),
             actions,
         });
@@ -227,7 +227,10 @@ fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
                 .transpose()?;
             let once = params.flag("once")?;
             params.only(&["after", "once"])?;
-            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            let store = state
+                .bundle
+                .open_api_events_readonly()
+                .map_err(Fault::store)?;
             let end = if once {
                 store.latest_api_event().map_err(Fault::store)?
             } else {
@@ -236,7 +239,7 @@ fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
             return Ok(events(
                 &mut stream,
                 state,
-                &store,
+                store.as_ref(),
                 last_id.or(after).unwrap_or(0),
                 end,
                 once,
@@ -295,7 +298,7 @@ fn reply(
             .actions
             .as_ref()
             .map_or("local", actions::Actions::actor);
-        return crate::hosted_repo::reply(route, &state.db, actor, request, params, || {
+        return crate::hosted_repo::reply(route, &state.bundle, actor, request, params, || {
             request.body(stream, buffered)
         });
     }
@@ -316,8 +319,8 @@ fn reply(
         Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
         Incidents => views::incidents(),
         Doctor => views::doctor(
-            SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
-            Ok(&state.storage),
+            state.bundle.queue_pause_warnings(),
+            Ok(state.bundle.config()),
             forge_store::backup::BackupState::load_optional(&StorageConfig::data_root(Some(
                 &state.db,
             ))),
@@ -325,7 +328,7 @@ fn reply(
         Landing => views::landing_report(),
         OpenApi => openapi_document(),
         Claims => {
-            let store = SqliteStore::open_claims(&state.db).map_err(Fault::store)?;
+            let store = state.bundle.open_claims().map_err(Fault::store)?;
             let items = store.list_claims(claims::now_ms()).map_err(Fault::store)?;
             let items = items
                 .into_iter()
@@ -333,7 +336,7 @@ fn reply(
             views::envelope("claims", true, page.expect("claims page").apply(items))
         }
         Reviews => {
-            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            let store = state.bundle.open_reviews_readonly().map_err(Fault::store)?;
             let items = store.list_review_items().map_err(Fault::store)?;
             let items = items.into_iter().map(|item| {
                 let source = &item.target.source;
@@ -350,7 +353,7 @@ fn reply(
             views::envelope("reviews", true, page.expect("reviews page").apply(items))
         }
         ReviewDrafts => {
-            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            let store = state.bundle.open_reviews_readonly().map_err(Fault::store)?;
             let drafts = store.list_review_drafts().map_err(Fault::store)?;
             let items = drafts
                 .into_iter()
@@ -364,7 +367,7 @@ fn reply(
         SaveReviewDraft => {
             let draft = parse_review_draft(&request.body(stream, buffered)?)
                 .map_err(|_| Fault::bad_request("invalid review draft"))?;
-            let store = SqliteStore::open(&state.db).map_err(Fault::store)?;
+            let store = state.bundle.open_reviews().map_err(Fault::store)?;
             store.save_review_draft(&draft).map_err(Fault::store)?;
             views::envelope("reviews draft save", true, review_draft_json(&draft))
         }
@@ -373,7 +376,7 @@ fn reply(
                 .get("id")
                 .filter(|id| !id.trim().is_empty())
                 .ok_or_else(|| Fault::bad_request("review draft id is required"))?;
-            let store = SqliteStore::open(&state.db).map_err(Fault::store)?;
+            let store = state.bundle.open_reviews().map_err(Fault::store)?;
             if !store.delete_review_draft(id).map_err(Fault::store)? {
                 return Err(Fault::new(404, "not_found", "unknown review draft"));
             }
@@ -384,7 +387,7 @@ fn reply(
             )
         }
         Actions => {
-            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            let store = state.bundle.open_actions_readonly().map_err(Fault::store)?;
             let items = store.list_actions().map_err(Fault::store)?;
             let items = items
                 .into_iter()
@@ -455,7 +458,7 @@ fn decode_cursor(value: &str) -> Result<String> {
 fn events(
     stream: &mut TcpStream,
     state: &State,
-    store: &SqliteStore,
+    store: &dyn ApiEventStore,
     mut after: i64,
     end: i64,
     once: bool,

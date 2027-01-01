@@ -42,7 +42,7 @@ pub fn backup_path_for(db_path: &Path, from_version: u32) -> PathBuf {
 pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), StoreError> {
     let current = read_user_version(conn)?;
     if current > CURRENT_SCHEMA_VERSION {
-        return Err(StoreError::SchemaTooNew {
+        return Err(StoreError::UnsupportedSchemaVersion {
             found: current,
             supported: CURRENT_SCHEMA_VERSION,
         });
@@ -62,13 +62,47 @@ pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), Store
         } else {
             apply_migration(conn, next)
         };
-        result.map_err(|err| StoreError::Migration {
+        result.map_err(|err| StoreError::MigrationFailed {
             version: next,
             message: err.to_string(),
         })?;
         version = next;
     }
 
+    Ok(())
+}
+
+/// Downgrade a freshly migrated SQLite database to schema version 9 so integration
+/// tests can exercise automatic schema upgrades without depending on `rusqlite`.
+pub fn downgrade_to_schema_v9_for_test(db_path: &Path) -> Result<(), StoreError> {
+    let conn = Connection::open(db_path)?;
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS mirror_remote_refs;
+         DROP TABLE IF EXISTS mirror_retained_commits;
+         DROP TABLE IF EXISTS repository_mirrors;
+         DROP TABLE IF EXISTS push_outbox;
+         DROP TABLE IF EXISTS push_record_refs;
+         DROP TABLE IF EXISTS push_records;
+         DROP TABLE IF EXISTS repo_refs;
+         DROP TABLE IF EXISTS runner_report_deliveries;
+         DROP TABLE IF EXISTS runner_job_logs;
+         DROP TABLE IF EXISTS runner_jobs;
+         DROP TABLE IF EXISTS runners;
+         DROP TABLE IF EXISTS spending_jobs;
+         DROP TABLE IF EXISTS spending_credits;
+         DROP TABLE IF EXISTS spending_budgets;
+         DROP TABLE IF EXISTS dispatched_runs;
+         DROP TABLE IF EXISTS result_reuse_log;
+         DROP TABLE IF EXISTS check_input_declarations;
+         DROP TABLE IF EXISTS ci_results;
+         DROP TABLE IF EXISTS review_items;
+         DROP TABLE IF EXISTS review_drafts;
+         DROP TABLE IF EXISTS credential_refs;
+         ALTER TABLE profile_accounts DROP COLUMN credential_key;
+         ALTER TABLE profile_accounts ADD COLUMN credential_owned INTEGER NOT NULL DEFAULT 1;
+         DELETE FROM schema_migrations WHERE version > 9;
+         PRAGMA user_version = 9;",
+    )?;
     Ok(())
 }
 
@@ -145,7 +179,7 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
 
             for kind in RecordKind::ALL {
-                let table = kind.table_name();
+                let table = crate::sqlite_roles::record_kind_table_name(kind);
                 let sql = format!(
                     "CREATE TABLE IF NOT EXISTS {table} (
                         id TEXT PRIMARY KEY,

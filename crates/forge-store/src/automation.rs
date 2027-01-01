@@ -235,7 +235,7 @@ impl SqliteStore {
     pub fn writer_is_open(&self) -> Result<bool, StoreError> {
         match crate::WriterLock::acquire(&self.path) {
             Ok(_) => Ok(false),
-            Err(StoreError::WriterLocked { .. }) => Ok(true),
+            Err(StoreError::LockConflict { .. }) => Ok(true),
             Err(error) => Err(error),
         }
     }
@@ -289,7 +289,7 @@ impl SqliteStore {
         conn.busy_timeout(Duration::from_millis(25))?;
         let found = crate::migrations::read_user_version(&conn)?;
         if found > crate::CURRENT_SCHEMA_VERSION {
-            return Err(StoreError::SchemaTooNew {
+            return Err(StoreError::UnsupportedSchemaVersion {
                 found,
                 supported: crate::CURRENT_SCHEMA_VERSION,
             });

@@ -10,7 +10,8 @@ use forge_core::auth::{
     CredentialRef, CredentialStatus, Flow, Provider, TokenHealth, evaluate_token_health,
     identity_scopes,
 };
-use forge_store::{SqliteStore, StoreError};
+use forge_store::StoreError;
+use forge_store::roles::CredentialRefStore;
 use serde_json::Value;
 
 pub use http::{CurlOAuthTransport, OAuthHttpTransport, OAuthRequest, OAuthResponse};
@@ -360,7 +361,7 @@ pub fn sign_in(
     http: &mut impl OAuthHttpTransport,
     secrets: &mut impl CredentialStore,
     clock: &impl OAuthClock,
-    open_database: impl FnOnce() -> Result<SqliteStore, StoreError>,
+    open_database: impl FnOnce() -> Result<Box<dyn CredentialRefStore>, StoreError>,
     prompt: impl FnOnce(SignInPrompt<'_>),
 ) -> Result<CredentialRef, AuthError> {
     let id = loopback::random_id().map(|suffix| format!("cred_{suffix}"))?;
@@ -488,7 +489,7 @@ pub fn ensure_valid_token(
 }
 
 pub fn logout(
-    db: &mut SqliteStore,
+    db: &mut (impl CredentialRefStore + ?Sized),
     row: &CredentialRef,
     secrets: &mut impl CredentialStore,
 ) -> Result<(), AuthError> {

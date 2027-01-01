@@ -216,7 +216,9 @@ fn repository_routes_use_web_session_and_origin_checks() {
     let replacement: Value = serde_json::from_str(data).unwrap();
     assert_ne!(replacement["data"]["repo"]["id"], original_id);
     assert_eq!(replacement["data"]["repo"]["state"], "active");
-    forge_store::SqliteStore::open(&database)
+    forge_store::StorageBundle::open_for_database(&database)
+        .unwrap()
+        .open_hosted_repos()
         .unwrap()
         .create_hosted_repo(
             "alice",

@@ -884,7 +884,7 @@ impl ExportManifest {
         )
         .map_err(|_| damaged("manifest.json", "schema_version out of range"))?;
         if schema_version > CURRENT_SCHEMA_VERSION {
-            return Err(StoreError::SchemaTooNew {
+            return Err(StoreError::UnsupportedSchemaVersion {
                 found: schema_version,
                 supported: CURRENT_SCHEMA_VERSION,
             });
@@ -1000,7 +1000,7 @@ pub fn export_bundle(
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let schema_version = read_user_version(&conn)?;
     if schema_version > CURRENT_SCHEMA_VERSION {
-        return Err(StoreError::SchemaTooNew {
+        return Err(StoreError::UnsupportedSchemaVersion {
             found: schema_version,
             supported: CURRENT_SCHEMA_VERSION,
         });

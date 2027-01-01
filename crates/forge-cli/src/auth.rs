@@ -9,7 +9,7 @@ use forge_connect::auth::{
     ensure_valid_token, logout, sign_in,
 };
 use forge_core::auth::{CredentialRef, CredentialStatus, Provider, identity_scopes};
-use forge_store::SqliteStore;
+use forge_store::StorageBundle;
 
 use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, redact_secrets};
 
@@ -95,7 +95,7 @@ pub fn run(args: &[String]) -> ExitCode {
                     &mut http,
                     &mut secrets,
                     &Clock,
-                    || SqliteStore::open(&path),
+                    || StorageBundle::open_for_database(&path)?.open_credentials(),
                     |prompt| match prompt {
                         SignInPrompt::Device {
                             verification_url,
@@ -116,7 +116,7 @@ pub fn run(args: &[String]) -> ExitCode {
             if !path.try_exists().map_err(forge_store::StoreError::from)? {
                 return Ok(no_account(reference));
             }
-            let mut db = SqliteStore::open(&path)?;
+            let mut db = StorageBundle::open_for_database(&path)?.open_credentials()?;
             let mut rows = if let Some(id) = reference {
                 db.credential_ref(id)?.into_iter().collect()
             } else {
@@ -151,7 +151,7 @@ pub fn run(args: &[String]) -> ExitCode {
             if !path.try_exists().map_err(forge_store::StoreError::from)? {
                 return Ok(no_account(reference));
             }
-            let mut db = SqliteStore::open(&path)?;
+            let mut db = StorageBundle::open_for_database(&path)?.open_credentials()?;
             let Some(row) = db.credential_ref(id)? else {
                 return Ok(no_account(reference));
             };

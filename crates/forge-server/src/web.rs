@@ -2,7 +2,7 @@
 
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use forge_core::trunk::{CheckVerdict, TrunkHealth};
@@ -257,7 +257,7 @@ pub struct WebServer {
     origin: String,
     session_token: String,
     session_cookie_name: String,
-    database: Option<PathBuf>,
+    storage: Option<forge_store::StorageBundle>,
     landing: String,
     trunk: String,
     diff: String,
@@ -270,10 +270,16 @@ impl WebServer {
     }
 
     pub fn bind_with_repositories(port: u16, views: &Views, database: &Path) -> io::Result<Self> {
-        Self::start(port, views, Some(database.to_owned()))
+        let storage = forge_store::StorageBundle::open_for_database(database)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        Self::start(port, views, Some(storage))
     }
 
-    fn start(port: u16, views: &Views, database: Option<PathBuf>) -> io::Result<Self> {
+    fn start(
+        port: u16,
+        views: &Views,
+        storage: Option<forge_store::StorageBundle>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         let address = listener.local_addr()?;
         let host = address.to_string();
@@ -288,7 +294,7 @@ impl WebServer {
             origin,
             session_token,
             session_cookie_name,
-            database,
+            storage,
             landing: payload["landing"].to_string(),
             trunk: payload["trunk"].to_string(),
             diff: payload["diff"].to_string(),
@@ -322,13 +328,13 @@ impl WebServer {
                         .target
                         .split_once('?')
                         .unwrap_or((&request.target, ""));
-                    if let Some(db) = &self.database
+                    if let Some(bundle) = &self.storage
                         && let Some(route) = hosted_repo::route(&request.method, path)
                     {
                         let result = route.and_then(|route| {
                             hosted_repo::reply(
                                 route,
-                                db,
+                                bundle,
                                 "local",
                                 &request,
                                 Query::parse(query)?,

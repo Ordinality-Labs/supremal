@@ -1,11 +1,9 @@
 //! Local repository management shared by the API, web app and CLI output.
 
-use std::path::Path;
-
 use forge_core::hosted_repo::{
     HostedRepo, HostedRepoId, RepoLimits, RepoRuleError, RepoVisibility,
 };
-use forge_store::SqliteStore;
+use forge_store::StorageBundle;
 use forge_store::hosted_repo::{HostedRepoError, NewHostedRepo, RestoreTarget};
 use serde_json::{Value, json};
 
@@ -74,13 +72,14 @@ pub(crate) fn route<'a>(method: &str, path: &'a str) -> Option<Result<Route<'a>>
 
 pub(crate) fn reply(
     route: Route<'_>,
-    db: &Path,
+    bundle: &StorageBundle,
     actor: &str,
     request: &Request,
     query: Query,
     body: impl FnOnce() -> Result<Value>,
 ) -> Result<(u16, Value)> {
     use Route::*;
+    let db = bundle.records_path();
     query.only(match route {
         List => &["actor", "include_deleted"],
         Rename(..) | Archive(..) | Unarchive(..) | Delete(..) => &["actor", "expected_id"],
@@ -94,7 +93,8 @@ pub(crate) fn reply(
                 Some(_) => return Err(Fault::bad_request("include_deleted must be true or false")),
             };
             let items = if db.try_exists().map_err(|err| Fault::store(err.into()))? {
-                SqliteStore::open_readonly(db)
+                bundle
+                    .open_hosted_repos_readonly()
                     .map_err(Fault::store)?
                     .list_hosted_repos(actor, include_deleted)
                     .map_err(fault)?
@@ -115,7 +115,8 @@ pub(crate) fn reply(
             if !db.try_exists().map_err(|err| Fault::store(err.into()))? {
                 return Err(fault(HostedRepoError::NotFound));
             }
-            let lookup = SqliteStore::open_readonly(db)
+            let lookup = bundle
+                .open_hosted_repos_readonly()
                 .map_err(Fault::store)?
                 .get_hosted_repo(actor, &owner, &name)
                 .map_err(fault)?;
@@ -135,7 +136,7 @@ pub(crate) fn reply(
         }
         _ => json!({}),
     };
-    let mut store = SqliteStore::open(db).map_err(Fault::store)?;
+    let mut store = bundle.open_hosted_repos().map_err(Fault::store)?;
     if let Some(expected) = query.get("expected_id")
         && let Rename(owner, name)
         | Archive(owner, name)

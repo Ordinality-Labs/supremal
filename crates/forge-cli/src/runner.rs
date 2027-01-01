@@ -6,8 +6,9 @@ use forge_core::runner::{
     HashedBlobRef, JobResultSubmission, JobSpec, LogChunk, RunnerRecord, RunnerStatus,
     resolve_job_policy,
 };
+use forge_store::roles::RunnerStore;
 use forge_store::runner::{LeaseClaim, RunnerStoreError, wire};
-use forge_store::{SqliteStore, sha256_hex};
+use forge_store::{StorageBundle, sha256_hex};
 use serde_json::{Value, json};
 
 use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
@@ -110,7 +111,11 @@ fn execute(args: &[String]) -> Result<Value, Error> {
     let (command, args) = args.split_first().ok_or(Error::Usage)?;
     let Options { store, positional } = parse_options(args).ok_or(Error::Usage)?;
     let path = store.unwrap_or(DEFAULT_STORE_PATH);
-    let open = || SqliteStore::open(path).map_err(Error::Store);
+    let open = || {
+        StorageBundle::open_for_database(path)
+            .and_then(|bundle| bundle.open_runners())
+            .map_err(Error::Store)
+    };
     match (command.as_str(), positional.as_slice()) {
         ("register", [id, trust, platform, arch, tools @ ..]) => {
             let trust_class = wire::parse_trust(trust).ok_or(Error::Usage)?;
@@ -138,8 +143,8 @@ fn execute(args: &[String]) -> Result<Value, Error> {
         ("list", []) => Ok(Value::Array(
             open()?.list_runners()?.iter().map(wire::runner).collect(),
         )),
-        ("enqueue", [trunk]) => enqueue(&mut open()?, trunk, None),
-        ("enqueue", [trunk, change]) => enqueue(&mut open()?, trunk, Some(change)),
+        ("enqueue", [trunk]) => enqueue(&mut *open()?, trunk, None),
+        ("enqueue", [trunk, change]) => enqueue(&mut *open()?, trunk, Some(change)),
         ("lease", [runner, duration]) => {
             let duration_ms = positive_number(duration)?;
             let job = open()?.lease_runner_job(runner, now_ms()?, duration_ms)?;
@@ -217,7 +222,7 @@ fn execute(args: &[String]) -> Result<Value, Error> {
 }
 
 fn enqueue(
-    store: &mut SqliteStore,
+    store: &mut dyn RunnerStore,
     trunk_path: &str,
     change_path: Option<&str>,
 ) -> Result<Value, Error> {

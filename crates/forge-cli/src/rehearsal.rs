@@ -16,7 +16,8 @@ use forge_git::{
     CacheKey, Comparison, MergeKind, Rehearsal, RehearsalCache, RehearsalLimits, TrialMergeResult,
     safe_git_command,
 };
-use forge_store::{CachedMerge, RehearsalKey, RehearsalKind, SqliteStore};
+use forge_store::roles::RehearsalCacheStore;
+use forge_store::{CachedMerge, RehearsalKey, RehearsalKind, StorageBundle};
 use serde_json::{Value, json};
 
 use crate::{
@@ -147,7 +148,12 @@ fn run_local(
         Ok(inputs) => inputs,
         Err(error) => return failure(command, options.json, EXIT_UNREADABLE, &error.to_string()),
     };
-    let mut cache = match options.db.as_ref().map(SqliteStore::open).transpose() {
+    let mut cache = match options
+        .db
+        .as_ref()
+        .map(|path| StorageBundle::open_for_database(path)?.open_rehearsal_cache())
+        .transpose()
+    {
         Ok(store) => store.map(PersistentCache::new),
         Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
     };
@@ -810,7 +816,7 @@ fn output_next(
 }
 
 struct PersistentCache {
-    store: SqliteStore,
+    store: Box<dyn RehearsalCacheStore>,
     pending: Vec<PendingMerge>,
 }
 
@@ -835,7 +841,7 @@ fn store_key(key: CacheKey<'_>) -> RehearsalKey<'_> {
 }
 
 impl PersistentCache {
-    fn new(store: SqliteStore) -> Self {
+    fn new(store: Box<dyn RehearsalCacheStore>) -> Self {
         Self {
             store,
             pending: Vec::new(),
@@ -847,17 +853,21 @@ impl PersistentCache {
             return Ok(());
         }
         let pending = self.pending;
-        self.store.put_rehearsal_batch(pending.iter().map(|entry| {
-            (
-                store_key(CacheKey {
-                    kind: entry.kind,
-                    left_commit: &entry.left,
-                    right_commit: &entry.right,
-                    attributes: &entry.attributes,
-                }),
-                &entry.result,
-            )
-        }))
+        let batch: Vec<_> = pending
+            .iter()
+            .map(|entry| {
+                (
+                    store_key(CacheKey {
+                        kind: entry.kind,
+                        left_commit: &entry.left,
+                        right_commit: &entry.right,
+                        attributes: &entry.attributes,
+                    }),
+                    &entry.result,
+                )
+            })
+            .collect();
+        self.store.put_rehearsal_batch(&batch)
     }
 }
 

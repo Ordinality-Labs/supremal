@@ -2,7 +2,7 @@ use std::env;
 use std::process::ExitCode;
 
 use forge_server::views::{self, redact_secrets};
-use forge_store::{SqliteStore, StorageConfig};
+use forge_store::{StorageBundle, StorageConfig};
 
 mod auth;
 mod browse;
@@ -270,7 +270,7 @@ fn is_git_rehearsal_arg(arg: &str) -> bool {
 }
 
 fn warn_on_startup_pause() {
-    match forge_store::queue_pause_warnings() {
+    match StorageBundle::configured_queue_pause_warnings() {
         Ok(warnings) => {
             for warning in warnings {
                 eprintln!("WARNING: {}. Run sup doctor.", redact_secrets(&warning));
@@ -371,10 +371,14 @@ fn cmd_incident(json: bool) -> ExitCode {
 }
 
 fn cmd_doctor(json: bool) -> ExitCode {
-    let data_root = StorageConfig::data_root(SqliteStore::configured_path().as_deref());
+    let data_root = StorageConfig::data_root(StorageBundle::configured_records_path().as_deref());
     let config = StorageConfig::load(&data_root);
     let backup = forge_store::backup::BackupState::load_optional(&data_root);
-    let response = views::doctor(forge_store::queue_pause_warnings(), config.as_ref(), backup);
+    let response = views::doctor(
+        StorageBundle::configured_queue_pause_warnings(),
+        config.as_ref(),
+        backup,
+    );
     if json {
         println!("{response}");
     } else {

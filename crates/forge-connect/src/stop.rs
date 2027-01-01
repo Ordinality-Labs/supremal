@@ -8,7 +8,8 @@ use forge_core::account::AccountId;
 use forge_core::action::{ActionKind, ActionPreview, ActionState, ActionTarget};
 use forge_store::profile::Profile;
 use forge_store::{
-    ActionRecord, PersistedQueuePause, QueuePauseUpdate, SqliteStore, StopStoreSummary, StoreError,
+    ActionRecord, PersistedQueuePause, QueuePauseUpdate, StopStoreSummary, StorageBundle,
+    StoreError,
 };
 use serde_json::Value;
 
@@ -148,7 +149,8 @@ fn stop_with_reader(
     read_effect: impl Fn(&ActionPreview) -> Result<ReadBack, TransportError> + Send + Sync + 'static,
 ) -> Result<StopReport, StoreError> {
     let deadline = Instant::now() + Duration::from_secs(3);
-    let revocations = SqliteStore::stop_at_path(path, now_ms, "local operator", reason)?;
+    let bundle = StorageBundle::open_for_database(path)?;
+    let revocations = bundle.stop_automation(now_ms, "local operator", reason)?;
     let mut report = StopReport {
         revocations: None,
         actions: Vec::new(),
@@ -163,7 +165,7 @@ fn stop_with_reader(
     }
     let mut store = match path.try_exists().map_err(StoreError::from) {
         Ok(false) => return Ok(report),
-        Ok(true) => SqliteStore::open_stop_report(path),
+        Ok(true) => bundle.open_stop_report(),
         Err(error) => Err(error),
     };
     let store = match &mut store {

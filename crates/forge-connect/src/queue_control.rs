@@ -5,8 +5,9 @@ use forge_core::queue_control::{
     OperatorAttention, PauseOwner, QueueAction, QueueActionGrant, QueueDecision, QueueInput,
     QueuePolicy, RecognizedRepair, TRUNK_FIX_LABEL, TrunkIncident,
 };
+use forge_store::roles::{ActionStore, AutomationControlStore, ProfileStore, QueuePauseStore};
 use forge_store::{
-    NewAction, NewActionLogEntry, PersistedQueuePause, QueuePauseUpdate, SqliteStore, StoreError,
+    NewAction, NewActionLogEntry, PersistedQueuePause, QueuePauseUpdate, StoreError,
 };
 
 use crate::action::Dispatch;
@@ -62,9 +63,12 @@ impl From<TransportError> for QueueControlError {
 impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTransport>
     QueueController<R, W, G>
 {
-    pub fn reconcile<'a>(
+    pub fn reconcile<
+        'a,
+        S: ActionStore + AutomationControlStore + QueuePauseStore + ProfileStore,
+    >(
         &mut self,
-        store: &mut SqliteStore,
+        store: &mut S,
         observation: QueueObservation<'a>,
         grant: Option<QueueActionGrant<'_>>,
     ) -> Result<Vec<QueueOutcome<'a>>, QueueControlError> {
@@ -252,8 +256,8 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
 struct QueueAttempt(NewActionLogEntry);
 
 impl QueueAttempt {
-    fn begin(
-        store: &mut SqliteStore,
+    fn begin<S: ActionStore + AutomationControlStore>(
+        store: &mut S,
         observation: QueueObservation<'_>,
         kind: ActionKind,
         subject: &str,
@@ -303,9 +307,9 @@ impl QueueAttempt {
         Ok(Self(log))
     }
 
-    fn finish(
+    fn finish<S: ActionStore + QueuePauseStore>(
         mut self,
-        store: &mut SqliteStore,
+        store: &mut S,
         confirmed: bool,
         queue: Option<QueuePauseUpdate<'_>>,
     ) -> Result<(), StoreError> {

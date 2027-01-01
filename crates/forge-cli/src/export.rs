@@ -13,7 +13,7 @@ use forge_store::backup::{
 use forge_store::export::{
     ExportOptions, ExportSource, export_bundle, restore_bundle, verify_bundle,
 };
-use forge_store::{SqliteStore, StorageConfig};
+use forge_store::{StorageBundle, StorageConfig};
 use serde_json::json;
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE};
@@ -494,7 +494,7 @@ fn resolve_data_root(explicit: Option<&Path>) -> PathBuf {
     if let Some(dir) = explicit {
         return dir.to_path_buf();
     }
-    StorageConfig::data_root(SqliteStore::configured_path().as_deref())
+    StorageConfig::data_root(StorageBundle::configured_records_path().as_deref())
 }
 
 fn resolve_source(data_dir: Option<&Path>, db: Option<&Path>) -> ExportSource {
@@ -503,13 +503,13 @@ fn resolve_source(data_dir: Option<&Path>, db: Option<&Path>) -> ExportSource {
     } else if let Some(db_path) = db {
         StorageConfig::data_root(Some(db_path))
     } else {
-        StorageConfig::data_root(SqliteStore::configured_path().as_deref())
+        StorageConfig::data_root(StorageBundle::configured_records_path().as_deref())
     };
     let database = db
         .map(Path::to_path_buf)
         .or_else(|| {
             if data_dir.is_none() {
-                SqliteStore::configured_path()
+                StorageBundle::configured_records_path()
             } else {
                 None
             }

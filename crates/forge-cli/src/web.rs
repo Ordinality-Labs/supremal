@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use forge_server::web::{Views, WebServer};
-use forge_store::SqliteStore;
+use forge_store::StorageBundle;
 use serde_json::{Value, json};
 
 use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
@@ -61,7 +61,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         return ExitCode::from(EXIT_OK);
     }
     let store = store
-        .or_else(SqliteStore::configured_path)
+        .or_else(StorageBundle::configured_records_path)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
     match WebServer::bind_with_repositories(port.unwrap_or(0), &views, &store) {
         Ok(server) => {

@@ -12,9 +12,8 @@ use forge_core::action::{
     Authorization, AuthorizationCheck, Grant, GrantError, HumanApproval, authorize_and_recheck,
     validate_grant_create, validate_grant_renew, validate_grant_widen,
 };
-use forge_store::{
-    ActionRecord, GrantRecord, NewAction, NewActionLogEntry, SqliteStore, StoreError,
-};
+use forge_store::roles::{ActionStore, AutomationControlStore, GrantStore};
+use forge_store::{ActionRecord, GrantRecord, NewAction, NewActionLogEntry, StoreError};
 
 use crate::TransportError;
 
@@ -26,12 +25,12 @@ mod stop_tests;
 /// A transport must use this at the actual local handoff, not during preparation
 /// or while waiting for the response.
 pub struct Dispatch<'a> {
-    store: &'a SqliteStore,
+    store: &'a dyn AutomationControlStore,
     generation: i64,
 }
 
 impl<'a> Dispatch<'a> {
-    pub(crate) fn new(store: &'a SqliteStore, generation: i64) -> Self {
+    pub(crate) fn new(store: &'a dyn AutomationControlStore, generation: i64) -> Self {
         Self { store, generation }
     }
 
@@ -166,13 +165,15 @@ impl From<GrantError> for ActionError {
     }
 }
 
-pub struct ActionPipeline<'a, T: ?Sized> {
-    store: &'a mut SqliteStore,
+pub struct ActionPipeline<'a, S, T: ?Sized> {
+    store: &'a mut S,
     transport: &'a T,
 }
 
-impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
-    pub fn new(store: &'a mut SqliteStore, transport: &'a T) -> Self {
+impl<'a, S: ActionStore + GrantStore + AutomationControlStore, T: ActionTransport + ?Sized>
+    ActionPipeline<'a, S, T>
+{
+    pub fn new(store: &'a mut S, transport: &'a T) -> Self {
         Self { store, transport }
     }
 

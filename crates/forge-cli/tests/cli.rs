@@ -29,36 +29,7 @@ fn profile_fetch_upgrades_schema_nine_before_reading_the_credential() {
     let mut store = SqliteStore::open(profile.database()).unwrap();
     store.activate_account(&account).unwrap();
     drop(store);
-    let conn = rusqlite::Connection::open(profile.database()).unwrap();
-    conn.execute_batch(
-        "DROP TABLE IF EXISTS mirror_remote_refs;
-         DROP TABLE IF EXISTS mirror_retained_commits;
-         DROP TABLE IF EXISTS repository_mirrors;
-         DROP TABLE IF EXISTS push_outbox;
-         DROP TABLE IF EXISTS push_record_refs;
-         DROP TABLE IF EXISTS push_records;
-         DROP TABLE IF EXISTS repo_refs;
-         DROP TABLE runner_report_deliveries;
-         DROP TABLE runner_job_logs;
-         DROP TABLE runner_jobs;
-         DROP TABLE runners;
-         DROP TABLE spending_jobs;
-         DROP TABLE spending_credits;
-         DROP TABLE spending_budgets;
-         DROP TABLE dispatched_runs;
-         DROP TABLE result_reuse_log;
-         DROP TABLE check_input_declarations;
-         DROP TABLE ci_results;
-         DROP TABLE review_items;
-         DROP TABLE review_drafts;
-         DROP TABLE credential_refs;
-         ALTER TABLE profile_accounts DROP COLUMN credential_key;
-         ALTER TABLE profile_accounts ADD COLUMN credential_owned INTEGER NOT NULL DEFAULT 1;
-         DELETE FROM schema_migrations WHERE version > 9;
-         PRAGMA user_version = 9;",
-    )
-    .unwrap();
-    drop(conn);
+    forge_store::migrations::downgrade_to_schema_v9_for_test(&profile.database()).unwrap();
     let bin = root.join("bin");
     fs::create_dir(&bin).unwrap();
     let fixture = |name: &str, body: &str| {

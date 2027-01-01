@@ -136,9 +136,9 @@ fn error(err: StoreError) -> String {
     match err {
         StoreError::Io(err) => format!("storage I/O error ({:?})", err.kind()),
         StoreError::DiskFull { .. } => "storage full".into(),
-        StoreError::WriterLocked { .. } => "writer locked".into(),
-        StoreError::SchemaTooNew { .. } => "unsupported storage schema".into(),
-        StoreError::Migration { .. } => "storage migration failed".into(),
+        StoreError::LockConflict { .. } => "storage lock conflict".into(),
+        StoreError::UnsupportedSchemaVersion { .. } => "unsupported storage schema".into(),
+        StoreError::MigrationFailed { .. } => "storage migration failed".into(),
         StoreError::Backend { .. } => "backend operation failed".into(),
         _ => "storage operation refused".into(),
     }

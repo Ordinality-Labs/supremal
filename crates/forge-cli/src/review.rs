@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use forge_core::review::{DraftRevisionStatus, check_draft_revision};
 use forge_store::review::{parse_review_draft, review_draft_json, review_item_json};
-use forge_store::{SqliteStore, StoreError};
+use forge_store::{StorageBundle, StoreError};
 use serde_json::{Map, Value, json};
 
 use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
@@ -91,7 +91,7 @@ fn parse(args: &[String]) -> Option<Options> {
     (values.len() == command.fields().len()).then(|| Options {
         command,
         path: path
-            .or_else(SqliteStore::configured_path)
+            .or_else(StorageBundle::configured_records_path)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH)),
         values: Value::Object(values),
         json,
@@ -100,10 +100,11 @@ fn parse(args: &[String]) -> Option<Options> {
 
 impl Options {
     fn execute(&self) -> Result<(u8, Value), StoreError> {
+        let bundle = StorageBundle::open_for_database(&self.path)?;
         let store = if matches!(self.command, Command::Save | Command::Delete) {
-            SqliteStore::open(&self.path)?
+            bundle.open_reviews()?
         } else {
-            SqliteStore::open_readonly(&self.path)?
+            bundle.open_reviews_readonly()?
         };
         let id = || self.values["id"].as_str().expect("parsed id");
         let result = match self.command {

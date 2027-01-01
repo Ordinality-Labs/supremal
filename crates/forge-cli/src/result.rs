@@ -8,7 +8,8 @@ use forge_store::result_applicability::{
     SaveDeclarationError, declaration_json, parse_candidate, parse_declaration, parse_history,
     parse_result, reuse_entry_json, verdict_name,
 };
-use forge_store::{SqliteStore, StoreError};
+use forge_store::roles::ResultApplicabilityStore;
+use forge_store::{StorageBundle, StoreError};
 use serde_json::{Value, json};
 
 use crate::{
@@ -102,7 +103,9 @@ impl Command {
                     };
                     if reuse_enabled {
                         drop(store);
-                        SqliteStore::open(path)?.explain_result(&result, &candidate)?
+                        StorageBundle::open_for_database(path)?
+                            .open_result_applicability()?
+                            .explain_result(&result, &candidate)?
                     } else {
                         store.explain_result(&result, &candidate)?
                     }
@@ -117,7 +120,7 @@ impl Command {
                 let value = read_input(input)?;
                 let declaration = parse_declaration(&value["declaration"])?;
                 let history = parse_history(&value["history"])?;
-                let store = SqliteStore::open(path)?;
+                let store = StorageBundle::open_for_database(path)?.open_result_applicability()?;
                 match store.save_check_input_declaration(&declaration, &history) {
                     Ok(()) => {}
                     Err(SaveDeclarationError::Store(error)) => return Err(error),
@@ -145,7 +148,9 @@ impl Command {
             Self::ReusePolicy { check, enable } => {
                 let policy = if let Some(enabled) = enable {
                     let policy = ReusePolicy { enabled: *enabled };
-                    SqliteStore::open(path)?.set_result_reuse_policy(check, policy)?;
+                    StorageBundle::open_for_database(path)?
+                        .open_result_applicability()?
+                        .set_result_reuse_policy(check, policy)?;
                     policy
                 } else {
                     open_readonly(path)?
@@ -185,9 +190,11 @@ impl Command {
     }
 }
 
-fn open_readonly(path: &Path) -> Result<Option<SqliteStore>, StoreError> {
+fn open_readonly(path: &Path) -> Result<Option<Box<dyn ResultApplicabilityStore>>, StoreError> {
     if path.try_exists()? {
-        SqliteStore::open_readonly(path).map(Some)
+        StorageBundle::open_for_database(path)?
+            .open_result_applicability_readonly()
+            .map(Some)
     } else {
         Ok(None)
     }

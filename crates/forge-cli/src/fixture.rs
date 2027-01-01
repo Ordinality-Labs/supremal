@@ -7,7 +7,7 @@ use forge_connect::fixture::{
 };
 use forge_connect::{ConnectorScope, GhCliTransport, ListChangedRequest};
 use forge_core::account::AccountId;
-use forge_store::SqliteStore;
+use forge_store::StorageBundle;
 use forge_store::profile::Profile;
 use serde_json::Value;
 
@@ -78,7 +78,8 @@ fn record_github(profile: &str, repository: &str) -> Result<Value, Box<dyn std::
         std::env::var_os("SUP_DATA_DIR").map_or_else(|| PathBuf::from(".supremal"), PathBuf::from);
     let profile = Profile::new(&root, profile)?;
     let host = AccountId::new("github", "github.com", "0").expect("valid GitHub host");
-    let account = SqliteStore::open_readonly(profile.database())?
+    let account = StorageBundle::open_for_database(profile.database())?
+        .open_profiles_readonly()?
         .resolve_repository_account(&host, repository)?;
     let scope = ConnectorScope {
         host: account.instance().to_owned(),

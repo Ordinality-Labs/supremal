@@ -1,6 +1,7 @@
 use forge_core::action::{ActionDenial, ActionKind, ActionPreview, ActionTarget};
 use forge_core::review::{ReviewAccount, ReviewDraft, ReviewInboxItem, ReviewTarget};
-use forge_store::{ActionRecord, SqliteStore, StoreError};
+use forge_store::roles::{ActionStore, AutomationControlStore, GrantStore, ReviewStore};
+use forge_store::{ActionRecord, StoreError};
 use serde_json::json;
 
 use crate::action::{
@@ -15,7 +16,7 @@ pub trait ReviewInboxSource {
 
 /// Only an authoritative snapshot can remove items belonging to an account.
 pub fn sync_review_inbox(
-    store: &mut SqliteStore,
+    store: &mut (impl ReviewStore + ?Sized),
     source: &mut dyn ReviewInboxSource,
 ) -> Result<FetchOutcome<Vec<ReviewInboxItem>>, StoreError> {
     let outcome = source.review_inbox();
@@ -147,9 +148,9 @@ pub struct ReviewExecution<'a> {
 }
 
 impl ReviewExecution<'_> {
-    pub fn execute(
+    pub fn execute<S: ActionStore + GrantStore + AutomationControlStore + ReviewStore>(
         &self,
-        store: &mut SqliteStore,
+        store: &mut S,
         transport: &dyn ReviewTransport,
         request: &ActionRequest,
         conditions: impl FnMut(&ActionPreview) -> Result<ActionConditions, TransportError>,

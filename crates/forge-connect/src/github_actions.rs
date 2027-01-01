@@ -15,7 +15,10 @@ use forge_core::routing::{
 };
 use forge_store::ci_evidence::CiScope;
 use forge_store::dispatch::DispatchedRunRecord;
-use forge_store::{ActionRecord, SqliteStore, StoreError};
+use forge_store::roles::{
+    ActionStore, AutomationControlStore, CiEvidenceStore, DispatchedRunStore, GrantStore,
+};
+use forge_store::{ActionRecord, StoreError};
 use serde_json::{Value, json};
 
 use crate::TransportError;
@@ -500,13 +503,18 @@ impl From<StoreError> for DispatchError {
 }
 
 /// Coordinates GitHub Actions dispatch, run following, evidence binding, and cancellation.
-pub struct GitHubActionsDispatcher<'a, T: GitHubActionsTransport> {
-    store: &'a mut SqliteStore,
+pub struct GitHubActionsDispatcher<'a, S, T: GitHubActionsTransport> {
+    store: &'a mut S,
     transport: &'a T,
 }
 
-impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
-    pub fn new(store: &'a mut SqliteStore, transport: &'a T) -> Self {
+impl<
+    'a,
+    S: ActionStore + GrantStore + AutomationControlStore + CiEvidenceStore + DispatchedRunStore,
+    T: GitHubActionsTransport,
+> GitHubActionsDispatcher<'a, S, T>
+{
+    pub fn new(store: &'a mut S, transport: &'a T) -> Self {
         Self { store, transport }
     }
 

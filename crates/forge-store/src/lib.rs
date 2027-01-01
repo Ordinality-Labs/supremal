@@ -5,6 +5,7 @@
 mod automation;
 pub mod backup;
 pub mod budget;
+pub mod bundle;
 pub mod ci_evidence;
 pub mod claim;
 pub mod conformance;
@@ -38,6 +39,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 pub use automation::{AutomationFence, StopStoreSummary};
+pub use bundle::StorageBundle;
 pub use error::StoreError;
 pub use filesystem::FilesystemFileStore;
 pub use git_data::BareGitDataStore;
@@ -86,9 +88,9 @@ impl WriterLock {
                 _file: file,
                 _path: lock_path,
             }),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                Err(StoreError::WriterLocked { path: lock_path })
-            }
+            Err(std::fs::TryLockError::WouldBlock) => Err(StoreError::LockConflict {
+                resource: lock_path.display().to_string(),
+            }),
             Err(std::fs::TryLockError::Error(err)) => Err(StoreError::Io(err)),
         }
     }
@@ -124,7 +126,7 @@ impl SqliteStore {
                     return Ok(conn);
                 }
                 if found > CURRENT_SCHEMA_VERSION {
-                    return Err(StoreError::SchemaTooNew {
+                    return Err(StoreError::UnsupportedSchemaVersion {
                         found,
                         supported: CURRENT_SCHEMA_VERSION,
                     });
@@ -135,7 +137,7 @@ impl SqliteStore {
                     store.conn.busy_timeout(timeout)?;
                     return Ok(store.conn);
                 }
-                Err(StoreError::WriterLocked { .. }) if started.elapsed() < timeout => {
+                Err(StoreError::LockConflict { .. }) if started.elapsed() < timeout => {
                     std::thread::park_timeout(Duration::from_millis(10));
                 }
                 Err(error) => return Err(error),
@@ -164,7 +166,7 @@ impl SqliteStore {
             let probe = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             let found = migrations::read_user_version(&probe)?;
             if found > CURRENT_SCHEMA_VERSION {
-                return Err(StoreError::SchemaTooNew {
+                return Err(StoreError::UnsupportedSchemaVersion {
                     found,
                     supported: CURRENT_SCHEMA_VERSION,
                 });
@@ -203,7 +205,7 @@ impl SqliteStore {
         let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let found = migrations::read_user_version(&conn)?;
         if found > CURRENT_SCHEMA_VERSION {
-            return Err(StoreError::SchemaTooNew {
+            return Err(StoreError::UnsupportedSchemaVersion {
                 found,
                 supported: CURRENT_SCHEMA_VERSION,
             });
@@ -375,7 +377,10 @@ impl SqliteStore {
 
         let tx = self.conn.transaction()?;
         for kind in RecordKind::ALL {
-            tx.execute(&format!("DELETE FROM {}", kind.table_name()), [])?;
+            tx.execute(
+                &format!("DELETE FROM {}", sqlite_roles::record_kind_table_name(kind)),
+                [],
+            )?;
         }
         tx.execute("DELETE FROM view_meta", [])?;
 
@@ -407,7 +412,10 @@ impl SqliteStore {
     pub fn clear_views(&mut self) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         for kind in RecordKind::ALL {
-            tx.execute(&format!("DELETE FROM {}", kind.table_name()), [])?;
+            tx.execute(
+                &format!("DELETE FROM {}", sqlite_roles::record_kind_table_name(kind)),
+                [],
+            )?;
         }
         tx.execute("DELETE FROM view_meta", [])?;
         tx.commit()?;
@@ -426,7 +434,7 @@ impl SqliteStore {
         }
         let sql = format!(
             "SELECT id, source_seq, payload FROM {} ORDER BY id ASC",
-            kind.table_name()
+            sqlite_roles::record_kind_table_name(kind)
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], |row| {
@@ -999,8 +1007,8 @@ mod tests {
             Ok(_) => panic!("second writer should have been rejected"),
             Err(err) => err,
         };
-        assert!(matches!(err, StoreError::WriterLocked { .. }));
-        assert!(err.to_string().contains("only one writer"));
+        assert!(matches!(err, StoreError::LockConflict { .. }));
+        assert!(err.to_string().contains("lock conflict"));
 
         let reader = SqliteStore::open_readonly(&db).unwrap();
         assert_eq!(reader.observation_count().unwrap(), 1);
@@ -1063,7 +1071,7 @@ mod tests {
         };
         assert!(matches!(
             err,
-            StoreError::SchemaTooNew {
+            StoreError::UnsupportedSchemaVersion {
                 found: 99,
                 supported: CURRENT_SCHEMA_VERSION
             }
@@ -1076,7 +1084,10 @@ mod tests {
             Ok(_) => panic!("newer schema readonly should be refused"),
             Err(err) => err,
         };
-        assert!(matches!(err_ro, StoreError::SchemaTooNew { found: 99, .. }));
+        assert!(matches!(
+            err_ro,
+            StoreError::UnsupportedSchemaVersion { found: 99, .. }
+        ));
         cleanup(&db);
     }
 
@@ -1276,7 +1287,7 @@ mod tests {
             for kind in RecordKind::ALL {
                 conn.execute_batch(&format!(
                     "CREATE TABLE {} (id TEXT PRIMARY KEY, source_seq INTEGER NOT NULL, payload TEXT NOT NULL);",
-                    kind.table_name()
+                    sqlite_roles::record_kind_table_name(kind)
                 ))
                 .unwrap();
             }

@@ -10,7 +10,7 @@ use forge_server::api::{ActionIdentity, Server};
 use forge_server::git_http::{
     GitHttpConfig, GitHttpServer, GitTokenStore, TlsConfig, jsonl_access_log, jsonl_access_writer,
 };
-use forge_store::SqliteStore;
+use forge_store::StorageBundle;
 use serde_json::json;
 
 use crate::{DEFAULT_STORE_PATH, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
@@ -56,7 +56,7 @@ pub fn run(args: &[String]) -> ExitCode {
     };
     let db = db
         .map(PathBuf::from)
-        .or_else(SqliteStore::configured_path)
+        .or_else(StorageBundle::configured_records_path)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
     let server = match (actor, account) {
         (None, None) => Server::bind(addr, db),

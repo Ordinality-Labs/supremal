@@ -9,7 +9,8 @@ use std::time::Duration;
 use forge_core::account::AccountId;
 use forge_core::action::ActionKind;
 use forge_store::profile::Profile;
-use forge_store::{SqliteStore, StoreError};
+use forge_store::roles::ProfileStore;
+use forge_store::{StorageBundle, StoreError};
 use serde_json::Value;
 
 use crate::account::{AccountIdentity, ForgeProvider};
@@ -382,14 +383,19 @@ impl GhCliTransport {
         }
     }
 
-    fn store(&self) -> Result<SqliteStore, TransportError> {
-        SqliteStore::open_readonly(self.profile.database())
+    fn store(&self) -> Result<Box<dyn ProfileStore>, TransportError> {
+        StorageBundle::open_for_database(self.profile.database())
+            .and_then(|bundle| bundle.open_profiles_readonly())
             .map_err(|_| TransportError::Failed("could not read account profile".into()))
     }
 
-    pub(crate) fn require_store(&self, store: &SqliteStore) -> Result<(), TransportError> {
-        if std::path::absolute(store.path())
-            .ok()
+    pub(crate) fn require_store(
+        &self,
+        store: &(impl ProfileStore + ?Sized),
+    ) -> Result<(), TransportError> {
+        if store
+            .store_location()
+            .and_then(|path| std::path::absolute(path).ok())
             .is_none_or(|path| path != self.profile.database())
         {
             return Err(TransportError::Failed(
@@ -425,7 +431,7 @@ impl GhCliTransport {
 
     pub fn connect_account(
         &self,
-        store: &mut SqliteStore,
+        store: &mut (impl ProfileStore + ?Sized),
         login: Option<&str>,
     ) -> Result<(), TransportError> {
         self.require_store(store)?;
@@ -440,7 +446,10 @@ impl GhCliTransport {
             .map_err(account_store_error)
     }
 
-    pub fn disconnect_account(&self, store: &mut SqliteStore) -> Result<(), TransportError> {
+    pub fn disconnect_account(
+        &self,
+        store: &mut (impl ProfileStore + ?Sized),
+    ) -> Result<(), TransportError> {
         self.require_store(store)?;
         store
             .disconnect_account(&self.account)
@@ -621,7 +630,7 @@ pub trait GitHubPrLabelTransport {
 
     fn authorize_for_store(
         &self,
-        _store: &SqliteStore,
+        _store: &dyn ProfileStore,
         _repository: &str,
     ) -> Result<(), TransportError> {
         Ok(())
@@ -643,7 +652,7 @@ impl GitHubPrLabelTransport for GhCliTransport {
 
     fn authorize_for_store(
         &self,
-        store: &SqliteStore,
+        store: &dyn ProfileStore,
         repository: &str,
     ) -> Result<(), TransportError> {
         self.require_store(store)?;
@@ -2475,7 +2484,10 @@ mod profile_tests {
         let account = AccountId::new("github", "github.com", "1").unwrap();
         let credentials = Arc::new(MemoryCredentials::default());
         let make = |profile: &Profile, token| {
-            let mut store = SqliteStore::open(profile.database()).unwrap();
+            let mut store = StorageBundle::open_for_database(profile.database())
+                .unwrap()
+                .open_profiles()
+                .unwrap();
             let key = store.prepare_account_credential(&account).unwrap();
             store.activate_account(&account).unwrap();
             let mut transport = GhCliTransport::new(profile.clone(), account.clone()).unwrap();
@@ -2517,7 +2529,10 @@ mod profile_tests {
         .unwrap();
         let (replacement_store, replacement) = make(&work, "fixture-replacement");
         assert_ne!(replacement.credential_key().unwrap(), work_key);
-        let mut store = SqliteStore::open(moved.database()).unwrap();
+        let mut store = StorageBundle::open_for_database(moved.database())
+            .unwrap()
+            .open_profiles()
+            .unwrap();
         let mut transport = GhCliTransport::new(moved, account.clone()).unwrap();
         transport.credentials = credentials.clone();
         assert_eq!(transport.credential_key().unwrap(), work_key);
@@ -2589,9 +2604,12 @@ esac
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         let ambient = std::env::var_os("GH_CONFIG_DIR");
         let profile = Profile::new(&root, "work").unwrap();
-        let mut store = SqliteStore::open(profile.database()).unwrap();
+        let mut store = StorageBundle::open_for_database(profile.database())
+            .unwrap()
+            .open_profiles()
+            .unwrap();
         let credentials = Arc::new(MemoryCredentials::default());
-        let build = |store: &mut SqliteStore, id: &str, repository: &str, login| {
+        let build = |store: &mut Box<dyn ProfileStore>, id: &str, repository: &str, login| {
             let account = AccountId::new("github", "github.com", id).unwrap();
             let path = profile.gh_config(&account);
             fs::create_dir_all(&path).unwrap();

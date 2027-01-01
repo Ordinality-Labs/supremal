@@ -9,7 +9,7 @@ use forge_connect::runner_report::{
 };
 use forge_core::routing::TrustClass;
 use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult};
-use forge_store::SqliteStore;
+use forge_store::StorageBundle;
 use serde_json::{Value, json};
 
 use crate::runner::Options;
@@ -144,7 +144,7 @@ fn report(
         Some(path) => path,
         None => field(&target, "store")?,
     };
-    let mut store = SqliteStore::open(store)?;
+    let mut store = StorageBundle::open_for_database(store)?.open_runner_reports()?;
     Ok(publish(
         &mut store,
         &mut CurlTransport,

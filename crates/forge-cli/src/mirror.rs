@@ -9,7 +9,8 @@ use forge_core::packet::redact_secrets;
 use forge_git::mirror as git;
 use forge_server::{claims::now_ms, views};
 use forge_store::mirror::{RepositoryMirror, RetainedCommit, mirror_repository_name};
-use forge_store::{SqliteStore, StorageConfig};
+use forge_store::roles::MirrorStore;
+use forge_store::{StorageBundle, StorageConfig};
 use serde_json::{Value, json};
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE};
@@ -157,10 +158,10 @@ fn execute(command: &str, options: &Options<'_>) -> Result<Reply, Box<dyn std::e
     let db = options
         .db
         .map(PathBuf::from)
-        .or_else(SqliteStore::configured_path);
+        .or_else(StorageBundle::configured_records_path);
     let root = StorageConfig::data_root(db.as_deref());
     let db = db.unwrap_or_else(|| root.join("supremal.db"));
-    let mut store = SqliteStore::open(db)?;
+    let mut store = StorageBundle::open_for_database(db)?.open_mirrors()?;
     if command == "status" && options.repo.is_none() {
         let mirrors = store.list_mirrors()?;
         let text = if mirrors.is_empty() {
@@ -246,7 +247,7 @@ fn execute(command: &str, options: &Options<'_>) -> Result<Reply, Box<dyn std::e
                 })
             }
         },
-        "sync" => sync(&mut store, &mirror, time),
+        "sync" => sync(&mut *store, &mirror, time),
         "prune-retained" => {
             let pruned = git::prune_expired_retained(path, time)?;
             store.prune_retained_mirror_commits(repo, time)?;
@@ -260,7 +261,7 @@ fn execute(command: &str, options: &Options<'_>) -> Result<Reply, Box<dyn std::e
 }
 
 fn sync(
-    store: &mut SqliteStore,
+    store: &mut dyn MirrorStore,
     mirror: &RepositoryMirror,
     time: i64,
 ) -> Result<Reply, Box<dyn std::error::Error>> {

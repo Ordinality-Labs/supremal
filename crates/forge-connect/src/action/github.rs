@@ -3,7 +3,8 @@ use std::process::{Command, Stdio};
 use forge_core::action::{ActionKind, ActionPreview, ActionTarget};
 use forge_git::refresh::RehearsedRefresh;
 use forge_git::safe_git_command;
-use forge_store::{ActionRecord, SqliteStore};
+use forge_store::ActionRecord;
+use forge_store::roles::{ActionStore, AutomationControlStore, GrantStore, ProfileStore};
 use serde_json::Value;
 
 use crate::TransportError;
@@ -67,9 +68,9 @@ impl<'a> GitHubRefresh<'a> {
         }
     }
 
-    pub fn execute(
+    pub fn execute<S: ActionStore + GrantStore + AutomationControlStore + ProfileStore>(
         &self,
-        store: &mut SqliteStore,
+        store: &mut S,
         request: &ActionRequest,
         conditions: impl FnMut(&ActionPreview) -> Result<ActionConditions, TransportError>,
     ) -> Result<ActionRecord, ActionError> {

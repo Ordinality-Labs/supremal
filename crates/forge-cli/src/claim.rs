@@ -6,7 +6,7 @@ use forge_core::action::ActorRole;
 use forge_core::claim::Actor;
 use forge_server::why::WhyReplay;
 use forge_server::{claims, mcp::ClaimSession};
-use forge_store::SqliteStore;
+use forge_store::StorageBundle;
 use serde_json::{Map, Value};
 
 use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
@@ -104,8 +104,9 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
     if values.len() != claims::arguments(command).len() {
         return Err(Usage);
     }
-    let mut store =
-        SqliteStore::open_claims(store.unwrap_or(DEFAULT_STORE_PATH)).map_err(|_| Store)?;
+    let mut store = StorageBundle::open_for_database(store.unwrap_or(DEFAULT_STORE_PATH))
+        .and_then(|bundle| bundle.open_claims())
+        .map_err(|_| Store)?;
     if command == "mcp" {
         let session = ClaimSession::new(store, actor);
         let mut session = if let Some(path) = events {
@@ -119,7 +120,7 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
         return Ok(None);
     }
     claims::dispatch(
-        &mut store,
+        &mut *store,
         actor,
         command,
         &Value::Object(values),

@@ -214,7 +214,7 @@ pub fn records_suite(fixture: &dyn RecordsFixture, seed: u64) -> Report {
                         barrier.wait();
                         let mut store = match fixture.open() {
                             Ok(store) => store,
-                            Err(StoreError::WriterLocked { .. }) => return Ok(false),
+                            Err(StoreError::LockConflict { .. }) => return Ok(false),
                             Err(err) => return Err(error(err)),
                         };
                         store

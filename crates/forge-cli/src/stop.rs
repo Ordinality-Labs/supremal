@@ -5,13 +5,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_connect::stop::{StopReport, stop_all_automation};
 use forge_core::action::ActorRole;
-use forge_store::SqliteStore;
+use forge_store::StorageBundle;
 use serde_json::json;
 
 use super::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, SCHEMA, redact_secrets};
 
 fn automation_store_path() -> PathBuf {
-    SqliteStore::configured_path().unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH))
+    StorageBundle::configured_records_path().unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH))
 }
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
@@ -144,7 +144,9 @@ pub(crate) fn resume(args: &[String]) -> ExitCode {
         eprintln!("Automation was not resumed.");
         return ExitCode::from(EXIT_FAILED);
     }
-    match SqliteStore::resume_at_path(&path, ActorRole::Human) {
+    match StorageBundle::open_for_database(&path)
+        .and_then(|bundle| bundle.resume_automation(ActorRole::Human))
+    {
         Ok(()) => {
             println!("Automation enabled. Revoked grants and claims were not restored.");
             ExitCode::from(EXIT_OK)

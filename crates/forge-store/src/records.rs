@@ -68,24 +68,6 @@ impl RecordKind {
             _ => None,
         }
     }
-
-    /// SQLite table storing this derived view record.
-    pub(crate) const fn table_name(self) -> &'static str {
-        match self {
-            Self::Repository => "view_repositories",
-            Self::Change => "view_changes",
-            Self::Revision => "view_revisions",
-            Self::Proposal => "view_proposals",
-            Self::Candidate => "view_candidates",
-            Self::Check => "view_checks",
-            Self::Verdict => "view_verdicts",
-            Self::Attempt => "view_attempts",
-            Self::Incident => "view_incidents",
-            Self::Landing => "view_landings",
-            Self::Grant => "view_grants",
-            Self::Claim => "view_claims",
-        }
-    }
 }
 
 /// Input to append to the observation log.

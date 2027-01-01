@@ -14,7 +14,8 @@ use forge_core::rehearsal::{
     DEFAULT_TIMEOUT_SECS, DerivedFileRuleEntry, RehearsalChange, RehearsalConfig, RehearsalStatus,
     UnrehearsedReason, advise_rehearsal,
 };
-use forge_store::claim::ClaimStore;
+use forge_store::StorageBundle;
+use forge_store::roles::ClaimLedgerStore;
 use serde_json::{Value, json};
 
 use crate::claims;
@@ -158,13 +159,13 @@ pub fn serve_stdio<R: BufRead, W: Write>(reader: R, writer: W) -> std::io::Resul
 /// Stateful MCP session. The host binds the actor before accepting requests;
 /// neither actor identity nor role can be supplied by tool arguments.
 pub struct ClaimSession<'a> {
-    store: ClaimStore,
+    store: Box<dyn ClaimLedgerStore>,
     actor: Actor<'a>,
     why_replay: Option<WhyReplay>,
 }
 
 impl<'a> ClaimSession<'a> {
-    pub fn new(store: ClaimStore, actor: Actor<'a>) -> Self {
+    pub fn new(store: Box<dyn ClaimLedgerStore>, actor: Actor<'a>) -> Self {
         Self {
             store,
             actor,
@@ -271,7 +272,7 @@ fn serve_lines<R: BufRead, W: Write>(
     mut writer: W,
     mut handle: impl FnMut(&str) -> Option<String>,
 ) -> std::io::Result<()> {
-    match forge_store::queue_pause_warnings() {
+    match StorageBundle::configured_queue_pause_warnings() {
         Ok(warnings) => {
             for warning in warnings {
                 eprintln!("WARNING: {warning}. Run sup doctor.");

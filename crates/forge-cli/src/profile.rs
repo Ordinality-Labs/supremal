@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use forge_connect::GhCliTransport;
 use forge_core::account::AccountId;
 use forge_store::profile::{CachedRepository, Profile};
-use forge_store::{CURRENT_SCHEMA_VERSION, SqliteStore};
+use forge_store::{CURRENT_SCHEMA_VERSION, StorageBundle};
 use serde_json::{Value, json};
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
@@ -66,8 +66,8 @@ fn execute(
         ("connect", [value, ..]) => {
             let account = parse_account(value)?;
             let transport = GhCliTransport::new(profile, account.clone())?;
-            let mut store = SqliteStore::open(database)?;
-            transport.connect_account(&mut store, params.get(2).map(String::as_str))?;
+            let mut store = StorageBundle::open_for_database(database)?.open_profiles()?;
+            transport.connect_account(&mut *store, params.get(2).map(String::as_str))?;
             Ok(json!({ "account": account.to_string(), "active": true }))
         }
         ("gh-config" | "disconnect", [value]) => {
@@ -76,19 +76,22 @@ fn execute(
             if action == "gh-config" {
                 Ok(json!({ "account": account.to_string(), "path": profile.gh_config(&account) }))
             } else {
-                let mut store = SqliteStore::open(database)?;
-                transport.disconnect_account(&mut store)?;
+                let mut store = StorageBundle::open_for_database(database)?.open_profiles()?;
+                transport.disconnect_account(&mut *store)?;
                 Ok(json!({ "account": account.to_string(), "active": false }))
             }
         }
         ("bind", [repository, account]) => {
             let account = parse_account(account)?;
-            SqliteStore::open(database)?.bind_repository(repository, &account)?;
+            StorageBundle::open_for_database(database)?
+                .open_profiles()?
+                .bind_repository(repository, &account)?;
             Ok(json!({ "account": account.to_string(), "repository": repository }))
         }
         ("open" | "fetch", [host, repository]) => {
             let host = AccountId::new("github", host, "0").ok_or("invalid GitHub host")?;
-            let store = SqliteStore::open_readonly(&database)?;
+            let bundle = StorageBundle::open_for_database(&database)?;
+            let store = bundle.open_records_readonly()?;
             if action == "open" {
                 return repository_json(
                     store
@@ -99,7 +102,7 @@ fn execute(
             let account = {
                 let store = if store.schema_version()? < CURRENT_SCHEMA_VERSION {
                     drop(store);
-                    SqliteStore::open(&database)?
+                    bundle.open_records()?
                 } else {
                     store
                 };
@@ -113,11 +116,13 @@ fn execute(
                 repository: repository.to_ascii_lowercase(),
                 payload,
             };
-            SqliteStore::open(database)?.cache_repository(&row)?;
+            bundle.open_profiles()?.cache_repository(&row)?;
             repository_json(row)
         }
         ("search" | "suggest", [text]) => {
-            let rows = SqliteStore::open_readonly(database)?.search_cached_repositories(text)?;
+            let rows = StorageBundle::open_for_database(database)?
+                .open_profiles_readonly()?
+                .search_cached_repositories(text)?;
             let count = rows.len();
             let rows = if action == "search" {
                 rows.into_iter()

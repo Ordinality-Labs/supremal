@@ -1,7 +1,6 @@
 //! Error types for Supremal storage.
 
 use std::fmt;
-use std::path::PathBuf;
 
 use crate::roles::{Guarantee, StorageRole};
 
@@ -9,27 +8,27 @@ use crate::roles::{Guarantee, StorageRole};
 pub enum StoreError {
     AutomationStopped,
     DispatchBusy,
-    /// Another process or handle currently holds the single-writer lock.
-    WriterLocked {
-        path: PathBuf,
+    /// Another process or handle currently holds a conflicting storage lock.
+    LockConflict {
+        resource: String,
     },
-    /// The database file was created by a newer version of Supremal.
-    SchemaTooNew {
+    /// The stored schema version is newer than this program supports.
+    UnsupportedSchemaVersion {
         found: u32,
         supported: u32,
     },
-    /// The disk or configured database page limit is full.
+    /// The storage medium or configured capacity limit is full.
     DiskFull {
         message: String,
     },
     /// A numbered schema migration failed.
-    Migration {
+    MigrationFailed {
         version: u32,
         message: String,
     },
     /// Invalid input supplied by the caller.
     InvalidInput(String),
-    /// Filesystem error (lock file, backup, or directory access).
+    /// Filesystem or transport I/O error.
     Io(std::io::Error),
     Backend {
         backend: String,
@@ -55,20 +54,19 @@ impl fmt::Display for StoreError {
             Self::DispatchBusy => {
                 f.write_str("a dispatch or automation control operation did not release its fence")
             }
-            Self::WriterLocked { path } => write!(
+            Self::LockConflict { resource } => write!(
                 f,
-                "store is locked by another writer ({}): only one writer is allowed at a time",
-                path.display()
+                "storage lock conflict ({resource}): another handle currently holds the lock"
             ),
-            Self::SchemaTooNew { found, supported } => write!(
+            Self::UnsupportedSchemaVersion { found, supported } => write!(
                 f,
-                "database schema version {found} is newer than this program supports (version {supported}); upgrade Supremal before opening it"
+                "storage schema version {found} is newer than this program supports (version {supported}); upgrade Supremal before opening it"
             ),
             Self::DiskFull { message } => {
-                write!(f, "store cannot write because disk is full: {message}")
+                write!(f, "store cannot write because storage is full: {message}")
             }
-            Self::Migration { version, message } => {
-                write!(f, "failed to apply migration v{version}: {message}")
+            Self::MigrationFailed { version, message } => {
+                write!(f, "failed to apply schema migration v{version}: {message}")
             }
             Self::InvalidInput(message) => write!(f, "invalid store input: {message}"),
             Self::Io(err) => write!(f, "store I/O error: {err}"),

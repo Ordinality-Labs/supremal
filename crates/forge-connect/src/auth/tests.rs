@@ -380,11 +380,14 @@ fn sqlite_contains_only_refs_through_refresh_revocation_and_logout() {
         &mut http,
         &mut secrets,
         &clock,
-        || SqliteStore::open(&path),
+        || forge_store::StorageBundle::open_for_database(&path)?.open_credentials(),
         |_| {},
     )
     .unwrap();
-    let mut db = SqliteStore::open(&path).unwrap();
+    let mut db = forge_store::StorageBundle::open_for_database(&path)
+        .unwrap()
+        .open_credentials()
+        .unwrap();
     assert_eq!(db.credential_refs().unwrap(), vec![row.clone()]);
     let suffix = row
         .id
@@ -494,7 +497,7 @@ fn signing_in_again_reuses_the_reference_even_when_deleting_it_would_fail() {
             &mut http,
             secrets,
             &clock,
-            || SqliteStore::open(&path),
+            || forge_store::StorageBundle::open_for_database(&path)?.open_credentials(),
             |_| {},
         )
         .unwrap()
@@ -508,10 +511,102 @@ fn signing_in_again_reuses_the_reference_even_when_deleting_it_would_fail() {
     assert_eq!(secrets.0.len(), 1);
     let (_, tokens) = Tokens::decode(secrets.get(&first.id).unwrap()).unwrap();
     assert!(tokens.access.expose_secret() == ROTATED);
-    let db = SqliteStore::open(&path).unwrap();
+    let db = forge_store::StorageBundle::open_for_database(&path)
+        .unwrap()
+        .open_credentials()
+        .unwrap();
     assert_eq!(db.credential_refs().unwrap(), vec![second]);
     drop(db);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn sign_in_and_logout_work_with_in_memory_credential_ref_store_without_sqlite() {
+    use forge_store::roles::CredentialRefStore;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default, Clone)]
+    struct InMemoryCredentialRefs(Arc<Mutex<Vec<CredentialRef>>>);
+
+    impl CredentialRefStore for InMemoryCredentialRefs {
+        fn save_credential_ref(&mut self, row: &CredentialRef) -> Result<(), StoreError> {
+            let mut rows = self.0.lock().unwrap();
+            if let Some(existing) = rows.iter_mut().find(|item| item.id == row.id) {
+                *existing = row.clone();
+            } else {
+                rows.push(row.clone());
+            }
+            Ok(())
+        }
+
+        fn credential_ref(&self, id: &str) -> Result<Option<CredentialRef>, StoreError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|item| item.id == id)
+                .cloned())
+        }
+
+        fn credential_ref_for_account(
+            &self,
+            provider: Provider,
+            instance: &str,
+            provider_user_id: &str,
+        ) -> Result<Option<CredentialRef>, StoreError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|item| {
+                    item.provider == provider
+                        && item.instance == instance
+                        && item.provider_user_id == provider_user_id
+                })
+                .cloned())
+        }
+
+        fn credential_refs(&self) -> Result<Vec<CredentialRef>, StoreError> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+
+        fn update_credential_status(&mut self, row: &CredentialRef) -> Result<(), StoreError> {
+            self.save_credential_ref(row)
+        }
+
+        fn delete_credential_ref(&mut self, id: &str) -> Result<(), StoreError> {
+            self.0.lock().unwrap().retain(|item| item.id != id);
+            Ok(())
+        }
+    }
+
+    let cfg = config(Provider::GitHub);
+    let mut http = Script::default();
+    start(&mut http, &cfg);
+    http.reply(200, token(ACCESS, Some(REFRESH)));
+    http.reply(200, json!({"id": 77, "login": "mock-user"}));
+    let mut secrets = InMemoryCredentialStore::default();
+    let clock = Clock::default();
+    let mut refs = InMemoryCredentialRefs::default();
+    let refs_for_open = refs.clone();
+
+    let saved = sign_in(
+        &cfg,
+        &mut http,
+        &mut secrets,
+        &clock,
+        move || Ok(Box::new(refs_for_open) as Box<dyn CredentialRefStore>),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(saved.login, "mock-user");
+    assert_eq!(refs.credential_refs().unwrap(), vec![saved.clone()]);
+
+    logout(&mut refs, &saved, &mut secrets).unwrap();
+    assert!(refs.credential_refs().unwrap().is_empty());
+    assert!(secrets.0.is_empty());
 }
 
 #[cfg(windows)]

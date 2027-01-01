@@ -2,6 +2,8 @@ use std::sync::Barrier;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use forge_store::StorageBundle;
+
 use super::*;
 use crate::stop::stop_with_read_back;
 
@@ -9,15 +11,16 @@ use crate::stop::stop_with_read_back;
 fn stop_fences_ten_in_flight_dispatches_even_with_the_service_writer_open() {
     let root = std::env::temp_dir().join(format!("sup-ten-dispatches-{}", std::process::id()));
     let path = root.join("store.db");
-    let service_writer = SqliteStore::open(&path).unwrap();
+    let bundle = StorageBundle::open_for_database(&path).unwrap();
+    let service_writer = bundle.open_records().unwrap();
     let prepared = Barrier::new(11);
     let stopped = Barrier::new(11);
     let sends = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..10 {
             scope.spawn(|| {
-                let store = SqliteStore::open_readonly(&path).unwrap();
-                let dispatch = Dispatch::new(&store, store.automation_generation().unwrap());
+                let store = bundle.open_records_readonly().unwrap();
+                let dispatch = Dispatch::new(&*store, store.automation_generation().unwrap());
                 assert!(!store.is_automation_stopped().unwrap());
                 prepared.wait();
                 stopped.wait();

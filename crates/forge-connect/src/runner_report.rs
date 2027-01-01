@@ -3,7 +3,8 @@
 use std::fmt;
 
 use forge_core::runner_report::{Conclusion, RunnerReport};
-use forge_store::{SqliteStore, StoreError, runner_report::StartDelivery, sha256_hex};
+use forge_store::roles::RunnerReportStore;
+use forge_store::{StoreError, runner_report::StartDelivery, sha256_hex};
 use serde_json::{Value, json};
 
 use crate::{ForgejoHttpResponse, TransportError, forgejo::http};
@@ -155,7 +156,7 @@ impl Destination {
 }
 
 pub fn publish(
-    store: &mut SqliteStore,
+    store: &mut (impl RunnerReportStore + ?Sized),
     transport: &mut impl Transport,
     destination: &Destination,
     authorization: Authorization<'_>,

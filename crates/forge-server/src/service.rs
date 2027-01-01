@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use forge_core::account::AccountId;
 use forge_store::profile::Profile;
-use forge_store::{SqliteStore, StoreError};
+use forge_store::roles::ProfileStore;
+use forge_store::{StorageBundle, StoreError};
 
 /// Design §19 idle memory budget: 150 MB.
 pub const IDLE_MEMORY_BUDGET_BYTES: u64 = 150 * 1024 * 1024;
@@ -96,7 +97,20 @@ impl ProfileNotifications {
         key: &str,
         summary: &str,
     ) -> Result<Option<AccountNotification>, StoreError> {
-        if !SqliteStore::open_readonly(self.profile.database())?.is_account_active(account)? {
+        let store =
+            StorageBundle::open_for_database(self.profile.database())?.open_profiles_readonly()?;
+        self.consider_with_store(store.as_ref(), account, kind, key, summary)
+    }
+
+    pub fn consider_with_store(
+        &mut self,
+        store: &(impl ProfileStore + ?Sized),
+        account: &AccountId,
+        kind: NotifyKind,
+        key: &str,
+        summary: &str,
+    ) -> Result<Option<AccountNotification>, StoreError> {
+        if !store.is_account_active(account)? {
             self.gates.remove(account);
             return Ok(None);
         }
@@ -190,9 +204,15 @@ mod tests {
         let work = Profile::new(&root, "work").unwrap();
         let personal = Profile::new(&root, "personal").unwrap();
         let account = AccountId::new("github", "github.com", "42").unwrap();
-        let mut work_store = SqliteStore::open(work.database()).unwrap();
+        let mut work_store = StorageBundle::open_for_database(work.database())
+            .unwrap()
+            .open_profiles()
+            .unwrap();
         work_store.activate_account(&account).unwrap();
-        let mut personal_store = SqliteStore::open(personal.database()).unwrap();
+        let mut personal_store = StorageBundle::open_for_database(personal.database())
+            .unwrap()
+            .open_profiles()
+            .unwrap();
         let mut work = ProfileNotifications::new(work);
         let mut personal = ProfileNotifications::new(personal);
         let notice = |gate: &mut ProfileNotifications, key, summary| {
