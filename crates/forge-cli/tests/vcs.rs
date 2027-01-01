@@ -60,7 +60,11 @@ fn init_git_repo(dir: &Path) -> (String, String) {
         &[
             "commit",
             "-m",
-            "base commit ghp_123456789012345678901234567890123456",
+            concat!(
+                "base commit ",
+                "ghp_",
+                "123456789012345678901234567890123456"
+            ),
         ],
     );
     let base = git(dir, &["rev-parse", "HEAD"]);
@@ -71,6 +75,7 @@ fn init_git_repo(dir: &Path) -> (String, String) {
     (base, head)
 }
 
+#[cfg(unix)]
 fn mock_script(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../forge-git/tests")
@@ -124,7 +129,7 @@ fn sup_vcs_queries_plain_git_read_only_and_leaves_repo_byte_identical() {
     assert_eq!(json["ok"], true);
     assert_eq!(json["data"]["vcs"], "git");
     let stdout_str = String::from_utf8_lossy(&out.stdout);
-    assert!(!stdout_str.contains("ghp_123456789012345678901234567890123456"));
+    assert!(!stdout_str.contains(concat!("ghp_", "123456789012345678901234567890123456")));
 
     // Agent runs, undo-explain, link-suggestions (both JSON and text)
     for sub in ["agent-runs", "undo-explain", "link-suggestions"] {

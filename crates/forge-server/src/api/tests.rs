@@ -843,11 +843,9 @@ fn vcs_routes_query_bound_repo_and_reject_writes_or_unauthenticated_requests() {
     run_git(&["init", "-b", "main"]);
     std::fs::write(repo.path().join("README.md"), "hello\n").unwrap();
     run_git(&["add", "README.md"]);
-    run_git(&[
-        "commit",
-        "-m",
-        "initial commit ghp_123456789012345678901234567890123456",
-    ]);
+    let fake_token = concat!("ghp_", "123456789012345678901234567890123456");
+    let commit_msg = format!("initial commit {fake_token}");
+    run_git(&["commit", "-m", &commit_msg]);
 
     let server =
         Server::bind_with_repo("127.0.0.1:0".parse().unwrap(), db.0.clone(), repo.path()).unwrap();
@@ -878,7 +876,7 @@ fn vcs_routes_query_bound_repo_and_reject_writes_or_unauthenticated_requests() {
     assert_eq!(revs.len(), 1);
     let desc = revs[0]["description"].as_str().unwrap();
     assert!(desc.contains("initial commit"));
-    assert!(!desc.contains("ghp_123456789012345678901234567890123456"));
+    assert!(!desc.contains(fake_token));
 
     // Agent runs, undo-explain, and change-links degrade gracefully in plain Git.
     let runs = get(&server, "/api/v1/vcs/agent-runs");

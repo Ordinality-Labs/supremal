@@ -453,6 +453,7 @@ fn builds_and_serializes_200_rows_under_budget() {
 
 #[test]
 fn vcs_view_serves_redacted_snapshot_and_live_bound_repo() {
+    let fake_token = concat!("ghp_", "123456789012345678901234567890123456");
     let mut fixture = snapshot();
     fixture["vcs"] = json!({
         "data_status": "ready",
@@ -460,7 +461,7 @@ fn vcs_view_serves_redacted_snapshot_and_live_bound_repo() {
         "agent_runs": [{
             "run_id": "run-7",
             "status": "succeeded",
-            "workload": "fix ghp_123456789012345678901234567890123456",
+            "workload": format!("fix {fake_token}"),
             "started_at": "2026-01-01T00:00:00Z",
             "ended_at": "2026-01-01T00:01:00Z",
             "undone": false,
@@ -489,7 +490,7 @@ fn vcs_view_serves_redacted_snapshot_and_live_bound_repo() {
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     assert!(response.contains("run-7"));
     assert!(response.contains("origin/main"));
-    assert!(!response.contains("ghp_123456789012345678901234567890123456"));
+    assert!(!response.contains(fake_token));
 
     // Unauthenticated request fails with 401.
     let unauth = request(&server, "/api/v1/views/vcs", "");

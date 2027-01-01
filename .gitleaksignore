@@ -1,0 +1,9 @@
+# Synthetic dummy test tokens (replaced with concat! in follow-up commit)
+92fa922b5a09d551400e664d16fbdbfdbfb18e95:crates/forge-cli/tests/vcs.rs:github-pat:63
+92fa922b5a09d551400e664d16fbdbfdbfb18e95:crates/forge-cli/tests/vcs.rs:github-pat:127
+92fa922b5a09d551400e664d16fbdbfdbfb18e95:crates/forge-server/src/api/tests.rs:github-pat:849
+92fa922b5a09d551400e664d16fbdbfdbfb18e95:crates/forge-server/src/api/tests.rs:github-pat:881
+92fa922b5a09d551400e664d16fbdbfdbfb18e95:crates/forge-server/src/mcp.rs:github-pat:1005
+92fa922b5a09d551400e664d16fbdbfdbfb18e95:crates/forge-server/src/mcp.rs:github-pat:1016
+92fa922b5a09d551400e664d16fbdbfdbfb18e95:crates/forge-server/src/web/tests.rs:github-pat:463
+92fa922b5a09d551400e664d16fbdbfdbfb18e95:crates/forge-server/src/web/tests.rs:github-pat:492
