@@ -54,6 +54,7 @@ impl Fault {
 pub(crate) struct Request {
     pub method: String,
     pub target: String,
+    pub version: u8,
     headers: BTreeMap<String, String>,
 }
 
@@ -112,6 +113,7 @@ impl Request {
         let request = Self {
             method: request.method.expect("complete request method").to_owned(),
             target: target.to_owned(),
+            version: request.version.unwrap_or(0),
             headers: fields,
         };
         if request.header("transfer-encoding").is_some() || request.header("expect").is_some() {

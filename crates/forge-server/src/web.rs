@@ -1,9 +1,10 @@
 //! Embedded forge views and local repository management.
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use forge_core::trunk::{CheckVerdict, TrunkHealth};
 use serde_json::{Value, json};
@@ -23,6 +24,9 @@ const MESSAGES: &str = include_str!("../../../web/messages.js");
 const SCRIPT: &str = include_str!("../../../web/app.js");
 const CSP: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_CONNECTIONS: usize = 32;
+const MAX_HEAD: usize = 8192;
+const MAX_REQUESTS_PER_CONNECTION: usize = 128;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum DataStatus {
@@ -305,17 +309,68 @@ impl WebServer {
     }
 
     pub fn serve(&self) -> io::Result<()> {
-        for stream in self.listener.incoming() {
-            // A malformed or disconnected client must not stop the listener.
-            let _ = self.handle(stream?);
-        }
-        Ok(())
+        self.serve_limit(None)
+    }
+
+    fn serve_limit(&self, max_accepts: Option<usize>) -> io::Result<()> {
+        let (tx, rx) = mpsc::sync_channel::<TcpStream>(MAX_CONNECTIONS);
+        let rx = Mutex::new(rx);
+        std::thread::scope(|scope| {
+            for _ in 0..MAX_CONNECTIONS {
+                scope.spawn(|| {
+                    loop {
+                        let stream = {
+                            let guard = rx.lock().unwrap_or_else(|poison| poison.into_inner());
+                            guard.recv()
+                        };
+                        let Ok(stream) = stream else {
+                            break;
+                        };
+                        // A malformed or disconnected client must not stop a worker.
+                        let _ = self.handle(stream);
+                    }
+                });
+            }
+            let mut accepted = 0usize;
+            let result = loop {
+                if max_accepts.is_some_and(|limit| accepted >= limit) {
+                    break Ok(());
+                }
+                match self.listener.accept() {
+                    Ok((stream, peer)) => {
+                        accepted += 1;
+                        if !peer.ip().is_loopback() {
+                            continue;
+                        }
+                        if tx.send(stream).is_err() {
+                            break Ok(());
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => break Err(error),
+                }
+            };
+            drop(tx);
+            result
+        })
     }
 
     fn handle(&self, mut stream: TcpStream) -> io::Result<()> {
+        let _ = stream.set_nodelay(true);
         stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
-        let response = match Request::head(&mut stream) {
-            Ok((request, buffered)) => match self.authorize(&request) {
+        let mut buffer = Vec::new();
+        for handled in 0..MAX_REQUESTS_PER_CONNECTION {
+            let request = match read_head(&mut stream, &mut buffer) {
+                HeadRead::Request(request) => request,
+                HeadRead::Closed => return Ok(()),
+                HeadRead::Error(response) => {
+                    return self.write_response(&mut stream, response, false);
+                }
+            };
+            let client_wants_keep_alive =
+                request.version == 1 && !connection_has_token(&request, "close");
+            let has_body = has_body_framing(&request);
+            let response = match self.authorize(&request) {
                 Err(response) => response,
                 Ok(()) => {
                     let (path, query) = request
@@ -325,6 +380,7 @@ impl WebServer {
                     if let Some(db) = &self.database
                         && let Some(route) = hosted_repo::route(&request.method, path)
                     {
+                        let buffered = std::mem::take(&mut buffer);
                         let result = route.and_then(|route| {
                             hosted_repo::reply(
                                 route,
@@ -344,13 +400,31 @@ impl WebServer {
                     }
                     self.view(&request)
                 }
-            },
-            Err(error) => Self::head_error(error),
-        };
+            };
+            let reusable_status = matches!(response.0, "200 OK" | "303 See Other");
+            let keep_alive = reusable_status
+                && client_wants_keep_alive
+                && !has_body
+                && handled + 1 < MAX_REQUESTS_PER_CONNECTION;
+            self.write_response(&mut stream, response, keep_alive)?;
+            if !keep_alive {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_response(
+        &self,
+        stream: &mut TcpStream,
+        response: Response<'_>,
+        keep_alive: bool,
+    ) -> io::Result<()> {
         let (status, content_type, body, start_session) = response;
+        let connection = if keep_alive { "keep-alive" } else { "close" };
         write!(
             stream,
-            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nContent-Security-Policy: {CSP}\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\n",
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nContent-Security-Policy: {CSP}\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: {connection}\r\n",
             body.len()
         )?;
         if start_session {
@@ -477,3 +551,83 @@ const UNAUTHORIZED: Response<'static> = (
     "Open the Supremal URL printed at startup.",
     false,
 );
+
+enum HeadRead {
+    Request(Request),
+    Closed,
+    Error(Response<'static>),
+}
+
+fn read_head(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> HeadRead {
+    let start = Instant::now();
+    let mut chunk = [0u8; 1024];
+    loop {
+        if !buffer.is_empty() {
+            match Request::parse_head(buffer) {
+                Ok(Some((request, end))) => {
+                    buffer.drain(..end);
+                    return HeadRead::Request(request);
+                }
+                Ok(None) => {}
+                Err(error) => return HeadRead::Error(WebServer::head_error(error)),
+            }
+        }
+        let remaining_bytes = MAX_HEAD.saturating_sub(buffer.len());
+        if remaining_bytes == 0 {
+            return HeadRead::Error(BAD_REQUEST);
+        }
+        let remaining_time = REQUEST_TIMEOUT.saturating_sub(start.elapsed());
+        if remaining_time.is_zero() {
+            return if buffer.is_empty() {
+                HeadRead::Closed
+            } else {
+                HeadRead::Error(BAD_REQUEST)
+            };
+        }
+        if stream.set_read_timeout(Some(remaining_time)).is_err() {
+            return HeadRead::Closed;
+        }
+        let capacity = chunk.len().min(remaining_bytes);
+        match stream.read(&mut chunk[..capacity]) {
+            Ok(0) => {
+                return if buffer.is_empty() {
+                    HeadRead::Closed
+                } else {
+                    HeadRead::Error(BAD_REQUEST)
+                };
+            }
+            Ok(count) => buffer.extend_from_slice(&chunk[..count]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return if buffer.is_empty() {
+                    HeadRead::Closed
+                } else {
+                    HeadRead::Error(BAD_REQUEST)
+                };
+            }
+            Err(_) => return HeadRead::Closed,
+        }
+    }
+}
+
+fn connection_has_token(request: &Request, token: &str) -> bool {
+    request.header("connection").is_some_and(|value| {
+        value
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case(token))
+    })
+}
+
+fn has_body_framing(request: &Request) -> bool {
+    if request.header("transfer-encoding").is_some() {
+        return true;
+    }
+    request
+        .header("content-length")
+        .is_some_and(|value| !matches!(value.trim().parse::<u64>(), Ok(0)))
+}

@@ -154,7 +154,7 @@ fn web_request(server: &WebServer, method: &str, path: &str, headers: &str, body
             .unwrap();
         write!(
             stream,
-            "{method} {path} HTTP/1.1\r\nHost: {address}\r\n{headers}\r\n{body}"
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n{headers}\r\n{body}"
         )
         .unwrap();
         let mut response = String::new();
@@ -449,4 +449,222 @@ fn builds_and_serializes_200_rows_under_budget() {
         p95 < Duration::from_secs(1),
         "200-row build and serialization p95: {p95:?}"
     );
+}
+
+fn read_http_response(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> (String, String) {
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos;
+        }
+        let read = stream.read(&mut chunk).unwrap();
+        assert!(read > 0, "unexpected EOF while reading response headers");
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+    let head = String::from_utf8(buffer[..head_end].to_vec()).unwrap();
+    let content_length: usize = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().unwrap())
+        })
+        .unwrap();
+    let total_len = head_end + 4 + content_length;
+    while buffer.len() < total_len {
+        let read = stream.read(&mut chunk).unwrap();
+        assert!(read > 0, "unexpected EOF while reading response body");
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+    let body = String::from_utf8(buffer[head_end + 4..total_len].to_vec()).unwrap();
+    buffer.drain(..total_len);
+    (head, body)
+}
+
+#[test]
+fn idle_connection_does_not_block_concurrent_get() {
+    let server = WebServer::bind(0, &Views::default()).unwrap();
+    let address = server.listener.local_addr().unwrap();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            server.serve_limit(Some(2)).unwrap();
+        });
+        let idle = TcpStream::connect(address).unwrap();
+        let mut active = TcpStream::connect(address).unwrap();
+        active
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let start = Instant::now();
+        write!(
+            active,
+            "GET / HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            server.session_token()
+        )
+        .unwrap();
+        let mut response = String::new();
+        active.read_to_string(&mut response).unwrap();
+        let elapsed = start.elapsed();
+        drop(idle);
+        worker.join().unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(response.contains("\r\nConnection: close\r\n"));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "concurrent GET / stalled behind idle socket: {elapsed:?}"
+        );
+    });
+}
+
+#[test]
+fn keep_alive_reuses_single_socket_across_multiple_requests() {
+    let server = WebServer::bind(0, &Views::default()).unwrap();
+    let address = server.listener.local_addr().unwrap();
+    let token = server.session_token();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            server.serve_limit(Some(1)).unwrap();
+        });
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buffer = Vec::new();
+
+        // 1. Session bootstrap 303 should stay open on HTTP/1.1.
+        write!(
+            stream,
+            "GET /?token={token} HTTP/1.1\r\nHost: {address}\r\n\r\n"
+        )
+        .unwrap();
+        let (head1, body1) = read_http_response(&mut stream, &mut buffer);
+        assert!(head1.starts_with("HTTP/1.1 303 See Other\r\n"));
+        assert!(head1.lines().any(|line| line == "Connection: keep-alive"));
+        assert!(body1.is_empty());
+
+        let cookie = format!("sup_session_{}={token}", server.port);
+        // 2 & 3. Pipelined requests on the same socket should preserve unread bytes in buffer.
+        write!(
+            stream,
+            "GET / HTTP/1.1\r\nHost: {address}\r\nCookie: {cookie}\r\n\r\n\
+             GET /app.js HTTP/1.1\r\nHost: {address}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let (head2, body2) = read_http_response(&mut stream, &mut buffer);
+        assert!(head2.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(head2.lines().any(|line| line == "Connection: keep-alive"));
+        assert_eq!(body2, INDEX);
+
+        let (head3, body3) = read_http_response(&mut stream, &mut buffer);
+        assert!(head3.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(head3.lines().any(|line| line == "Connection: close"));
+        assert_eq!(body3, SCRIPT);
+
+        let mut trailing = Vec::new();
+        assert_eq!(stream.read_to_end(&mut trailing).unwrap(), 0);
+        worker.join().unwrap();
+    });
+}
+
+#[test]
+fn keep_alive_closes_on_error_http10_nonzero_content_length_and_request_cap() {
+    let server = WebServer::bind(0, &Views::default()).unwrap();
+    let address = server.listener.local_addr().unwrap();
+    let auth = format!("Authorization: Bearer {}", server.session_token());
+
+    // HTTP/1.0 closes after one response.
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| server.serve_limit(Some(1)).unwrap());
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            stream,
+            "GET / HTTP/1.0\r\nHost: {address}\r\n{auth}\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(response.contains("\r\nConnection: close\r\n"));
+        worker.join().unwrap();
+    });
+
+    // Error responses close even on HTTP/1.1 without Connection: close.
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| server.serve_limit(Some(1)).unwrap());
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            stream,
+            "GET /missing HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 404 Not Found\r\n"));
+        assert!(response.contains("\r\nConnection: close\r\n"));
+        worker.join().unwrap();
+    });
+
+    // Content-Length: 0 stays open; non-zero Content-Length closes.
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| server.serve_limit(Some(1)).unwrap());
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buffer = Vec::new();
+        write!(
+            stream,
+            "GET / HTTP/1.1\r\nHost: {address}\r\n{auth}\r\nContent-Length: 0\r\n\r\n"
+        )
+        .unwrap();
+        let (head1, _) = read_http_response(&mut stream, &mut buffer);
+        assert!(head1.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(head1.lines().any(|line| line == "Connection: keep-alive"));
+
+        write!(
+            stream,
+            "GET / HTTP/1.1\r\nHost: {address}\r\n{auth}\r\nContent-Length: 4\r\n\r\nbody"
+        )
+        .unwrap();
+        let (head2, _) = read_http_response(&mut stream, &mut buffer);
+        assert!(head2.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(head2.lines().any(|line| line == "Connection: close"));
+        let mut trailing = Vec::new();
+        assert_eq!(stream.read_to_end(&mut trailing).unwrap(), 0);
+        worker.join().unwrap();
+    });
+
+    // Per-connection request cap closes on the final allowed request.
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| server.serve_limit(Some(1)).unwrap());
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buffer = Vec::new();
+        for index in 0..MAX_REQUESTS_PER_CONNECTION {
+            write!(
+                stream,
+                "GET /api/v1/views/landing HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n\r\n"
+            )
+            .unwrap();
+            let (head, _) = read_http_response(&mut stream, &mut buffer);
+            assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
+            if index + 1 < MAX_REQUESTS_PER_CONNECTION {
+                assert!(head.lines().any(|line| line == "Connection: keep-alive"));
+            } else {
+                assert!(head.lines().any(|line| line == "Connection: close"));
+            }
+        }
+        let mut trailing = Vec::new();
+        assert_eq!(stream.read_to_end(&mut trailing).unwrap(), 0);
+        worker.join().unwrap();
+    });
 }
