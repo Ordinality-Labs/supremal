@@ -216,6 +216,7 @@ impl SqliteStore {
                 path.display()
             )));
         }
+        crate::migrations::probe_schema_version_readonly(path)?;
         set_marker(path, at_ms, operator, reason)?;
         let _fence = exclusive_fence(path)?;
         // A concurrent resume may have cleared the first marker.
@@ -285,15 +286,10 @@ impl SqliteStore {
 
     fn stop_connection(path: &Path) -> Result<Connection, StoreError> {
         Self::descriptor().validate()?;
+        crate::migrations::probe_schema_version_readonly(path)?;
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         conn.busy_timeout(Duration::from_millis(25))?;
-        let found = crate::migrations::read_user_version(&conn)?;
-        if found > crate::CURRENT_SCHEMA_VERSION {
-            return Err(StoreError::SchemaTooNew {
-                found,
-                supported: crate::CURRENT_SCHEMA_VERSION,
-            });
-        }
+        crate::migrations::validate_schema_version(&conn)?;
         Ok(conn)
     }
 

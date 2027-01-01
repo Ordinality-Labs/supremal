@@ -18,7 +18,11 @@ use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde_json::{Map, Value, json};
 
-use crate::migrations::{CURRENT_SCHEMA_VERSION, MIRROR_SCHEMA_VERSION, read_user_version};
+use crate::migrations::{
+    BUDGET_SCHEMA_VERSION, CI_EVIDENCE_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION,
+    DISPATCH_RUNS_SCHEMA_VERSION, MIRROR_SCHEMA_VERSION, RESULT_APPLICABILITY_SCHEMA_VERSION,
+    REVIEW_SCHEMA_VERSION, validate_schema_version,
+};
 use crate::mirror::mirror_repository_name;
 use crate::roles::{FileDigest, FileStore};
 use crate::{
@@ -30,6 +34,7 @@ pub const EXPORT_FORMAT_VERSION: &str = "supremal.export.v1";
 
 struct TableSpec {
     name: &'static str,
+    introduced_in: u32,
     columns: &'static [&'static str],
     order_by: &'static str,
     autoincrement_col: Option<&'static str>,
@@ -43,6 +48,7 @@ struct TableSpec {
 const EXPORT_TABLES: &[TableSpec] = &[
     TableSpec {
         name: "observations",
+        introduced_in: 1,
         columns: &[
             "seq",
             "provider",
@@ -59,12 +65,14 @@ const EXPORT_TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "view_meta",
+        introduced_in: 1,
         columns: &["singleton", "view_version", "last_observation_seq"],
         order_by: "singleton",
         autoincrement_col: None,
     },
     TableSpec {
         name: "actions",
+        introduced_in: 1,
         columns: &[
             "id",
             "idempotency_key",
@@ -83,6 +91,7 @@ const EXPORT_TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "action_grants",
+        introduced_in: 4,
         columns: &[
             "id",
             "actor",
@@ -100,6 +109,7 @@ const EXPORT_TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "action_log",
+        introduced_in: 4,
         columns: &[
             "seq",
             "action_id",
@@ -119,84 +129,98 @@ const EXPORT_TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "view_repositories",
+        introduced_in: 1,
         columns: &["id", "source_seq", "payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "view_changes",
+        introduced_in: 1,
         columns: &["id", "source_seq", "payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "view_revisions",
+        introduced_in: 1,
         columns: &["id", "source_seq", "payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "view_proposals",
+        introduced_in: 1,
         columns: &["id", "source_seq", "payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "view_candidates",
+        introduced_in: 1,
         columns: &["id", "source_seq", "payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "view_checks",
+        introduced_in: 1,
         columns: &["id", "source_seq", "payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "view_verdicts",
+        introduced_in: 1,
         columns: &["id", "source_seq", "payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "view_attempts",
+        introduced_in: 1,
         columns: &["id", "source_seq", "payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "view_incidents",
+        introduced_in: 1,
         columns: &["id", "source_seq", "payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "view_landings",
+        introduced_in: 1,
         columns: &["id", "source_seq", "payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "view_grants",
+        introduced_in: 1,
         columns: &["id", "source_seq", "payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "view_claims",
+        introduced_in: 1,
         columns: &["id", "source_seq", "payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "queue_pauses",
+        introduced_in: 5,
         columns: &["repository", "deadline_ms", "reason", "host_paused_at"],
         order_by: "repository",
         autoincrement_col: None,
     },
     TableSpec {
         name: "delegations",
+        introduced_in: 6,
         columns: &[
             "id",
             "agent",
@@ -214,6 +238,7 @@ const EXPORT_TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "claims",
+        introduced_in: 6,
         columns: &[
             "id",
             "scope",
@@ -230,12 +255,14 @@ const EXPORT_TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "incident_attempts",
+        introduced_in: 6,
         columns: &["repository", "target", "attempts"],
         order_by: "repository, target",
         autoincrement_col: None,
     },
     TableSpec {
         name: "claim_takeovers",
+        introduced_in: 6,
         columns: &[
             "seq",
             "claim_id",
@@ -249,6 +276,7 @@ const EXPORT_TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "automation_state",
+        introduced_in: 7,
         columns: &[
             "singleton",
             "stopped",
@@ -263,18 +291,21 @@ const EXPORT_TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "profile_accounts",
+        introduced_in: 9,
         columns: &["id", "provider", "instance", "active"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "repository_bindings",
+        introduced_in: 9,
         columns: &["provider", "instance", "repository", "account"],
         order_by: "provider, instance, repository",
         autoincrement_col: None,
     },
     TableSpec {
         name: "credential_refs",
+        introduced_in: 12,
         columns: &[
             "id",
             "provider",
@@ -294,18 +325,21 @@ const EXPORT_TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "review_items",
+        introduced_in: REVIEW_SCHEMA_VERSION,
         columns: &["provider", "instance", "account", "id", "payload"],
         order_by: "provider, instance, account, id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "review_drafts",
+        introduced_in: REVIEW_SCHEMA_VERSION,
         columns: &["id", "payload"],
         order_by: "id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "ci_results",
+        introduced_in: CI_EVIDENCE_SCHEMA_VERSION,
         columns: &[
             "seq",
             "provider",
@@ -327,12 +361,14 @@ const EXPORT_TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "check_input_declarations",
+        introduced_in: RESULT_APPLICABILITY_SCHEMA_VERSION,
         columns: &["check_name", "declaration", "history", "reuse_enabled"],
         order_by: "check_name",
         autoincrement_col: None,
     },
     TableSpec {
         name: "result_reuse_log",
+        introduced_in: RESULT_APPLICABILITY_SCHEMA_VERSION,
         columns: &[
             "seq",
             "check_name",
@@ -346,12 +382,14 @@ const EXPORT_TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "api_events",
+        introduced_in: 8,
         columns: &["seq", "kind", "source_seq"],
         order_by: "seq",
         autoincrement_col: Some("seq"),
     },
     TableSpec {
         name: "dispatched_runs",
+        introduced_in: DISPATCH_RUNS_SCHEMA_VERSION,
         columns: &[
             "id",
             "idempotency_key",
@@ -375,6 +413,7 @@ const EXPORT_TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "spending_budgets",
+        introduced_in: BUDGET_SCHEMA_VERSION,
         columns: &[
             "id",
             "period",
@@ -389,12 +428,14 @@ const EXPORT_TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "spending_credits",
+        introduced_in: BUDGET_SCHEMA_VERSION,
         columns: &["provider", "account", "balance", "expires_at_ms"],
         order_by: "provider, account",
         autoincrement_col: None,
     },
     TableSpec {
         name: "spending_jobs",
+        introduced_in: BUDGET_SCHEMA_VERSION,
         columns: &[
             "id",
             "day",
@@ -420,6 +461,7 @@ const EXPORT_TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "repository_mirrors",
+        introduced_in: MIRROR_SCHEMA_VERSION,
         columns: &[
             "repo_id",
             "direction",
@@ -442,6 +484,7 @@ const EXPORT_TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "mirror_retained_commits",
+        introduced_in: MIRROR_SCHEMA_VERSION,
         columns: &[
             "id",
             "repo_id",
@@ -457,18 +500,12 @@ const EXPORT_TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "mirror_remote_refs",
+        introduced_in: MIRROR_SCHEMA_VERSION,
         columns: &["repo_id", "ref_name", "last_known_oid"],
         order_by: "repo_id, ref_name",
         autoincrement_col: None,
     },
 ];
-
-fn mirror_table(name: &str) -> bool {
-    matches!(
-        name,
-        "repository_mirrors" | "mirror_retained_commits" | "mirror_remote_refs"
-    )
-}
 
 /// Source paths to include in an export bundle.
 #[derive(Debug, Clone)]
@@ -998,13 +1035,7 @@ pub fn export_bundle(
     // 1. Open SQLite read-only and pin a single consistent WAL snapshot transaction.
     let conn = Connection::open_with_flags(&source.database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    let schema_version = read_user_version(&conn)?;
-    if schema_version > CURRENT_SCHEMA_VERSION {
-        return Err(StoreError::SchemaTooNew {
-            found: schema_version,
-            supported: CURRENT_SCHEMA_VERSION,
-        });
-    }
+    let schema_version = validate_schema_version(&conn)?;
 
     let tx = conn.unchecked_transaction()?;
     // Execute a read immediately so SQLite pins the WAL read snapshot before any table reads.
@@ -1266,11 +1297,11 @@ pub fn verify_bundle(bundle_dir: impl AsRef<Path>) -> Result<ExportManifest, Sto
         }
     }
 
-    // Verify all required record tables are present and counts match manifest.counts.
+    // Verify all required record tables for manifest.schema_version are present
+    // and counts match manifest.counts.
     for spec in EXPORT_TABLES {
         let rel = format!("records/{}.jsonl", spec.name);
-        if manifest.schema_version < MIRROR_SCHEMA_VERSION
-            && mirror_table(spec.name)
+        if manifest.schema_version < spec.introduced_in
             && !record_parts.contains_key(spec.name)
             && !manifest.counts.tables.contains_key(spec.name)
         {
@@ -1409,7 +1440,7 @@ pub fn restore_bundle(
 
     // Clear the default seeded automation_state row if the bundle has one.
     let automation_path = bundle_dir.join("records/automation_state.jsonl");
-    if fs::metadata(&automation_path)?.len() > 0 {
+    if automation_path.try_exists()? && fs::metadata(&automation_path)?.len() > 0 {
         tx.execute("DELETE FROM automation_state", [])?;
     }
 
@@ -1417,8 +1448,7 @@ pub fn restore_bundle(
         if spec.name == "api_events" {
             continue;
         }
-        if manifest.schema_version < MIRROR_SCHEMA_VERSION
-            && mirror_table(spec.name)
+        if manifest.schema_version < spec.introduced_in
             && !manifest.counts.tables.contains_key(spec.name)
         {
             continue;
@@ -1427,9 +1457,13 @@ pub fn restore_bundle(
         import_table_jsonl(&tx, &bundle_dir.join(&rel), &rel, spec)?;
     }
 
-    // Replace trigger-generated api_events with the exact exported api_events rows.
-    tx.execute("DELETE FROM api_events", [])?;
-    if let Some(api_spec) = find_table_spec("api_events") {
+    // Replace trigger-generated api_events with the exact exported api_events rows
+    // when the bundle includes api_events.
+    if let Some(api_spec) = find_table_spec("api_events")
+        && (manifest.schema_version >= api_spec.introduced_in
+            || manifest.counts.tables.contains_key("api_events"))
+    {
+        tx.execute("DELETE FROM api_events", [])?;
         import_table_jsonl(
             &tx,
             &bundle_dir.join("records/api_events.jsonl"),
@@ -1561,15 +1595,15 @@ pub fn restore_bundle(
         restored_git_refs,
     )?;
     let mut expected_counts = manifest.counts.clone();
-    if manifest.schema_version < MIRROR_SCHEMA_VERSION {
-        for spec in EXPORT_TABLES.iter().filter(|spec| mirror_table(spec.name)) {
+    for spec in EXPORT_TABLES {
+        if manifest.schema_version < spec.introduced_in {
             expected_counts
                 .tables
                 .entry(spec.name.to_owned())
                 .or_insert(0);
         }
     }
-    // Pre-v7 databases did not have `automation_state`, whereas the restored v15 schema
+    // Pre-v7 databases did not have `automation_state`, whereas the restored schema
     // seeds the default singleton row (`stopped = 0`).
     if manifest.schema_version < 7
         && expected_counts.tables.get("automation_state").copied() == Some(0)
@@ -1577,6 +1611,23 @@ pub fn restore_bundle(
         expected_counts
             .tables
             .insert("automation_state".to_owned(), 1);
+    }
+    // Pre-v8 databases did not have `api_events`; triggers backfill one row per
+    // imported observation and action_log row when `api_events` was omitted.
+    if manifest.schema_version < 8 && !manifest.counts.tables.contains_key("api_events") {
+        let backfilled = expected_counts
+            .tables
+            .get("observations")
+            .copied()
+            .unwrap_or(0)
+            + expected_counts
+                .tables
+                .get("action_log")
+                .copied()
+                .unwrap_or(0);
+        expected_counts
+            .tables
+            .insert("api_events".to_owned(), backfilled);
     }
     let inventory_matched = inventory == expected_counts;
     if !inventory_matched {

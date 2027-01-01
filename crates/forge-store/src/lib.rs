@@ -25,6 +25,7 @@ mod rehearsal;
 pub mod result_applicability;
 pub mod review;
 pub mod roles;
+pub mod rollback;
 pub mod runner;
 pub mod runner_report;
 mod sha256;
@@ -58,13 +59,13 @@ pub(crate) enum WriteBoundary {
 }
 
 /// Exclusive OS file lock held for the lifetime of a writer [`SqliteStore`].
-struct WriterLock {
+pub(crate) struct WriterLock {
     _file: File,
     _path: PathBuf,
 }
 
 impl WriterLock {
-    fn acquire(db_path: &Path) -> Result<Self, StoreError> {
+    pub(crate) fn acquire(db_path: &Path) -> Result<Self, StoreError> {
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -115,19 +116,12 @@ impl SqliteStore {
         let timeout = Duration::from_secs(5);
         let started = Instant::now();
         loop {
-            if path.exists() {
+            if migrations::probe_schema_version_readonly(path)? == Some(CURRENT_SCHEMA_VERSION) {
                 let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
                 conn.busy_timeout(timeout)?;
-                let found = migrations::read_user_version(&conn)?;
-                if found == CURRENT_SCHEMA_VERSION {
+                if migrations::validate_schema_version(&conn)? == CURRENT_SCHEMA_VERSION {
                     conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
                     return Ok(conn);
-                }
-                if found > CURRENT_SCHEMA_VERSION {
-                    return Err(StoreError::SchemaTooNew {
-                        found,
-                        supported: CURRENT_SCHEMA_VERSION,
-                    });
                 }
             }
             match Self::open(path) {
@@ -150,6 +144,11 @@ impl SqliteStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::descriptor().validate()?;
         let path = path.as_ref().to_path_buf();
+
+        // Probe read-only before touching directories, locks, or WAL state so a
+        // newer-schema database causes zero filesystem changes.
+        migrations::probe_schema_version_readonly(&path)?;
+
         #[cfg(unix)]
         let profile = profile::Profile::from_database(&path);
         #[cfg(unix)]
@@ -158,18 +157,9 @@ impl SqliteStore {
         }
         let writer_lock = WriterLock::acquire(&path)?;
 
-        // Check version read-only first when the file already exists so a newer
-        // database is never touched (not even WAL headers or backups).
-        if path.exists() && std::fs::metadata(&path)?.len() > 0 {
-            let probe = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            let found = migrations::read_user_version(&probe)?;
-            if found > CURRENT_SCHEMA_VERSION {
-                return Err(StoreError::SchemaTooNew {
-                    found,
-                    supported: CURRENT_SCHEMA_VERSION,
-                });
-            }
-        }
+        // Re-probe under the writer lock in case another process upgraded the
+        // database between the initial probe and lock acquisition.
+        migrations::probe_schema_version_readonly(&path)?;
 
         #[cfg(unix)]
         if let Some(profile) = &profile {
@@ -201,13 +191,7 @@ impl SqliteStore {
         Self::descriptor().validate()?;
         let path = path.as_ref().to_path_buf();
         let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let found = migrations::read_user_version(&conn)?;
-        if found > CURRENT_SCHEMA_VERSION {
-            return Err(StoreError::SchemaTooNew {
-                found,
-                supported: CURRENT_SCHEMA_VERSION,
-            });
-        }
+        migrations::validate_schema_version(&conn)?;
         Ok(Self {
             conn,
             path,

@@ -1,8 +1,9 @@
 //! Numbered SQLite migrations with pre-migration backups.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 
 use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
@@ -16,7 +17,7 @@ const PUSH_SCHEMA_VERSION: u32 = 21;
 pub(crate) const RATE_BUDGET_SCHEMA_VERSION: u32 = 20;
 pub(crate) const RUNNER_REPORT_SCHEMA_VERSION: u32 = 19;
 pub(crate) const RUNNER_SCHEMA_VERSION: u32 = 18;
-const BUDGET_SCHEMA_VERSION: u32 = 17;
+pub(crate) const BUDGET_SCHEMA_VERSION: u32 = 17;
 pub(crate) const DISPATCH_RUNS_SCHEMA_VERSION: u32 = 16;
 pub(crate) const RESULT_APPLICABILITY_SCHEMA_VERSION: u32 = 15;
 pub(crate) const CI_EVIDENCE_SCHEMA_VERSION: u32 = 14;
@@ -26,6 +27,140 @@ pub(crate) const REVIEW_SCHEMA_VERSION: u32 = 13;
 pub(crate) fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
     let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     Ok(version)
+}
+
+fn wal_sidecar_path(db_path: &Path) -> PathBuf {
+    let mut os: OsString = db_path.as_os_str().to_os_string();
+    os.push("-wal");
+    PathBuf::from(os)
+}
+
+fn sqlite_readonly_immutable_uri(path: &Path) -> Option<String> {
+    let raw = path.to_str()?;
+    let normalized = if cfg!(windows) {
+        raw.replace('\\', "/")
+    } else {
+        raw.to_owned()
+    };
+    let mut encoded = String::with_capacity(normalized.len() + 32);
+    if cfg!(windows) && normalized.as_bytes().get(1) == Some(&b':') {
+        encoded.push_str("file:///");
+    } else {
+        encoded.push_str("file:");
+    }
+    for ch in normalized.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3f"),
+            '#' => encoded.push_str("%23"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    Some(encoded)
+}
+
+/// Open an existing SQLite database read-only without creating `-wal` or `-shm`
+/// sidecars when no WAL file is present.
+pub(crate) fn open_readonly_no_sidecars(path: &Path) -> Result<Connection, StoreError> {
+    if !wal_sidecar_path(path).try_exists()?
+        && let Some(uri) = sqlite_readonly_immutable_uri(path)
+    {
+        return Ok(Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?);
+    }
+    Ok(Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?)
+}
+
+/// Validate `PRAGMA user_version` against `CURRENT_SCHEMA_VERSION` and check
+/// consistency with `schema_migrations`.
+pub(crate) fn validate_schema_version(conn: &Connection) -> Result<u32, StoreError> {
+    let user_version = read_user_version(conn)?;
+    if user_version > CURRENT_SCHEMA_VERSION {
+        return Err(StoreError::SchemaTooNew {
+            found: user_version,
+            supported: CURRENT_SCHEMA_VERSION,
+        });
+    }
+
+    let has_migrations_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'schema_migrations')",
+        [],
+        |row| row.get(0),
+    )?;
+
+    if has_migrations_table {
+        let max_recorded: Option<i64> =
+            conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })?;
+        match max_recorded {
+            Some(recorded_i64) => {
+                let recorded = u32::try_from(recorded_i64).map_err(|_| StoreError::Migration {
+                    version: user_version,
+                    message: format!(
+                        "schema version mismatch: schema_migrations contains out-of-range version {recorded_i64}"
+                    ),
+                })?;
+                if recorded > CURRENT_SCHEMA_VERSION {
+                    return Err(StoreError::SchemaTooNew {
+                        found: recorded,
+                        supported: CURRENT_SCHEMA_VERSION,
+                    });
+                }
+                if recorded != user_version {
+                    return Err(StoreError::Migration {
+                        version: user_version,
+                        message: format!(
+                            "schema version mismatch: PRAGMA user_version is {user_version} but schema_migrations records {recorded}"
+                        ),
+                    });
+                }
+            }
+            None => {
+                if user_version != 0 {
+                    return Err(StoreError::Migration {
+                        version: user_version,
+                        message: format!(
+                            "schema version mismatch: PRAGMA user_version is {user_version} but schema_migrations is empty"
+                        ),
+                    });
+                }
+            }
+        }
+    } else if user_version > 0 {
+        return Err(StoreError::Migration {
+            version: user_version,
+            message: format!(
+                "schema version mismatch: PRAGMA user_version is {user_version} but schema_migrations table is missing"
+            ),
+        });
+    }
+
+    Ok(user_version)
+}
+
+/// Probe an existing SQLite file read-only before any directory, lock, marker,
+/// or read-write open occurs.
+///
+/// Returns `Ok(None)` if the file does not exist yet, `Ok(Some(0))` if it is
+/// an empty placeholder file, or `Ok(Some(version))` after verifying
+/// `PRAGMA user_version` and `schema_migrations` consistency.
+pub(crate) fn probe_schema_version_readonly(path: &Path) -> Result<Option<u32>, StoreError> {
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Ok(Some(0));
+    }
+    let conn = open_readonly_no_sidecars(path)?;
+    validate_schema_version(&conn).map(Some)
 }
 
 /// Return the backup file path created before upgrading from `from_version`.
@@ -40,13 +175,7 @@ pub fn backup_path_for(db_path: &Path, from_version: u32) -> PathBuf {
 /// Apply all pending numbered migrations, creating a backup before each step on
 /// an existing database.
 pub(crate) fn migrate(conn: &mut Connection, db_path: &Path) -> Result<(), StoreError> {
-    let current = read_user_version(conn)?;
-    if current > CURRENT_SCHEMA_VERSION {
-        return Err(StoreError::SchemaTooNew {
-            found: current,
-            supported: CURRENT_SCHEMA_VERSION,
-        });
-    }
+    let current = validate_schema_version(conn)?;
 
     let mut version = current;
     while version < CURRENT_SCHEMA_VERSION {

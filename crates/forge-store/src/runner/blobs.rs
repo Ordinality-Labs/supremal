@@ -55,9 +55,13 @@ impl IsolatedBlobStore<'_> {
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(CacheLookupOutcome::Miss),
             Err(err) => return Err(err.into()),
         };
-        if let Some((expected, bytes)) = entry.split_at_checked(64)
-            && expected == sha256_hex(bytes).as_bytes()
-        {
+        let Some((expected, bytes)) = entry.split_at_checked(64) else {
+            return Ok(CacheLookupOutcome::Miss);
+        };
+        if !is_lowercase_hex_sha256(expected) {
+            return Ok(CacheLookupOutcome::Miss);
+        }
+        if expected == sha256_hex(bytes).as_bytes() {
             return Ok(CacheLookupOutcome::Hit(bytes.to_vec()));
         }
         match fs::remove_file(path) {
@@ -99,6 +103,10 @@ impl IsolatedBlobStore<'_> {
             .join(&self.cache_scope)
             .join(sha256_hex(key.as_bytes()))
     }
+}
+
+fn is_lowercase_hex_sha256(bytes: &[u8]) -> bool {
+    bytes.len() == 64 && bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn matches_reference(reference: &HashedBlobRef, bytes: &[u8]) -> bool {

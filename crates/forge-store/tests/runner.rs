@@ -457,7 +457,8 @@ fn corrupt_cache_is_removed_and_recomputation_produces_the_same_result() {
     let cache = fixture.0.join("store.db.runner-blobs").join("caches");
     let scope = fs::read_dir(cache).unwrap().next().unwrap().unwrap().path();
     let entry = scope.join(sha256_hex(b"build"));
-    fs::write(&entry, b"corrupted").unwrap();
+    let corrupt_v1 = format!("{}corrupted", "0".repeat(64));
+    fs::write(&entry, corrupt_v1.as_bytes()).unwrap();
     assert_eq!(
         blobs.lookup_cache("build").unwrap(),
         CacheLookupOutcome::CorruptFallbackToMiss
@@ -467,9 +468,19 @@ fn corrupt_cache_is_removed_and_recomputation_produces_the_same_result() {
         blobs.lookup_cache("build").unwrap(),
         CacheLookupOutcome::Miss
     );
-    fs::write(&entry, b"corrupted").unwrap();
+    fs::write(&entry, corrupt_v1.as_bytes()).unwrap();
     let recomputed = read_or_compute();
     assert_eq!(cached, recomputed);
+
+    // A file with a newer or unrecognized cache format header must be treated
+    // as a cache miss without deleting it.
+    let newer_header = b"SUPCACHE\x00\x02newer-format-payload";
+    fs::write(&entry, newer_header).unwrap();
+    assert_eq!(
+        blobs.lookup_cache("build").unwrap(),
+        CacheLookupOutcome::Miss
+    );
+    assert_eq!(fs::read(&entry).unwrap(), newer_header);
     let reference = HashedBlobRef {
         name: "output".into(),
         sha256: sha256_hex(&cached),

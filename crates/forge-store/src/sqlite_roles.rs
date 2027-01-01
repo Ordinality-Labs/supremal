@@ -180,6 +180,8 @@ impl SqliteRelationshipStore {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::descriptor().validate()?;
+        let path = path.as_ref();
+        crate::migrations::probe_schema_version_readonly(path)?;
         let conn = Connection::open(path)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS relationship_edges (
@@ -262,6 +264,8 @@ impl SqliteSearchStore {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::descriptor().validate()?;
+        let path = path.as_ref();
+        crate::migrations::probe_schema_version_readonly(path)?;
         let conn = Connection::open(path)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS search_documents (

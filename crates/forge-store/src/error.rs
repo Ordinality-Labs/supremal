@@ -62,7 +62,7 @@ impl fmt::Display for StoreError {
             ),
             Self::SchemaTooNew { found, supported } => write!(
                 f,
-                "database schema version {found} is newer than this program supports (version {supported}); upgrade Supremal before opening it"
+                "database schema version {found} is newer than this program supports (version {supported}); upgrade Supremal before opening it, or run `sup store rollback --list` to restore a pre-migration backup"
             ),
             Self::DiskFull { message } => {
                 write!(f, "store cannot write because disk is full: {message}")
