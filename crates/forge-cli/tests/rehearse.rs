@@ -369,20 +369,314 @@ fn missing_ordinality_verdicts_mark_the_report_incomplete() {
 }
 
 #[test]
-fn sup_refuses_unknown_ordinality_schema() {
+fn sup_preserves_git_report_and_degrades_on_ordinality_errors() {
     let repo = Repo::new();
     repo.branch("first", "first\n");
-    let unknown = json(
-        &run_with_mock_ord(&repo, "unknown", &["--json"], 1),
+    for (scenario, expected_reason, expected_hint) in [
+        ("unknown", "ordinality.cli.v2", "sup doctor"),
+        ("lock-error", "lock_failed", "wait for other ord"),
+        (
+            "rehearse-invalid-json",
+            "invalid Ordinality JSON",
+            "sup doctor",
+        ),
+    ] {
+        let degraded = json(
+            &run_with_mock_ord(&repo, scenario, &["--json"], 2),
+            "rehearse",
+            false,
+        );
+        assert_eq!(degraded["status"], "incomplete", "{scenario}");
+        assert_eq!(degraded["coverage"]["complete"], true, "{scenario}");
+        assert_eq!(degraded["trunk"][0]["right"], "first", "{scenario}");
+        assert_eq!(degraded["trunk"][0]["clean"], true, "{scenario}");
+        assert!(
+            degraded["ord_rehearsal_incomplete_reason"]
+                .as_str()
+                .unwrap()
+                .contains(expected_reason),
+            "{scenario}: {degraded}"
+        );
+        assert!(
+            degraded["ord_rehearsal_hint"]
+                .as_str()
+                .unwrap()
+                .contains(expected_hint),
+            "{scenario}: {degraded}"
+        );
+
+        let text = String::from_utf8(run_with_mock_ord(&repo, scenario, &[], 2).stdout).unwrap();
+        assert!(text.contains("Rehearsal: incomplete"), "{scenario}: {text}");
+        assert!(text.contains("Next:"), "{scenario}: {text}");
+    }
+}
+
+fn run_command_with_mock_ord(
+    repo: &Repo,
+    command: &str,
+    scenario: &str,
+    args: &[&str],
+    exit_code: i32,
+) -> Output {
+    let python = ["python3", "python"]
+        .into_iter()
+        .find(|program| {
+            Command::new(program)
+                .arg("--version")
+                .output()
+                .is_ok_and(|out| out.status.success())
+        })
+        .expect("python3 or python is required for Ordinality rehearsal tests");
+    fs::write(
+        repo.0.join("mock_ord.py"),
+        include_str!("../../forge-git/tests/mock_ord.py"),
+    )
+    .unwrap();
+    #[cfg(windows)]
+    let shim = repo.0.join("ord.cmd");
+    #[cfg(unix)]
+    let shim = repo.0.join("ord");
+    #[cfg(windows)]
+    let body = format!("@echo off\r\n{python} mock_ord.py {scenario} %*\r\n");
+    #[cfg(unix)]
+    let body = format!("#!/bin/sh\nexec {python} mock_ord.py {scenario} \"$@\"\n");
+    fs::write(&shim, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env("SUP_ORD_BIN", &shim)
+        .args([command, "--repo"])
+        .arg(&repo.0)
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(exit_code),
+        "stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+#[test]
+fn single_branch_rehearsal_compares_trunk_verdicts_and_gates_fail_on() {
+    let repo = Repo::new();
+    repo.branch("first", "first\n");
+
+    // Agreement on trunk verdict.
+    let clean = json(
+        &run_with_mock_ord(&repo, "colocated", &["--json", "--head", "first"], 0),
         "rehearse",
-        false,
+        true,
+    );
+    assert_eq!(clean["ord_trunk"][0]["right"], "first");
+    assert_eq!(clean["ord_trunk"][0]["outcome"]["status"], "clean");
+    assert_eq!(clean["trunk_disagreements"], serde_json::json!([]));
+
+    // Disagreement on trunk verdict: Git clean, Ordinality conflicts-with-base.
+    let disagreed = json(
+        &run_with_mock_ord(&repo, "trunk-conflict", &["--json", "--head", "first"], 0),
+        "rehearse",
+        true,
+    );
+    assert_eq!(disagreed["status"], "conflicts");
+    assert_eq!(disagreed["ord_trunk"][0]["outcome"]["status"], "conflict");
+    assert_eq!(disagreed["ord_trunk"][0]["outcome"]["paths"][0], "path.txt");
+    assert_eq!(
+        disagreed["trunk_disagreements"][0]["kind"],
+        "git_clean_vcs_conflict"
+    );
+    let next_cmd = disagreed["trunk_disagreements"][0]["next_command"]
+        .as_str()
+        .unwrap();
+    assert!(next_cmd.contains("ord rehearse pairs --base"));
+    assert!(next_cmd.contains("--candidate first"));
+
+    let text = String::from_utf8(
+        run_with_mock_ord(&repo, "trunk-conflict", &["--head", "first"], 0).stdout,
+    )
+    .unwrap();
+    assert!(text.contains("Ordinality trunk rehearsal: 1 head(s)."));
+    assert!(text.contains("Disagreement, Trunk vs first: Git clean; ord conflict (path.txt)."));
+    assert!(text.contains("Next: ord rehearse pairs --base"));
+
+    // --fail-on disagreements and --fail-on conflicts exit 1 when triggered, 0 when clean.
+    run_with_mock_ord(
+        &repo,
+        "trunk-conflict",
+        &["--head", "first", "--fail-on", "disagreements"],
+        1,
+    );
+    run_with_mock_ord(
+        &repo,
+        "trunk-conflict",
+        &["--head", "first", "--fail-on", "conflicts"],
+        1,
+    );
+    run_with_mock_ord(
+        &repo,
+        "colocated",
+        &["--head", "first", "--fail-on", "disagreements"],
+        0,
+    );
+    run_with_mock_ord(
+        &repo,
+        "colocated",
+        &["--head", "first", "--fail-on", "conflicts"],
+        0,
+    );
+}
+
+#[test]
+fn next_incorporates_ordinality_verdicts_disagreements_and_degraded_warnings() {
+    let repo = repo_with_clean_git_pair();
+
+    // Trunk conflict reported by Ordinality turns next step into Repair / conflicts_with_trunk.
+    let trunk_conflict = json(
+        &run_command_with_mock_ord(
+            &repo,
+            "next",
+            "trunk-conflict",
+            &["--head", "first", "--json"],
+            0,
+        ),
+        "next",
+        true,
+    );
+    assert_eq!(trunk_conflict["items"][0]["step"], "repair");
+    assert_eq!(
+        trunk_conflict["items"][0]["reason_code"],
+        "conflicts_with_trunk"
+    );
+    assert_eq!(
+        trunk_conflict["items"][0]["evidence"]["paths"][0],
+        "path.txt"
+    );
+    assert_eq!(trunk_conflict["ordinality"]["status"], "ok");
+
+    // Pair disagreement (Git clean, Ordinality conflict) turns next step into Decide / needs_decision.
+    let disagreed = json(
+        &run_command_with_mock_ord(
+            &repo,
+            "next",
+            "colocated",
+            &["--head", "first", "--head", "second", "--json"],
+            0,
+        ),
+        "next",
+        true,
+    );
+    assert_eq!(disagreed["items"][0]["step"], "decide");
+    assert_eq!(disagreed["items"][0]["reason_code"], "needs_decision");
+    assert_eq!(
+        disagreed["items"][0]["evidence"]["decision_owner"],
+        "git_vs_ordinality"
+    );
+    assert_eq!(disagreed["items"][1]["step"], "decide");
+    assert_eq!(
+        disagreed["ordinality"]["disagreements"][0]["kind"],
+        "git_clean_vcs_conflict"
     );
     assert!(
-        unknown["error"]
+        disagreed["ordinality"]["disagreements"][0]["next_command"]
             .as_str()
             .unwrap()
-            .contains("ordinality.cli.v2")
+            .contains("ord rehearse pairs --base")
     );
+
+    // Degraded Ordinality warns and exits 2 while preserving Git next-step items.
+    let degraded = json(
+        &run_command_with_mock_ord(
+            &repo,
+            "next",
+            "lock-error",
+            &["--head", "first", "--json"],
+            2,
+        ),
+        "next",
+        false,
+    );
+    assert_eq!(degraded["partial"], true);
+    assert_eq!(degraded["items"][0]["change"], "first");
+    assert_eq!(degraded["ordinality"]["status"], "degraded");
+    assert!(
+        degraded["ordinality"]["incomplete_reason"]
+            .as_str()
+            .unwrap()
+            .contains("lock_failed")
+    );
+    assert!(degraded["ordinality"]["hint"].is_string());
+
+    let text = String::from_utf8(
+        run_command_with_mock_ord(&repo, "next", "lock-error", &["--head", "first"], 2).stdout,
+    )
+    .unwrap();
+    assert!(text.contains("WARNING: Ordinality rehearsal degraded:"));
+    assert!(text.contains("Next:"));
+}
+
+#[test]
+fn doctor_and_init_report_colocated_ordinality_health_and_remediation() {
+    let repo = Repo::new();
+    fs::create_dir(repo.0.join(".ord")).unwrap();
+
+    // Healthy colocated repository.
+    for cmd in ["doctor", "init"] {
+        let out = run_command_with_mock_ord(&repo, cmd, "colocated-dir", &["--json"], 0);
+        let data = json(&out, cmd, true);
+        assert_eq!(data["ordinality"]["colocated"], true, "{cmd}");
+        assert_eq!(data["ordinality"]["schema"], "ordinality.cli.v1", "{cmd}");
+        assert_eq!(data["ordinality"]["ok"], true, "{cmd}");
+        let text = String::from_utf8(
+            run_command_with_mock_ord(&repo, cmd, "colocated-dir", &[], 0).stdout,
+        )
+        .unwrap();
+        assert!(text.contains("ord_colocation: ok"), "{cmd}: {text}");
+        assert!(text.contains("ord_binary: ok"), "{cmd}: {text}");
+        assert!(text.contains("ord_schema: ok"), "{cmd}: {text}");
+    }
+
+    // Schema mismatch in colocated repository fails with actionable next_step.
+    for cmd in ["doctor", "init"] {
+        let out = run_command_with_mock_ord(&repo, cmd, "colocated-unknown", &["--json"], 1);
+        let data = json(&out, cmd, false);
+        assert_eq!(data["ordinality"]["ok"], false, "{cmd}");
+        let findings = data["ordinality"]["findings"].as_array().unwrap();
+        let schema_finding = findings
+            .iter()
+            .find(|f| f["check"] == "ord_schema")
+            .unwrap();
+        assert_eq!(schema_finding["status"], "error", "{cmd}");
+        assert!(
+            schema_finding["next_step"]
+                .as_str()
+                .unwrap()
+                .contains("ordinality.cli.v1"),
+            "{cmd}: {schema_finding}"
+        );
+    }
+
+    // Missing SUP_ORD_BIN containing a synthetic token is redacted in doctor/init output.
+    let synthetic_token = format!("{}_{}", "ghp", "1234567890abcdefghijklmnopqrstuv");
+    let missing_bin = repo.0.join(&synthetic_token).join("ord");
+    for cmd in ["doctor", "init"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+            .env("SUP_ORD_BIN", &missing_bin)
+            .args([cmd, "--repo"])
+            .arg(&repo.0)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{cmd}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(!stdout.contains(&synthetic_token), "{cmd}: {stdout}");
+        assert!(stdout.contains("[REDACTED]"), "{cmd}: {stdout}");
+    }
 }
 
 #[test]

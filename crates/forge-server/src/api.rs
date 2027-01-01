@@ -315,13 +315,20 @@ fn reply(
         Next => views::next(page.map(|page| page.limit)),
         Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
         Incidents => views::incidents(),
-        Doctor => views::doctor(
-            SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
-            Ok(&state.storage),
-            forge_store::backup::BackupState::load_optional(&StorageConfig::data_root(Some(
-                &state.db,
-            ))),
-        ),
+        Doctor => {
+            let repo = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let ord = forge_git::ordinality::OrdinalityAdapter::from_env()
+                .with_timeout(Duration::from_secs(5))
+                .health_check(&repo);
+            views::doctor(
+                SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
+                Ok(&state.storage),
+                forge_store::backup::BackupState::load_optional(&StorageConfig::data_root(Some(
+                    &state.db,
+                ))),
+                &ord,
+            )
+        }
         Landing => views::landing_report(),
         OpenApi => openapi_document(),
         Claims => {

@@ -11,7 +11,7 @@ use forge_core::vcs::{
 };
 use forge_git::jujutsu::JujutsuAdapter;
 use forge_git::ordinality::OrdinalityAdapter;
-use forge_git::vcs::{VcsAdapter, VcsError, detect_adapter, pair_verdict};
+use forge_git::vcs::{VcsAdapter, VcsError, pair_verdict};
 use forge_git::{
     CacheKey, Comparison, MergeKind, Rehearsal, RehearsalCache, RehearsalLimits, TrialMergeResult,
     safe_git_command,
@@ -33,6 +33,8 @@ struct Options<'a> {
     db: Option<PathBuf>,
     landing_order: bool,
     output_limit: Option<usize>,
+    fail_on_conflicts: bool,
+    fail_on_disagreements: bool,
 }
 
 impl<'a> Options<'a> {
@@ -46,6 +48,8 @@ impl<'a> Options<'a> {
             db: None,
             landing_order: false,
             output_limit: None,
+            fail_on_conflicts: false,
+            fail_on_disagreements: false,
         };
         let mut args = args.iter().map(String::as_str);
         while let Some(arg) = args.next() {
@@ -53,7 +57,7 @@ impl<'a> Options<'a> {
                 "--json" => options.json = true,
                 "--landing-order" if command == "rehearse" => options.landing_order = true,
                 "--repo" | "--trunk" | "--head" | "--db" | "--max-heads" | "--timeout-secs"
-                | "--limit" => {
+                | "--limit" | "--fail-on" => {
                     let value = args
                         .next()
                         .filter(|value| !value.starts_with('-') && !value.is_empty())
@@ -80,6 +84,16 @@ impl<'a> Options<'a> {
                                     .ok_or_else(invalid)?,
                             );
                         }
+                        "--fail-on" if command == "rehearse" => match value {
+                            "conflicts" => options.fail_on_conflicts = true,
+                            "disagreements" => options.fail_on_disagreements = true,
+                            _ => {
+                                return Err(format!(
+                                    "Unsupported --fail-on value: {}",
+                                    redact_secrets(value)
+                                ));
+                            }
+                        },
                         _ => return Err(format!("Unsupported option {arg}")),
                     }
                 }
@@ -103,10 +117,12 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
         }
     };
     warn_on_startup_pause();
-    let ord = std::env::var_os("SUP_ORD_BIN").map_or_else(OrdinalityAdapter::new, |bin| {
-        OrdinalityAdapter::with_command(bin, [] as [&str; 0])
-    });
-    run_local(command, options, JujutsuAdapter::new(), ord)
+    run_local(
+        command,
+        options,
+        JujutsuAdapter::new(),
+        OrdinalityAdapter::from_env(),
+    )
 }
 
 fn run_local(
@@ -172,15 +188,20 @@ fn run_local(
     {
         return failure(command, options.json, EXIT_FAILED, &error.to_string());
     }
+    let ord = ord_rehearsal(options.repo, &trunk, &heads, &report, ord, remaining());
     if command == "next" {
-        return output_next(&options, &heads, &labels, &report, backend.as_ref());
+        return output_next(
+            &options,
+            &trunk,
+            &heads,
+            &labels,
+            &report,
+            ord.as_ref(),
+            backend.as_ref(),
+        );
     }
-    let ord = match ord_rehearsal(options.repo, &trunk, &heads, &report, ord, remaining()) {
-        Ok(ord) => ord,
-        Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
-    };
     output_rehearsal(
-        options.json,
+        &options,
         &trunk,
         &labels,
         &report,
@@ -280,20 +301,75 @@ fn jujutsu_default_trunk(
 }
 
 struct OrdRehearsal {
+    trunk: Vec<PairVerdict>,
     pairs: Vec<PairVerdict>,
+    trunk_disagreements: Vec<RehearsalDisagreement>,
     disagreements: Vec<RehearsalDisagreement>,
     complete: bool,
-    incomplete_reason: Option<&'static str>,
+    incomplete_reason: Option<String>,
+    remediation_hint: Option<String>,
 }
 
 impl OrdRehearsal {
     fn timed_out() -> Self {
         Self {
+            trunk: Vec::new(),
             pairs: Vec::new(),
+            trunk_disagreements: Vec::new(),
             disagreements: Vec::new(),
             complete: false,
-            incomplete_reason: Some("Ordinality rehearsal time limit reached"),
+            incomplete_reason: Some("Ordinality rehearsal time limit reached".into()),
+            remediation_hint: Some(
+                "Re-run with a larger --timeout-secs budget or run `sup doctor`.".into(),
+            ),
         }
+    }
+
+    fn degraded(error: &VcsError) -> Self {
+        Self {
+            trunk: Vec::new(),
+            pairs: Vec::new(),
+            trunk_disagreements: Vec::new(),
+            disagreements: Vec::new(),
+            complete: false,
+            incomplete_reason: Some(redact_secrets(&error.to_string())),
+            remediation_hint: Some(redact_secrets(&degraded_hint(error))),
+        }
+    }
+
+    fn has_conflicts(&self) -> bool {
+        self.trunk
+            .iter()
+            .chain(&self.pairs)
+            .any(|row| matches!(row.outcome, RehearsalOutcome::Conflict { .. }))
+    }
+
+    fn has_disagreements(&self) -> bool {
+        !self.trunk_disagreements.is_empty() || !self.disagreements.is_empty()
+    }
+}
+
+fn degraded_hint(error: &VcsError) -> String {
+    match error {
+        VcsError::CommandError { kind, hint, .. } => {
+            if let Some(hint) = hint {
+                hint.clone()
+            } else if kind.contains("lock") {
+                "Wait for other ord operations to finish or run `sup doctor`.".into()
+            } else {
+                "Run `sup doctor` to inspect Ordinality colocation and binary health.".into()
+            }
+        }
+        VcsError::UnsupportedSchema { expected, .. } => {
+            format!(
+                "Upgrade or align `ord` (or `SUP_ORD_BIN`) to emit `{expected}`, then run `sup doctor`."
+            )
+        }
+        VcsError::InvalidJson(_) => {
+            "Verify `ord` (or `SUP_ORD_BIN`) emits valid `ordinality.cli.v1` JSON and run `sup doctor`."
+                .into()
+        }
+        _ => "Verify `ord` (or `SUP_ORD_BIN`) is runnable and run `sup doctor`.".into(),
     }
 }
 
@@ -304,51 +380,74 @@ fn ord_rehearsal(
     report: &Rehearsal,
     ord: OrdinalityAdapter,
     remaining: Duration,
-) -> Result<Option<OrdRehearsal>, VcsError> {
+) -> Option<OrdRehearsal> {
     if heads.is_empty() || report.coverage.hit_time_limit {
-        return Ok(None);
+        return None;
     }
     if remaining.is_zero() {
-        return Ok(Some(OrdRehearsal::timed_out()));
+        return Some(OrdRehearsal::timed_out());
     }
     let ord = ord.with_timeout(remaining);
-    match compare_ordinality_rehearsal(repo, trunk, &report.pairs, &ord) {
+    match compare_ordinality_rehearsal(repo, trunk, report, &ord) {
+        Ok(result) => result,
         Err(VcsError::Io(error)) if error.kind() == std::io::ErrorKind::TimedOut => {
-            Ok(Some(OrdRehearsal::timed_out()))
+            Some(OrdRehearsal::timed_out())
         }
-        result => result,
+        Err(error) => Some(OrdRehearsal::degraded(&error)),
     }
 }
 
 fn compare_ordinality_rehearsal(
     repo: &Path,
     trunk: &str,
-    pairs: &[Comparison],
+    report: &Rehearsal,
     ord: &OrdinalityAdapter,
 ) -> Result<Option<OrdRehearsal>, VcsError> {
-    let adapter = detect_adapter(repo, ord)?;
+    if !ord.probe(repo)? {
+        return Ok(None);
+    }
     let mut seen = HashSet::new();
-    let heads = pairs
+    let heads = report
+        .trunk
         .iter()
-        .flat_map(|pair| [&pair.left_commit, &pair.right_commit])
+        .map(|row| &row.right_commit)
+        .chain(
+            report
+                .pairs
+                .iter()
+                .flat_map(|pair| [&pair.left_commit, &pair.right_commit]),
+        )
         .filter(|&head| seen.insert(head))
         .cloned()
         .collect::<Vec<_>>();
-    let Some(mut ord_pairs) = adapter.rehearse_pairs(repo, trunk, &heads)? else {
-        return Ok(None);
-    };
-    let git = pairs.iter().map(pair_verdict).collect::<Vec<_>>();
-    let disagreements = compare_rehearsal_outcomes(&git, "ord", &ord_pairs);
-    let git_pairs: HashSet<_> = git.iter().map(PairVerdict::unordered_key).collect();
-    ord_pairs.retain(|pair| git_pairs.contains(&pair.unordered_key()));
-    let complete = ord_pairs
+    let mut verdicts = ord.rehearse_all(repo, trunk, &heads)?;
+    let git_trunk = report.trunk.iter().map(pair_verdict).collect::<Vec<_>>();
+    let trunk_disagreements = compare_rehearsal_outcomes(&git_trunk, "ord", &verdicts.trunk);
+    let git_trunk_keys: HashSet<_> = git_trunk.iter().map(PairVerdict::unordered_key).collect();
+    verdicts
+        .trunk
+        .retain(|row| git_trunk_keys.contains(&row.unordered_key()));
+
+    let git_pairs = report.pairs.iter().map(pair_verdict).collect::<Vec<_>>();
+    let disagreements = compare_rehearsal_outcomes(&git_pairs, "ord", &verdicts.pairs);
+    let git_pair_keys: HashSet<_> = git_pairs.iter().map(PairVerdict::unordered_key).collect();
+    verdicts
+        .pairs
+        .retain(|pair| git_pair_keys.contains(&pair.unordered_key()));
+
+    let complete = verdicts
+        .trunk
         .iter()
-        .all(|pair| !matches!(pair.outcome, RehearsalOutcome::Error { .. }));
+        .chain(&verdicts.pairs)
+        .all(|row| !matches!(row.outcome, RehearsalOutcome::Error { .. }));
     Ok(Some(OrdRehearsal {
-        pairs: ord_pairs,
+        trunk: verdicts.trunk,
+        pairs: verdicts.pairs,
+        trunk_disagreements,
         disagreements,
         complete,
         incomplete_reason: None,
+        remediation_hint: None,
     }))
 }
 
@@ -417,14 +516,109 @@ fn failure(command: &str, json: bool, code: u8, error: &str) -> ExitCode {
     ExitCode::from(code)
 }
 
+fn disagreement_next_command(
+    trunk: &str,
+    row: &RehearsalDisagreement,
+    is_trunk: bool,
+    labels: &Labels,
+) -> String {
+    if row.kind == DisagreementKind::EngineError {
+        return "sup doctor".to_owned();
+    }
+    let trunk_ref = redact_secrets(trunk);
+    let right = labels
+        .get(&row.right)
+        .map_or(row.right.as_str(), String::as_str);
+    if is_trunk {
+        redact_secrets(&format!(
+            "ord rehearse pairs --base {trunk_ref} --candidate {right}"
+        ))
+    } else {
+        let left = labels
+            .get(&row.left)
+            .map_or(row.left.as_str(), String::as_str);
+        redact_secrets(&format!(
+            "ord rehearse pairs --base {trunk_ref} --candidate {left} --candidate {right}"
+        ))
+    }
+}
+
+fn ord_trunk_json(ord: &OrdRehearsal, labels: &Labels) -> Value {
+    json!(
+        ord.trunk
+            .iter()
+            .map(|row| json!({
+                "trunk_commit": row.left,
+                "right_commit": row.right,
+                "right": labels[&row.right],
+                "outcome": outcome_json(&row.outcome),
+            }))
+            .collect::<Vec<_>>()
+    )
+}
+
+fn ord_pairs_json(ord: &OrdRehearsal, labels: &Labels) -> Value {
+    json!(
+        ord.pairs
+            .iter()
+            .map(|pair| json!({
+                "left_commit": pair.left,
+                "right_commit": pair.right,
+                "left": labels[&pair.left],
+                "right": labels[&pair.right],
+                "outcome": outcome_json(&pair.outcome),
+            }))
+            .collect::<Vec<_>>()
+    )
+}
+
+fn trunk_disagreements_json(trunk: &str, ord: &OrdRehearsal, labels: &Labels) -> Value {
+    json!(
+        ord.trunk_disagreements
+            .iter()
+            .map(|row| json!({
+                "trunk_commit": row.left,
+                "right_commit": row.right,
+                "right": labels[&row.right],
+                "engine": row.vcs_engine,
+                "kind": disagreement_code(row.kind),
+                "git": outcome_json(&row.git),
+                "ord": outcome_json(&row.vcs),
+                "next_command": disagreement_next_command(trunk, row, true, labels),
+            }))
+            .collect::<Vec<_>>()
+    )
+}
+
+fn pair_disagreements_json(trunk: &str, ord: &OrdRehearsal, labels: &Labels) -> Value {
+    json!(
+        ord.disagreements
+            .iter()
+            .map(|row| json!({
+                "left_commit": row.left,
+                "right_commit": row.right,
+                "left": labels[&row.left],
+                "right": labels[&row.right],
+                "engine": row.vcs_engine,
+                "kind": disagreement_code(row.kind),
+                "git": outcome_json(&row.git),
+                "ord": outcome_json(&row.vcs),
+                "next_command": disagreement_next_command(trunk, row, false, labels),
+            }))
+            .collect::<Vec<_>>()
+    )
+}
+
 fn output_rehearsal(
-    json: bool,
+    options: &Options<'_>,
     trunk: &str,
     labels: &Labels,
     report: &Rehearsal,
     ord: Option<&OrdRehearsal>,
     jj: Option<&JujutsuGitBackend>,
 ) -> ExitCode {
+    let json = options.json;
+    let trunk_display = options.trunk.unwrap_or(trunk);
     let coverage = &report.coverage;
     let complete = coverage.complete() && ord.is_none_or(|ord| ord.complete);
     let conflicts = report
@@ -433,12 +627,8 @@ fn output_rehearsal(
         .chain(&report.pairs)
         .filter(|row| !row.result.clean)
         .count();
-    let ord_conflicts = ord.is_some_and(|ord| {
-        ord.pairs
-            .iter()
-            .any(|pair| matches!(pair.outcome, RehearsalOutcome::Conflict { .. }))
-    });
-    let disagreements = ord.is_some_and(|ord| !ord.disagreements.is_empty());
+    let ord_conflicts = ord.is_some_and(OrdRehearsal::has_conflicts);
+    let disagreements = ord.is_some_and(OrdRehearsal::has_disagreements);
     let (status, description) = if !complete {
         ("incomplete", "incomplete")
     } else if conflicts == 0 && ord_conflicts {
@@ -475,36 +665,16 @@ fn output_rehearsal(
             });
         }
         if let Some(ord) = ord {
-            if let Some(reason) = ord.incomplete_reason {
+            if let Some(reason) = &ord.incomplete_reason {
                 data["ord_rehearsal_incomplete_reason"] = json!(reason);
             }
-            data["ord_rehearsal"] = json!(
-                ord.pairs
-                    .iter()
-                    .map(|pair| json!({
-                        "left_commit": pair.left,
-                        "right_commit": pair.right,
-                        "left": labels[&pair.left],
-                        "right": labels[&pair.right],
-                        "outcome": outcome_json(&pair.outcome),
-                    }))
-                    .collect::<Vec<_>>()
-            );
-            data["disagreements"] = json!(
-                ord.disagreements
-                    .iter()
-                    .map(|row| json!({
-                        "left_commit": row.left,
-                        "right_commit": row.right,
-                        "left": labels[&row.left],
-                        "right": labels[&row.right],
-                        "engine": row.vcs_engine,
-                        "kind": disagreement_code(row.kind),
-                        "git": outcome_json(&row.git),
-                        "ord": outcome_json(&row.vcs),
-                    }))
-                    .collect::<Vec<_>>()
-            );
+            if let Some(hint) = &ord.remediation_hint {
+                data["ord_rehearsal_hint"] = json!(hint);
+            }
+            data["ord_trunk"] = ord_trunk_json(ord, labels);
+            data["ord_rehearsal"] = ord_pairs_json(ord, labels);
+            data["trunk_disagreements"] = trunk_disagreements_json(trunk_display, ord, labels);
+            data["disagreements"] = pair_disagreements_json(trunk_display, ord, labels);
         }
         if let Some(jj) = jj {
             data["jujutsu_git_backend"] = jj.json();
@@ -548,8 +718,21 @@ fn output_rehearsal(
             );
         }
         if let Some(ord) = ord {
-            if let Some(reason) = ord.incomplete_reason {
+            if let Some(reason) = &ord.incomplete_reason {
                 println!("{reason}.");
+            }
+            if let Some(hint) = &ord.remediation_hint {
+                println!("  Next: {hint}");
+            }
+            if !ord.trunk.is_empty() {
+                println!("Ordinality trunk rehearsal: {} head(s).", ord.trunk.len());
+                for row in &ord.trunk {
+                    println!(
+                        "  Trunk vs {}: {}",
+                        labels[&row.right],
+                        outcome_text(&row.outcome),
+                    );
+                }
             }
             println!("Ordinality rehearsal: {} pair(s).", ord.pairs.len());
             for pair in &ord.pairs {
@@ -560,6 +743,18 @@ fn output_rehearsal(
                     outcome_text(&pair.outcome),
                 );
             }
+            for row in &ord.trunk_disagreements {
+                println!(
+                    "Disagreement, Trunk vs {}: Git {}; ord {}.",
+                    labels[&row.right],
+                    outcome_text(&row.git),
+                    outcome_text(&row.vcs),
+                );
+                println!(
+                    "  Next: {}",
+                    disagreement_next_command(trunk_display, row, true, labels)
+                );
+            }
             for row in &ord.disagreements {
                 println!(
                     "Disagreement, {} vs {}: Git {}; ord {}.",
@@ -568,10 +763,22 @@ fn output_rehearsal(
                     outcome_text(&row.git),
                     outcome_text(&row.vcs),
                 );
+                println!(
+                    "  Next: {}",
+                    disagreement_next_command(trunk_display, row, false, labels)
+                );
             }
         }
     }
-    ExitCode::from(if complete { EXIT_OK } else { EXIT_INCOMPLETE })
+    let fail_triggered = (options.fail_on_conflicts && (conflicts > 0 || ord_conflicts))
+        || (options.fail_on_disagreements && disagreements);
+    ExitCode::from(if fail_triggered {
+        EXIT_FAILED
+    } else if complete {
+        EXIT_OK
+    } else {
+        EXIT_INCOMPLETE
+    })
 }
 
 fn disagreement_code(kind: DisagreementKind) -> &'static str {
@@ -681,13 +888,24 @@ fn evidence_json(evidence: NextStepEvidence<'_>) -> Value {
     }
 }
 
+fn merge_paths(target: &mut Vec<String>, extra: impl IntoIterator<Item = String>) {
+    for path in extra {
+        if !target.contains(&path) {
+            target.push(path);
+        }
+    }
+}
+
 fn output_next(
     options: &Options<'_>,
+    trunk_commit: &str,
     heads: &[String],
     labels: &Labels,
     report: &Rehearsal,
+    ord: Option<&OrdRehearsal>,
     jj: Option<&JujutsuGitBackend>,
 ) -> ExitCode {
+    let trunk_display = options.trunk.unwrap_or(trunk_commit);
     if !options.json
         && let Some(jj) = jj
     {
@@ -699,30 +917,44 @@ fn output_next(
         .enumerate()
         .map(|(i, head)| (head, i))
         .collect();
-    for row in report.pairs.iter().filter(|row| !row.result.clean) {
-        let left = indices[&row.left_commit];
-        let right = indices[&row.right_commit];
+    let mut record_pair_conflict = |left_id: &String, right_id: &String, paths: Vec<String>| {
+        let (Some(&left), Some(&right)) = (indices.get(left_id), indices.get(right_id)) else {
+            return;
+        };
         let (earlier, later) = if left < right {
             (left, right)
         } else {
             (right, left)
         };
+        earlier_conflict
+            .entry(later)
+            .and_modify(|existing| {
+                if earlier < existing.0 {
+                    *existing = (earlier, paths.clone());
+                } else if earlier == existing.0 {
+                    merge_paths(&mut existing.1, paths.clone());
+                }
+            })
+            .or_insert((earlier, paths));
+    };
+    for row in report.pairs.iter().filter(|row| !row.result.clean) {
         let redacted: Vec<String> = row
             .result
             .conflict_paths
             .iter()
             .map(|path| redact_secrets(path))
             .collect();
-        earlier_conflict
-            .entry(later)
-            .and_modify(|existing| {
-                if earlier < existing.0 {
-                    *existing = (earlier, redacted.clone());
-                }
-            })
-            .or_insert((earlier, redacted));
+        record_pair_conflict(&row.left_commit, &row.right_commit, redacted);
     }
-    let trunk: HashMap<_, _> = report
+    if let Some(ord) = ord {
+        for pair in &ord.pairs {
+            if let RehearsalOutcome::Conflict { paths } = &pair.outcome {
+                let redacted: Vec<String> = paths.iter().map(|path| redact_secrets(path)).collect();
+                record_pair_conflict(&pair.left, &pair.right, redacted);
+            }
+        }
+    }
+    let mut trunk: HashMap<&String, (bool, Vec<String>)> = report
         .trunk
         .iter()
         .map(|row| {
@@ -735,8 +967,33 @@ fn output_next(
             (&row.right_commit, (row.result.clean, redacted))
         })
         .collect();
+    if let Some(ord) = ord {
+        for row in &ord.trunk {
+            if let RehearsalOutcome::Conflict { paths } = &row.outcome {
+                let redacted: Vec<String> = paths.iter().map(|path| redact_secrets(path)).collect();
+                trunk
+                    .entry(&row.right)
+                    .and_modify(|entry| {
+                        entry.0 = false;
+                        merge_paths(&mut entry.1, redacted.clone());
+                    })
+                    .or_insert((false, redacted));
+            }
+        }
+    }
+    let mut disagreed_heads: HashSet<&str> = HashSet::new();
+    if let Some(ord) = ord {
+        for row in &ord.trunk_disagreements {
+            disagreed_heads.insert(&row.right);
+        }
+        for row in &ord.disagreements {
+            disagreed_heads.insert(&row.left);
+            disagreed_heads.insert(&row.right);
+        }
+    }
+    let ord_degraded = ord.is_some_and(|ord| !ord.complete);
     let shown = options.output_limit.unwrap_or(heads.len()).min(heads.len());
-    let partial = shown < heads.len() || !report.coverage.complete();
+    let partial = shown < heads.len() || !report.coverage.complete() || ord_degraded;
     let items: Vec<_> = heads
         .iter()
         .take(shown)
@@ -747,6 +1004,8 @@ fn output_next(
             let trunk_paths: Vec<&str> = trunk_entry
                 .map(|(_, paths)| paths.iter().map(String::as_str).collect())
                 .unwrap_or_default();
+            let has_disagreement = disagreed_heads.contains(head.as_str());
+            let needs_decision = !conflicts_with_trunk && has_disagreement;
             let sibling_entry = earlier_conflict.get(&i);
             let conflicts_with_change_ahead = sibling_entry.is_some();
             let blocking_change =
@@ -756,12 +1015,15 @@ fn output_next(
                 .unwrap_or_default();
             let data_missing_or_stale = !report.coverage.complete()
                 && !conflicts_with_trunk
+                && !needs_decision
                 && !conflicts_with_change_ahead;
             let decision = decide_next_step(&ChangeState {
                 data_missing_or_stale,
                 missing_source: data_missing_or_stale.then_some("rehearsal"),
                 conflicts_with_trunk,
                 trunk_conflict_paths: &trunk_paths,
+                needs_decision,
+                decision_owner: needs_decision.then_some("git_vs_ordinality"),
                 conflicts_with_change_ahead,
                 blocking_change,
                 sibling_conflict_paths: &sibling_paths,
@@ -796,11 +1058,65 @@ fn output_next(
         let mut data = json!({
             "items": items, "total": heads.len(), "shown": shown, "partial": partial,
         });
+        if let Some(ord) = ord {
+            let mut ord_json = json!({
+                "status": if ord.complete { "ok" } else { "degraded" },
+                "complete": ord.complete,
+                "trunk": ord_trunk_json(ord, labels),
+                "pairs": ord_pairs_json(ord, labels),
+                "trunk_disagreements": trunk_disagreements_json(trunk_display, ord, labels),
+                "disagreements": pair_disagreements_json(trunk_display, ord, labels),
+            });
+            if let Some(reason) = &ord.incomplete_reason {
+                ord_json["incomplete_reason"] = json!(reason);
+            }
+            if let Some(hint) = &ord.remediation_hint {
+                ord_json["hint"] = json!(hint);
+            }
+            data["ordinality"] = ord_json;
+        }
         if let Some(jj) = jj {
             data["jujutsu_git_backend"] = jj.json();
         }
         emit_json("next", !partial, &data.to_string());
     } else {
+        if let Some(ord) = ord {
+            if !ord.complete {
+                let reason = ord
+                    .incomplete_reason
+                    .as_deref()
+                    .unwrap_or("Ordinality rehearsal did not complete");
+                println!("WARNING: Ordinality rehearsal degraded: {reason}.");
+                if let Some(hint) = &ord.remediation_hint {
+                    println!("  Next: {hint}");
+                }
+            }
+            for row in &ord.trunk_disagreements {
+                println!(
+                    "Disagreement, Trunk vs {}: Git {}; ord {}.",
+                    labels[&row.right],
+                    outcome_text(&row.git),
+                    outcome_text(&row.vcs),
+                );
+                println!(
+                    "  Next: {}",
+                    disagreement_next_command(trunk_display, row, true, labels)
+                );
+            }
+            for row in &ord.disagreements {
+                println!(
+                    "Disagreement, {} vs {}: Git {}; ord {}.",
+                    labels[&row.left],
+                    labels[&row.right],
+                    outcome_text(&row.git),
+                    outcome_text(&row.vcs),
+                );
+                println!(
+                    "  Next: {}",
+                    disagreement_next_command(trunk_display, row, false, labels)
+                );
+            }
+        }
         println!(
             "Next steps: {shown} of {} open changes (partial: {partial}).",
             heads.len()
@@ -1018,6 +1334,8 @@ mod tests {
             db: None,
             landing_order: false,
             output_limit: None,
+            fail_on_conflicts: false,
+            fail_on_disagreements: false,
         }
     }
 

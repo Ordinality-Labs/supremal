@@ -285,3 +285,103 @@ fn links_agent_runs_and_explains_what_local_undo_cannot_reverse() {
         Err(VcsError::InvalidJson(_))
     ));
 }
+
+#[test]
+fn single_head_rehearse_all_parses_trunk_states_and_conflicts() {
+    let repo = Repo::new();
+    repo.init();
+    repo.git(&["commit", "--allow-empty", "-m", "base"]);
+    let base = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&["checkout", "-b", "one"]);
+    fs::write(repo.0.join("path.txt"), "branch\n").unwrap();
+    repo.git(&["add", "path.txt"]);
+    repo.git(&["commit", "-m", "one"]);
+    let head = repo.git(&["rev-parse", "HEAD"]);
+
+    let clean = ord("colocated")
+        .rehearse_all(&repo.0, &base, std::slice::from_ref(&head))
+        .unwrap();
+    assert!(clean.pairs.is_empty());
+    assert_eq!(clean.trunk.len(), 1);
+    assert_eq!(clean.trunk[0].left, base);
+    assert_eq!(clean.trunk[0].right, head);
+    assert_eq!(clean.trunk[0].outcome, RehearsalOutcome::Clean);
+
+    let conflict = ord("trunk-conflict")
+        .rehearse_all(&repo.0, &base, std::slice::from_ref(&head))
+        .unwrap();
+    assert_eq!(
+        conflict.trunk[0].outcome,
+        RehearsalOutcome::Conflict {
+            paths: vec!["path.txt".into()]
+        }
+    );
+
+    let unavailable = ord("trunk-unavailable")
+        .rehearse_all(&repo.0, &base, std::slice::from_ref(&head))
+        .unwrap();
+    assert!(matches!(
+        &unavailable.trunk[0].outcome,
+        RehearsalOutcome::Error { message } if message.contains("missing object")
+    ));
+}
+
+#[test]
+fn health_check_reports_colocation_binary_and_schema_status() {
+    use forge_git::ordinality::OrdinalityCheckStatus;
+
+    let repo = Repo::new();
+    let missing = OrdinalityAdapter::with_command(repo.0.join("missing-ord"), [] as [&str; 0]);
+
+    // Non-colocated repository without ord binary is still healthy overall.
+    let plain_missing = missing.health_check(&repo.0);
+    assert!(!plain_missing.colocated);
+    assert!(plain_missing.ok());
+    assert_eq!(plain_missing.findings[0].check, "ord_colocation");
+    assert_eq!(
+        plain_missing.findings[1].status,
+        OrdinalityCheckStatus::Unknown
+    );
+
+    // Colocated repository (.ord/ present) with missing binary fails health check.
+    fs::create_dir(repo.0.join(".ord")).unwrap();
+    let colocated_missing = missing.health_check(&repo.0);
+    assert!(colocated_missing.colocated);
+    assert!(!colocated_missing.ok());
+    assert_eq!(
+        colocated_missing.findings[1].status,
+        OrdinalityCheckStatus::Error
+    );
+    assert!(
+        colocated_missing.findings[1]
+            .next_step
+            .contains("SUP_ORD_BIN")
+    );
+
+    // Colocated repository with healthy ord binary passes all three checks.
+    let healthy = ord("colocated-dir").health_check(&repo.0);
+    assert!(healthy.colocated);
+    assert!(healthy.ok());
+    assert_eq!(healthy.schema.as_deref(), Some("ordinality.cli.v1"));
+    assert!(
+        healthy
+            .findings
+            .iter()
+            .all(|f| f.status == OrdinalityCheckStatus::Ok)
+    );
+
+    // Colocated repository with unsupported schema reports actionable error.
+    let mismatch = ord("colocated-unknown").health_check(&repo.0);
+    assert!(!mismatch.ok());
+    assert_eq!(mismatch.findings[2].check, "ord_schema");
+    assert_eq!(mismatch.findings[2].status, OrdinalityCheckStatus::Error);
+    assert!(mismatch.findings[2].value.contains("ordinality.cli.v2"));
+    assert!(mismatch.findings[2].next_step.contains("ordinality.cli.v1"));
+
+    // Colocated repository with lock failure reports error and hint.
+    let locked = ord("colocated-lock").health_check(&repo.0);
+    assert!(!locked.ok());
+    assert_eq!(locked.findings[2].status, OrdinalityCheckStatus::Error);
+    assert!(locked.findings[2].value.contains("lock_failed"));
+    assert!(locked.findings[2].next_step.contains("wait for other ord"));
+}

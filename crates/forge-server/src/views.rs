@@ -1,5 +1,6 @@
 //! JSON responses shared by the CLI and the local API.
 
+use forge_git::ordinality::OrdinalityHealth;
 use forge_store::backup::{BackupState, format_interval, format_utc_timestamp};
 use forge_store::{StorageConfig, StoreError};
 use serde_json::{Value, json};
@@ -55,10 +56,41 @@ pub fn incidents() -> Value {
     )
 }
 
+pub fn ordinality_findings_json(ordinality: &OrdinalityHealth) -> Vec<Value> {
+    ordinality
+        .findings
+        .iter()
+        .map(|finding| {
+            json!({
+                "check": finding.check,
+                "status": finding.status.as_str(),
+                "value": redact_secrets(&finding.value),
+                "next_step": redact_secrets(&finding.next_step),
+            })
+        })
+        .collect()
+}
+
+pub fn ordinality_health_json(ordinality: &OrdinalityHealth) -> Value {
+    json!({
+        "colocated": ordinality.colocated,
+        "colocated_dir": ordinality
+            .colocated_dir
+            .as_ref()
+            .map(|dir| redact_secrets(&dir.display().to_string())),
+        "binary_source": ordinality.binary_source.as_deref().map(redact_secrets),
+        "binary_path": ordinality.binary_path.as_deref().map(redact_secrets),
+        "schema": ordinality.schema.as_deref().map(redact_secrets),
+        "ok": ordinality.ok(),
+        "findings": ordinality_findings_json(ordinality),
+    })
+}
+
 pub fn doctor(
     warnings: Result<Vec<String>, StoreError>,
     config: Result<&StorageConfig, &StoreError>,
     backup: Result<Option<BackupState>, StoreError>,
+    ordinality: &OrdinalityHealth,
 ) -> Value {
     let mut findings = vec![
         json!({"check":"stalled_reads","status":"ok","value":"0","next_step":"none"}),
@@ -80,7 +112,7 @@ pub fn doctor(
             "value":redact_secrets(&warning),"next_step":next_step
         })
     }));
-    let ok = config.is_ok();
+    let ok = config.is_ok() && ordinality.ok();
     let storage: Vec<_> = match config {
         Ok(config) => config.role_statuses().into_iter().map(|status| {
             let authority = if status.authoritative { "authoritative" } else { "rebuildable" };
@@ -159,12 +191,14 @@ pub fn doctor(
             Value::Null
         }
     };
+    findings.extend(ordinality_findings_json(ordinality));
     envelope(
         "doctor",
         ok,
         json!({
             "telemetry": false, "endpoints_contacted": [], "findings": findings,
-            "storage": storage, "backup": backup_json
+            "storage": storage, "backup": backup_json,
+            "ordinality": ordinality_health_json(ordinality),
         }),
     )
 }

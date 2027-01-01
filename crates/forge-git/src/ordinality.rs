@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -21,9 +21,68 @@ const CLI_SCHEMA: &str = "ordinality.cli.v1";
 const REHEARSAL_SCHEMA: &str = "pqvcs/rehearsal/v1";
 const UNDO_SCHEMA: &str = "pqvcs/undo/v1";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BinarySource {
+    Path,
+    EnvVar(&'static str),
+    Custom,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrdRehearsalVerdicts {
+    pub trunk: Vec<PairVerdict>,
+    pub pairs: Vec<PairVerdict>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrdinalityCheckStatus {
+    Ok,
+    Warning,
+    Error,
+    Unknown,
+}
+
+impl OrdinalityCheckStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Warning => "warning",
+            Self::Error => "error",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrdinalityFinding {
+    pub check: &'static str,
+    pub status: OrdinalityCheckStatus,
+    pub value: String,
+    pub next_step: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrdinalityHealth {
+    pub colocated: bool,
+    pub colocated_dir: Option<PathBuf>,
+    pub binary_source: Option<String>,
+    pub binary_path: Option<String>,
+    pub schema: Option<String>,
+    pub findings: Vec<OrdinalityFinding>,
+}
+
+impl OrdinalityHealth {
+    pub fn ok(&self) -> bool {
+        self.findings
+            .iter()
+            .all(|finding| finding.status != OrdinalityCheckStatus::Error)
+    }
+}
+
 #[derive(Clone)]
 pub struct OrdinalityAdapter {
     program: Result<Option<OsString>, io::ErrorKind>,
+    source: BinarySource,
     prefix_args: Vec<OsString>,
     budget: Option<(Instant, Duration)>,
 }
@@ -38,8 +97,20 @@ impl OrdinalityAdapter {
     pub fn new() -> Self {
         Self {
             program: Ok(None),
+            source: BinarySource::Path,
             prefix_args: Vec::new(),
             budget: None,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        match std::env::var_os("SUP_ORD_BIN") {
+            Some(bin) => {
+                let mut adapter = Self::with_command(bin, [] as [&str; 0]);
+                adapter.source = BinarySource::EnvVar("SUP_ORD_BIN");
+                adapter
+            }
+            None => Self::new(),
         }
     }
 
@@ -55,6 +126,7 @@ impl OrdinalityAdapter {
         };
         Self {
             program: program.map(Some).map_err(|error| error.kind()),
+            source: BinarySource::Custom,
             prefix_args: prefix_args
                 .into_iter()
                 .map(|arg| arg.as_ref().to_owned())
@@ -75,6 +147,304 @@ impl OrdinalityAdapter {
             Err(VcsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(VcsError::CommandError { kind, .. }) if kind == "no_repository" => Ok(false),
             Err(error) => Err(error),
+        }
+    }
+
+    pub fn rehearse_all(
+        &self,
+        repo: &Path,
+        trunk: &str,
+        heads: &[String],
+    ) -> Result<OrdRehearsalVerdicts, VcsError> {
+        if heads.is_empty() {
+            return Ok(OrdRehearsalVerdicts {
+                trunk: Vec::new(),
+                pairs: Vec::new(),
+            });
+        }
+        let limit = heads.len().clamp(256, 1024).to_string();
+        let mut args = vec!["rehearse", "pairs", "--base", trunk, "--limit", &limit];
+        for head in heads {
+            args.extend(["--candidate", head]);
+        }
+        let data = self.run(repo, "rehearse pairs", &args)?;
+        parse_rehearsal(&data, trunk, heads)
+    }
+
+    pub fn health_check(&self, repo: &Path) -> OrdinalityHealth {
+        let colocated_dir = find_colocated_ord_dir(repo);
+        let has_dot_ord = colocated_dir.is_some();
+        let (binary_source, binary_path, binary_found) = self.resolve_binary_info();
+
+        let status_result = if binary_found {
+            Some(self.run(repo, "status", &["status", "--no-snapshot"]))
+        } else {
+            None
+        };
+
+        let status_colocated = matches!(status_result, Some(Ok(_)));
+        let colocated = has_dot_ord || status_colocated;
+
+        let colocation_finding = if let Some(dir) = &colocated_dir {
+            OrdinalityFinding {
+                check: "ord_colocation",
+                status: OrdinalityCheckStatus::Ok,
+                value: format!("colocated (.ord/ detected at {})", dir.display()),
+                next_step: "none".into(),
+            }
+        } else if status_colocated {
+            OrdinalityFinding {
+                check: "ord_colocation",
+                status: OrdinalityCheckStatus::Ok,
+                value: "colocated (detected via ord status)".into(),
+                next_step: "none".into(),
+            }
+        } else {
+            OrdinalityFinding {
+                check: "ord_colocation",
+                status: OrdinalityCheckStatus::Ok,
+                value: "not colocated (no .ord/ directory)".into(),
+                next_step: "none".into(),
+            }
+        };
+
+        let binary_finding = if binary_found {
+            let source_label = binary_source.as_deref().unwrap_or("PATH");
+            let path_label = binary_path.as_deref().unwrap_or("ord");
+            OrdinalityFinding {
+                check: "ord_binary",
+                status: OrdinalityCheckStatus::Ok,
+                value: format!("resolved via {source_label} ({path_label})"),
+                next_step: "none".into(),
+            }
+        } else if colocated {
+            let detail = match (&binary_source, &binary_path) {
+                (Some(src), Some(path)) if !path.is_empty() => {
+                    format!("not found ({src}={path})")
+                }
+                (Some(src), _) => format!("not found ({src} is empty or invalid)"),
+                _ => "not found on PATH".into(),
+            };
+            OrdinalityFinding {
+                check: "ord_binary",
+                status: OrdinalityCheckStatus::Error,
+                value: detail,
+                next_step: "install ord on PATH or set SUP_ORD_BIN=/path/to/ord".into(),
+            }
+        } else {
+            let detail = match (&binary_source, &binary_path) {
+                (Some(src), Some(path)) if !path.is_empty() => {
+                    format!("not found ({src}={path}, no .ord/ detected)")
+                }
+                _ => "not found (no .ord/ detected)".into(),
+            };
+            OrdinalityFinding {
+                check: "ord_binary",
+                status: OrdinalityCheckStatus::Unknown,
+                value: detail,
+                next_step:
+                    "install ord or set SUP_ORD_BIN if using colocated Ordinality repositories"
+                        .into(),
+            }
+        };
+
+        let (schema, schema_finding) = match status_result {
+            None => (
+                None,
+                OrdinalityFinding {
+                    check: "ord_schema",
+                    status: if colocated {
+                        OrdinalityCheckStatus::Error
+                    } else {
+                        OrdinalityCheckStatus::Unknown
+                    },
+                    value: "unchecked (ord binary unavailable)".into(),
+                    next_step: if colocated {
+                        "install ord on PATH or set SUP_ORD_BIN=/path/to/ord".into()
+                    } else {
+                        "none".into()
+                    },
+                },
+            ),
+            Some(Ok(_)) => (
+                Some(CLI_SCHEMA.to_owned()),
+                OrdinalityFinding {
+                    check: "ord_schema",
+                    status: OrdinalityCheckStatus::Ok,
+                    value: format!("{CLI_SCHEMA} (compatible)"),
+                    next_step: "none".into(),
+                },
+            ),
+            Some(Err(VcsError::CommandError { kind, .. })) if kind == "no_repository" => {
+                if has_dot_ord {
+                    (
+                        Some(CLI_SCHEMA.to_owned()),
+                        OrdinalityFinding {
+                            check: "ord_schema",
+                            status: OrdinalityCheckStatus::Error,
+                            value: format!(
+                                "{CLI_SCHEMA} (ord reported no_repository despite .ord/ directory)"
+                            ),
+                            next_step: "run `ord status --no-snapshot` to inspect .ord/ integrity"
+                                .into(),
+                        },
+                    )
+                } else {
+                    (
+                        Some(CLI_SCHEMA.to_owned()),
+                        OrdinalityFinding {
+                            check: "ord_schema",
+                            status: OrdinalityCheckStatus::Ok,
+                            value: format!("{CLI_SCHEMA} (compatible)"),
+                            next_step: "none".into(),
+                        },
+                    )
+                }
+            }
+            Some(Err(VcsError::UnsupportedSchema { expected, actual })) => (
+                Some(actual.clone()),
+                OrdinalityFinding {
+                    check: "ord_schema",
+                    status: if colocated {
+                        OrdinalityCheckStatus::Error
+                    } else {
+                        OrdinalityCheckStatus::Warning
+                    },
+                    value: format!("unsupported schema {actual:?} (expected {expected})"),
+                    next_step: format!(
+                        "upgrade or align ord (or SUP_ORD_BIN) to emit {expected}"
+                    ),
+                },
+            ),
+            Some(Err(VcsError::InvalidJson(message))) => (
+                None,
+                OrdinalityFinding {
+                    check: "ord_schema",
+                    status: if colocated {
+                        OrdinalityCheckStatus::Error
+                    } else {
+                        OrdinalityCheckStatus::Warning
+                    },
+                    value: format!("invalid JSON from ord status: {message}"),
+                    next_step: format!(
+                        "verify ord (or SUP_ORD_BIN) emits valid {CLI_SCHEMA} JSON"
+                    ),
+                },
+            ),
+            Some(Err(VcsError::CommandError {
+                kind,
+                message,
+                hint,
+                ..
+            })) => (
+                Some(CLI_SCHEMA.to_owned()),
+                OrdinalityFinding {
+                    check: "ord_schema",
+                    status: if colocated {
+                        OrdinalityCheckStatus::Error
+                    } else {
+                        OrdinalityCheckStatus::Warning
+                    },
+                    value: format!("ord status failed ({kind}): {message}"),
+                    next_step: hint.unwrap_or_else(|| {
+                        if kind.contains("lock") {
+                            "wait for other ord operations to finish and re-run `sup doctor`"
+                                .into()
+                        } else {
+                            "run `ord status --no-snapshot` to diagnose the repository".into()
+                        }
+                    }),
+                },
+            ),
+            Some(Err(VcsError::Io(error))) if error.kind() == io::ErrorKind::TimedOut => (
+                None,
+                OrdinalityFinding {
+                    check: "ord_schema",
+                    status: OrdinalityCheckStatus::Warning,
+                    value: "ord status timed out".into(),
+                    next_step: "check for a stuck ord process or repository lock, then re-run `sup doctor`"
+                        .into(),
+                },
+            ),
+            Some(Err(VcsError::Io(error))) if error.kind() == io::ErrorKind::NotFound => (
+                None,
+                OrdinalityFinding {
+                    check: "ord_schema",
+                    status: if colocated {
+                        OrdinalityCheckStatus::Error
+                    } else {
+                        OrdinalityCheckStatus::Unknown
+                    },
+                    value: "unchecked (ord binary not found)".into(),
+                    next_step: if colocated {
+                        "install ord on PATH or set SUP_ORD_BIN=/path/to/ord".into()
+                    } else {
+                        "none".into()
+                    },
+                },
+            ),
+            Some(Err(error)) => (
+                None,
+                OrdinalityFinding {
+                    check: "ord_schema",
+                    status: if colocated {
+                        OrdinalityCheckStatus::Error
+                    } else {
+                        OrdinalityCheckStatus::Warning
+                    },
+                    value: format!("ord status failed: {error}"),
+                    next_step: "verify ord (or SUP_ORD_BIN) is executable and run `ord status --no-snapshot`"
+                        .into(),
+                },
+            ),
+        };
+
+        OrdinalityHealth {
+            colocated,
+            colocated_dir,
+            binary_source,
+            binary_path,
+            schema,
+            findings: vec![colocation_finding, binary_finding, schema_finding],
+        }
+    }
+
+    fn resolve_binary_info(&self) -> (Option<String>, Option<String>, bool) {
+        match &self.program {
+            Err(_) => {
+                let source = match self.source {
+                    BinarySource::EnvVar(name) => Some(name.to_owned()),
+                    BinarySource::Custom => Some("custom".to_owned()),
+                    BinarySource::Path => Some("PATH".to_owned()),
+                };
+                (source, None, false)
+            }
+            Ok(Some(program)) => {
+                let source = match self.source {
+                    BinarySource::EnvVar(name) => Some(name.to_owned()),
+                    BinarySource::Custom => Some("custom".to_owned()),
+                    BinarySource::Path => Some("PATH".to_owned()),
+                };
+                let display = program.to_string_lossy().into_owned();
+                if program.is_empty() {
+                    return (source, Some(display), false);
+                }
+                let path = Path::new(program);
+                let found = if path.components().count() > 1 || path.is_absolute() {
+                    path.is_file()
+                } else {
+                    program.to_str().and_then(host_program).is_some()
+                };
+                (source, Some(display), found)
+            }
+            Ok(None) => match host_program("ord") {
+                Some(path) => (
+                    Some("PATH".to_owned()),
+                    Some(path.display().to_string()),
+                    true,
+                ),
+                None => (None, None, false),
+            },
         }
     }
 
@@ -266,16 +636,7 @@ impl VcsAdapter for OrdinalityAdapter {
         trunk: &str,
         heads: &[String],
     ) -> Result<Option<Vec<PairVerdict>>, VcsError> {
-        if heads.len() < 2 {
-            return Ok(Some(Vec::new()));
-        }
-        let limit = heads.len().clamp(256, 1024).to_string();
-        let mut args = vec!["rehearse", "pairs", "--base", trunk, "--limit", &limit];
-        for head in heads {
-            args.extend(["--candidate", head]);
-        }
-        let data = self.run(repo, "rehearse pairs", &args)?;
-        Ok(Some(parse_pairs(&data, heads)?))
+        Ok(Some(self.rehearse_all(repo, trunk, heads)?.pairs))
     }
 
     fn agent_runs(&self, repo: &Path) -> Result<Vec<AgentRunLink>, VcsError> {
@@ -352,14 +713,27 @@ impl VcsAdapter for OrdinalityAdapter {
     }
 }
 
-fn parse_pairs(data: &Value, heads: &[String]) -> Result<Vec<PairVerdict>, VcsError> {
+fn find_colocated_ord_dir(repo: &Path) -> Option<PathBuf> {
+    let start = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    start
+        .ancestors()
+        .find(|dir| dir.join(".ord").is_dir())
+        .map(Path::to_path_buf)
+}
+
+fn parse_rehearsal(
+    data: &Value,
+    trunk: &str,
+    heads: &[String],
+) -> Result<OrdRehearsalVerdicts, VcsError> {
     check_schema(data, REHEARSAL_SCHEMA)?;
     if string(data, "stage")? != "pairs" {
         return Err(invalid("expected rehearsal stage pairs"));
     }
     let explicit: BTreeSet<_> = heads.iter().map(String::as_str).collect();
     let mut candidates = BTreeMap::new();
-    let mut candidate_reasons = BTreeMap::new();
+    let mut candidate_reasons: BTreeMap<&str, Option<String>> = BTreeMap::new();
+    let mut trunk_outcomes: BTreeMap<&str, RehearsalOutcome> = BTreeMap::new();
     for candidate in array(data, "candidates")? {
         let index = field::<usize>(candidate, "index")?;
         let name = string(candidate, "name")?;
@@ -368,7 +742,28 @@ fn parse_pairs(data: &Value, heads: &[String]) -> Result<Vec<PairVerdict>, VcsEr
             return Err(invalid("duplicate rehearsal candidate index"));
         }
         if selected {
-            candidate_reasons.insert(name, optional::<String>(candidate, "reason")?);
+            let reason = optional::<String>(candidate, "reason")?;
+            let state = string(candidate, "state")?;
+            let outcome = match state {
+                "rehearsed" => RehearsalOutcome::Clean,
+                "conflicts-with-base" => RehearsalOutcome::Conflict {
+                    paths: array(candidate, "conflicts")?
+                        .iter()
+                        .map(|row| field(row, "path"))
+                        .collect::<Result<_, _>>()?,
+                },
+                "unavailable" => RehearsalOutcome::Error {
+                    message: reason
+                        .clone()
+                        .unwrap_or_else(|| "candidate unavailable".to_owned()),
+                },
+                other => return Err(invalid(format!("unknown candidate state {other:?}"))),
+            };
+            let pair_reason = reason.or_else(|| {
+                (state == "conflicts-with-base").then(|| "conflicts with base".to_owned())
+            });
+            candidate_reasons.insert(name, pair_reason);
+            trunk_outcomes.insert(name, outcome);
         }
     }
     let mut outcomes = BTreeMap::new();
@@ -400,6 +795,22 @@ fn parse_pairs(data: &Value, heads: &[String]) -> Result<Vec<PairVerdict>, VcsEr
         }
     }
     let incomplete_reason = optional::<String>(data, "incomplete_reason")?;
+    let mut trunk_verdicts = Vec::with_capacity(explicit.len());
+    for &head in &explicit {
+        let outcome = trunk_outcomes.remove(head).unwrap_or_else(|| {
+            let reason = incomplete_reason
+                .as_deref()
+                .unwrap_or("no verdict returned");
+            RehearsalOutcome::Error {
+                message: format!("Ordinality trunk not rehearsed: {reason}"),
+            }
+        });
+        trunk_verdicts.push(PairVerdict {
+            left: trunk.into(),
+            right: head.into(),
+            outcome,
+        });
+    }
     let mut verdicts = Vec::new();
     for (i, &left) in explicit.iter().enumerate() {
         for &right in explicit.iter().skip(i + 1) {
@@ -421,7 +832,10 @@ fn parse_pairs(data: &Value, heads: &[String]) -> Result<Vec<PairVerdict>, VcsEr
             });
         }
     }
-    Ok(verdicts)
+    Ok(OrdRehearsalVerdicts {
+        trunk: trunk_verdicts,
+        pairs: verdicts,
+    })
 }
 
 fn pair_key<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {

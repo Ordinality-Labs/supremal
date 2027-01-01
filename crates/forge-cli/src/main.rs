@@ -1,6 +1,9 @@
 use std::env;
+use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
+use forge_git::ordinality::OrdinalityAdapter;
 use forge_server::views::{self, redact_secrets};
 use forge_store::{SqliteStore, StorageConfig};
 
@@ -139,6 +142,7 @@ fn main() -> ExitCode {
     let mut json = false;
     let mut fail_on_broken = false;
     let mut limit: Option<usize> = None;
+    let mut repo_arg: Option<&str> = None;
     let mut input = None;
     let mut events = None;
     let mut html = None;
@@ -148,6 +152,17 @@ fn main() -> ExitCode {
     while i < rest.len() {
         match rest[i].as_str() {
             "--json" => json = true,
+            "--repo" if matches!(command, "init" | "doctor") => {
+                let Some(path) = rest
+                    .get(i + 1)
+                    .filter(|path| !path.is_empty() && !path.starts_with('-'))
+                else {
+                    eprintln!("Missing value for --repo");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                repo_arg = Some(path.as_str());
+                i += 1;
+            }
             flag @ ("--events" | "--html") if command == "why" => {
                 let target = if flag == "--events" {
                     &mut events
@@ -233,13 +248,13 @@ fn main() -> ExitCode {
     }
 
     match command {
-        "init" => cmd_init(json),
+        "init" => cmd_init(json, repo_arg.map(Path::new)),
         "trunk" => cmd_trunk(json, fail_on_broken),
         "next" => cmd_next(json, limit),
         "why" if events.is_some() || html.is_some() => why::run(json, &positional, events, html),
         "why" => cmd_why(json, &positional),
         "incident" => cmd_incident(json),
-        "doctor" => cmd_doctor(json),
+        "doctor" => cmd_doctor(json, repo_arg.map(Path::new)),
         "rehearse" if positional.is_empty() => rehearse::run(json, input),
         "rehearse" => rehearse::usage(),
         "suggest" if positional == ["order"] => suggest::run(json, input),
@@ -266,6 +281,7 @@ fn is_git_rehearsal_arg(arg: &str) -> bool {
             | "--max-heads"
             | "--timeout-secs"
             | "--landing-order"
+            | "--fail-on"
     )
 }
 
@@ -284,17 +300,42 @@ fn emit_json(command: &str, ok: bool, data_json: &str) {
     println!(r#"{{"schema":"{SCHEMA}","command":"{command}","ok":{ok},"data":{data_json}}}"#);
 }
 
-fn cmd_init(json: bool) -> ExitCode {
+fn probe_ordinality_health(repo: Option<&Path>) -> forge_git::ordinality::OrdinalityHealth {
+    let cwd = env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let target = repo.unwrap_or(cwd.as_path());
+    OrdinalityAdapter::from_env()
+        .with_timeout(Duration::from_secs(5))
+        .health_check(target)
+}
+
+fn cmd_init(json: bool, repo: Option<&Path>) -> ExitCode {
+    let ord = probe_ordinality_health(repo);
+    let ok = ord.ok();
     if json {
-        emit_json(
-            "init",
-            true,
-            r#"{"status":"ready","store":"sqlite","telemetry":false}"#,
-        );
+        let data = serde_json::json!({
+            "status": "ready",
+            "store": "sqlite",
+            "telemetry": false,
+            "ordinality": views::ordinality_health_json(&ord),
+        });
+        emit_json("init", ok, &data.to_string());
     } else {
         println!("Supremal initialized (local SQLite store, telemetry disabled).");
+        for finding in &ord.findings {
+            let value = redact_secrets(&finding.value);
+            let next_step = redact_secrets(&finding.next_step);
+            if finding.status == forge_git::ordinality::OrdinalityCheckStatus::Warning {
+                println!("  WARNING: {value} -> next: {next_step}");
+            } else {
+                println!(
+                    "  {}: {} ({value}) -> next: {next_step}",
+                    finding.check,
+                    finding.status.as_str(),
+                );
+            }
+        }
     }
-    ExitCode::from(EXIT_OK)
+    ExitCode::from(if ok { EXIT_OK } else { EXIT_FAILED })
 }
 
 fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
@@ -370,11 +411,17 @@ fn cmd_incident(json: bool) -> ExitCode {
     ExitCode::from(EXIT_OK)
 }
 
-fn cmd_doctor(json: bool) -> ExitCode {
+fn cmd_doctor(json: bool, repo: Option<&Path>) -> ExitCode {
     let data_root = StorageConfig::data_root(SqliteStore::configured_path().as_deref());
     let config = StorageConfig::load(&data_root);
     let backup = forge_store::backup::BackupState::load_optional(&data_root);
-    let response = views::doctor(forge_store::queue_pause_warnings(), config.as_ref(), backup);
+    let ord = probe_ordinality_health(repo);
+    let response = views::doctor(
+        forge_store::queue_pause_warnings(),
+        config.as_ref(),
+        backup,
+        &ord,
+    );
     if json {
         println!("{response}");
     } else {
