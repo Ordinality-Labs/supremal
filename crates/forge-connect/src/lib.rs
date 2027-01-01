@@ -1,5 +1,6 @@
 //! External forge and service integrations.
 
+pub mod account;
 pub mod action;
 pub mod auth;
 pub mod azure_devops;
@@ -19,6 +20,10 @@ pub mod review;
 pub mod runner_report;
 pub mod stop;
 
+pub use account::{
+    AccountIdentity, CredentialRef, CredentialStore, CredentialStoreError, CredentialToken,
+    ForgeProvider, InMemoryCredentialStore,
+};
 pub use azure_devops::AzureDevOpsConnector;
 pub use contract::{
     ActionResult, CapabilityDenial, CapabilityEntry as ConnectorCapabilityEntry, CapabilityKind,
@@ -31,7 +36,10 @@ pub use forgejo::{
     ForgeFlavor, ForgejoConnector, ForgejoHttpResponse, ForgejoHttpTransport, HostCapabilities,
     HostIdentity, RepositoryRecord, ReviewRecord, UnsupportedActionError, detect_flavor,
 };
-pub use github::{GhCliTransport, GitHubConnector, stale_from_cache, with_offline_fallback};
+pub use github::{
+    DEFAULT_GITHUB_HOST, GhCliAccountConfig, GhCliConfigTransport, GhCliTransport, GitHubConnector,
+    GitHubViewerIdentity, SCRUBBED_GH_ENV_VARS, stale_from_cache, with_offline_fallback,
+};
 pub use gitlab::{
     CurlGitLabTransport, GitLabConnector, GitLabHttpResponse, GitLabHttpTransport,
     GitLabMergeRequest, GitLabPipeline, GitLabTrainAttempt,

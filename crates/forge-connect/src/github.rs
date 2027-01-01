@@ -1,7 +1,7 @@
 //! GitHub GraphQL connector using an isolated `gh` CLI environment.
 //!
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,6 +12,7 @@ use forge_store::profile::Profile;
 use forge_store::{SqliteStore, StoreError};
 use serde_json::Value;
 
+use crate::account::{AccountIdentity, ForgeProvider};
 use crate::action::Dispatch;
 use crate::ci_evidence::{CommitObject, ReportedCheck, TestedCandidate, is_oid};
 use crate::contract::{
@@ -133,8 +134,162 @@ fn reported_check_run(
     }
 }
 
-/// Executes GraphQL queries through the installed `gh` CLI.
+/// Default GitHub host when targeting github.com.
+pub const DEFAULT_GITHUB_HOST: &str = "github.com";
+
+/// Ambient token environment variables removed from every child `gh` process
+/// so shell overrides never hijack an account-scoped session.
+pub const SCRUBBED_GH_ENV_VARS: [&str; 4] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+];
+
+/// Per-account configuration for [`GhCliConfigTransport`].
 ///
+/// Each account owns an isolated `GH_CONFIG_DIR` directory and targets an
+/// explicit GitHub instance hostname (such as `github.com` or a GitHub
+/// Enterprise Server host).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GhCliAccountConfig {
+    hostname: String,
+    config_dir: PathBuf,
+}
+
+impl GhCliAccountConfig {
+    /// Create a per-account `gh` CLI configuration for `hostname` and `config_dir`.
+    pub fn new(hostname: impl Into<String>, config_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            hostname: hostname.into().trim().to_ascii_lowercase(),
+            config_dir: config_dir.into(),
+        }
+    }
+
+    /// Create a per-account `gh` CLI configuration targeting `github.com`.
+    pub fn github_com(config_dir: impl Into<PathBuf>) -> Self {
+        Self::new(DEFAULT_GITHUB_HOST, config_dir)
+    }
+
+    /// Target GitHub instance hostname passed to `gh --hostname`.
+    pub fn hostname(&self) -> &str {
+        &self.hostname
+    }
+
+    /// Isolated `GH_CONFIG_DIR` path owned by this account.
+    pub fn config_dir(&self) -> &Path {
+        &self.config_dir
+    }
+}
+
+/// Executes GraphQL queries through an account-isolated `gh` CLI invocation
+/// backed solely by a [`GhCliAccountConfig`] directory.
+///
+/// The account's isolated `GH_CONFIG_DIR` owns authentication; ambient token
+/// environment variables are scrubbed from every child `gh` process.
+#[derive(Debug, Clone)]
+pub struct GhCliConfigTransport {
+    config: GhCliAccountConfig,
+    gh_bin: PathBuf,
+}
+
+impl GhCliConfigTransport {
+    /// Construct a `gh` transport bound to a single account's hostname and `GH_CONFIG_DIR`.
+    pub fn new(config: GhCliAccountConfig) -> Self {
+        Self {
+            config,
+            gh_bin: PathBuf::from("gh"),
+        }
+    }
+
+    /// Override the `gh` executable path (useful for custom installations or tests).
+    pub fn with_gh_bin(mut self, gh_bin: impl Into<PathBuf>) -> Self {
+        self.gh_bin = gh_bin.into();
+        self
+    }
+
+    /// Return the bound account configuration.
+    pub fn config(&self) -> &GhCliAccountConfig {
+        &self.config
+    }
+
+    fn validate_config(&self) -> Result<(), TransportError> {
+        if self.config.hostname.is_empty() {
+            return Err(TransportError::Failed(
+                "gh transport hostname must be non-empty".to_owned(),
+            ));
+        }
+        if self.config.config_dir.as_os_str().is_empty() {
+            return Err(TransportError::Failed(
+                "gh transport GH_CONFIG_DIR must be non-empty".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn base_command(&self) -> Command {
+        let mut cmd = Command::new(&self.gh_bin);
+        for var in SCRUBBED_GH_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        cmd.env("GH_CONFIG_DIR", &self.config.config_dir);
+        cmd
+    }
+
+    /// Build the isolated `gh api graphql` command with `--hostname`,
+    /// `GH_CONFIG_DIR`, and scrubbed ambient token variables.
+    pub fn build_command(&self) -> Command {
+        let mut cmd = self.base_command();
+        cmd.args([
+            "api",
+            "graphql",
+            "--hostname",
+            &self.config.hostname,
+            "--input",
+            "-",
+        ]);
+        cmd
+    }
+}
+
+impl GraphQlTransport for GhCliConfigTransport {
+    fn execute(&mut self, query: &str) -> Result<String, TransportError> {
+        self.validate_config()?;
+
+        let body = serde_json::json!({ "query": query }).to_string();
+        let mut child = self
+            .build_command()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| TransportError::Offline(format!("could not invoke gh: {err}")))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(body.as_bytes())
+                .map_err(|err| TransportError::Failed(format!("could not write query: {err}")))?;
+        }
+
+        let output = child
+            .wait_with_output()
+            .map_err(|err| TransportError::Failed(format!("could not wait for gh: {err}")))?;
+
+        if output.stdout.is_empty() && !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            if is_offline_message(&stderr) {
+                return Err(TransportError::Offline(
+                    "gh could not connect to GitHub".into(),
+                ));
+            }
+            return Err(TransportError::Failed("gh GraphQL request failed".into()));
+        }
+
+        // `gh` prints GraphQL JSON (including `errors`) on stdout even when exiting non-zero.
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+}
+
 /// Uses the profile's OS keyring credential, not the active `gh` account.
 pub struct GhCliTransport {
     profile: Profile,
@@ -586,26 +741,212 @@ fn is_offline_message(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("no such host")
         || lower.contains("failed to connect")
-        || lower.contains("error connecting to api.github.com")
+        || lower.contains("error connecting to ")
         || lower.contains("network is unreachable")
         || lower.contains("timed out")
         || lower.contains("temporary failure in name resolution")
 }
 
+/// Permanent GitHub `viewer` user identity returned by GraphQL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubViewerIdentity {
+    /// Permanent numeric GitHub user ID (`viewer.databaseId`).
+    pub database_id: u64,
+    /// Permanent GitHub GraphQL node ID (`viewer.id`).
+    pub node_id: String,
+    /// Optional login handle for display/diagnostics only (never used for matching).
+    pub login: Option<String>,
+}
+
+impl GitHubViewerIdentity {
+    /// Returns true if `expected` matches either the permanent numeric
+    /// `databaseId` or the permanent GraphQL node `id`.
+    pub fn matches_permanent_user_id(&self, expected: &str) -> bool {
+        let expected = expected.trim();
+        !expected.is_empty()
+            && (self.database_id.to_string() == expected || self.node_id == expected)
+    }
+}
+
 /// Read-only GitHub GraphQL connector with pagination, outcome classification,
-/// raw status preservation, and rate-budget enforcement.
+/// raw status preservation, permanent viewer identity verification, and
+/// rate-budget enforcement.
 pub struct GitHubConnector<T: GraphQlTransport> {
     transport: T,
     pub budget: RateBudget,
+    expected_account: Option<AccountIdentity>,
+    verified_viewer: Option<GitHubViewerIdentity>,
 }
 
 impl<T: GraphQlTransport> GitHubConnector<T> {
     pub fn new(transport: T, budget: RateBudget) -> Self {
-        Self { transport, budget }
+        Self {
+            transport,
+            budget,
+            expected_account: None,
+            verified_viewer: None,
+        }
+    }
+
+    /// Construct a connector bound to a specific [`AccountIdentity`].
+    ///
+    /// Before returning repository data, the connector queries `viewer` and
+    /// verifies that the authenticated permanent GitHub user ID matches
+    /// `account.permanent_user_id`.
+    pub fn for_account(transport: T, budget: RateBudget, account: AccountIdentity) -> Self {
+        Self {
+            transport,
+            budget,
+            expected_account: Some(account),
+            verified_viewer: None,
+        }
+    }
+
+    /// Bind this connector to a specific [`AccountIdentity`], clearing any
+    /// previously verified viewer state.
+    pub fn with_account(mut self, account: AccountIdentity) -> Self {
+        self.expected_account = Some(account);
+        self.verified_viewer = None;
+        self
+    }
+
+    /// Bound account identity, if configured.
+    pub fn account(&self) -> Option<&AccountIdentity> {
+        self.expected_account.as_ref()
+    }
+
+    /// Verified GitHub `viewer` identity for this session, if verified.
+    pub fn verified_viewer(&self) -> Option<&GitHubViewerIdentity> {
+        self.verified_viewer.as_ref()
     }
 
     pub fn into_inner(self) -> T {
         self.transport
+    }
+
+    /// Query GitHub's `viewer` permanent user identity (`databaseId` and `id`)
+    /// and verify it against the bound [`AccountIdentity`], if one is set.
+    pub fn verify_viewer_identity(&mut self, now_ms: i64) -> FetchOutcome<GitHubViewerIdentity> {
+        self.verify_viewer_identity_with_priority(RequestPriority::Background, now_ms)
+    }
+
+    fn verify_viewer_identity_with_priority(
+        &mut self,
+        priority: RequestPriority,
+        now_ms: i64,
+    ) -> FetchOutcome<GitHubViewerIdentity> {
+        if let Some(ref account) = self.expected_account {
+            if account.provider != ForgeProvider::GitHub {
+                return FetchOutcome::Denied {
+                    message: format!(
+                        "bound account provider '{}' is not GitHub",
+                        account.provider
+                    ),
+                    fetched_at_ms: now_ms,
+                };
+            }
+            if account.permanent_user_id.trim().is_empty() {
+                return FetchOutcome::Denied {
+                    message: "bound GitHub account permanent_user_id is empty".to_owned(),
+                    fetched_at_ms: now_ms,
+                };
+            }
+        }
+
+        if !self.budget.can_spend_for(1, priority, now_ms) {
+            return self.budget_rate_limited(priority, now_ms);
+        }
+
+        let query = viewer_query();
+        let envelope = match self.transport.execute(&query) {
+            Ok(raw) => parse_envelope(&raw, "viewer", now_ms),
+            Err(err) => ParsedEnvelope::Terminal(outcome_from_transport(err, now_ms)),
+        };
+
+        let (data, rate) = match envelope {
+            ParsedEnvelope::Ok { data, rate } => (data, rate),
+            ParsedEnvelope::PartialWithError { rate, reason, .. } => {
+                if let Some(ref snapshot) = rate {
+                    self.budget.record(snapshot, now_ms);
+                }
+                return FetchOutcome::Denied {
+                    message: format!("failed to verify GitHub viewer identity: {reason}"),
+                    fetched_at_ms: now_ms,
+                };
+            }
+            ParsedEnvelope::Terminal(outcome) => {
+                return self.handle_terminal_outcome(outcome, now_ms);
+            }
+        };
+
+        if let Some(ref snapshot) = rate {
+            self.budget.record(snapshot, now_ms);
+        }
+
+        let Some(viewer) = parse_viewer(&data) else {
+            return FetchOutcome::Denied {
+                message: "GitHub viewer response missing permanent identity fields (databaseId/id)"
+                    .to_owned(),
+                fetched_at_ms: now_ms,
+            };
+        };
+
+        if let Some(ref account) = self.expected_account
+            && !viewer.matches_permanent_user_id(&account.permanent_user_id)
+        {
+            self.verified_viewer = None;
+            return FetchOutcome::Denied {
+                message: format!(
+                    "authenticated GitHub viewer (databaseId={}, id={}) does not match bound account permanent user ID '{}'",
+                    viewer.database_id, viewer.node_id, account.permanent_user_id
+                ),
+                fetched_at_ms: now_ms,
+            };
+        }
+
+        self.verified_viewer = Some(viewer.clone());
+        FetchOutcome::Complete {
+            value: viewer,
+            fetched_at_ms: now_ms,
+        }
+    }
+
+    fn ensure_account_verified<R>(
+        &mut self,
+        priority: RequestPriority,
+        now_ms: i64,
+    ) -> Result<(), FetchOutcome<R>> {
+        if self.expected_account.is_none() || self.verified_viewer.is_some() {
+            return Ok(());
+        }
+        match self.verify_viewer_identity_with_priority(priority, now_ms) {
+            FetchOutcome::Complete { .. } => Ok(()),
+            FetchOutcome::Denied {
+                message,
+                fetched_at_ms,
+            } => Err(FetchOutcome::Denied {
+                message,
+                fetched_at_ms,
+            }),
+            FetchOutcome::RateLimited {
+                remaining,
+                reset_at,
+                message,
+                fetched_at_ms,
+            } => Err(FetchOutcome::RateLimited {
+                remaining,
+                reset_at,
+                message,
+                fetched_at_ms,
+            }),
+            other => Err(FetchOutcome::Denied {
+                message: format!(
+                    "unable to verify GitHub viewer identity: {}",
+                    terminal_reason(other)
+                ),
+                fetched_at_ms: now_ms,
+            }),
+        }
     }
 
     fn budget_rate_limited<U>(&self, priority: RequestPriority, now_ms: i64) -> FetchOutcome<U> {
@@ -744,6 +1085,9 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
     ) -> FetchOutcome<TrunkTip> {
         if let Err(err) = self.transport.authorize_repository(owner, repo) {
             return outcome_from_transport(err, now_ms);
+        }
+        if let Err(outcome) = self.ensure_account_verified(priority, now_ms) {
+            return outcome;
         }
         let outcome = self.fetch_trunk_tip_inner(owner, repo, branch, priority, now_ms);
         match self.transport.authorize_repository(owner, repo) {
@@ -969,6 +1313,9 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
     ) -> FetchOutcome<Vec<ProposalRecord>> {
         if let Err(err) = self.transport.authorize_repository(owner, repo) {
             return outcome_from_transport(err, now_ms);
+        }
+        if let Err(outcome) = self.ensure_account_verified(priority, now_ms) {
+            return outcome;
         }
         let outcome =
             self.fetch_changes_by_state_inner(owner, repo, states, max_items, priority, now_ms);
@@ -1396,6 +1743,7 @@ fn parse_envelope_root<T>(
     if let Some(ref r) = rate
         && r.remaining == 0
         && data["repository"].is_null()
+        && data["viewer"].is_null()
     {
         return ParsedEnvelope::Terminal(FetchOutcome::RateLimited {
             remaining: 0,
@@ -2048,6 +2396,29 @@ fn prs_query(
         escape_gql(repo),
         after_clause(cursor),
     )
+}
+
+fn parse_viewer(data: &Value) -> Option<GitHubViewerIdentity> {
+    let viewer = data.get("viewer")?;
+    let database_id = viewer.get("databaseId")?.as_u64()?;
+    let node_id = viewer
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())?
+        .to_owned();
+    let login = viewer
+        .get("login")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    Some(GitHubViewerIdentity {
+        database_id,
+        node_id,
+        login,
+    })
+}
+
+fn viewer_query() -> String {
+    "query{rateLimit{cost remaining limit resetAt} viewer{databaseId id}}".to_owned()
 }
 
 fn checks_page_query(owner: &str, repo: &str, oid: &str, cursor: &str) -> String {
