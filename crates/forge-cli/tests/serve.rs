@@ -106,3 +106,89 @@ fn serve_refuses_non_loopback_and_incomplete_arguments() {
         assert_eq!(run(args).status.code(), Some(64));
     }
 }
+
+#[test]
+fn git_mode_starts_with_no_implicit_authorization() {
+    let root = std::env::temp_dir().join(format!("sup-cli-git-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let log = root.join("git.jsonl");
+    let mut child = Process(
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(["serve", "--git", "--repos-dir"])
+            .arg(&root)
+            .arg("--access-log")
+            .arg(&log)
+            .args([
+                "--max-concurrent-per-user",
+                "1",
+                "--transfer-timeout-secs",
+                "3",
+                "--max-memory-mb",
+                "4",
+                "--json",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let startup: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(startup["command"], "serve");
+    assert_eq!(startup["ok"], true);
+    let address = startup["data"]["address"].as_str().unwrap();
+    assert_eq!(startup["data"]["url"], format!("http://{address}"));
+    assert!(startup["data"].get("session_token").is_none());
+    assert!(log.is_file());
+    let mut connection = TcpStream::connect(address).unwrap();
+    connection
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write!(
+        connection,
+        "GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: {address}\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    connection.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 401 "));
+    drop(child);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn git_mode_rejects_malformed_options_and_plaintext_remote_bind() {
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(["serve", "--git"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &[][..],
+        &["--repos-dir", ".", "--tls-cert", "cert.pem"][..],
+        &["--repos-dir", ".", "--max-memory-mb", "0"][..],
+        &[
+            "--repos-dir",
+            ".",
+            "--transfer-timeout-secs",
+            "18446744073709551615",
+        ][..],
+        &["--repos-dir", ".", "--db", "store.db"][..],
+    ] {
+        assert_eq!(run(args).status.code(), Some(64));
+    }
+    let response = run(&["--repos-dir", ".", "--bind", "0.0.0.0:0", "--json"]);
+    assert_eq!(response.status.code(), Some(74));
+    let startup: Value = serde_json::from_slice(&response.stdout).unwrap();
+    assert_eq!(startup["ok"], false);
+    assert!(
+        startup["data"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("requires TLS")
+    );
+}
