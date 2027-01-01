@@ -11,6 +11,15 @@ const BUCKETS = [
   ["wait", "wait", "…", "neutral"],
   ["unknown", "unknownBucket", "?", "neutral"],
 ];
+const BUCKET_MAP = new Map(BUCKETS.map(entry => [entry[0], entry]));
+const TIMELINE_KINDS = new Map([
+  ["revision", "kindRevision"],
+  ["check", "kindCheck"],
+  ["queue_attempt", "kindQueueAttempt"],
+  ["incident", "kindIncident"],
+  ["review", "kindReview"],
+  ["action", "kindAction"],
+]);
 const VERDICTS = new Map([
   ["working", ["working", "✓", "positive"]],
   ["broken", ["broken", "×", "negative"]],
@@ -59,6 +68,44 @@ function safeText(value) {
 
 function code(value) {
   return value == null ? t("unknown") : `<code>${safeText(value)}</code>`;
+}
+
+function safeExternalUrl(value) {
+  if (typeof value !== "string" || !value) return null;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function externalLink(url, key) {
+  const safe = safeExternalUrl(url);
+  if (!safe) return "";
+  return `<a class="external-link" href="${escapeHtml(safe)}" target="_blank" rel="noopener noreferrer">${t(key)}</a>`;
+}
+
+function rowLinkUrl(row, key) {
+  return row?.[key] ?? row?.links?.[key] ?? null;
+}
+
+function formatDuration(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return t("unknown");
+  const whole = Math.floor(seconds);
+  if (whole === 0) return t("durationMinutes", { minutes: 0 });
+  if (whole < 60) return t("durationSeconds", { seconds: whole });
+  if (whole < 3600) return t("durationMinutes", { minutes: Math.floor(whole / 60) });
+  const hours = Math.floor(whole / 3600);
+  const minutes = String(Math.floor((whole % 3600) / 60)).padStart(2, "0");
+  return t("durationHoursMinutes", { hours, minutes });
+}
+
+function resolveContextText(value, context) {
+  if (typeof value === "number" && Array.isArray(context) && context[value]) {
+    return context[value].text ?? "";
+  }
+  return typeof value === "string" ? value : "";
 }
 
 function formatAge(timestamp, now = Date.now(), { showUtc = false } = {}) {
@@ -126,6 +173,7 @@ function renderLanding(data, now = Date.now(), options) {
   const trunk = data.trunk;
   const incident = data.open_incident;
   const groups = new Map(data.groups.map(group => [group.bucket, group.changes]));
+  const selectedKey = options?.selectedChangeKey ?? null;
   const summary = trunk ? fields([
     ["branch", code(trunk.branch)], ["commit", code(trunk.commit)],
     ["checks", t("checkTotals", { passed: escapeHtml(trunk.passed), failed: escapeHtml(trunk.failed), notEvaluated: escapeHtml(trunk.not_evaluated) })],
@@ -141,8 +189,12 @@ function renderLanding(data, now = Date.now(), options) {
     <div class="overview">
       <section class="notice state-${verdict(trunk?.verdict)[2]}" aria-labelledby="trunkState-heading">
         ${sectionHeading("trunkState")}${label(verdict(trunk?.verdict))}${summary}
+        <div class="card-footer"><a class="card-link" href="#/trunk" data-nav-view="trunk" data-nav-focus="verdicts-heading">${t("inspectTrunkChecks")}</a></div>
       </section>
-      <section class="card" aria-labelledby="openIncident-heading">${sectionHeading("openIncident")}${openIncident}</section>
+      <section class="card" aria-labelledby="openIncident-heading">
+        ${sectionHeading("openIncident")}${openIncident}
+        <div class="card-footer"><a class="card-link" href="#/trunk" data-nav-view="trunk" data-nav-focus="breakages-heading">${t("viewIncidentInTrunk")}</a></div>
+      </section>
     </div>
     <section aria-labelledby="changes-heading">
       ${sectionHeading("changes", "section-title")}
@@ -150,15 +202,116 @@ function renderLanding(data, now = Date.now(), options) {
         const rows = groups.get(key) ?? [];
         return `<section class="card bucket" aria-labelledby="${key}-heading">
           <h3 id="${key}-heading">${label([text, glyph, tone])}<span class="count">${t("groupCount", { count: rows.length })}</span></h3>
-          ${rows.length ? `<ul class="rows" role="list">${rows.map(row => `<li class="change">
-            <div><strong>${safeText(row.change)}</strong>
-            <span class="meta">${t("rowAccount", { account: safeText(row.account) })}</span>
-            <span class="meta">${t("rowRepository", { repository: safeText(row.repository) })}</span></div>
-            <div>${safeText(row.reason)}</div><div class="meta">${formatAge(row.age, now, options)}</div>
-          </li>`).join("")}</ul>` : `<p class="muted">${t("noChanges")}</p>`}
+          ${rows.length ? `<ul class="rows" role="list">${rows.map((row, index) => {
+            const rowKey = `${key}:${index}`;
+            const isSelected = selectedKey === rowKey;
+            const links = [
+              externalLink(rowLinkUrl(row, "host_url"), "hostPr"),
+              externalLink(rowLinkUrl(row, "latest_job_url"), "latestJob"),
+              externalLink(rowLinkUrl(row, "latest_batch_url"), "latestBatch"),
+            ].filter(Boolean).join("");
+            return `<li class="change"${isSelected ? ' data-selected="true"' : ""}>
+              <button type="button" class="change-trigger" data-bucket="${key}" data-row-index="${index}" aria-expanded="${isSelected ? "true" : "false"}">
+                <span class="change-identity"><strong>${safeText(row.change)}</strong>
+                <span class="meta">${t("rowAccount", { account: safeText(row.account) })}</span>
+                <span class="meta">${t("rowRepository", { repository: safeText(row.repository) })}</span></span>
+                <span class="change-reason">${safeText(row.reason)}</span>
+                <span class="meta change-age">${formatAge(row.age, now, options)}</span>
+              </button>${links ? `<div class="change-links">${links}</div>` : ""}
+            </li>`;
+          }).join("")}</ul>` : `<p class="muted">${t("noChanges")}</p>`}
         </section>`;
       }).join("")}</div>
     </section>`;
+}
+
+function renderChangeDrawer(row, detail, now = Date.now(), options = {}) {
+  const payload = detail && typeof detail === "object" ? (detail.data ?? detail) : null;
+  const context = payload?.untrusted_context;
+  const stepKey = payload?.step ?? row.bucket;
+  const bucketEntry = BUCKET_MAP.get(stepKey) ?? BUCKET_MAP.get("unknown");
+  const summaryText = payload?.summary || row.reason;
+  const doNotPush = payload?.do_not_push === true
+    ? `<p class="drawer-warning" role="alert">${t("doNotPushWarning")}</p>` : "";
+  const hostUrl = payload?.links?.host_url ?? rowLinkUrl(row, "host_url");
+  const jobUrl = payload?.links?.latest_job_url ?? rowLinkUrl(row, "latest_job_url");
+  const batchUrl = payload?.links?.latest_batch_url ?? rowLinkUrl(row, "latest_batch_url");
+  const evidenceLinks = [
+    externalLink(hostUrl, "hostPage"),
+    externalLink(jobUrl, "latestExactJob"),
+    externalLink(batchUrl, "latestBatch"),
+    options.hasReviewDiff ? `<a class="card-link" href="#/reviews" data-nav-view="reviews">${t("openInReviews")}</a>` : "",
+  ].filter(Boolean).join("");
+  const rowDetails = fields([
+    ["account", safeText(row.account)],
+    ["repository", safeText(row.repository)],
+    ["reason", safeText(row.reason)],
+    ["age", formatAge(row.age, now, options)],
+  ]);
+
+  let detailSections = "";
+  if (options.loading) {
+    detailSections = `<section class="drawer-section"><p class="muted">${t("loadingChangeDetail")}</p></section>`;
+  } else if (payload) {
+    const revisions = Array.isArray(payload.revisions) ? payload.revisions : [];
+    const revisionsMarkup = revisions.length ? `<section class="drawer-section">
+      <h3 class="drawer-section-heading">${t("revisionsHeading")}</h3>
+      <ul class="drawer-revisions" role="list">${revisions.map(rev => {
+        const oid = resolveContextText(rev.oid, context);
+        const statusKey = rev.status === "current" ? "currentRevision" : "replacedRevision";
+        return `<li>${code(oid)}<span class="old-revision-badge">${t(statusKey)}</span><span class="meta">${formatAge(rev.timestamp_ms, now, options)}</span></li>`;
+      }).join("")}</ul>
+    </section>` : "";
+
+    const durations = payload.state_durations;
+    const durationsMarkup = durations ? `<section class="drawer-section">
+      <h3 class="drawer-section-heading">${t("timeInEachState")}</h3>
+      <dl class="drawer-durations">${[
+        ["stateCi", durations.ci_secs],
+        ["stateRepair", durations.repair_secs],
+        ["stateQueue", durations.queue_secs],
+        ["stateWaitingBrokenTrunk", durations.waiting_on_broken_trunk_secs],
+        ...(durations.review_secs > 0 ? [["stateReview", durations.review_secs]] : []),
+        ...(durations.unknown_secs > 0 ? [["stateUnknown", durations.unknown_secs]] : []),
+      ].map(([key, secs]) => `<div><dt>${t(key)}</dt><dd>${escapeHtml(formatDuration(secs))}</dd></div>`).join("")}</dl>
+    </section>` : "";
+
+    const timeline = Array.isArray(payload.timeline) ? payload.timeline : [];
+    const timelineMarkup = `<section class="drawer-section">
+      <h3 class="drawer-section-heading">${t("timelineHeading")}</h3>
+      ${timeline.length ? `<ol class="drawer-timeline">${timeline.map(entry => {
+        const title = resolveContextText(entry.title, context);
+        const detailText = resolveContextText(entry.detail, context);
+        const oid = entry.revision_oid != null ? resolveContextText(entry.revision_oid, context) : "";
+        const kindKey = TIMELINE_KINDS.get(entry.kind);
+        const evidence = externalLink(entry.url, "openEvidence");
+        return `<li class="drawer-timeline-item${entry.is_old_revision ? " is-old" : ""}">
+          <div class="drawer-timeline-head"><strong>${safeText(title)}</strong><span class="meta">${formatAge(entry.timestamp_ms, now, options)}</span></div>
+          <div class="drawer-timeline-meta">${kindKey ? `<span class="meta">${t(kindKey)}</span>` : ""}${oid ? code(oid) : ""}${entry.is_old_revision ? `<span class="old-revision-badge">${t("oldRevision")}</span>` : ""}${evidence}</div>
+          ${detailText ? `<p class="meta">${safeText(detailText)}</p>` : ""}
+        </li>`;
+      }).join("")}</ol>` : `<p class="muted">${t("noTimelineEvents")}</p>`}
+    </section>`;
+    detailSections = revisionsMarkup + durationsMarkup + timelineMarkup;
+  } else {
+    detailSections = `<section class="drawer-section">
+      <h3 class="drawer-section-heading">${t("timelineHeading")}</h3>
+      <p class="muted">${t("noChangeDetail")}</p>
+    </section>`;
+  }
+
+  return `
+    <div class="drawer-summary state-${bucketEntry[3]}">
+      ${label(bucketEntry.slice(1))}
+      <p>${safeText(summaryText)}</p>
+      ${doNotPush}
+    </div>
+    ${rowDetails}
+    <section class="drawer-section">
+      <h3 class="drawer-section-heading">${t("evidence")}</h3>
+      ${evidenceLinks ? `<div class="drawer-links">${evidenceLinks}</div>` : `<p class="muted">${t("noEvidenceLinks")}</p>`}
+    </section>
+    ${detailSections}`;
 }
 
 function renderTrunk(data, now = Date.now(), options) {
@@ -600,12 +753,19 @@ function start() {
   const matches = document.getElementById("command-matches");
   const closeButton = document.getElementById("command-close");
   const characterShortcuts = document.getElementById("character-shortcuts");
+  const drawer = document.getElementById("change-drawer");
+  const drawerBackdrop = document.getElementById("drawer-backdrop");
+  const drawerTitle = document.getElementById("change-drawer-title");
+  const drawerBody = document.getElementById("change-drawer-body");
+  const drawerClose = document.getElementById("change-drawer-close");
   const paletteFocus = [search, characterShortcuts, closeButton];
   const cache = new Map();
+  const changeCache = new Map();
   const pending = new Map();
   const failures = new Set();
   const renderers = [renderLanding, renderTrunk];
   const repoIndex = tabs.findIndex(tab => tab.dataset.view === "repositories");
+  const reviewsIndex = tabs.findIndex(tab => tab.dataset.view === "reviews");
   let repositoryRequestPending = false;
   let renderedReview = Symbol();
   let cachedReviewSnapshot;
@@ -613,11 +773,130 @@ function start() {
   let showUtc = false;
   let returnFocus;
   let returnFocusId;
+  let pendingFocusId = null;
+  let drawerOpen = false;
+  let drawerRow = null;
+  let drawerRowKey = null;
+  let drawerReturnFocus = null;
+  let drawerRequestId = 0;
   let results = [];
   let selected = -1;
 
   function announce(key, params) {
     announcer.textContent = t(key, params);
+  }
+
+  function isDrawerOpen() {
+    return drawerOpen && !!drawer && !drawer.hidden;
+  }
+
+  function paintDrawer({ loading = false } = {}) {
+    if (!isDrawerOpen() || !drawerRow || !drawerBody || !drawerTitle) return;
+    const detailId = drawerRow.change_id ?? drawerRow.change;
+    const detail = changeCache.has(detailId) ? changeCache.get(detailId) : null;
+    drawerTitle.innerHTML = t("changeDetailTitle", { change: safeText(drawerRow.change) });
+    drawerBody.innerHTML = renderChangeDrawer(drawerRow, detail, Date.now(), {
+      showUtc,
+      loading,
+      hasReviewDiff: reviewsIndex >= 0 && Boolean(cache.get(reviewsIndex)),
+    });
+  }
+
+  function updateRowSelection() {
+    const landingContent = panels[0]?.querySelector(".content");
+    if (!landingContent?.querySelectorAll) return;
+    for (const button of landingContent.querySelectorAll(".change-trigger")) {
+      const key = `${button.dataset.bucket}:${button.dataset.rowIndex}`;
+      const match = isDrawerOpen() && key === drawerRowKey;
+      button.setAttribute("aria-expanded", String(match));
+      const item = button.closest(".change");
+      if (item) {
+        if (match) item.setAttribute("data-selected", "true");
+        else item.removeAttribute("data-selected");
+      }
+    }
+  }
+
+  async function openDrawer(row, bucket, rowIndex, trigger) {
+    if (!drawer || !drawerBody || !drawerTitle) return;
+    drawerOpen = true;
+    drawerRow = { ...row, bucket };
+    drawerRowKey = `${bucket}:${rowIndex}`;
+    drawerReturnFocus = trigger ?? document.activeElement;
+    drawer.hidden = false;
+    if (drawerBackdrop) drawerBackdrop.hidden = false;
+    document.body?.classList?.add("drawer-open");
+    updateRowSelection();
+    const detailId = row.change_id ?? row.change;
+    const requestId = ++drawerRequestId;
+    if (changeCache.has(detailId)) {
+      paintDrawer({ loading: false });
+    } else {
+      paintDrawer({ loading: true });
+    }
+    drawerTitle.focus();
+    announce("drawerOpened", { change: plainText(row.change) });
+    if (changeCache.has(detailId)) return;
+    try {
+      const response = await fetch(`/api/v1/views/changes/${encodeURIComponent(detailId)}`, { cache: "no-store" });
+      const data = response.ok ? await response.json() : null;
+      changeCache.set(detailId, data);
+    } catch {
+      changeCache.set(detailId, null);
+    }
+    if (requestId === drawerRequestId && isDrawerOpen()) {
+      paintDrawer({ loading: false });
+    }
+  }
+
+  function closeDrawer({ restoreFocus = true } = {}) {
+    if (!drawerOpen) return;
+    drawerOpen = false;
+    drawerRequestId++;
+    if (drawer) drawer.hidden = true;
+    if (drawerBackdrop) drawerBackdrop.hidden = true;
+    document.body?.classList?.remove("drawer-open");
+    const savedTrigger = drawerReturnFocus;
+    const savedKey = drawerRowKey;
+    drawerRow = null;
+    drawerRowKey = null;
+    drawerReturnFocus = null;
+    updateRowSelection();
+    if (restoreFocus) {
+      let target = savedTrigger?.isConnected ? savedTrigger : null;
+      if (!target && savedKey) {
+        const [bucket, index] = savedKey.split(":");
+        target = panels[0]?.querySelector(`.change-trigger[data-bucket="${bucket}"][data-row-index="${index}"]`) ?? null;
+      }
+      (target && !target.closest("[hidden]") ? target : panels[active]).focus();
+    }
+    announce("drawerClosed");
+  }
+
+  function drawerFocusables() {
+    if (!drawer?.querySelectorAll) return [drawerClose].filter(Boolean);
+    const items = Array.from(drawer.querySelectorAll('button, a[href], input, select, textarea, [tabindex]:not([tabindex="-1"])'))
+      .filter(el => !el.disabled && !el.hidden);
+    return items.length ? items : [drawerClose].filter(Boolean);
+  }
+
+  function applyPendingFocus() {
+    if (!pendingFocusId) return;
+    const target = document.getElementById(pendingFocusId);
+    if (target) {
+      target.focus();
+      pendingFocusId = null;
+    }
+  }
+
+  function navigateToSection(index, focusId) {
+    if (index < 0) return;
+    closeDrawer({ restoreFocus: false });
+    pendingFocusId = focusId || null;
+    const hash = `#/${tabs[index].dataset.view}`;
+    if (location.hash !== hash) history.pushState(null, "", hash);
+    select(index, !focusId);
+    applyPendingFocus();
   }
 
   function paint() {
@@ -645,12 +924,14 @@ function start() {
         if (focused) (document.getElementById(focused.id) ?? panel).focus();
       }
     } else {
-      const markupView = repositories ? renderRepositories(data) : renderers[active](data, Date.now(), { showUtc });
+      const markupView = repositories ? renderRepositories(data)
+        : renderers[active](data, Date.now(), { showUtc, selectedChangeKey: active === 0 && isDrawerOpen() ? drawerRowKey : null });
       if (content.innerHTML !== markupView) {
         const focused = content.contains(document.activeElement) ? document.activeElement : null;
         content.innerHTML = markupView;
         if (focused) (document.getElementById(focused.id) ?? panel).focus();
       }
+      if (active === 0 && isDrawerOpen()) paintDrawer();
     }
   }
 
@@ -682,6 +963,7 @@ function start() {
       done.resolve();
       if (index === active) {
         paint();
+        applyPendingFocus();
         const data = cache.get(index);
         const offline = !navigator.onLine || failures.has(index);
         const status = viewStatus(data, { offline }, plainText);
@@ -746,6 +1028,7 @@ function start() {
 
   function select(index, focus = false) {
     const changed = active !== index;
+    if (changed && isDrawerOpen()) closeDrawer({ restoreFocus: false });
     const restoreFocus = active !== index &&
       (tabs[active] === document.activeElement || panels[active].contains(document.activeElement));
     active = index;
@@ -758,7 +1041,7 @@ function start() {
     const view = t(tabs[active].dataset.view);
     document.title = t("viewTitle", { view });
     if (changed) announce("viewChanged", { view });
-    if (focus || restoreFocus) tabs[active].focus();
+    if (focus || (restoreFocus && !pendingFocusId)) tabs[active].focus();
     paint();
     if (!cache.has(active) || failures.has(active)) void load(active);
     if (dialog.open) updateCommands();
@@ -889,8 +1172,58 @@ function start() {
       }
     }
   });
+  function handleNavClick(event) {
+    const navLink = event.target?.closest?.("a[data-nav-view]");
+    if (navLink) {
+      event.preventDefault();
+      const targetIndex = tabs.findIndex(tab => tab.dataset.view === navLink.dataset.navView);
+      navigateToSection(targetIndex, navLink.dataset.navFocus);
+      return true;
+    }
+    return false;
+  }
+
+  panels[0]?.addEventListener("click", event => {
+    if (handleNavClick(event)) return;
+    const trigger = event.target?.closest?.("button.change-trigger");
+    if (!trigger) return;
+    const data = cache.get(0);
+    const bucket = trigger.dataset.bucket;
+    const rowIndex = Number(trigger.dataset.rowIndex);
+    const group = data?.groups?.find(g => g.bucket === bucket);
+    const row = group?.changes?.[rowIndex];
+    if (row) void openDrawer(row, bucket, rowIndex, trigger);
+  });
+
+  drawerBody?.addEventListener("click", event => {
+    handleNavClick(event);
+  });
+  drawerClose?.addEventListener("click", () => closeDrawer());
+  drawerBackdrop?.addEventListener("click", () => closeDrawer());
+  drawer?.addEventListener("keydown", event => {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeDrawer();
+    } else if (event.key === "Tab") {
+      const items = drawerFocusables();
+      if (!items.length) return;
+      event.preventDefault();
+      const index = items.indexOf(document.activeElement);
+      const next = index < 0 ? 0 : (index + (event.shiftKey ? -1 : 1) + items.length) % items.length;
+      items[next].focus();
+    }
+  });
+
   document.addEventListener("keydown", event => {
     if (dialog.open || event.repeat) return;
+    if (isDrawerOpen()) {
+      if (event.key === "Escape" && !event.altKey && !event.ctrlKey && !event.metaKey) {
+        event.preventDefault();
+        closeDrawer();
+      }
+      return;
+    }
     const shortcut = globalShortcut(event);
     if (!shortcut || (shortcut !== "palette" && !characterShortcuts.checked)) return;
     event.preventDefault();
@@ -923,5 +1256,5 @@ function start() {
   fromHash();
 }
 
-if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
+if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, safeExternalUrl, formatAge, formatDuration, renderStatus, renderLanding, renderChangeDrawer, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
 else start();

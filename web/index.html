@@ -62,6 +62,14 @@
       <div class="content"></div>
     </div>
   </main>
+  <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+  <aside id="change-drawer" class="change-drawer" role="dialog" aria-modal="true" aria-labelledby="change-drawer-title" hidden>
+    <div class="drawer-header">
+      <h2 id="change-drawer-title" tabindex="-1"></h2>
+      <button type="button" id="change-drawer-close" data-message="close"></button>
+    </div>
+    <div id="change-drawer-body" class="drawer-body"></div>
+  </aside>
   <div id="live-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <dialog id="command-palette" role="dialog" aria-modal="true" aria-labelledby="command-title">
     <h2 id="command-title" data-message="commands"></h2>

@@ -7,7 +7,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { landing, trunk } = require("../fixtures/ui-view.json");
 const messages = require("./messages.js");
-const { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
+const { escapeHtml, formatAge, formatDuration, renderStatus, renderLanding, renderChangeDrawer, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeExternalUrl, safeText, start, t } = require("./app.js");
 
 const read = path => readFileSync(require.resolve(path), "utf8");
 const index = read("./index.html");
@@ -279,6 +279,9 @@ function keyboardFixture(t, views = { landing, trunk }) {
     contains(target) { return target === this || (!!target?.parent && this.contains(target.parent)); }
     closest(selector) {
       if (selector === "[hidden]") return this.hidden ? this : this.parent?.closest(selector);
+      if (selector === "a[data-nav-view]") return this.tagName === "a" && this.dataset?.navView ? this : this.parent?.closest(selector) ?? null;
+      if (selector === "button.change-trigger") return this.tagName === "button" && this.className === "change-trigger" ? this : this.parent?.closest(selector) ?? null;
+      if (selector === ".change") return this.className === "change" ? this : this.parent?.closest(selector) ?? null;
       return this.editable ? this : null;
     }
     addEventListener(type, callback) { this.listeners.set(type, callback); }
@@ -328,7 +331,23 @@ function keyboardFixture(t, views = { landing, trunk }) {
           heading.isConnected = false;
           elements.delete(heading.id);
         }
-        content.children = Array.from(html.matchAll(/<h2 id="([^"]+)"/g), ([, id]) => new Element(id, content));
+        content.children = [
+          ...Array.from(html.matchAll(/<h2 id="([^"]+)"/g), ([, id]) => new Element(id, content)),
+          ...Array.from(html.matchAll(/<a class="card-link" href="([^"]+)" data-nav-view="([^"]+)" data-nav-focus="([^"]+)"/g), ([, href, navView, navFocus]) => {
+            const link = new Element("", content);
+            link.tagName = "a";
+            link.href = href;
+            link.dataset = { navView, navFocus };
+            return link;
+          }),
+          ...Array.from(html.matchAll(/<button type="button" class="change-trigger" data-bucket="([^"]+)" data-row-index="(\d+)"/g), ([, bucket, rowIndex]) => {
+            const btn = new Element("", content);
+            btn.tagName = "button";
+            btn.className = "change-trigger";
+            btn.dataset = { bucket, rowIndex };
+            return btn;
+          }),
+        ];
       },
     });
     tab.setAttribute("aria-controls", panel.id);
@@ -340,13 +359,30 @@ function keyboardFixture(t, views = { landing, trunk }) {
   for (const id of ["command-search", "command-options", "command-matches", "command-close", "character-shortcuts"]) {
     new Element(id, dialog, id === "command-search");
   }
-  for (const id of ["live-announcer", "utc-toggle", "commands-button"]) new Element(id, document);
+  for (const id of ["live-announcer", "utc-toggle", "commands-button", "drawer-backdrop"]) new Element(id, document);
+  const drawer = new Element("change-drawer", document);
+  drawer.hidden = true;
+  for (const id of ["change-drawer-title", "change-drawer-close", "change-drawer-body"]) {
+    new Element(id, drawer);
+  }
+  document.body = new Element("", document);
+  document.body.classList = {
+    set: new Set(),
+    add(name) { this.set.add(name); },
+    remove(name) { this.set.delete(name); },
+    contains(name) { return this.set.has(name); },
+  };
   document.querySelector = () => skip;
   document.querySelectorAll = selector => selector === '[role="tab"]' ? tabs : [];
   document.getElementById = id => elements.get(id) ?? null;
   document.createElement = () => new Element();
   const fetch = async url => {
     calls.push(url);
+    if (url.startsWith("/api/v1/views/changes/")) {
+      const id = decodeURIComponent(url.slice("/api/v1/views/changes/".length));
+      const detail = views.changes?.[id];
+      return { ok: !fail && detail !== undefined, json: async () => structuredClone(detail ?? null) };
+    }
     const key = url.startsWith("/api/repos?") ? "repositories" : url.split("/").at(-1);
     return { ok: !fail, json: async () => structuredClone(views[key] ?? null) };
   };
@@ -763,4 +799,205 @@ test("500 files and 10,000 lines mount bounded windows in under one second p95",
     t.diagnostic(`${name} DOM projection p95: ${p95.toFixed(1)} ms`);
     assert.ok(p95 < 1000);
   }
+});
+
+test("Landing renders cross-view links to Trunk and sanitized inline external row links", () => {
+  const withLinks = {
+    ...landing,
+    groups: [
+      {
+        bucket: "repair",
+        count: 1,
+        changes: [{
+          change: "PR #4451",
+          change_id: "4451",
+          account: "acme-corp",
+          repository: "core-api",
+          reason: "Own check failed (unit-tests)",
+          age: now - 14 * 60 * 1000,
+          host_url: "https://github.com/Ordinality-Labs/ordinality/pull/4451",
+          latest_job_url: "https://github.com/Ordinality-Labs/ordinality/actions/runs/10/job/20",
+          latest_batch_url: "javascript:alert(1)",
+        }],
+      },
+    ],
+  };
+  const html = renderLanding(withLinks, now);
+  assert.match(html, /data-nav-view="trunk" data-nav-focus="verdicts-heading">Inspect trunk checks →/);
+  assert.match(html, /data-nav-view="trunk" data-nav-focus="breakages-heading">View incident in Trunk →/);
+  assert.match(html, /class="change-trigger" data-bucket="repair" data-row-index="0"/);
+  assert.match(html, /href="https:\/\/github\.com\/Ordinality-Labs\/ordinality\/pull\/4451" target="_blank" rel="noopener noreferrer">Host PR ↗/);
+  assert.match(html, /href="https:\/\/github\.com\/Ordinality-Labs\/ordinality\/actions\/runs\/10\/job\/20" target="_blank" rel="noopener noreferrer">Latest job ↗/);
+  assert.doesNotMatch(html, /javascript:/);
+  assert.doesNotMatch(html, /Latest batch ↗/);
+  assert.equal(safeExternalUrl("javascript:alert(1)"), null);
+  assert.equal(safeExternalUrl("http://example.com/pr/1"), null);
+  assert.equal(safeExternalUrl("https://github.com/Ordinality-Labs/ordinality/pull/1"), "https://github.com/Ordinality-Labs/ordinality/pull/1");
+});
+
+test("renderChangeDrawer renders explanation, durations, revisions, timeline, safe links, and fallback", () => {
+  const row = {
+    bucket: "repair",
+    change: "PR #4451",
+    account: "acme-corp",
+    repository: "core-api",
+    reason: "Own check failed (unit-tests)",
+    age: now - 14 * 60 * 1000,
+    host_url: "https://github.com/Ordinality-Labs/ordinality/pull/4451",
+  };
+  const detail = {
+    schema: "supremal/v1",
+    command: "why",
+    ok: true,
+    data: {
+      untrusted_context: [
+        { trust: "untrusted", source: "change_id", text: "PR #4451" },
+        { trust: "untrusted", source: "revision_oid", text: "d4e9b12" },
+        { trust: "untrusted", source: "revision_oid", text: "a1c04f8\u202E" },
+        { trust: "untrusted", source: "event_title", text: "Check failed: <unit-tests>" },
+        { trust: "untrusted", source: "event_detail", text: "exit status 1" },
+        { trust: "untrusted", source: "event_title", text: "Check passed: integration-tests" },
+      ],
+      step: "repair",
+      summary: "Own check failed while trunk passes. Next step: repair the current revision.",
+      do_not_push: true,
+      revisions: [
+        { oid: 1, timestamp_ms: now - 26 * 60 * 1000, status: "current" },
+        { oid: 2, timestamp_ms: now - 65 * 60 * 1000, status: "replaced" },
+      ],
+      state_durations: {
+        ci_secs: 720,
+        repair_secs: 2700,
+        queue_secs: 480,
+        waiting_on_broken_trunk_secs: 0,
+        review_secs: 0,
+        unknown_secs: 0,
+        total_secs: 3900,
+      },
+      links: {
+        host_url: "https://github.com/Ordinality-Labs/ordinality/pull/4451",
+        latest_job_url: "https://github.com/Ordinality-Labs/ordinality/actions/runs/10/job/20",
+        latest_batch_url: "javascript:alert(1)",
+      },
+      timeline: [
+        {
+          timestamp_ms: now - 14 * 60 * 1000,
+          sequence: 2,
+          kind: "check",
+          title: 3,
+          detail: 4,
+          is_old_revision: false,
+          revision_oid: 1,
+          url: "https://github.com/Ordinality-Labs/ordinality/actions/runs/10/job/20",
+        },
+        {
+          timestamp_ms: now - 52 * 60 * 1000,
+          sequence: 1,
+          kind: "check",
+          title: 5,
+          detail: "",
+          is_old_revision: true,
+          revision_oid: 2,
+          url: "javascript:alert(2)",
+        },
+      ],
+    },
+  };
+  const html = renderChangeDrawer(row, detail, now, { hasReviewDiff: true });
+  assert.match(html, /Own check failed while trunk passes/);
+  assert.match(html, /Do not push/);
+  assert.match(html, /Host page ↗/);
+  assert.match(html, /Latest exact job ↗/);
+  assert.match(html, /Open in Reviews →/);
+  assert.doesNotMatch(html, /javascript:/);
+  assert.match(html, /d4e9b12.*Current/s);
+  assert.match(html, /U\+202E.*Replaced/s);
+  assert.match(html, /CI<\/dt><dd>12m<\/dd>/);
+  assert.match(html, /Repair<\/dt><dd>45m<\/dd>/);
+  assert.match(html, /Queue<\/dt><dd>8m<\/dd>/);
+  assert.match(html, /Waiting on broken trunk<\/dt><dd>0m<\/dd>/);
+  assert.match(html, /Check failed: &lt;unit-tests&gt;/);
+  assert.match(html, /Old revision/);
+  assert.match(html, /Open evidence ↗/);
+  assert.doesNotMatch(html, /\u202E/);
+  assert.equal(formatDuration(0), "0m");
+  assert.equal(formatDuration(45), "45s");
+  assert.equal(formatDuration(3900), "1h 05m");
+
+  const fallback = renderChangeDrawer(row, null, now);
+  assert.match(fallback, /Detailed timeline data is not included in this snapshot/);
+  assert.match(fallback, /Own check failed \(unit-tests\)/);
+  assert.match(fallback, /Host page ↗/);
+  assert.match(fallback, /acme-corp/);
+});
+
+test("Landing cross-view links navigate to Trunk and focus verdicts-heading and breakages-heading", async t => {
+  const { get, document, location, settle } = keyboardFixture(t);
+  await settle();
+  const landingContent = get("landing-panel").querySelector(".content");
+  const links = landingContent.children.filter(el => el.tagName === "a");
+  assert.equal(links.length, 2);
+
+  links[0].dispatch("click");
+  assert.equal(location.hash, "#/trunk");
+  assert.equal(get("trunk-panel").hidden, false);
+  await settle();
+  assert.equal(document.activeElement, get("verdicts-heading"));
+
+  get("landing-tab").dispatch("click");
+  await settle();
+  const refreshedLinks = get("landing-panel").querySelector(".content").children.filter(el => el.tagName === "a");
+  refreshedLinks[1].dispatch("click");
+  assert.equal(location.hash, "#/trunk");
+  assert.equal(document.activeElement, get("breakages-heading"));
+});
+
+test("Landing change row opens detail drawer, handles fallback, and restores focus on Escape and Close", async t => {
+  const views = {
+    landing,
+    trunk,
+    changes: {
+      "PR #223": {
+        data: {
+          step: "decide",
+          summary: "Needs maintainer approval to merge repair.",
+          do_not_push: false,
+          revisions: [],
+          state_durations: { ci_secs: 300, repair_secs: 0, queue_secs: 120, waiting_on_broken_trunk_secs: 600 },
+          links: { host_url: "https://github.com/Ordinality-Labs/ordinality/pull/223" },
+          timeline: [],
+        },
+      },
+    },
+  };
+  const { get, document, calls, key, settle } = keyboardFixture(t, views);
+  await settle();
+  const triggers = get("landing-panel").querySelector(".content").children.filter(el => el.className === "change-trigger");
+  assert.equal(triggers.length, 4);
+
+  const firstTrigger = triggers[0];
+  firstTrigger.focus();
+  firstTrigger.dispatch("click");
+  assert.equal(get("change-drawer").hidden, false);
+  assert.equal(document.activeElement, get("change-drawer-title"));
+  await settle();
+  assert.ok(calls.includes("/api/v1/views/changes/PR%20%23223"));
+  assert.match(get("change-drawer-body").innerHTML, /Needs maintainer approval to merge repair/);
+  assert.match(get("change-drawer-body").innerHTML, /No timeline events recorded/);
+
+  key(get("change-drawer-title"), "Escape");
+  assert.equal(get("change-drawer").hidden, true);
+  assert.equal(document.activeElement, firstTrigger);
+
+  // Second row has no server-side detail -> shows clear fallback state and closes via Close button.
+  const secondTrigger = triggers[1];
+  secondTrigger.focus();
+  secondTrigger.dispatch("click");
+  await settle();
+  assert.equal(get("change-drawer").hidden, false);
+  assert.match(get("change-drawer-body").innerHTML, /Detailed timeline data is not included in this snapshot/);
+  assert.match(get("change-drawer-body").innerHTML, /Resolve an integration test failure/);
+  get("change-drawer-close").dispatch("click");
+  assert.equal(get("change-drawer").hidden, true);
+  assert.equal(document.activeElement, secondTrigger);
 });

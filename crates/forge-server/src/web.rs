@@ -1,16 +1,19 @@
 //! Embedded forge views and local repository management.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use forge_core::trunk::{CheckVerdict, TrunkHealth};
-use serde_json::{Value, json};
+use forge_core::why::ChangeExplanation;
+use serde_json::{Map, Value, json};
 
 mod redaction;
 use crate::api::http::{self, Query, Request};
 use crate::hosted_repo;
+use crate::why;
 mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -70,10 +73,14 @@ impl ChangeBucket {
 pub struct ChangeRow {
     pub bucket: ChangeBucket,
     pub change: String,
+    pub change_id: Option<String>,
     pub account: String,
     pub repository: String,
     pub reason: String,
     pub age: Option<i64>,
+    pub host_url: Option<String>,
+    pub latest_job_url: Option<String>,
+    pub latest_batch_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -164,16 +171,32 @@ pub struct Views {
     pub landing: LandingView,
     pub trunk: TrunkView,
     pub diff: Option<Value>,
+    pub changes: BTreeMap<String, Value>,
 }
 
 impl LandingView {
     pub fn to_json(&self) -> Value {
         let mut groups = ChangeBucket::ORDER.map(|bucket| (bucket, Vec::new()));
         for change in &self.changes {
-            groups[change.bucket as usize].1.push(json!({
-                "change": change.change, "account": change.account, "repository": change.repository,
-                "reason": change.reason, "age": change.age,
-            }));
+            let mut row = Map::new();
+            row.insert("change".into(), json!(change.change));
+            if let Some(change_id) = &change.change_id {
+                row.insert("change_id".into(), json!(change_id));
+            }
+            row.insert("account".into(), json!(change.account));
+            row.insert("repository".into(), json!(change.repository));
+            row.insert("reason".into(), json!(change.reason));
+            row.insert("age".into(), json!(change.age));
+            if let Some(url) = change.host_url.as_deref().and_then(why::safe_link) {
+                row.insert("host_url".into(), json!(url));
+            }
+            if let Some(url) = change.latest_job_url.as_deref().and_then(why::safe_link) {
+                row.insert("latest_job_url".into(), json!(url));
+            }
+            if let Some(url) = change.latest_batch_url.as_deref().and_then(why::safe_link) {
+                row.insert("latest_batch_url".into(), json!(url));
+            }
+            groups[change.bucket as usize].1.push(Value::Object(row));
         }
         redaction::redacted(json!({
             "data_status": self.data_status.as_str(),
@@ -240,11 +263,56 @@ impl TrunkView {
     }
 }
 
+pub(super) fn sanitize_change_detail(mut value: Value) -> Value {
+    let target = if value.get("data").is_some_and(Value::is_object) {
+        value.get_mut("data")
+    } else {
+        Some(&mut value)
+    };
+    if let Some(Value::Object(obj)) = target {
+        if let Some(Value::Object(links)) = obj.get_mut("links") {
+            for key in ["host_url", "latest_job_url", "latest_batch_url"] {
+                if let Some(entry) = links.get_mut(key) {
+                    *entry = entry
+                        .as_str()
+                        .and_then(why::safe_link)
+                        .map_or(Value::Null, Value::String);
+                }
+            }
+        }
+        if let Some(Value::Array(timeline)) = obj.get_mut("timeline") {
+            for entry in timeline {
+                if let Some(url) = entry.as_object_mut().and_then(|item| item.get_mut("url")) {
+                    *url = url
+                        .as_str()
+                        .and_then(why::safe_link)
+                        .map_or(Value::Null, Value::String);
+                }
+            }
+        }
+    }
+    redaction::redacted(value)
+}
+
 impl Views {
+    pub fn insert_change_explanation(&mut self, explanation: &ChangeExplanation) {
+        self.changes.insert(
+            explanation.change_id.clone(),
+            why::render_change_value(explanation),
+        );
+    }
+
     pub fn to_json(&self) -> Value {
         let mut value = json!({ "landing": self.landing.to_json(), "trunk": self.trunk.to_json() });
         if let Some(diff) = &self.diff {
             value["diff"] = diff.clone();
+        }
+        if !self.changes.is_empty() {
+            let mut changes = Map::new();
+            for (id, detail) in &self.changes {
+                changes.insert(id.clone(), sanitize_change_detail(detail.clone()));
+            }
+            value["changes"] = Value::Object(changes);
         }
         redaction::redacted(value)
     }
@@ -261,6 +329,7 @@ pub struct WebServer {
     landing: String,
     trunk: String,
     diff: String,
+    changes: BTreeMap<String, String>,
     views: String,
 }
 
@@ -281,6 +350,14 @@ impl WebServer {
         let session_token = token::generate()?;
         let session_cookie_name = format!("sup_session_{}", address.port());
         let payload = views.to_json();
+        let changes = payload["changes"]
+            .as_object()
+            .map(|map| {
+                map.iter()
+                    .map(|(id, detail)| (id.clone(), detail.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(Self {
             listener,
             port: address.port(),
@@ -292,6 +369,7 @@ impl WebServer {
             landing: payload["landing"].to_string(),
             trunk: payload["trunk"].to_string(),
             diff: payload["diff"].to_string(),
+            changes,
             views: payload.to_string(),
         })
     }
@@ -438,6 +516,12 @@ impl WebServer {
                 false,
             );
         }
+        if let Some(raw_id) = request.target.strip_prefix("/api/v1/views/changes/") {
+            return match decode_path_segment(raw_id).and_then(|id| self.changes.get(&id)) {
+                Some(body) => ("200 OK", "application/json", body.as_str(), false),
+                None => ("404 Not Found", TEXT, "Not found.", false),
+            };
+        }
         let (content_type, body) = match request.target.as_str() {
             "/" | "/index.html" => ("text/html; charset=utf-8", INDEX),
             "/tokens.css" => ("text/css; charset=utf-8", TOKENS),
@@ -465,6 +549,34 @@ impl WebServer {
             (value == self.host).then_some(value)
         }
     }
+}
+
+fn decode_path_segment(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.contains('/') || raw.contains('?') {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let decoded = u8::try_from((hi << 4) | lo).ok()?;
+            if decoded == b'/' {
+                return None;
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 type Response<'a> = (&'static str, &'static str, &'a str, bool);

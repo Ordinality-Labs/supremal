@@ -1,8 +1,11 @@
+use std::collections::BTreeMap;
+
 use super::{
     BreakageView, ChangeBucket, ChangeRow, CheckHistoryEntry, CheckVerdict, DataStatus,
     ExposureView, LandingView, OpenIncidentView, TrunkCheckView, TrunkHealth, TrunkSummary,
-    TrunkView, Value, Views,
+    TrunkView, Value, Views, sanitize_change_detail,
 };
+use crate::why;
 
 type Parsed<T> = Result<T, &'static str>;
 
@@ -13,8 +16,34 @@ impl Views {
             landing: parse_landing(&value["landing"])?,
             trunk: parse_trunk(&value["trunk"])?,
             diff: optional(&value["diff"], parse_diff)?,
+            changes: optional(&value["changes"], parse_changes)?.unwrap_or_default(),
         })
     }
+}
+
+fn parse_changes(value: &Value) -> Parsed<BTreeMap<String, Value>> {
+    let map = value
+        .as_object()
+        .ok_or("expected a map of change explanations")?;
+    let mut changes = BTreeMap::new();
+    for (id, detail) in map {
+        if !detail.is_object() {
+            return Err("expected a change explanation object");
+        }
+        changes.insert(id.clone(), sanitize_change_detail(detail.clone()));
+    }
+    Ok(changes)
+}
+
+fn optional_link(change: &Value, key: &str) -> Parsed<Option<String>> {
+    let raw = if !change[key].is_null() {
+        optional(&change[key], string)?
+    } else if !change["links"][key].is_null() {
+        optional(&change["links"][key], string)?
+    } else {
+        None
+    };
+    Ok(raw.and_then(|url| why::safe_link(&url)))
 }
 
 fn parse_diff(value: &Value) -> Parsed<Value> {
@@ -98,10 +127,14 @@ fn parse_landing(value: &Value) -> Parsed<LandingView> {
             Ok(ChangeRow {
                 bucket,
                 change: string(&change["change"])?,
+                change_id: optional(&change["change_id"], string)?,
                 account: string(&change["account"])?,
                 repository: string(&change["repository"])?,
                 reason: string(&change["reason"])?,
                 age: age(&change["age"])?,
+                host_url: optional_link(change, "host_url")?,
+                latest_job_url: optional_link(change, "latest_job_url")?,
+                latest_batch_url: optional_link(change, "latest_batch_url")?,
             })
         })
     })?;

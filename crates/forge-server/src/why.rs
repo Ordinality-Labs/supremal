@@ -21,7 +21,7 @@ fn host_url(number: u64) -> String {
     format!("{HOST}/pull/{number}")
 }
 
-fn safe_link(url: &str) -> Option<String> {
+pub(crate) fn safe_link(url: &str) -> Option<String> {
     let path = url.strip_prefix(HOST)?.strip_prefix('/')?;
     (!path.is_empty()
         && path
@@ -70,7 +70,7 @@ fn kind_name(kind: TimelineKind) -> &'static str {
     }
 }
 
-pub fn render_change_json(change: &ChangeExplanation) -> String {
+pub(crate) fn render_change_value(change: &ChangeExplanation) -> Value {
     let durations = change.state_durations;
     let mut context = vec![untrusted("change_id", &change.change_id)];
     let mut text_ref = |source, text: &str| {
@@ -117,7 +117,11 @@ pub fn render_change_json(change: &ChangeExplanation) -> String {
                 "latest_batch_url":change.links.latest_batch_url.as_deref().and_then(safe_link),
             }
         }
-    }).to_string()
+    })
+}
+
+pub fn render_change_json(change: &ChangeExplanation) -> String {
+    render_change_value(change).to_string()
 }
 
 fn duration_rows(d: StateDurations) -> [(&'static str, u64); 7] {

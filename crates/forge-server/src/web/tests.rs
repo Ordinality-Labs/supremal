@@ -450,3 +450,145 @@ fn builds_and_serializes_200_rows_under_budget() {
         "200-row build and serialization p95: {p95:?}"
     );
 }
+
+#[test]
+fn change_row_links_are_sanitized_and_optional_for_backward_compatibility() {
+    let mut fixture = snapshot();
+    let secret = concat!("ghp_", "seededUrlCredential0123456789abcdef");
+    let safe_host = "https://github.com/Ordinality-Labs/ordinality/pull/223";
+    let safe_job = "https://github.com/Ordinality-Labs/ordinality/actions/runs/42/job/99";
+    let safe_batch = "https://github.com/Ordinality-Labs/ordinality/actions/runs/77";
+    fixture["landing"]["groups"][0]["changes"][0]["change_id"] = json!("223");
+    fixture["landing"]["groups"][0]["changes"][0]["host_url"] = json!(safe_host);
+    fixture["landing"]["groups"][0]["changes"][0]["latest_job_url"] = json!(safe_job);
+    fixture["landing"]["groups"][0]["changes"][0]["latest_batch_url"] = json!(safe_batch);
+    fixture["landing"]["groups"][1]["changes"][0]["links"] = json!({
+        "host_url": "javascript:alert(1)",
+        "latest_job_url": "https://evil.example/job/1",
+        "latest_batch_url": format!("https://github.com/Ordinality-Labs/ordinality/pull/{secret}"),
+    });
+    let views = Views::from_json(&fixture).unwrap();
+    let landing = views.landing.to_json();
+    let decide_row = &landing["groups"][0]["changes"][0];
+    assert_eq!(decide_row["change_id"], "223");
+    assert_eq!(decide_row["host_url"], safe_host);
+    assert_eq!(decide_row["latest_job_url"], safe_job);
+    assert_eq!(decide_row["latest_batch_url"], safe_batch);
+
+    let repair_row = &landing["groups"][1]["changes"][0];
+    assert!(repair_row.get("host_url").is_none());
+    assert!(repair_row.get("latest_job_url").is_none());
+    assert!(repair_row.get("latest_batch_url").is_none());
+    assert!(!landing.to_string().contains(secret));
+}
+
+#[test]
+fn change_detail_endpoint_serves_sanitized_redacted_explanations() {
+    use forge_core::next_step::NextStep;
+    use forge_core::why::{
+        ChangeExplanation, ChangeLinks, RevisionStatus, RevisionSummary, StateDurations,
+        TimelineEntry, TimelineKind,
+    };
+
+    let secret = concat!("ghp_", "changeDetailCredential0123456789abcd");
+    let safe_host = "https://github.com/Ordinality-Labs/ordinality/pull/4451";
+    let safe_job = "https://github.com/Ordinality-Labs/ordinality/actions/runs/100/job/200";
+    let mut views = Views::from_json(&snapshot()).unwrap();
+    views.insert_change_explanation(&ChangeExplanation {
+        change_id: "PR #4451".into(),
+        summary: format!("Own check failed ({secret})."),
+        step: NextStep::Repair,
+        reason_code: "own_check_failed",
+        reason_text: "unit-tests failed while trunk passes".into(),
+        do_not_push: true,
+        evidence_age_ms: 14 * 60 * 1000,
+        current_revision: Some("d4e9b12".into()),
+        revisions: vec![
+            RevisionSummary {
+                oid: "a1c04f8".into(),
+                timestamp_ms: 1798644000000,
+                status: RevisionStatus::Replaced,
+            },
+            RevisionSummary {
+                oid: "d4e9b12".into(),
+                timestamp_ms: 1798646400000,
+                status: RevisionStatus::Current,
+            },
+        ],
+        state_durations: StateDurations {
+            waiting_on_broken_trunk_secs: 0,
+            queue_secs: 480,
+            ci_secs: 720,
+            repair_secs: 2700,
+            review_secs: 0,
+            unknown_secs: 0,
+            total_secs: 3900,
+        },
+        links: ChangeLinks {
+            host_url: Some(safe_host.into()),
+            latest_job_url: Some("https://evil.example/untrusted-job".into()),
+            latest_batch_url: Some("javascript:alert(1)".into()),
+        },
+        timeline: vec![
+            TimelineEntry {
+                timestamp_ms: 1798647300000,
+                sequence: 2,
+                kind: TimelineKind::Check,
+                title: "Check failed: unit-tests".into(),
+                detail: format!("secret {secret}"),
+                revision_oid: Some("d4e9b12".into()),
+                is_old_revision: false,
+                url: Some(safe_job.into()),
+            },
+            TimelineEntry {
+                timestamp_ms: 1798645000000,
+                sequence: 1,
+                kind: TimelineKind::Check,
+                title: "Check passed: integration-tests".into(),
+                detail: String::new(),
+                revision_oid: Some("a1c04f8".into()),
+                is_old_revision: true,
+                url: Some("https://evil.example/old".into()),
+            },
+        ],
+        first_green_ms: None,
+        opened_ms: Some(1798644000000),
+        landed_ms: None,
+    });
+
+    let server = WebServer::bind(0, &views).unwrap();
+    let auth = format!("Authorization: Bearer {}\r\n", server.session_token());
+    let path = "/api/v1/views/changes/PR%20%234451";
+
+    assert!(request(&server, path, "").starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+    let response = request(&server, path, &auth);
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(head.contains("\r\nContent-Type: application/json\r\n"));
+    assert!(head.contains(&format!("\r\nContent-Security-Policy: {CSP}\r\n")));
+    assert!(!body.contains(secret));
+
+    let parsed: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(parsed["data"]["step"], "repair");
+    assert_eq!(parsed["data"]["do_not_push"], true);
+    assert_eq!(parsed["data"]["links"]["host_url"], safe_host);
+    assert!(parsed["data"]["links"]["latest_job_url"].is_null());
+    assert!(parsed["data"]["links"]["latest_batch_url"].is_null());
+    assert_eq!(parsed["data"]["timeline"][0]["url"], safe_job);
+    assert!(parsed["data"]["timeline"][1]["url"].is_null());
+    assert_eq!(parsed["data"]["timeline"][1]["is_old_revision"], true);
+    assert_eq!(parsed["data"]["state_durations"]["repair_secs"], 2700);
+
+    assert!(
+        request(&server, "/api/v1/views/changes/unknown-id", &auth)
+            .starts_with("HTTP/1.1 404 Not Found\r\n")
+    );
+    assert!(
+        request(&server, "/api/v1/views/changes/bad%2Fslash", &auth)
+            .starts_with("HTTP/1.1 404 Not Found\r\n")
+    );
+
+    // Round-trip via snapshot JSON preserves sanitized change details.
+    let round_trip = Views::from_json(&views.to_json()).unwrap();
+    assert_eq!(round_trip.to_json(), views.to_json());
+}
