@@ -16,6 +16,7 @@ pub mod culprit;
 pub mod derived;
 pub mod diff;
 pub mod failure_class;
+pub mod fork_maintenance;
 pub mod git_http;
 pub mod git_ssh;
 pub mod incident;
