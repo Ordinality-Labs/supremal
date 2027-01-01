@@ -39,7 +39,12 @@ fn no_arguments_show_usage() {
     let output = run(&[]);
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
-    assert_eq!(output.stdout, b"Usage: sup --version [--json]\n");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("Usage:"));
+    assert!(stdout.contains("--version [--json]"));
+    assert!(stdout.contains("init"));
+    assert!(stdout.contains("doctor"));
+    assert!(stdout.contains("rehearse"));
 }
 
 #[test]

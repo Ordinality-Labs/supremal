@@ -1,5 +1,5 @@
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -8,15 +8,13 @@ use forge_core::action::ActorRole;
 use forge_store::SqliteStore;
 use serde_json::json;
 
-use super::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, SCHEMA, redact_secrets};
-
-fn automation_store_path() -> PathBuf {
-    SqliteStore::configured_path().unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH))
-}
+use super::bootstrap::resolve_store_path;
+use super::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, SCHEMA, redact_secrets, write_stdout_line};
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
     let mut json = false;
     let mut reason = None;
+    let mut store: Option<&str> = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -29,10 +27,19 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
                     return usage();
                 }
             }
+            "--store" | "--db" if store.is_none() => {
+                store = args
+                    .next()
+                    .filter(|path| !path.trim().is_empty() && !path.starts_with("--"))
+                    .map(String::as_str);
+                if store.is_none() {
+                    return usage();
+                }
+            }
             _ => return usage(),
         }
     }
-    let path = automation_store_path();
+    let path = resolve_store_path(store.map(Path::new));
     let reason = reason.map_or_else(
         || "stopped by local operator".to_owned(),
         |value| redact_secrets(value),
@@ -45,9 +52,9 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         Err(error) => {
             let error = redact_secrets(&error.to_string());
             if json {
-                println!(
-                    "{}",
-                    json!({"schema": SCHEMA, "command": "stop", "data": {"stopped": null, "error": error}})
+                write_stdout_line(
+                    &json!({"schema": SCHEMA, "command": "stop", "data": {"stopped": null, "error": error}})
+                        .to_string(),
                 );
             } else {
                 eprintln!("Could not verify automation stopped: {error}");
@@ -58,7 +65,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("Usage: sup stop [--json] [--reason <text>]");
+    eprintln!("Usage: sup stop [--json] [--reason <text>] [--store <path>]");
     ExitCode::from(EXIT_USAGE)
 }
 
@@ -78,9 +85,8 @@ fn print_report(report: &StopReport, as_json: bool) {
             "offer_resume": pause.host_paused_at.is_some(),
             "status": if pause.host_paused_at.is_some() { "pause_recorded" } else { "unknown" },
         })).collect();
-        println!(
-            "{}",
-            json!({
+        write_stdout_line(
+            &json!({
                 "schema": SCHEMA, "command": "stop",
                 "data": {
                     "stopped": true,
@@ -90,38 +96,39 @@ fn print_report(report: &StopReport, as_json: bool) {
                     "warnings": report.warnings.iter().map(|warning| redact_secrets(warning)).collect::<Vec<_>>(),
                 },
             })
+            .to_string(),
         );
         return;
     }
-    println!("Automation stopped. Run sup resume to turn it back on.");
+    write_stdout_line("Automation stopped. Run sup resume to turn it back on.");
     if let Some(summary) = &report.revocations {
-        println!(
+        write_stdout_line(&format!(
             "Revoked {} grants and {} claims.",
             summary.revoked_grants, summary.revoked_claims
-        );
+        ));
     }
     if report.actions.is_empty() {
-        println!("No sent actions recorded.");
+        write_stdout_line("No sent actions recorded.");
     }
     for action in &report.actions {
-        println!(
+        write_stdout_line(&format!(
             "Action {}: {}",
             redact_secrets(&action.id).escape_default(),
             action.outcome.as_str()
-        );
+        ));
     }
     for pause in &report.paused_queues {
         let repository = redact_secrets(&pause.repository);
         if pause.host_paused_at.is_some() {
-            println!(
+            write_stdout_line(&format!(
                 "Queue {}: Supremal recorded a pause. Resume it on the host if the pause still belongs to Supremal.",
                 repository.escape_default()
-            );
+            ));
         } else {
-            println!(
+            write_stdout_line(&format!(
                 "Queue {}: Supremal's pause attempt is unconfirmed; check its ownership on the host.",
                 repository.escape_default()
-            );
+            ));
         }
     }
     for warning in &report.warnings {
@@ -130,11 +137,33 @@ fn print_report(report: &StopReport, as_json: bool) {
 }
 
 pub(crate) fn resume(args: &[String]) -> ExitCode {
-    if !args.is_empty() || !io::stdin().is_terminal() {
-        eprintln!("Usage: sup resume (requires interactive confirmation)");
+    let mut store: Option<&str> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--store" | "--db" if store.is_none() => {
+                store = iter
+                    .next()
+                    .filter(|path| !path.trim().is_empty() && !path.starts_with("--"))
+                    .map(String::as_str);
+                if store.is_none() {
+                    eprintln!(
+                        "Usage: sup resume [--store <path>] (requires interactive confirmation)"
+                    );
+                    return ExitCode::from(EXIT_USAGE);
+                }
+            }
+            _ => {
+                eprintln!("Usage: sup resume [--store <path>] (requires interactive confirmation)");
+                return ExitCode::from(EXIT_USAGE);
+            }
+        }
+    }
+    if !io::stdin().is_terminal() {
+        eprintln!("Usage: sup resume [--store <path>] (requires interactive confirmation)");
         return ExitCode::from(EXIT_USAGE);
     }
-    let path = automation_store_path();
+    let path = resolve_store_path(store.map(Path::new));
     print!("Turn automation back on? Type 'resume' to confirm: ");
     let mut answer = String::new();
     if io::stdout().flush().is_err()

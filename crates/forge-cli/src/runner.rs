@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,7 +11,8 @@ use forge_store::runner::{LeaseClaim, RunnerStoreError, wire};
 use forge_store::{SqliteStore, sha256_hex};
 use serde_json::{Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::bootstrap::resolve_store_path;
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, write_stdout_line};
 
 const USAGE: &str = "Usage: sup runner <command> [--store PATH] [--json]
   register ID TRUST PLATFORM ARCH [TOOL...]
@@ -47,7 +49,7 @@ pub fn run(args: &[String]) -> ExitCode {
         return crate::runner_report::run(parse_options(args), json);
     }
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
-        println!("{USAGE}");
+        write_stdout_line(USAGE);
         return ExitCode::from(EXIT_OK);
     }
     let (exit, data) = match execute(args) {
@@ -69,7 +71,7 @@ pub fn run(args: &[String]) -> ExitCode {
     if json {
         emit_json("runner", exit == EXIT_OK, &data.to_string());
     } else if exit == EXIT_OK {
-        println!("{data:#}");
+        write_stdout_line(&format!("{data:#}"));
     } else {
         eprintln!("{}", data["error"].as_str().unwrap_or_default());
     }
@@ -90,7 +92,7 @@ fn parse_options(args: &[String]) -> Option<Options<'_>> {
         match arg {
             "--" if flags => flags = false,
             "--json" if flags => {}
-            "--store" if flags && path.is_none() => {
+            "--store" | "--db" if flags && path.is_none() => {
                 path = Some(
                     args.next()
                         .filter(|path| !path.is_empty() && !path.starts_with("--"))?,
@@ -109,8 +111,8 @@ fn parse_options(args: &[String]) -> Option<Options<'_>> {
 fn execute(args: &[String]) -> Result<Value, Error> {
     let (command, args) = args.split_first().ok_or(Error::Usage)?;
     let Options { store, positional } = parse_options(args).ok_or(Error::Usage)?;
-    let path = store.unwrap_or(DEFAULT_STORE_PATH);
-    let open = || SqliteStore::open(path).map_err(Error::Store);
+    let path = resolve_store_path(store.map(Path::new));
+    let open = || SqliteStore::open(&path).map_err(Error::Store);
     match (command.as_str(), positional.as_slice()) {
         ("register", [id, trust, platform, arch, tools @ ..]) => {
             let trust_class = wire::parse_trust(trust).ok_or(Error::Usage)?;

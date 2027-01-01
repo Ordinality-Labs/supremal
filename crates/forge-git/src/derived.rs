@@ -19,8 +19,16 @@ use crate::{
 };
 
 use self::config::{CONFIG_PATH, Config, RuleTools, is_config_path};
+pub use self::config::{RepositoryConfig, TrunkCheckConfig};
 pub use self::format::CapKey;
 use self::format::{Format, Table};
+
+/// Parse a `.supremal.json` document containing optional `derived_files` and `trunk_checks`.
+pub fn parse_repository_config(bytes: &[u8]) -> Result<RepositoryConfig> {
+    Config::parse(bytes)
+        .map(Config::into_repository_config)
+        .map_err(DerivedMergeError::InvalidConfig)
+}
 
 pub(crate) fn parse_diff_rules(bytes: &[u8]) -> Result<forge_core::derived::DerivedFileConfig> {
     Config::parse(bytes)

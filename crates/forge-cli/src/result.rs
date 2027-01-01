@@ -11,9 +11,10 @@ use forge_store::result_applicability::{
 use forge_store::{SqliteStore, StoreError};
 use serde_json::{Value, json};
 
+use crate::bootstrap::resolve_store_path;
 use crate::{
-    DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE,
-    emit_json, redact_secrets,
+    EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets,
+    write_stdout_line,
 };
 
 const USAGE: &str = "Usage: sup result explain --input FILE [--store PATH] [--json]\n\
@@ -49,7 +50,9 @@ fn parse(args: &[String]) -> Option<Options> {
         };
         match flag.as_str() {
             "--input" if input.is_none() => input = Some(PathBuf::from(value(args.next())?)),
-            "--store" if store.is_none() => store = Some(PathBuf::from(value(args.next())?)),
+            "--store" | "--db" if store.is_none() => {
+                store = Some(PathBuf::from(value(args.next())?))
+            }
             "--check" if check.is_none() => check = Some(value(args.next())?),
             "--enable" if enable.is_none() => enable = Some(true),
             "--disable" if enable.is_none() => enable = Some(false),
@@ -69,7 +72,7 @@ fn parse(args: &[String]) -> Option<Options> {
     };
     Some(Options {
         command,
-        store: store.unwrap_or_else(|| DEFAULT_STORE_PATH.into()),
+        store: resolve_store_path(store.as_deref()),
         json,
     })
 }
@@ -269,7 +272,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
     } else if matches!(exit, EXIT_USAGE | EXIT_UNREADABLE) {
         eprintln!("{message}");
     } else {
-        println!("{message}");
+        write_stdout_line(&message);
     }
     ExitCode::from(exit)
 }

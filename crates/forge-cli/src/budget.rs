@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -9,9 +10,9 @@ use forge_store::{
 };
 use serde_json::{Value, json};
 
+use crate::bootstrap::resolve_store_path;
 use crate::{
-    DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json,
-    redact_secrets,
+    EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets, write_stdout_line,
 };
 
 const USAGE: &str = "Usage: sup budget <command> [--store PATH] [--json]
@@ -40,7 +41,7 @@ enum Request<'a> {
 
 pub fn run(args: &[String]) -> ExitCode {
     if matches!(args, [flag] if flag == "--help") {
-        println!("{USAGE}");
+        write_stdout_line(USAGE);
         return ExitCode::from(EXIT_OK);
     }
     let Some((command, flags)) = args.split_first() else {
@@ -49,7 +50,7 @@ pub fn run(args: &[String]) -> ExitCode {
     };
     let json = flags.iter().any(|flag| flag == "--json");
     let (exit, value) = match parse(command, flags) {
-        Some((request, path)) => match execute(request, path) {
+        Some((request, path)) => match execute(request, &path) {
             Ok(value) => (EXIT_OK, value),
             Err(error) => (
                 if matches!(error, StoreError::InvalidInput(_)) {
@@ -70,14 +71,14 @@ pub fn run(args: &[String]) -> ExitCode {
         };
         emit_json(&label, exit == EXIT_OK, &value.to_string());
     } else if exit == EXIT_OK {
-        println!("{value:#}");
+        write_stdout_line(&format!("{value:#}"));
     } else {
         eprintln!("{}", value["error"].as_str().unwrap_or_default());
     }
     ExitCode::from(exit)
 }
 
-fn parse<'a>(command: &str, flags: &'a [String]) -> Option<(Request<'a>, &'a str)> {
+fn parse<'a>(command: &str, flags: &'a [String]) -> Option<(Request<'a>, PathBuf)> {
     let mut opts = BTreeMap::new();
     let mut billed_jobs = Vec::new();
     let mut args = flags.iter().map(String::as_str);
@@ -97,7 +98,12 @@ fn parse<'a>(command: &str, flags: &'a [String]) -> Option<(Request<'a>, &'a str
             return None;
         }
     }
-    let path = opts.remove("store").unwrap_or(DEFAULT_STORE_PATH);
+    let explicit_store = match (opts.remove("store"), opts.remove("db")) {
+        (Some(_), Some(_)) => return None,
+        (Some(path), None) | (None, Some(path)) => Some(Path::new(path)),
+        (None, None) => None,
+    };
+    let path = resolve_store_path(explicit_store);
     let request = match command {
         "set" => Request::Set(
             Scope {
@@ -213,7 +219,7 @@ fn now_ms() -> Result<i64, StoreError> {
         .ok_or_else(|| StoreError::InvalidInput("system time is out of range".into()))
 }
 
-fn execute(request: Request<'_>, path: &str) -> Result<Value, StoreError> {
+fn execute(request: Request<'_>, path: &Path) -> Result<Value, StoreError> {
     let mut store = BudgetStore::open(path)?;
     Ok(match request {
         Request::Set(scope, limits) => json!({ "id": store.set_budget(scope, limits)? }),

@@ -9,7 +9,8 @@ use forge_server::{claims, mcp::ClaimSession};
 use forge_store::SqliteStore;
 use serde_json::{Map, Value};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::bootstrap::resolve_store_path;
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, write_stdout_line};
 
 pub fn run(command: &str, args: &[String]) -> ExitCode {
     let json = args.iter().any(|arg| arg == "--json");
@@ -29,7 +30,7 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
     if json {
         emit_json(command, exit == EXIT_OK, &data.to_string());
     } else if exit == EXIT_OK {
-        println!("{data:#}");
+        write_stdout_line(&format!("{data:#}"));
     } else {
         eprintln!("{command}: {data}");
     }
@@ -53,7 +54,7 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
                         .ok_or(Usage)?,
                 );
             }
-            "--store" if store.is_none() => {
+            "--store" | "--db" if store.is_none() => {
                 store = Some(
                     args.next()
                         .filter(|path| !path.is_empty() && !path.starts_with("--"))
@@ -104,8 +105,8 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
     if values.len() != claims::arguments(command).len() {
         return Err(Usage);
     }
-    let mut store =
-        SqliteStore::open_claims(store.unwrap_or(DEFAULT_STORE_PATH)).map_err(|_| Store)?;
+    let store_path = resolve_store_path(store.map(Path::new));
+    let mut store = SqliteStore::open_claims(&store_path).map_err(|_| Store)?;
     if command == "mcp" {
         let session = ClaimSession::new(store, actor);
         let mut session = if let Some(path) = events {

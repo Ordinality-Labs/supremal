@@ -16,7 +16,7 @@ use forge_store::export::{
 use forge_store::{SqliteStore, StorageConfig};
 use serde_json::json;
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, write_stdout_line};
 
 const NAME: &str = "sup";
 
@@ -51,7 +51,7 @@ fn cmd_export(args: &[String]) -> ExitCode {
                 };
                 data_dir = Some(PathBuf::from(v));
             }
-            "--db" => {
+            "--store" | "--db" => {
                 let Some(v) = next_value(args, &mut i) else {
                     return export_usage();
                 };
@@ -75,16 +75,16 @@ fn cmd_export(args: &[String]) -> ExitCode {
     ) {
         Ok(manifest) => {
             if json_mode {
-                println!(
-                    "{}",
-                    views::envelope(
+                write_stdout_line(
+                    &views::envelope(
                         "export",
                         true,
                         json!({
                             "output": output_dir.display().to_string(),
                             "manifest": manifest.to_json_value(),
-                        })
+                        }),
                     )
+                    .to_string(),
                 );
             } else {
                 let total_rows: usize = manifest.counts.tables.values().sum();
@@ -317,7 +317,7 @@ fn cmd_backup_run(args: &[String]) -> ExitCode {
                 };
                 data_dir = Some(PathBuf::from(v));
             }
-            "--db" => {
+            "--store" | "--db" => {
                 let Some(v) = next_value(args, &mut i) else {
                     return backup_usage();
                 };

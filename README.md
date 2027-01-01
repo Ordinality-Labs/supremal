@@ -3,12 +3,34 @@
 Supremal is a local-first software forge that gets finished changes onto a working trunk quickly.
 The single-machine core is open source under [Apache-2.0](LICENSE). Team and hosted features are paid offerings under Supremal's open-core model.
 
+## Initialize and check setup
+
+Run `sup init` to create the local SQLite store and (when inside a Git repository)
+write a starter `.supremal.json` without overwriting existing files:
+
+```sh
+sup init
+sup doctor
+sup stop
+```
+
+Every store-backed command resolves the SQLite database path in the same order:
+
+1. `--store PATH` (or legacy `--db PATH` where supported)
+2. `SUP_STORE_PATH` environment variable
+3. `.supremal/supremal.db`
+
+Run `sup --help` (or `sup <command> --help`) to inspect available commands and flags.
+
 ## Rehearse open changes
 
 `sup rehearse --repo .` checks unmerged local branch heads that share history with
 `main` (or `HEAD` if there is no local `main`), then compares heads that passed
-that check. To choose
-revisions, pass `--trunk <rev>` and repeat `--head <rev>`. Use `--db <path>` to
+that check. On a fresh clone with no local feature branches, `sup rehearse` prints
+a hint when unmerged remote-tracking branches exist; pass `--include-remotes`
+(and optionally `--remote <name>`) to rehearse `refs/remotes/` branches. To choose
+revisions explicitly, pass `--trunk <rev>` and repeat `--head <rev>`. Use `--store <path>`
+(or legacy `--db <path>`, or `SUP_STORE_PATH`) to
 reuse comparisons for unchanged commits across runs. The default limits are 200
 heads and 60 seconds; use `--max-heads` and `--timeout-secs` to override them.
 An incomplete run exits 2; its pair coverage counts only heads known to pass the
@@ -279,10 +301,10 @@ replay-backed answers from `forge_why`; clients cannot supply a file path.
 
 ## Stop automation
 
-`sup stop` and `sup resume` use `.supremal/supremal.db` in the current directory
-by default, like `sup claim`. Set `SUP_STORE_PATH` to the database used by the
-automation service if it uses a different path. Both commands require an
-existing store. Run `sup stop` (optionally `--reason <text>` or `--json`). The stop
+`sup stop` and `sup resume` resolve the SQLite store in the same order as every
+other store-backed command (`--store PATH` / `--db PATH`, then `SUP_STORE_PATH`,
+then `.supremal/supremal.db`). Both commands require an
+existing store (created by `sup init` or another store command). Run `sup stop` (optionally `--reason <text>`, `--store <path>`, or `--json`). The stop
 survives a restart and does not depend on reaching the service or the host. The report
 lists recorded sends, uncertain outcomes, and any pauses Supremal recorded.
 Mergify read-back uses the optional `SUP_MERGIFY_READ_KEY` with queue read
@@ -293,8 +315,8 @@ claims are not restored.
 
 ## Claim work
 
-Claims use `.supremal/supremal.db` in the current directory by default. Pass
-`--store PATH` to share a specific local database. For example:
+Claims resolve the SQLite store from `--store PATH` (or `--db PATH`), then
+`SUP_STORE_PATH`, then `.supremal/supremal.db`. For example:
 
 ```sh
 sup delegate --human oncall --agent repair-bot --delegation-id repair-42 --scope incident --repository org/repo --target 42 --ttl-ms 600000 --max-attempts 2
@@ -374,3 +396,49 @@ command or change any branch. See the [output schema](docs/schemas/packet.schema
 Use `file`, `history`, or `blame` for bounded object reads without a checkout.
 See [local repository browsing](docs/browse.md) for byte paths, pagination,
 raw downloads, limits, and remaining hosted-browser scope.
+
+## CLI command reference
+
+Run `sup --help` or `sup <command> --help` for full usage details.
+
+| Command | Summary |
+| --- | --- |
+| `sup init` | Initialize local SQLite store and starter `.supremal.json` |
+| `sup doctor` | Check local store, repository config, storage roles, and backups |
+| `sup trunk` | Show trunk health and host gate status |
+| `sup next` | Show next steps for open changes or local queue guidance |
+| `sup why` | Explain why a change is waiting, blocked, or failing |
+| `sup incident` | List open trunk or batch incidents |
+| `sup report` | Print landing and wait-time reports (`sup report landing`) |
+| `sup rehearse` | Trial-merge open branch heads against trunk and each other |
+| `sup suggest` | Suggest a landing order from a rehearsal snapshot (`sup suggest order`) |
+| `sup diff` | Compare revisions with derived-file and since-last-review awareness |
+| `sup packet` | Build a bounded, redacted repair packet for a change or incident |
+| `sup refresh` | Prepare a read-only branch refresh decision with derived-file checks |
+| `sup classify` | Classify check failures and detect flaky tests |
+| `sup reproduce` | Prepare or run a recorded CI failure locally in a container |
+| `sup reviews` | Manage local review queue items and drafts |
+| `sup route-sim` | Simulate check and job routing decisions |
+| `sup claim` | Acquire a work claim for a change or incident |
+| `sup claims` | List active claims in the local store |
+| `sup delegate` | Grant a scoped delegation to an agent |
+| `sup heartbeat` | Extend an active claim lease |
+| `sup release` | Release an active claim |
+| `sup takeover` | Take over an active claim as a human operator |
+| `sup mcp` | Serve claim and why tools over MCP stdio |
+| `sup stop` | Emergency stop for all local automation |
+| `sup resume` | Interactively re-enable local automation after a stop |
+| `sup budget` | Set limits, record credits, and reserve/settle job budgets |
+| `sup result` | Explain CI result applicability and manage reuse policies |
+| `sup runner` | Register runners, lease jobs, and report runner outcomes |
+| `sup repo` | Manage tracked repositories in the local store |
+| `sup browse` | Browse committed Git trees, files, history, and blame |
+| `sup mirror` | Manage isolated bare Git mirrors |
+| `sup fixture` | Record and clean offline event fixtures |
+| `sup serve` | Run the local Supremal HTTP API or Git HTTP server |
+| `sup ui` | Launch the local Supremal web UI |
+| `sup auth` | Sign in directly with OAuth and manage credentials |
+| `sup profile` | Isolate remote accounts and repository caches per profile |
+| `sup export` | Export local Supremal data into a portable bundle |
+| `sup restore` | Verify or restore a Supremal export bundle |
+| `sup backup` | Schedule, run, inspect, and test-restore local backups |

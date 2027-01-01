@@ -9,7 +9,7 @@ use forge_core::diff::{
 use forge_git::diff::{compare_revisions, compare_since_last_review, read_derived_config};
 use serde_json::{Value, json};
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets, write_stdout_line};
 
 const USAGE: &str = "Usage: sup diff --repo <PATH> --base <REV> --head <REV> [--since-base <REV> --since-head <REV>] [--mode unified|split] [--json]";
 
@@ -219,28 +219,33 @@ fn image_json(blob: &ImageBlob) -> Value {
 }
 
 fn print_summary(review: &ReviewDiff) {
+    use std::fmt::Write as _;
+
     if review.files.is_empty() && review.trunk_changes_removed {
-        println!("Nothing changed since last review");
+        write_stdout_line("Nothing changed since last review");
         return;
     }
-    println!(
+    write_stdout_line(&format!(
         "{} files, +{} −{}",
         review.total_files, review.total_additions, review.total_deletions
-    );
+    ));
     for file in &review.files {
         let path = redact_secrets(&file.path);
+        let mut line = String::new();
         match &file.change_kind {
             FileChangeKind::Renamed { from, .. } => {
-                print!("Renamed {:?} -> {:?}", redact_secrets(from), path)
+                let _ = write!(line, "Renamed {:?} -> {:?}", redact_secrets(from), path);
             }
             FileChangeKind::Copied { from, .. } => {
-                print!("Copied {:?} -> {:?}", redact_secrets(from), path)
+                let _ = write!(line, "Copied {:?} -> {:?}", redact_secrets(from), path);
             }
-            change => print!("{change:?} {path:?}"),
+            change => {
+                let _ = write!(line, "{change:?} {path:?}");
+            }
         }
-        print!(" (+{} −{})", file.additions, file.deletions);
+        let _ = write!(line, " (+{} −{})", file.additions, file.deletions);
         if let Some(rule) = file.derived_rule {
-            print!(" [collapsed: {}]", derived_name(rule));
+            let _ = write!(line, " [collapsed: {}]", derived_name(rule));
         }
         let (from, to) =
             file.hunks
@@ -252,11 +257,11 @@ fn print_summary(review: &ReviewDiff) {
                     _ => (from, to),
                 });
         if from != 0 || to != 0 {
-            print!(" [moved: {from} from, {to} to]");
+            let _ = write!(line, " [moved: {from} from, {to} to]");
         }
         if let Some(reason) = &file.truncation_reason {
-            print!(" [truncated: {reason}]");
+            let _ = write!(line, " [truncated: {reason}]");
         }
-        println!();
+        write_stdout_line(&line);
     }
 }

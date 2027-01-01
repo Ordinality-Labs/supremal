@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -10,10 +10,10 @@ use forge_server::api::{ActionIdentity, Server};
 use forge_server::git_http::{
     GitHttpConfig, GitHttpServer, GitTokenStore, TlsConfig, jsonl_access_log, jsonl_access_writer,
 };
-use forge_store::SqliteStore;
 use serde_json::json;
 
-use crate::{DEFAULT_STORE_PATH, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::bootstrap::resolve_store_path;
+use crate::{EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, write_stdout_line};
 
 pub fn run(args: &[String]) -> ExitCode {
     if args.iter().any(|arg| arg == "--git") {
@@ -32,7 +32,7 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         let slot = match arg.as_str() {
             "--bind" => &mut bind,
-            "--db" => &mut db,
+            "--store" | "--db" => &mut db,
             "--actor" => &mut actor,
             "--account" => &mut account,
             _ => return usage(),
@@ -54,10 +54,7 @@ pub fn run(args: &[String]) -> ExitCode {
     else {
         return usage();
     };
-    let db = db
-        .map(PathBuf::from)
-        .or_else(SqliteStore::configured_path)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
+    let db = resolve_store_path(db.map(Path::new));
     let server = match (actor, account) {
         (None, None) => Server::bind(addr, db),
         (Some(actor), Some(account)) => Server::bind_with_actions(
@@ -94,7 +91,9 @@ pub fn run(args: &[String]) -> ExitCode {
             &json!({"address":address.to_string(), "session_token":token}).to_string(),
         );
     } else {
-        println!("Supremal API: http://{address}/api/v1\nSession token: {token}");
+        write_stdout_line(&format!(
+            "Supremal API: http://{address}/api/v1\nSession token: {token}"
+        ));
     }
     if let Err(error) = io::stdout().flush().and_then(|()| server.wait()) {
         eprintln!("sup serve: {error}");

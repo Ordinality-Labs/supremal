@@ -19,9 +19,10 @@ use forge_git::{
 use forge_store::{CachedMerge, RehearsalKey, RehearsalKind, SqliteStore};
 use serde_json::{Value, json};
 
+use crate::bootstrap::resolve_optional_store_path;
 use crate::{
     EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets,
-    warn_on_startup_pause,
+    warn_on_startup_pause, write_stdout_line,
 };
 
 struct Options<'a> {
@@ -32,6 +33,8 @@ struct Options<'a> {
     limits: RehearsalLimits,
     db: Option<PathBuf>,
     landing_order: bool,
+    include_remotes: bool,
+    remote: Option<&'a str>,
     output_limit: Option<usize>,
 }
 
@@ -45,6 +48,8 @@ impl<'a> Options<'a> {
             limits: RehearsalLimits::default(),
             db: None,
             landing_order: false,
+            include_remotes: false,
+            remote: None,
             output_limit: None,
         };
         let mut args = args.iter().map(String::as_str);
@@ -52,8 +57,9 @@ impl<'a> Options<'a> {
             match arg {
                 "--json" => options.json = true,
                 "--landing-order" if command == "rehearse" => options.landing_order = true,
-                "--repo" | "--trunk" | "--head" | "--db" | "--max-heads" | "--timeout-secs"
-                | "--limit" => {
+                "--include-remotes" if command == "rehearse" => options.include_remotes = true,
+                "--repo" | "--trunk" | "--head" | "--db" | "--store" | "--remote"
+                | "--max-heads" | "--timeout-secs" | "--limit" => {
                     let value = args
                         .next()
                         .filter(|value| !value.starts_with('-') && !value.is_empty())
@@ -63,7 +69,17 @@ impl<'a> Options<'a> {
                         "--repo" => options.repo = Path::new(value),
                         "--trunk" => options.trunk = Some(value),
                         "--head" => options.heads.push(value),
-                        "--db" => options.db = Some(PathBuf::from(value)),
+                        "--db" | "--store" => {
+                            if options.db.replace(PathBuf::from(value)).is_some() {
+                                return Err(format!("Duplicate store option {arg}"));
+                            }
+                        }
+                        "--remote" if command == "rehearse" => {
+                            if options.remote.replace(value).is_some() {
+                                return Err("Duplicate --remote option".to_owned());
+                            }
+                            options.include_remotes = true;
+                        }
                         "--max-heads" => {
                             options.limits.max_heads = value.parse().map_err(|_| invalid())?
                         }
@@ -143,11 +159,15 @@ fn run_local(
     } else {
         None
     };
-    let (trunk, heads, labels) = match inputs(git_repo, &options, default_trunk.as_deref()) {
-        Ok(inputs) => inputs,
-        Err(error) => return failure(command, options.json, EXIT_UNREADABLE, &error.to_string()),
-    };
-    let mut cache = match options.db.as_ref().map(SqliteStore::open).transpose() {
+    let (trunk, heads, labels, remote_heads_skipped) =
+        match inputs(git_repo, &options, default_trunk.as_deref()) {
+            Ok(inputs) => inputs,
+            Err(error) => {
+                return failure(command, options.json, EXIT_UNREADABLE, &error.to_string());
+            }
+        };
+    let store_path = resolve_optional_store_path(options.db.as_deref());
+    let mut cache = match store_path.as_ref().map(SqliteStore::open).transpose() {
         Ok(store) => store.map(PersistentCache::new),
         Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
     };
@@ -186,6 +206,7 @@ fn run_local(
         &report,
         ord.as_ref(),
         backend.as_ref(),
+        remote_heads_skipped,
     )
 }
 
@@ -353,7 +374,7 @@ fn compare_ordinality_rehearsal(
 }
 
 type Labels = HashMap<String, String>;
-type Inputs = (String, Vec<String>, Labels);
+type Inputs = (String, Vec<String>, Labels, usize);
 
 fn inputs(
     repo: &Path,
@@ -375,12 +396,24 @@ fn inputs(
     let commits = forge_git::resolve_commits(repo, &revs)?;
     let mut commits = commits.into_iter();
     let trunk = commits.next().expect("trunk");
+    let mut remote_heads_skipped = 0usize;
     let candidates: Vec<_> = if options.heads.is_empty() {
         let mut discovered = Vec::new();
-        for (name, oid) in forge_git::local_heads(repo, Some(&trunk))? {
-            if forge_git::share_history(repo, &trunk, &oid)? {
-                discovered.push((name.trim_start_matches("refs/heads/").to_owned(), oid));
+        if options.remote.is_none() {
+            for (name, oid) in forge_git::local_heads(repo, Some(&trunk))? {
+                if forge_git::share_history(repo, &trunk, &oid)? {
+                    discovered.push((name.trim_start_matches("refs/heads/").to_owned(), oid));
+                }
             }
+        }
+        if options.include_remotes {
+            for (name, oid) in forge_git::remote_heads(repo, Some(&trunk), options.remote)? {
+                if forge_git::share_history(repo, &trunk, &oid)? {
+                    discovered.push((name.trim_start_matches("refs/remotes/").to_owned(), oid));
+                }
+            }
+        } else if discovered.is_empty() {
+            remote_heads_skipped = forge_git::remote_heads(repo, Some(&trunk), None)?.len();
         }
         discovered
     } else {
@@ -399,7 +432,7 @@ fn inputs(
             entry.insert(redact_secrets(&label));
         }
     }
-    Ok((trunk, heads, labels))
+    Ok((trunk, heads, labels, remote_heads_skipped))
 }
 
 fn failure(command: &str, json: bool, code: u8, error: &str) -> ExitCode {
@@ -424,6 +457,7 @@ fn output_rehearsal(
     report: &Rehearsal,
     ord: Option<&OrdRehearsal>,
     jj: Option<&JujutsuGitBackend>,
+    remote_heads_skipped: usize,
 ) -> ExitCode {
     let coverage = &report.coverage;
     let complete = coverage.complete() && ord.is_none_or(|ord| ord.complete);
@@ -509,18 +543,29 @@ fn output_rehearsal(
         if let Some(jj) = jj {
             data["jujutsu_git_backend"] = jj.json();
         }
+        if remote_heads_skipped > 0 {
+            data["remote_heads_available"] = json!(remote_heads_skipped);
+            data["hint"] = json!(
+                "No local feature branches found; pass --include-remotes (or --remote <name>) to rehearse remote-tracking branches."
+            );
+        }
         emit_json("rehearse", complete, &data.to_string());
     } else {
         if let Some(jj) = jj {
             jj.print();
         }
-        println!(
+        write_stdout_line(&format!(
             "Rehearsal: {description}. Checked {}/{} heads and {}/{} eligible pairs.",
             coverage.heads_checked,
             coverage.heads_total,
             coverage.pairs_checked,
             coverage.pairs_total
-        );
+        ));
+        if remote_heads_skipped > 0 {
+            write_stdout_line(&format!(
+                "Hint: found {remote_heads_skipped} unmerged remote-tracking branch(es); pass --include-remotes (or --remote <name>) to rehearse them."
+            ));
+        }
         if coverage.hit_head_limit {
             println!("Head limit reached.");
         }
@@ -1017,6 +1062,8 @@ mod tests {
             },
             db: None,
             landing_order: false,
+            include_remotes: false,
+            remote: None,
             output_limit: None,
         }
     }

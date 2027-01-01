@@ -172,6 +172,53 @@ pub fn local_heads(repo: &Path, trunk: Option<&str>) -> Result<Vec<(String, Stri
         .collect()
 }
 
+/// Return full remote-tracking branch ref names and commit IDs in refname order,
+/// skipping symbolic refs (such as `refs/remotes/origin/HEAD`) and excluding
+/// branches already merged into the supplied trunk, if any.
+pub fn remote_heads(
+    repo: &Path,
+    trunk: Option<&str>,
+    remote: Option<&str>,
+) -> Result<Vec<(String, String)>, GitError> {
+    let prefix = match remote {
+        Some(name) => {
+            crate::validate_safe_name("remote", name)?;
+            format!("refs/remotes/{name}/")
+        }
+        None => "refs/remotes/".to_owned(),
+    };
+    let mut args = vec![
+        "for-each-ref",
+        "--format=%(objectname) %(refname) %(symref)",
+    ];
+    if let Some(trunk) = trunk {
+        if !is_oid(trunk.as_bytes()) {
+            return Err(GitError::InvalidArg(
+                "branch discovery requires a full trunk commit ID".into(),
+            ));
+        }
+        args.extend(["--no-merged", trunk]);
+    }
+    args.push(&prefix);
+    let out = checked_output(&args, run_git(Some(repo), &args, None, false)?)?;
+    let mut heads = Vec::new();
+    for line in String::from_utf8_lossy(&out).lines() {
+        let mut parts = line.splitn(3, ' ');
+        let Some(oid) = parts.next().filter(|oid| is_oid(oid.as_bytes())) else {
+            return Err(command_error(&args, "invalid remote ref record"));
+        };
+        let Some(name) = parts.next().filter(|name| !name.is_empty()) else {
+            return Err(command_error(&args, "invalid remote ref record"));
+        };
+        let symref = parts.next().unwrap_or("");
+        if !symref.is_empty() {
+            continue;
+        }
+        heads.push((name.to_owned(), oid.to_owned()));
+    }
+    Ok(heads)
+}
+
 /// Whether two commits share history.
 pub fn share_history(repo: &Path, left: &str, right: &str) -> Result<bool, GitError> {
     if !is_oid(left.as_bytes()) || !is_oid(right.as_bytes()) {

@@ -1,10 +1,50 @@
 //! JSON responses shared by the CLI and the local API.
 
+use std::path::{Path, PathBuf};
+
 use forge_store::backup::{BackupState, format_interval, format_utc_timestamp};
 use forge_store::{StorageConfig, StoreError};
 use serde_json::{Value, json};
 
 use crate::SCHEMA;
+
+/// Local setup state inspected by `sup doctor` and `/api/v1/doctor`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DoctorSetup {
+    pub store_exists: bool,
+    pub repo_config_exists: bool,
+}
+
+impl DoctorSetup {
+    /// Inspect whether the resolved SQLite store and `.supremal.json` exist.
+    pub fn inspect(store_path: &Path) -> Self {
+        let store_exists = store_path.is_file();
+        let repo_config_exists = std::env::current_dir()
+            .ok()
+            .and_then(|dir| find_repo_config(&dir))
+            .is_some();
+        Self {
+            store_exists,
+            repo_config_exists,
+        }
+    }
+}
+
+/// Walk from `start` up to the enclosing Git repository root looking for `.supremal.json`.
+pub fn find_repo_config(start: &Path) -> Option<PathBuf> {
+    let mut current = Some(start);
+    while let Some(dir) = current {
+        let candidate = dir.join(".supremal.json");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if dir.join(".git").exists() {
+            break;
+        }
+        current = dir.parent();
+    }
+    None
+}
 
 pub fn envelope(command: &str, ok: bool, data: Value) -> Value {
     json!({"schema": SCHEMA, "command": command, "ok": ok, "data": data})
@@ -59,12 +99,25 @@ pub fn doctor(
     warnings: Result<Vec<String>, StoreError>,
     config: Result<&StorageConfig, &StoreError>,
     backup: Result<Option<BackupState>, StoreError>,
+    setup: &DoctorSetup,
 ) -> Value {
+    let store_finding = if setup.store_exists {
+        json!({"check":"store","status":"ok","value":"initialized","next_step":"none"})
+    } else {
+        json!({"check":"store","status":"warning","value":"not_initialized","next_step":"run sup init to initialize the local store"})
+    };
+    let repo_config_finding = if setup.repo_config_exists {
+        json!({"check":"repo_config","status":"ok","value":".supremal.json present","next_step":"none"})
+    } else {
+        json!({"check":"repo_config","status":"unknown","value":"not_configured","next_step":"run sup init in a Git repository to create .supremal.json"})
+    };
     let mut findings = vec![
+        store_finding,
+        repo_config_finding,
         json!({"check":"stalled_reads","status":"ok","value":"0","next_step":"none"}),
         json!({"check":"unevaluated_checks","status":"ok","value":"0","next_step":"none"}),
         json!({"check":"disk_use","status":"ok","value":"0B","next_step":"none"}),
-        json!({"check":"api_allowance_left","status":"unknown","value":"not_connected","next_step":"run sup init to configure a repository"}),
+        json!({"check":"api_allowance_left","status":"unknown","value":"not_connected","next_step":"run sup auth login or sup profile <name> connect to connect a host"}),
         json!({"check":"endpoints_contacted","status":"ok","value":"none","next_step":"none"}),
     ];
     let (warnings, next_step) = match warnings {

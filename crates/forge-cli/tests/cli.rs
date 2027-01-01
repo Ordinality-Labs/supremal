@@ -397,6 +397,17 @@ fn refresh_requires_explicit_landing_and_incident_context() {
 
 #[test]
 fn all_six_commands_emit_valid_envelope_json_and_text() {
+    let root = std::env::temp_dir().join(format!("sup-six-commands-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let run_in_root = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .current_dir(&root)
+            .env_remove("SUP_STORE_PATH")
+            .args(args)
+            .output()
+            .expect("run sup")
+    };
     let cases = [
         (&["init"][..], "init"),
         (&["trunk"][..], "trunk"),
@@ -407,13 +418,13 @@ fn all_six_commands_emit_valid_envelope_json_and_text() {
     ];
 
     for (args, command) in cases {
-        let text = run(args);
+        let text = run_in_root(args);
         assert_eq!(text.status.code(), Some(0), "text failed for {command}");
         assert!(!text.stdout.is_empty());
 
         let mut json_args = args.to_vec();
         json_args.push("--json");
-        let out = run(&json_args);
+        let out = run_in_root(&json_args);
         assert_eq!(out.status.code(), Some(0), "json failed for {command}");
         let body = String::from_utf8(out.stdout).unwrap();
         assert!(body.contains(r#""schema":"ordinality.forge.v1""#));
@@ -421,6 +432,7 @@ fn all_six_commands_emit_valid_envelope_json_and_text() {
         assert!(body.contains(r#""ok":true"#));
         assert!(body.contains(r#""data":{"#));
     }
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

@@ -316,11 +316,13 @@ fn reply(
         Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
         Incidents => views::incidents(),
         Doctor => views::doctor(
-            SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
+            forge_store::SqliteStore::open_readonly(&state.db)
+                .and_then(|s| s.queue_pause_warnings()),
             Ok(&state.storage),
             forge_store::backup::BackupState::load_optional(&StorageConfig::data_root(Some(
                 &state.db,
             ))),
+            &views::DoctorSetup::inspect(&state.db),
         ),
         Landing => views::landing_report(),
         OpenApi => openapi_document(),

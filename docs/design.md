@@ -100,15 +100,20 @@ The trunk is **broken** if any verdict is a fail, **unknown** if any is not eval
 
 ### Running a check safely
 
-A repository's Supremal configuration names fast checks:
+A repository's `.supremal.json` configuration names fast checks under `trunk_checks`:
 
-```toml
-[[trunk_check]]
-name = "file-size-ratchet"
-run = ["python", "{tool}/scripts/check-file-size-ratchet.py", "--check-slack"]
-subject = "{tree}"
-class = "whole-tree"
-timeout = "30s"
+```json
+{
+  "trunk_checks": [
+    {
+      "name": "file-size-ratchet",
+      "run": ["python", "{tool}/scripts/check-file-size-ratchet.py", "--check-slack"],
+      "subject": "{tree}",
+      "class": "whole-tree",
+      "timeout": "30s"
+    }
+  ]
+}
 ```
 
 `{tool}` is a checkout of the last trusted trunk commit. `{tree}` is the tree being judged and is treated as data. A change can therefore not rewrite the checker that judges it. If a check cannot separate the two, or a change edits the checker, it runs only in the sandbox of section 20 and says so. The ratchet has no option for judging another directory yet; adding one is part of the first Ordinality task.
@@ -162,7 +167,7 @@ New checks start as whole-tree. A check is relaxed only by an owner's decision, 
 
 The check then runs on the result. If the result is looser than the changes themselves introduced, Supremal refuses and asks. Supremal applies a rule only inside a granted action or its own queue, because a connected host does its own merge.
 
-Set the rules in `.supremal.json` on trusted trunk. For example, Ordinality's
+Set the rules in `.supremal.json` on trusted trunk alongside any `trunk_checks`. For example, Ordinality's
 line-count baseline uses:
 
 ```json
