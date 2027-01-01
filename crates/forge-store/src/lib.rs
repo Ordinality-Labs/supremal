@@ -21,6 +21,7 @@ pub mod profile;
 pub mod push;
 mod queue_pauses;
 pub mod records;
+mod redact;
 mod rehearsal;
 pub mod result_applicability;
 pub mod review;
@@ -253,6 +254,13 @@ impl SqliteStore {
             ));
         }
 
+        let payload = redact::redact_json_or_text(&obs.payload);
+        let payload_digest = if payload != obs.payload {
+            sha256_hex(payload.as_bytes())
+        } else {
+            obs.payload_digest.clone()
+        };
+
         let tx = self.conn.transaction()?;
         let latest_digest: Option<String> = tx
             .query_row(
@@ -266,7 +274,7 @@ impl SqliteStore {
             )
             .optional()?;
 
-        if latest_digest.as_deref() == Some(obs.payload_digest.as_str()) {
+        if latest_digest.as_deref() == Some(payload_digest.as_str()) {
             return Ok(None);
         }
 
@@ -281,8 +289,8 @@ impl SqliteStore {
                 obs.native_id,
                 obs.observed_at_ms,
                 obs.occurred_at_ms,
-                obs.payload_digest,
-                obs.payload,
+                payload_digest,
+                payload,
             ],
         )?;
         let seq = tx.last_insert_rowid();
@@ -788,6 +796,8 @@ fn insert_action(conn: &Connection, action: &NewAction) -> Result<(), StoreError
             "action id and idempotency_key must not be empty".to_owned(),
         ));
     }
+    let payload = redact::redact_json_or_text(&action.payload);
+    let outcome = action.outcome.as_deref().map(redact::redact_json_or_text);
     conn.execute(
         "INSERT INTO actions
             (id, idempotency_key, action_class, state, actor, account, grant_id, payload,
@@ -801,8 +811,8 @@ fn insert_action(conn: &Connection, action: &NewAction) -> Result<(), StoreError
             action.actor,
             action.account,
             action.grant_id,
-            action.payload,
-            action.outcome,
+            payload,
+            outcome,
             action.created_at_ms,
             action.updated_at_ms
         ],
@@ -816,6 +826,7 @@ fn update_action_with_log(
     outcome: Option<&str>,
     entry: &NewActionLogEntry,
 ) -> Result<(), StoreError> {
+    let outcome = outcome.map(redact::redact_json_or_text);
     let changed = conn.execute(
         "UPDATE actions SET state = ?1, outcome = ?2, updated_at_ms = ?3
           WHERE id = ?4 AND idempotency_key = ?5 AND state = ?6",
@@ -837,6 +848,7 @@ fn update_action_with_log(
 }
 
 fn insert_action_log(conn: &Connection, entry: &NewActionLogEntry) -> Result<(), StoreError> {
+    let detail = redact::redact_json_or_text(&entry.detail);
     conn.execute(
         "INSERT INTO action_log
             (action_id, idempotency_key, event_kind, state, initiator, agent, executor,
@@ -852,7 +864,7 @@ fn insert_action_log(conn: &Connection, entry: &NewActionLogEntry) -> Result<(),
             entry.executor,
             entry.account,
             entry.grant_id,
-            entry.detail,
+            detail,
             entry.created_at_ms
         ],
     )?;

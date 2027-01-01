@@ -287,13 +287,14 @@ impl SqliteStore {
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
         active_lease(&tx, claim, now_ms)?;
+        let text = crate::redact::redact_text(&chunk.text);
         tx.execute(
             "INSERT INTO runner_job_logs (job_id, fence, stream, text) VALUES (?1, ?2, ?3, ?4)",
             params![
                 claim.job_id,
                 signed_fence(claim.fence)?,
                 wire::stream(chunk.stream),
-                chunk.text
+                text
             ],
         )?;
         tx.commit()?;
@@ -349,17 +350,19 @@ impl SqliteStore {
             _ if job.spec.publishes => JobStatus::Uncertain,
             _ => JobStatus::Failed,
         };
+        let mut result_json = wire::result(&result);
+        crate::redact::redact_json_value(&mut result_json);
         tx.execute(
             "UPDATE runner_jobs SET status = ?1, result = ?2, runner_id = NULL,
                     leased_at_ms = NULL, expires_at_ms = NULL WHERE id = ?3",
             params![
                 wire::job_status(job.status),
-                wire::result(&result).to_string(),
+                result_json.to_string(),
                 claim.job_id
             ],
         )?;
         tx.commit()?;
-        job.result = Some(result);
+        job.result = wire::parse_result(&result_json).or(Some(result));
         Ok(job)
     }
 

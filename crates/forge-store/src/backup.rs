@@ -156,6 +156,10 @@ impl BackupState {
         let _lock = BackupStateLock::acquire(data_root)?;
         let mut state = Self::load_or_default(data_root)?;
         mutate(&mut state);
+        state.last_tested_restore_error = state
+            .last_tested_restore_error
+            .as_deref()
+            .map(crate::redact::redact_text);
         state.save(data_root)?;
         Ok(state)
     }
@@ -195,7 +199,7 @@ impl BackupState {
             "last_tested_restore_at": self.last_tested_restore_at_ms.map(format_utc_timestamp),
             "last_tested_restore_ok": self.last_tested_restore_ok,
             "last_tested_restore_bundle": self.last_tested_restore_bundle.as_ref().map(|p| p.display().to_string()),
-            "last_tested_restore_error": self.last_tested_restore_error,
+            "last_tested_restore_error": self.last_tested_restore_error.as_deref().map(crate::redact::redact_text),
         })
     }
 
@@ -235,7 +239,7 @@ impl BackupState {
             last_tested_restore_error: obj
                 .get("last_tested_restore_error")
                 .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
+                .map(crate::redact::redact_text),
         })
     }
 }
@@ -283,7 +287,7 @@ impl TestRestoreReport {
             "tested_at_ms": self.tested_at_ms,
             "tested_at": format_utc_timestamp(self.tested_at_ms),
             "inventory": self.inventory.as_ref().map(ExportInventory::to_json_value),
-            "error": self.error,
+            "error": self.error.as_deref().map(crate::redact::redact_text),
             "state": self.state.to_json_value(),
         })
     }
@@ -431,7 +435,7 @@ pub fn test_restore_backup(
             }
         }
         Err(err) => {
-            let msg = err.to_string();
+            let msg = crate::redact::redact_text(&err.to_string());
             let state = BackupState::update_atomic(data_root, |latest| {
                 latest.last_tested_restore_at_ms = Some(now_ms);
                 latest.last_tested_restore_bundle = Some(bundle_path.clone());

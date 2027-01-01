@@ -259,10 +259,11 @@ impl SqliteStore {
         if self.resolve_repository_account(&row.account, &repository)? != row.account {
             return Err(invalid("repository cache must use the resolved account"));
         }
+        let payload = crate::redact::redact_json_or_text(&row.payload);
         self.conn.execute(
             "INSERT INTO repository_cache (account, repository, payload) VALUES (?1, ?2, ?3)
              ON CONFLICT (account, repository) DO UPDATE SET payload = excluded.payload",
-            params![row.account.to_string(), repository, row.payload],
+            params![row.account.to_string(), repository, payload],
         )?;
         Ok(())
     }

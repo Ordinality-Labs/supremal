@@ -49,12 +49,13 @@ impl SqliteStore {
 }
 
 pub(super) fn upsert_derived(conn: &Connection, record: &DerivedRecord) -> Result<(), StoreError> {
+    let payload = crate::redact::redact_json_or_text(&record.payload);
     let sql = format!(
         "INSERT INTO {} (id, source_seq, payload) VALUES (?1, ?2, ?3)
          ON CONFLICT(id) DO UPDATE SET source_seq = excluded.source_seq, payload = excluded.payload",
         record.kind.table_name()
     );
-    conn.execute(&sql, params![record.id, record.source_seq, record.payload])?;
+    conn.execute(&sql, params![record.id, record.source_seq, payload])?;
     Ok(())
 }
 
@@ -283,9 +284,10 @@ impl SearchStore for SqliteSearchStore {
             params![doc.id, doc.source_revision.to_be_bytes()],
             |row| row.get(0),
         )?;
+        let text = crate::redact::redact_text(&doc.text);
         tx.execute(
             "INSERT OR REPLACE INTO search_terms (rowid, body) VALUES (?1, ?2)",
-            params![rowid, doc.text],
+            params![rowid, text],
         )?;
         tx.commit()?;
         Ok(())

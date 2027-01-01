@@ -60,6 +60,7 @@ fn exclusive_fence(path: &Path) -> Result<AutomationFence, StoreError> {
 }
 
 fn set_marker(path: &Path, at_ms: i64, operator: &str, reason: &str) -> Result<(), StoreError> {
+    let reason = crate::redact::redact_text(reason);
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
@@ -105,6 +106,7 @@ fn persist_stop(
     operator: &str,
     reason: &str,
 ) -> Result<StopStoreSummary, StoreError> {
+    let reason = crate::redact::redact_text(reason);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "UPDATE automation_state SET generation = generation + (stopped = 0),

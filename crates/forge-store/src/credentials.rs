@@ -62,6 +62,7 @@ impl SqliteStore {
     }
 
     pub fn save_credential_ref(&mut self, row: &CredentialRef) -> Result<(), StoreError> {
+        let status_message = row.status.message().map(crate::redact::redact_text);
         let changed = self.conn.execute(
             "INSERT INTO credential_refs (
                 id, provider, instance, provider_user_id, login, scopes, store_backend,
@@ -81,7 +82,7 @@ impl SqliteStore {
                 row.scopes,
                 row.store_backend,
                 row.status.as_str(),
-                row.status.message(),
+                status_message,
                 row.expires_at_ms,
                 row.created_at_ms,
                 row.updated_at_ms
@@ -96,13 +97,14 @@ impl SqliteStore {
     }
 
     pub fn update_credential_status(&mut self, row: &CredentialRef) -> Result<(), StoreError> {
+        let status_message = row.status.message().map(crate::redact::redact_text);
         let changed = self.conn.execute(
             "UPDATE credential_refs SET status = ?2, status_message = ?3, expires_at_ms = ?4,
                 updated_at_ms = ?5 WHERE id = ?1",
             params![
                 row.id,
                 row.status.as_str(),
-                row.status.message(),
+                status_message,
                 row.expires_at_ms,
                 row.updated_at_ms
             ],

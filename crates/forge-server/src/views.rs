@@ -190,3 +190,30 @@ pub fn landing_report() -> Value {
 }
 
 pub use forge_core::packet::redact_secrets;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doctor_redacts_last_tested_restore_error() {
+        let secret = format!("{}{}", "ghp_", "mockdoctortoken1");
+        let state = BackupState {
+            last_tested_restore_at_ms: Some(1_700_000_000_000),
+            last_tested_restore_ok: Some(false),
+            last_tested_restore_error: Some(format!("restore failed with {secret}")),
+            ..BackupState::default()
+        };
+        let cfg = StorageConfig::local_defaults();
+        let doc = doctor(Ok(Vec::new()), Ok(&cfg), Ok(Some(state)));
+        let serialized = doc.to_string();
+        assert!(
+            !serialized.contains(&secret),
+            "views::doctor leaked raw secret: {serialized}"
+        );
+        assert_eq!(
+            doc["data"]["backup"]["last_tested_restore_error"],
+            "restore failed with [REDACTED]"
+        );
+    }
+}

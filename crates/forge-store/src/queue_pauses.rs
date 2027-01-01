@@ -55,6 +55,8 @@ impl SqliteStore {
                 reason,
                 at,
             } => {
+                let reason = crate::redact::redact_text(reason);
+                let at = crate::redact::redact_text(at);
                 let changed = tx.execute(
                     "UPDATE queue_pauses SET host_paused_at = ?3
                      WHERE repository = ?1 AND reason = ?2
@@ -68,12 +70,14 @@ impl SqliteStore {
                 }
             }
             QueuePauseUpdate::Clear { repository, reason } => {
+                let reason = crate::redact::redact_text(reason);
                 tx.execute(
                     "DELETE FROM queue_pauses WHERE repository = ?1 AND reason = ?2",
                     params![repository, reason],
                 )?;
             }
             QueuePauseUpdate::DiscardPending { repository, reason } => {
+                let reason = crate::redact::redact_text(reason);
                 tx.execute(
                     "DELETE FROM queue_pauses
                      WHERE repository = ?1 AND reason = ?2 AND host_paused_at IS NULL",
@@ -107,7 +111,8 @@ impl SqliteStore {
     ) -> Result<String, StoreError> {
         let id = self.new_action_id()?;
         let prefix = format!("Supremal {id}: ");
-        let reason: String = incident_reason.chars().take(255 - prefix.len()).collect();
+        let scrubbed = crate::redact::redact_text(incident_reason);
+        let reason: String = scrubbed.chars().take(255 - prefix.len()).collect();
         let reason = prefix + &reason;
         self.conn.execute(
             "INSERT INTO queue_pauses (repository, deadline_ms, reason) VALUES (?1, ?2, ?3)",

@@ -1058,6 +1058,14 @@ pub fn export_bundle(
         let file_store = FilesystemFileStore::open(files_dir)?;
         for digest in digests {
             let bytes = file_store.get(&digest)?;
+            if let Ok(text) = std::str::from_utf8(&bytes)
+                && crate::redact::contains_secret(text)
+            {
+                return Err(StoreError::InvalidInput(format!(
+                    "export aborted: file {} contains a detected secret and cannot be exported without breaking content-addressed integrity",
+                    digest.as_str()
+                )));
+            }
             let rel_path = format!("files/{}", digest.as_str());
             write_synced(&output_dir.join(&rel_path), &bytes)?;
             parts.push(BundlePart {
@@ -1077,6 +1085,19 @@ pub fn export_bundle(
         for (repo_name, repo_path) in git_repos {
             let refs = list_bare_repo_refs(&repo_path)?;
             let sym_head = read_symbolic_head(&repo_path)?;
+            if crate::redact::contains_secret(&repo_name)
+                || sym_head
+                    .as_deref()
+                    .is_some_and(crate::redact::contains_secret)
+                || refs
+                    .iter()
+                    .any(|(ref_name, _)| crate::redact::contains_secret(ref_name))
+            {
+                return Err(StoreError::InvalidInput(format!(
+                    "export aborted: git repository '{}' contains a detected secret in bundle metadata or refs",
+                    crate::redact::redact_text(&repo_name)
+                )));
+            }
             if refs.is_empty() {
                 git_repositories.push(GitRepositoryEntry {
                     name: repo_name,
@@ -1104,6 +1125,16 @@ pub fn export_bundle(
             )?;
             restrict_file_permissions(&bundle_abs)?;
             let bundle_refs = list_bundle_heads(&bundle_abs)?;
+            if bundle_refs
+                .iter()
+                .any(|(ref_name, _)| crate::redact::contains_secret(ref_name))
+            {
+                let _ = fs::remove_file(&bundle_abs);
+                return Err(StoreError::InvalidInput(format!(
+                    "export aborted: git repository '{}' contains a detected secret in bundle metadata or refs",
+                    crate::redact::redact_text(&repo_name)
+                )));
+            }
             let head = sym_head
                 .filter(|h| bundle_refs.iter().any(|(r, _)| r == h))
                 .or_else(|| {
@@ -1739,11 +1770,11 @@ fn collect_reconnect_items(
             let key = (provider.clone(), instance.clone(), user_id.clone());
             seen.insert(key);
             out.push(ReconnectItem {
-                provider,
-                instance,
-                account_id: user_id,
-                login: Some(login),
-                scopes: Some(scopes),
+                provider: crate::redact::redact_text(&provider),
+                instance: crate::redact::redact_text(&instance),
+                account_id: crate::redact::redact_text(&user_id),
+                login: Some(crate::redact::redact_text(&login)),
+                scopes: Some(crate::redact::redact_text(&scopes)),
                 source: "credential_refs".into(),
                 reason: "Sign in again to restore OS credential store token.".into(),
             });
@@ -1769,9 +1800,9 @@ fn collect_reconnect_items(
             let key = (provider.clone(), instance.clone(), id.clone());
             if seen.insert(key) {
                 out.push(ReconnectItem {
-                    provider,
-                    instance,
-                    account_id: id,
+                    provider: crate::redact::redact_text(&provider),
+                    instance: crate::redact::redact_text(&instance),
+                    account_id: crate::redact::redact_text(&id),
                     login: None,
                     scopes: None,
                     source: "profile_accounts".into(),
@@ -1810,13 +1841,36 @@ fn export_table_jsonl(
     let mut count = 0usize;
     while let Some(row) = rows.next()? {
         let mut obj = Map::with_capacity(spec.columns.len());
+        let mut observation_scrubbed_payload: Option<String> = None;
         for (idx, col) in spec.columns.iter().enumerate() {
             let val = if spec.name == "repository_mirrors" && *col == "local_path" {
-                json!(mirror_repository_name(&row.get::<_, String>(0)?))
+                json!(crate::redact::redact_text(&mirror_repository_name(
+                    &row.get::<_, String>(0)?
+                )))
+            } else if spec.name == "observations" && *col == "payload" {
+                match row.get_ref(idx)? {
+                    ValueRef::Text(bytes) => {
+                        let raw = std::str::from_utf8(bytes).map_err(|_| {
+                            StoreError::InvalidInput("database contains non-UTF-8 text".into())
+                        })?;
+                        let scrubbed = crate::redact::redact_json_or_text(raw);
+                        if scrubbed != raw {
+                            observation_scrubbed_payload = Some(scrubbed.clone());
+                        }
+                        Value::String(scrubbed)
+                    }
+                    other => sql_ref_to_json(other)?,
+                }
             } else {
                 sql_ref_to_json(row.get_ref(idx)?)?
             };
             obj.insert((*col).to_owned(), val);
+        }
+        if let Some(scrubbed) = observation_scrubbed_payload {
+            obj.insert(
+                "payload_digest".to_owned(),
+                Value::String(sha256_hex(scrubbed.as_bytes())),
+            );
         }
         serde_json::to_writer(&mut file, &Value::Object(obj))
             .map_err(|err| StoreError::InvalidInput(format!("JSONL encode error: {err}")))?;
@@ -1923,7 +1977,7 @@ fn sql_ref_to_json(value: ValueRef<'_>) -> Result<Value, StoreError> {
         ValueRef::Text(bytes) => {
             let s = std::str::from_utf8(bytes)
                 .map_err(|_| StoreError::InvalidInput("database contains non-UTF-8 text".into()))?;
-            Value::String(s.to_owned())
+            Value::String(crate::redact::redact_json_or_text(s))
         }
         ValueRef::Blob(bytes) => json!({ "$blob_hex": hex_encode(bytes) }),
     })

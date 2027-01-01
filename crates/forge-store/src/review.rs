@@ -36,6 +36,8 @@ impl SqliteStore {
             params![source.provider, source.instance, source.account],
         )?;
         for item in items {
+            let mut payload = review_item_json(item);
+            crate::redact::redact_json_value(&mut payload);
             tx.execute(
                 "INSERT INTO review_items (provider, instance, account, id, payload)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -44,7 +46,7 @@ impl SqliteStore {
                     source.instance,
                     source.account,
                     item.id,
-                    review_item_json(item).to_string()
+                    payload.to_string()
                 ],
             )?;
         }
@@ -67,10 +69,12 @@ impl SqliteStore {
         if !draft.is_complete() {
             return Err(invalid());
         }
+        let mut payload = review_draft_json(draft);
+        crate::redact::redact_json_value(&mut payload);
         self.conn.execute(
             "INSERT INTO review_drafts (id, payload) VALUES (?1, ?2)
              ON CONFLICT (id) DO UPDATE SET payload = excluded.payload",
-            params![draft.id, review_draft_json(draft).to_string()],
+            params![draft.id, payload.to_string()],
         )?;
         Ok(())
     }
