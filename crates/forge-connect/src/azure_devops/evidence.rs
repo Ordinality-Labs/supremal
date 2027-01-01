@@ -144,7 +144,7 @@ impl<T: AzureHttpTransport> AzureDevOpsConnector<T> {
                 "{project_url}/_apis/build/builds?api-version=7.1&repositoryType=TfsGit&repositoryId={}&branchName={branch}",
                 encode(&repo_id)
             ), |raw| signal(
-                raw, scope, "build", field(raw, "status"), field(raw, "buildNumber")
+                raw, scope, "build", build_state(raw), field(raw, "buildNumber")
             ))
         } else {
             collections
@@ -354,6 +354,16 @@ fn policy(raw: &Value) -> Option<(String, AzurePolicyEvaluation)> {
             raw_provider: raw.clone(),
         },
     ))
+}
+
+fn build_state(raw: &Value) -> Option<String> {
+    let status = field(raw, "status")?;
+    if status.eq_ignore_ascii_case("completed")
+        && let Some(result) = field(raw, "result").filter(|value| !value.trim().is_empty())
+    {
+        return Some(result);
+    }
+    Some(status)
 }
 
 fn signal(
