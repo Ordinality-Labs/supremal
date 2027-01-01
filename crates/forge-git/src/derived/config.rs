@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use forge_core::derived::{DerivedFileConfig, DerivedFileRule, DerivedRuleKind};
+use forge_core::derived::{DerivedFileConfig, DerivedFileRule, DerivedRuleKind, is_safe_repo_path};
 use serde_json::Value;
 
 use super::format::Format;
@@ -81,6 +81,21 @@ impl Config {
         }
         Ok(result)
     }
+
+    pub(super) fn protected_paths(&self) -> BTreeSet<&str> {
+        let mut paths = BTreeSet::new();
+        for rule in &self.files.files {
+            paths.insert(rule.path.as_str());
+        }
+        for tools in self.tools.values() {
+            for arg in tools.check.iter().chain(tools.generator.iter().flatten()) {
+                if let Some(relative) = arg.strip_prefix("{tool}/") {
+                    paths.insert(relative);
+                }
+            }
+        }
+        paths
+    }
 }
 
 fn command(value: Option<&Value>, field: &str) -> Result<Vec<String>, String> {
@@ -123,8 +138,5 @@ fn command(value: Option<&Value>, field: &str) -> Result<Vec<String>, String> {
 }
 
 pub(super) fn is_config_path(path: &str) -> bool {
-    !path.contains(['\\', ':', '\0', '\r', '\n'])
-        && path.split('/').all(|part| {
-            !part.is_empty() && !part.ends_with(['.', ' ']) && !part.eq_ignore_ascii_case(".git")
-        })
+    is_safe_repo_path(path)
 }

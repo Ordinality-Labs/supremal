@@ -102,7 +102,12 @@ impl ManagedMirror {
             return Ok(RefreshPreparation::Avoided(reason));
         }
 
-        let patch = match self.resolve_derived_candidate(&trunk, &[&head], true) {
+        let patch = match self.resolve_derived_candidate(
+            &trunk,
+            &[&head],
+            true,
+            crate::derived::DerivedToolLimits::default(),
+        ) {
             Ok(Some(patch)) => patch,
             Ok(None) => return Ok(RefreshPreparation::RehearsalDidNotPass),
             Err(

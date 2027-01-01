@@ -6,10 +6,13 @@ mod format;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use forge_core::derived::{InvalidBudget, LooserCap, add_differences, check_looseness};
 
@@ -26,6 +29,24 @@ pub(crate) fn parse_diff_rules(bytes: &[u8]) -> Result<forge_core::derived::Deri
     Config::parse(bytes)
         .map(|config| config.files)
         .map_err(DerivedMergeError::InvalidConfig)
+}
+
+pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_MAX_TOOL_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DerivedToolLimits {
+    pub timeout: Duration,
+    pub max_output_bytes: usize,
+}
+
+impl Default for DerivedToolLimits {
+    fn default() -> Self {
+        Self {
+            timeout: DEFAULT_TOOL_TIMEOUT,
+            max_output_bytes: DEFAULT_MAX_TOOL_OUTPUT_BYTES,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -65,6 +86,10 @@ pub enum DerivedMergeError {
         path: String,
         detail: String,
     },
+    TimedOut {
+        path: String,
+        duration: Duration,
+    },
     Refused {
         path: String,
         violations: Vec<LooserCap<CapKey>>,
@@ -91,6 +116,9 @@ impl std::fmt::Display for DerivedMergeError {
                 write!(f, "generator failed for {path}: {detail}")
             }
             Self::CheckFailed { path, detail } => write!(f, "check failed for {path}: {detail}"),
+            Self::TimedOut { path, duration } => {
+                write!(f, "derived tool timed out for {path} after {duration:?}")
+            }
             Self::Refused { path, violations } => {
                 write!(
                     f,
@@ -132,7 +160,16 @@ impl ManagedMirror {
         trusted_trunk: &str,
         heads: &[&str],
     ) -> Result<Option<DerivedPatch>> {
-        self.resolve_derived_candidate(trusted_trunk, heads, false)
+        self.resolve_derived_candidate(trusted_trunk, heads, false, DerivedToolLimits::default())
+    }
+
+    pub fn resolve_derived_files_with_limits(
+        &self,
+        trusted_trunk: &str,
+        heads: &[&str],
+        limits: DerivedToolLimits,
+    ) -> Result<Option<DerivedPatch>> {
+        self.resolve_derived_candidate(trusted_trunk, heads, false, limits)
     }
 
     pub(crate) fn resolve_derived_candidate(
@@ -140,6 +177,7 @@ impl ManagedMirror {
         trusted_trunk: &str,
         heads: &[&str],
         keep_empty_patch: bool,
+        limits: DerivedToolLimits,
     ) -> Result<Option<DerivedPatch>> {
         if heads.is_empty() {
             return Ok(None);
@@ -282,6 +320,9 @@ impl ManagedMirror {
         }
         files.sort_by_key(|file| file.path);
 
+        let protected = config.protected_paths();
+        git.require_data_tree(&tree, &protected)?;
+
         let candidate = self.create_worktree(&trunk)?;
         let trusted = self.create_worktree(&trunk)?;
         git.checked_index(&["read-tree", &tree])?;
@@ -295,7 +336,7 @@ impl ManagedMirror {
             git.set_file(file.path, file.mode, initial.as_deref())?;
         }
         tree = git.proposed_tree()?;
-        git.require_data_tree(&tree)?;
+        git.require_data_tree(&tree, &protected)?;
         git.checkout(candidate.path(), &tree)?;
 
         for file in &files {
@@ -307,10 +348,17 @@ impl ManagedMirror {
                         trusted.path(),
                         candidate.path(),
                         file.path,
+                        limits,
                     )
-                    .map_err(|detail| DerivedMergeError::GeneratorFailed {
-                        path: file.path.to_owned(),
-                        detail,
+                    .map_err(|err| match err {
+                        ToolFailure::TimedOut(duration) => DerivedMergeError::TimedOut {
+                            path: file.path.to_owned(),
+                            duration,
+                        },
+                        ToolFailure::Failed(detail) => DerivedMergeError::GeneratorFailed {
+                            path: file.path.to_owned(),
+                            detail,
+                        },
                     })?;
                 let proposed = parse_table(file.path, file.tools.format, &data)?;
                 file.compare(&proposed)?;
@@ -331,10 +379,17 @@ impl ManagedMirror {
                 trusted.path(),
                 candidate.path(),
                 file.path,
+                limits,
             )
-            .map_err(|detail| DerivedMergeError::CheckFailed {
-                path: file.path.to_owned(),
-                detail,
+            .map_err(|err| match err {
+                ToolFailure::TimedOut(duration) => DerivedMergeError::TimedOut {
+                    path: file.path.to_owned(),
+                    duration,
+                },
+                ToolFailure::Failed(detail) => DerivedMergeError::CheckFailed {
+                    path: file.path.to_owned(),
+                    detail,
+                },
             })?;
             git.require_unchanged(candidate.path(), &tree)?;
         }
@@ -586,7 +641,14 @@ impl CandidateGit<'_> {
             .to_owned())
     }
 
-    fn require_data_tree(&self, tree: &str) -> Result<()> {
+    fn require_data_tree(&self, tree: &str, protected: &BTreeSet<&str>) -> Result<()> {
+        let mut protected_entries = BTreeSet::new();
+        for &path in protected {
+            protected_entries.insert(path);
+            for (index, _) in path.match_indices('/') {
+                protected_entries.insert(&path[..index]);
+            }
+        }
         let listing = self.checked(None, &["ls-tree", "-r", "-z", tree])?;
         let mut spellings = BTreeMap::new();
         for entry in listing
@@ -594,9 +656,17 @@ impl CandidateGit<'_> {
             .filter(|entry| !entry.is_empty())
         {
             let (mode, _, path) = tree_entry(entry)?;
-            if !matches!(mode, "100644" | "100755") || !is_config_path(path) {
+            if !is_config_path(path) {
+                return Err(unsafe_candidate(format!("cannot check unsafe path {path}")));
+            }
+            let allowed_mode = match mode {
+                "100644" | "100755" => true,
+                "120000" | "160000" => !protected_entries.contains(path),
+                _ => false,
+            };
+            if !allowed_mode {
                 return Err(unsafe_candidate(format!(
-                    "cannot check non-regular or unsafe path {path}"
+                    "cannot check non-regular path {path}"
                 )));
             }
             if cfg!(windows) {
@@ -676,24 +746,33 @@ impl CandidateGit<'_> {
         tool: &Path,
         tree: &Path,
         path: &str,
-    ) -> std::result::Result<Vec<u8>, String> {
+        limits: DerivedToolLimits,
+    ) -> std::result::Result<Vec<u8>, ToolFailure> {
         let program = if let Some(relative) = argv[0].strip_prefix("{tool}/") {
             self.blob(trunk, relative)
-                .map_err(|err| err.to_string())?
-                .ok_or_else(|| format!("tool not found in trusted trunk: {relative}"))?;
+                .map_err(|err| ToolFailure::Failed(err.to_string()))?
+                .ok_or_else(|| {
+                    ToolFailure::Failed(format!("tool not found in trusted trunk: {relative}"))
+                })?;
             tool.join(relative)
         } else {
-            host_program(&argv[0]).ok_or_else(|| format!("tool not found on PATH: {}", argv[0]))?
+            host_program(&argv[0]).ok_or_else(|| {
+                ToolFailure::Failed(format!("tool not found on PATH: {}", argv[0]))
+            })?
         };
         let mut args = Vec::new();
         for arg in &argv[1..] {
             if let Some(relative) = arg.strip_prefix("{tool}/") {
                 if !is_config_path(relative) {
-                    return Err(format!("invalid tool path: {relative}"));
+                    return Err(ToolFailure::Failed(format!(
+                        "invalid tool path: {relative}"
+                    )));
                 }
                 self.blob(trunk, relative)
-                    .map_err(|err| err.to_string())?
-                    .ok_or_else(|| format!("tool not found in trusted trunk: {relative}"))?;
+                    .map_err(|err| ToolFailure::Failed(err.to_string()))?
+                    .ok_or_else(|| {
+                        ToolFailure::Failed(format!("tool not found in trusted trunk: {relative}"))
+                    })?;
                 args.push(tool.join(relative).into_os_string());
             } else {
                 let expanded = arg
@@ -709,7 +788,9 @@ impl CandidateGit<'_> {
             .current_dir(tool)
             .args(args)
             .env_clear()
-            .stdin(Stdio::null());
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         for key in [
             "PATH",
             "SYSTEMROOT",
@@ -732,16 +813,125 @@ impl CandidateGit<'_> {
             .env("GIT_CONFIG_GLOBAL", null_device())
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("GIT_TERMINAL_PROMPT", "0");
-        let output = command.output().map_err(|err| err.to_string())?;
-        if !output.status.success() {
-            return Err(format!(
-                "{}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
+
+        let mut child = command
+            .spawn()
+            .map_err(|err| ToolFailure::Failed(err.to_string()))?;
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let max_bytes = limits.max_output_bytes;
+        let (stdout_tx, stdout_rx) = mpsc::channel();
+        let (stderr_tx, stderr_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let result = match stdout_pipe {
+                Some(pipe) => pipe
+                    .take(max_bytes as u64 + 1)
+                    .read_to_end(&mut buf)
+                    .map(|_| buf),
+                None => Ok(buf),
+            };
+            let _ = stdout_tx.send(result);
+        });
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stderr_pipe {
+                let _ = pipe.by_ref().take(max_bytes as u64).read_to_end(&mut buf);
+                let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+            }
+            let _ = stderr_tx.send(buf);
+        });
+
+        let deadline = Instant::now() + limits.timeout;
+        let (_wait_tx, wait_rx) = mpsc::channel::<()>();
+        let mut captured_stdout = None;
+        let status = loop {
+            if captured_stdout.is_none()
+                && let Ok(result) = stdout_rx.try_recv()
+            {
+                let bytes = match result {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(ToolFailure::Failed(err.to_string()));
+                    }
+                };
+                if bytes.len() > max_bytes {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ToolFailure::Failed(format!(
+                        "tool output exceeded {max_bytes} byte limit"
+                    )));
+                }
+                captured_stdout = Some(bytes);
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        // Do not block on stdout/stderr reader threads if a grandchild
+                        // process kept an inherited pipe open past the timeout.
+                        return Err(ToolFailure::TimedOut(limits.timeout));
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    let step = remaining.min(Duration::from_millis(10));
+                    let _ = wait_rx.recv_timeout(step);
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ToolFailure::Failed(err.to_string()));
+                }
+            }
+        };
+
+        let stdout = match captured_stdout {
+            Some(bytes) => bytes,
+            None => {
+                let drain = deadline.saturating_duration_since(Instant::now());
+                match stdout_rx.recv_timeout(drain) {
+                    Ok(Ok(bytes)) => {
+                        if bytes.len() > max_bytes {
+                            return Err(ToolFailure::Failed(format!(
+                                "tool output exceeded {max_bytes} byte limit"
+                            )));
+                        }
+                        bytes
+                    }
+                    Ok(Err(err)) => return Err(ToolFailure::Failed(err.to_string())),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        return Err(ToolFailure::TimedOut(limits.timeout));
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+                }
+            }
+        };
+        let drain_stderr = deadline.saturating_duration_since(Instant::now());
+        let stderr = match stderr_rx.recv_timeout(drain_stderr) {
+            Ok(bytes) => bytes,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(ToolFailure::TimedOut(limits.timeout));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+        };
+
+        if !status.success() {
+            return Err(ToolFailure::Failed(format!(
+                "{status}: {}",
+                String::from_utf8_lossy(&stderr).trim()
+            )));
         }
-        Ok(output.stdout)
+        Ok(stdout)
     }
+}
+
+enum ToolFailure {
+    TimedOut(Duration),
+    Failed(String),
 }
 
 pub(crate) fn host_program(program: &str) -> Option<PathBuf> {

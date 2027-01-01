@@ -21,8 +21,18 @@ pub struct DerivedFileConfig {
     pub files: Vec<DerivedFileRule>,
 }
 
+pub fn is_safe_repo_path(path: &str) -> bool {
+    !path.contains(['\\', ':', '\0', '\r', '\n'])
+        && path.split('/').all(|part| {
+            !part.is_empty() && !part.ends_with(['.', ' ']) && !part.eq_ignore_ascii_case(".git")
+        })
+}
+
 impl DerivedFileConfig {
     pub fn rule_for(&self, path: &str) -> Option<&DerivedFileRule> {
+        if !is_safe_repo_path(path) {
+            return None;
+        }
         self.files.iter().find(|rule| rule.path == path)
     }
 }
@@ -58,6 +68,9 @@ pub fn add_differences<K: Ord + Clone>(
         .into_iter()
         .map(|(key, total)| {
             if total < 0 {
+                if is_concurrent_removal(&key, trunk, changes) {
+                    return Ok(None);
+                }
                 return Err(InvalidBudget::Negative(key));
             }
             let Ok(value) = u64::try_from(total) else {
@@ -73,6 +86,27 @@ pub fn add_differences<K: Ord + Clone>(
         })
         .filter_map(Result::transpose)
         .collect()
+}
+
+fn is_concurrent_removal<K: Ord>(
+    key: &K,
+    trunk: &NumericTable<K>,
+    changes: &[(&NumericTable<K>, &NumericTable<K>)],
+) -> bool {
+    if !trunk.contains_key(key) {
+        return false;
+    }
+    let mut removals = 0usize;
+    for (base, head) in changes {
+        let base_value = base.get(key);
+        let head_value = head.get(key);
+        if base_value.is_some() && head_value.is_none() {
+            removals += 1;
+        } else if base_value != head_value {
+            return false;
+        }
+    }
+    removals >= 2
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -193,6 +227,122 @@ mod tests {
         assert_eq!(
             DerivedFileConfig::default().rule_for("data/caps.json"),
             None
+        );
+    }
+
+    #[test]
+    fn is_safe_repo_path_rejects_unsafe_paths_and_allows_normal_paths() {
+        for valid in [
+            "data/caps.json",
+            ".supremal.json",
+            "scripts/file-size-ratchet-baseline.json",
+            "a/b/.hidden/file.txt",
+        ] {
+            assert!(is_safe_repo_path(valid), "expected valid: {valid}");
+        }
+        for invalid in [
+            "",
+            "/etc/passwd",
+            "data/caps.json/",
+            "data//caps.json",
+            ".",
+            "..",
+            "../caps.json",
+            "data/../caps.json",
+            "data/./caps.json",
+            "data/caps.json.",
+            "data/caps.json ",
+            ".git",
+            ".git/config",
+            "sub/.GIT/hooks",
+            r"data\caps.json",
+            "C:caps.json",
+            "data/caps\0.json",
+            "data/caps\n.json",
+            "data/caps\r.json",
+        ] {
+            assert!(!is_safe_repo_path(invalid), "expected invalid: {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn rule_for_rejects_unsafe_paths_even_when_present_in_config() {
+        let config = DerivedFileConfig {
+            files: vec![
+                DerivedFileRule {
+                    path: "../escape.json".into(),
+                    kind: DerivedRuleKind::AddDifferences,
+                },
+                DerivedFileRule {
+                    path: ".git/config".into(),
+                    kind: DerivedRuleKind::AddDifferences,
+                },
+                DerivedFileRule {
+                    path: r"dir\caps.json".into(),
+                    kind: DerivedRuleKind::AddDifferences,
+                },
+                DerivedFileRule {
+                    path: "data/caps.json".into(),
+                    kind: DerivedRuleKind::AddDifferences,
+                },
+            ],
+        };
+        assert_eq!(config.rule_for("../escape.json"), None);
+        assert_eq!(config.rule_for(".git/config"), None);
+        assert_eq!(config.rule_for(r"dir\caps.json"), None);
+        assert_eq!(config.rule_for("data/caps.json"), config.files.last());
+    }
+
+    #[test]
+    fn concurrent_removals_of_trunk_key_omit_key_while_negative_budgets_fail() {
+        let trunk = NumericTable::from([("a", 10), ("b", 5)]);
+        let empty = NumericTable::new();
+        let only_b = NumericTable::from([("b", 5)]);
+        let unchanged = (&trunk, &trunk);
+        let remove_a = (&trunk, &only_b);
+
+        // Two concurrent removals of "a" present in trunk converge cleanly.
+        assert_eq!(
+            add_differences(&trunk, &[remove_a, remove_a]),
+            Ok(only_b.clone())
+        );
+        // Also works with an unrelated branch that leaves "a" unchanged.
+        assert_eq!(
+            add_differences(&trunk, &[remove_a, unchanged, remove_a]),
+            Ok(only_b.clone())
+        );
+        // Concurrent removals from slightly different bases still converge.
+        let older_base = NumericTable::from([("a", 8), ("b", 5)]);
+        assert_eq!(
+            add_differences(&trunk, &[remove_a, (&older_base, &only_b)]),
+            Ok(only_b.clone())
+        );
+
+        // Removing a key absent from trunk is still a negative budget.
+        let has_c = NumericTable::from([("c", 3)]);
+        assert_eq!(
+            add_differences(&trunk, &[(&has_c, &empty), (&has_c, &empty)]),
+            Err(InvalidBudget::Negative("c"))
+        );
+
+        // Reducing a key below zero without removing it is still a negative budget.
+        let reduced_a = NumericTable::from([("a", 4), ("b", 5)]);
+        assert_eq!(
+            add_differences(&trunk, &[(&trunk, &reduced_a), (&trunk, &reduced_a)]),
+            Err(InvalidBudget::Negative("a"))
+        );
+
+        // Single removal exceeding trunk is still a negative budget.
+        let larger_base = NumericTable::from([("a", 15), ("b", 5)]);
+        assert_eq!(
+            add_differences(&trunk, &[(&larger_base, &only_b)]),
+            Err(InvalidBudget::Negative("a"))
+        );
+
+        // One branch removes while another reduces below zero is still a negative budget.
+        assert_eq!(
+            add_differences(&trunk, &[remove_a, (&trunk, &reduced_a)]),
+            Err(InvalidBudget::Negative("a"))
         );
     }
 }

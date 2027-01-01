@@ -8,7 +8,7 @@ use forge_core::batch_rehearsal::CandidateCheckSpec;
 use forge_core::check_class::CheckClass;
 use forge_core::derived::LooserCap;
 use forge_core::refresh::{RefreshAvoided, RefreshContext};
-use forge_git::derived::{DerivedMergeError, DerivedPatch};
+use forge_git::derived::{DerivedMergeError, DerivedPatch, DerivedToolLimits};
 use forge_git::refresh::RefreshPreparation;
 use forge_git::{ManagedMirror, TrunkCheckCommand};
 use serde_json::{Value, json};
@@ -643,6 +643,249 @@ fn duplicate_nested_caps_are_not_silently_discarded() {
     ));
 }
 
+#[test]
+fn timed_out_derived_tools_return_timed_out_without_blocking_on_grandchild_pipes() {
+    for is_generator in [true, false] {
+        let repo = Repo::new();
+        repo.write("counts.json", r#"{"total": 1}"#);
+        let hang_script = r#"
+import subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+time.sleep(30)
+"#;
+        if is_generator {
+            repo.write("generate.py", hang_script);
+            repo.write("check.py", "pass\n");
+            repo.config("counts.json", "regenerate", None, Some("generate.py"));
+        } else {
+            repo.write("check.py", hang_script);
+            repo.config("counts.json", "add_differences", None, None);
+        }
+        repo.commit("trunk");
+        repo.git(&["switch", "-c", "change"]);
+        repo.write("counts.json", r#"{"total": 2}"#);
+        repo.commit("change");
+
+        let mirror = repo.mirror();
+        let timeout = Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let error = mirror
+            .resolve_derived_files_with_limits(
+                "main",
+                &["change"],
+                DerivedToolLimits {
+                    timeout,
+                    ..DerivedToolLimits::default()
+                },
+            )
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(error, DerivedMergeError::TimedOut { ref path, duration } if path == "counts.json" && duration == timeout),
+            "expected TimedOut, got {error:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "timed-out tool blocked for {elapsed:?}"
+        );
+        assert_eq!(mirror.worktrees_dir().read_dir().unwrap().count(), 0);
+        assert_eq!(mirror.scratch_dir().read_dir().unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn oversized_generator_output_is_rejected() {
+    let repo = Repo::new();
+    repo.write("counts.json", r#"{"total": 1}"#);
+    repo.write("check.py", "pass\n");
+    repo.write(
+        "generate.py",
+        r#"
+import sys
+sys.stdout.write('{"total": 2, "pad": "' + ('x' * 4096) + '"}')
+"#,
+    );
+    repo.config("counts.json", "regenerate", None, Some("generate.py"));
+    repo.commit("trunk");
+    repo.git(&["switch", "-c", "change"]);
+    repo.write("counts.json", r#"{"total": 2}"#);
+    repo.commit("change");
+
+    let mirror = repo.mirror();
+    let error = mirror
+        .resolve_derived_files_with_limits(
+            "main",
+            &["change"],
+            DerivedToolLimits {
+                max_output_bytes: 256,
+                ..DerivedToolLimits::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, DerivedMergeError::GeneratorFailed { ref path, ref detail } if path == "counts.json" && detail.contains("256 byte limit")),
+        "expected GeneratorFailed for output cap, got {error:?}"
+    );
+}
+
+#[test]
+fn unrelated_symlinks_and_submodules_do_not_block_derived_resolution() {
+    let repo = Repo::new();
+    let text = large_file();
+    repo.write("large.txt", &text);
+    repo.write("check.py", CHECK);
+    repo.config(BASELINE, "add_differences", Some("file_size_ratchet"), None);
+    repo.baseline(1000);
+    let base = repo.commit("base");
+
+    // Add an unrelated symlink (120000) and submodule gitlink (160000) on trunk.
+    repo.add_symlink("docs/latest", "README.md");
+    repo.add_gitlink("vendor/submod", &base);
+    repo.commit_index("add unrelated symlink and submodule");
+
+    repo.git(&["switch", "-c", "change"]);
+    repo.write("large.txt", format!("{text}extra\n"));
+    repo.baseline(1001);
+    repo.git(&["add", "large.txt", BASELINE]);
+    repo.commit_index("change");
+
+    let patch = repo
+        .mirror()
+        .resolve_derived_files("main", &["change"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(patch.paths, [BASELINE]);
+    assert!(String::from_utf8_lossy(&patch.patch).contains("\"large.txt\": 1001"));
+}
+
+#[test]
+fn symlinks_on_derived_path_or_ancestor_directory_are_rejected() {
+    // Case 1: Symlink directly on a configured derived path.
+    {
+        let repo = Repo::new();
+        repo.write("counts.json", r#"{"total": 1}"#);
+        repo.write("check.py", "pass\n");
+        repo.config("counts.json", "add_differences", None, None);
+        repo.commit("trunk");
+        repo.git(&["switch", "-c", "change"]);
+        repo.git(&["rm", "-f", "counts.json"]);
+        repo.add_symlink("counts.json", "/etc/passwd");
+        repo.commit_index("replace derived file with symlink");
+
+        let error = repo
+            .mirror()
+            .resolve_derived_files("main", &["change"])
+            .unwrap_err();
+        assert!(
+            matches!(error, DerivedMergeError::UnsafeCandidate { .. }),
+            "expected UnsafeCandidate for derived symlink, got {error:?}"
+        );
+    }
+
+    // Case 2: Symlink on an ancestor directory of a configured derived path.
+    {
+        let repo = Repo::new();
+        repo.write("nested/counts.json", r#"{"total": 1}"#);
+        repo.write("check.py", "pass\n");
+        repo.config("nested/counts.json", "add_differences", None, None);
+        repo.commit("trunk");
+        repo.git(&["switch", "-c", "change"]);
+        repo.git(&["rm", "-f", "nested/counts.json"]);
+        repo.add_symlink("nested", "/tmp");
+        repo.commit_index("replace derived ancestor dir with symlink");
+
+        let error = repo
+            .mirror()
+            .resolve_derived_files("main", &["change"])
+            .unwrap_err();
+        assert!(
+            matches!(error, DerivedMergeError::UnsafeCandidate { .. }),
+            "expected UnsafeCandidate for derived ancestor symlink, got {error:?}"
+        );
+    }
+
+    // Case 3: Symlink on a trusted {tool} path in candidate tree.
+    {
+        let repo = Repo::new();
+        repo.write("counts.json", r#"{"total": 1}"#);
+        repo.write("tools/check.py", "pass\n");
+        repo.write(
+            CONFIG,
+            serde_json::to_vec(&json!({"derived_files": [{
+                "path": "counts.json",
+                "rule": "add_differences",
+                "check": [python(), "{tool}/tools/check.py", "{tree}", "{path}"],
+            }]}))
+            .unwrap(),
+        );
+        repo.commit("trunk");
+        repo.git(&["switch", "-c", "change"]);
+        repo.write("counts.json", r#"{"total": 2}"#);
+        repo.git(&["add", "counts.json"]);
+        repo.git(&["rm", "-f", "tools/check.py"]);
+        repo.add_symlink("tools/check.py", "/etc/passwd");
+        repo.commit_index("replace tool path with symlink");
+
+        let error = repo
+            .mirror()
+            .resolve_derived_files("main", &["change"])
+            .unwrap_err();
+        assert!(
+            matches!(error, DerivedMergeError::UnsafeCandidate { .. }),
+            "expected UnsafeCandidate for tool symlink, got {error:?}"
+        );
+    }
+}
+
+#[test]
+fn concurrent_ratchet_removals_converge_cleanly() {
+    let repo = Repo::new();
+    let keep_text = large_file();
+    repo.write("keep.txt", &keep_text);
+    repo.write("retire.txt", &keep_text);
+    repo.write("check.py", CHECK);
+    repo.config(BASELINE, "add_differences", Some("file_size_ratchet"), None);
+    repo.write(
+        BASELINE,
+        r#"{"max_lines":800,"allowlist":{"keep.txt":1000,"retire.txt":1000},"test_allowlist":{},"inline_test_allowlist":{}}"#,
+    );
+    repo.commit("trunk");
+
+    repo.git(&["switch", "-c", "left"]);
+    repo.write("retire.txt", "short\n");
+    repo.write("left.txt", "left\n");
+    repo.write(
+        BASELINE,
+        r#"{"max_lines":800,"allowlist":{"keep.txt":1000},"test_allowlist":{},"inline_test_allowlist":{}}"#,
+    );
+    repo.commit("left");
+
+    repo.git(&["switch", "-c", "right", "main"]);
+    repo.write("retire.txt", "short\n");
+    repo.write("right.txt", "right\n");
+    repo.write(
+        BASELINE,
+        r#"{"max_lines":800,"allowlist":{"keep.txt":1000},"test_allowlist":{},"inline_test_allowlist":{}}"#,
+    );
+    repo.commit("right");
+
+    let mirror = repo.mirror();
+    let forward = mirror
+        .resolve_derived_files("main", &["left", "right"])
+        .unwrap()
+        .unwrap();
+    let reverse = mirror
+        .resolve_derived_files("main", &["right", "left"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(forward, reverse);
+    repo.apply(&forward);
+    let after: Value =
+        serde_json::from_slice(&fs::read(repo.source.join(BASELINE)).unwrap()).unwrap();
+    assert_eq!(after["allowlist"], json!({"keep.txt": 1000}));
+    repo.run_python(&["check.py", ".", BASELINE]);
+}
+
 fn large_file() -> String {
     (0..1000).map(|n| format!("line {n}\n")).collect()
 }
@@ -711,8 +954,45 @@ impl Repo {
 
     fn commit(&self, message: &str) -> String {
         self.git(&["add", "--all"]);
+        self.commit_index(message)
+    }
+
+    fn commit_index(&self, message: &str) -> String {
         self.git(&["commit", "-m", message]);
         self.git(&["rev-parse", "HEAD"])
+    }
+
+    fn add_symlink(&self, path: &str, target: &str) {
+        let mut child = Command::new("git")
+            .current_dir(&self.source)
+            .args(["hash-object", "-w", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(target.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let oid = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+        self.git(&["update-index", "--add", "--cacheinfo", "120000", &oid, path]);
+    }
+
+    fn add_gitlink(&self, path: &str, commit_oid: &str) {
+        self.git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000",
+            commit_oid,
+            path,
+        ]);
     }
 
     fn mirror(&self) -> ManagedMirror {
