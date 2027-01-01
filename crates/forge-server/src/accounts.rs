@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use forge_connect::{AccountHandle, CancellationToken, CredentialError, CredentialStore};
+use forge_connect::{AccountCredentialStore, AccountHandle, CancellationToken, CredentialError};
 use forge_store::{
     AccountKey, AccountState, AuthMode, DerivedRecord, Observation, SqliteStore, StoreError,
 };
@@ -244,7 +244,7 @@ pub struct DisconnectSummary {
 pub fn disconnect_account(
     store: &mut SqliteStore,
     jobs: &mut AccountJobRegistry,
-    credentials: &dyn CredentialStore,
+    credentials: &dyn AccountCredentialStore,
     selector: &str,
     now_ms: i64,
     shutdown_timeout: Duration,
@@ -282,7 +282,7 @@ pub fn disconnect_account(
 pub fn disconnect_account_with_projector<F>(
     store: &mut SqliteStore,
     jobs: &mut AccountJobRegistry,
-    credentials: &dyn CredentialStore,
+    credentials: &dyn AccountCredentialStore,
     selector: &str,
     now_ms: i64,
     shutdown_timeout: Duration,
@@ -322,7 +322,7 @@ where
 fn disconnect_steps_before_views(
     store: &mut SqliteStore,
     jobs: &mut AccountJobRegistry,
-    credentials: &dyn CredentialStore,
+    credentials: &dyn AccountCredentialStore,
     selector: &str,
     now_ms: i64,
     shutdown_timeout: Duration,
@@ -386,7 +386,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Barrier};
 
-    use forge_connect::{AuthBinding, InMemoryCredentialStore};
+    use forge_connect::{AuthBinding, InMemoryAccountCredentialStore};
     use forge_store::{NewAccount, NewAction, NewGrant, ObservationInput, RecordKind, sha256_hex};
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -425,7 +425,7 @@ mod tests {
         let db = temp_db("full-disconnect");
         let mut store = SqliteStore::open(&db).unwrap();
         let mut jobs = AccountJobRegistry::new();
-        let creds = InMemoryCredentialStore::new();
+        let creds = InMemoryAccountCredentialStore::new();
 
         let work = AccountKey::new("github", "github.com", "work-u1");
         let personal = AccountKey::new("github", "github.com", "personal-u2");
@@ -600,7 +600,7 @@ mod tests {
 
         let mut store = SqliteStore::open(&db).unwrap();
         let mut jobs = AccountJobRegistry::new();
-        let creds = InMemoryCredentialStore::new();
+        let creds = InMemoryAccountCredentialStore::new();
 
         let work = AccountKey::new("github", "github.com", "cli-user");
         store

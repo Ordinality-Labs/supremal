@@ -2,9 +2,9 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use forge_connect::{
-    AccountHandle, AuthBinding, CancellationToken, CredentialStore, FetchOutcome, GhCliTransport,
-    GitHubConnector, GraphQlTransport, InMemoryCredentialStore, MergifyConnector,
-    MergifyHttpTransport, RateBudget, TransportError,
+    AccountCredentialStore, AccountHandle, AuthBinding, CancellationToken, FetchOutcome,
+    GhCliTransport, GitHubConnector, GraphQlTransport, InMemoryAccountCredentialStore,
+    MergifyConnector, MergifyHttpTransport, RateBudget, TransportError,
 };
 
 struct SequencedTransport {
@@ -153,7 +153,7 @@ fn github_connector_aborts_pagination_when_cancelled_mid_poll() {
     };
 
     let mut connector =
-        GitHubConnector::with_account(transport, RateBudget::default_at(0), handle, cancel);
+        GitHubConnector::with_account_handle(transport, RateBudget::default_at(0), handle, cancel);
     let outcome = connector.fetch_open_changes("org", "repo", 1_000);
     assert!(matches!(outcome, FetchOutcome::Denied { .. }));
     // Second page must never be fetched after cancellation fired.
@@ -188,7 +188,7 @@ fn mergify_connector_disconnect_drops_transport_and_blocks_future_calls() {
 
 #[test]
 fn in_memory_credential_store_deletes_only_target_account_credential() {
-    let store = InMemoryCredentialStore::new();
+    let store = InMemoryAccountCredentialStore::new();
     let work_ref = "supremal:github:work-1";
     let personal_ref = "supremal:github:personal-1";
     let work_val = format!("{}-{}", "synthetic-work", 1001);

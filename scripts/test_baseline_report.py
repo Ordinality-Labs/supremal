@@ -20,6 +20,23 @@ def _ev(seq: int, ts_s: int, kind: str, **fields) -> dict:
 
 
 class BaselineReportTests(unittest.TestCase):
+    def test_rehearsal_annotations_do_not_become_landing_or_failure_evidence(self):
+        t0 = parse_iso_utc("2026-12-29")
+        events = [
+            _ev(0, t0, "pr_opened", number=1),
+            _ev(1, t0 + 60, "pr_landed", number=1),
+        ]
+        expected = compute_baseline_report(events)
+        for kind in ("landing_replay", "pairwise_conflict"):
+            with self.subTest(kind=kind):
+                annotated = events + [_ev(2, t0 + 60, kind, number=999)]
+                self.assertEqual(compute_baseline_report(annotated), expected)
+
+    def test_unfamiliar_events_are_still_rejected(self):
+        events = [_ev(0, parse_iso_utc("2026-12-29"), "unknown_observation")]
+        with self.assertRaisesRegex(ValueError, "unexpected event kind"):
+            compute_baseline_report(events)
+
     def test_recorded_refreshes_distinguish_clean_conflicted_and_unknown(self):
         with (WINDOW / "refreshes.csv").open(encoding="utf-8", newline="") as source:
             refreshes = list(csv.DictReader(source))

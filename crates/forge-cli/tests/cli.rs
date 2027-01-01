@@ -31,10 +31,13 @@ fn profile_fetch_upgrades_schema_nine_before_reading_the_credential() {
     drop(store);
     let conn = rusqlite::Connection::open(profile.database()).unwrap();
     conn.execute_batch(
-        "DROP TABLE push_outbox;
-         DROP TABLE push_record_refs;
-         DROP TABLE push_records;
-         DROP TABLE repo_refs;
+        "DROP TABLE IF EXISTS mirror_remote_refs;
+         DROP TABLE IF EXISTS mirror_retained_commits;
+         DROP TABLE IF EXISTS repository_mirrors;
+         DROP TABLE IF EXISTS push_outbox;
+         DROP TABLE IF EXISTS push_record_refs;
+         DROP TABLE IF EXISTS push_records;
+         DROP TABLE IF EXISTS repo_refs;
          DROP TABLE runner_report_deliveries;
          DROP TABLE runner_job_logs;
          DROP TABLE runner_jobs;
@@ -816,6 +819,476 @@ fn next_json_completes_under_200ms() {
         elapsed.as_millis() < 200,
         "next --json took {}ms (budget 200ms)",
         elapsed.as_millis()
+    );
+}
+
+const NEXT_SCHEMA_JSON: &str = include_str!("../../../docs/schemas/next.schema.json");
+
+fn load_next_schema() -> serde_json::Value {
+    serde_json::from_str(NEXT_SCHEMA_JSON).expect("parse docs/schemas/next.schema.json")
+}
+
+fn resolve_ref<'a>(root: &'a serde_json::Value, reference: &str) -> &'a serde_json::Value {
+    let pointer = reference
+        .strip_prefix('#')
+        .unwrap_or_else(|| panic!("unsupported $ref: {reference}"));
+    root.pointer(pointer)
+        .unwrap_or_else(|| panic!("unresolved $ref: {reference}"))
+}
+
+fn matches_type(value: &serde_json::Value, expected: &str) -> bool {
+    match expected {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        other => panic!("unsupported JSON Schema type: {other}"),
+    }
+}
+
+fn validate_against_schema(
+    root: &serde_json::Value,
+    schema: &serde_json::Value,
+    value: &serde_json::Value,
+    path: &str,
+) -> Result<(), String> {
+    let obj = schema
+        .as_object()
+        .ok_or_else(|| format!("{path}: schema node must be an object"))?;
+
+    if let Some(reference) = obj.get("$ref").and_then(serde_json::Value::as_str) {
+        let target = resolve_ref(root, reference);
+        return validate_against_schema(root, target, value, path);
+    }
+
+    if let Some(expected_const) = obj.get("const")
+        && value != expected_const
+    {
+        return Err(format!(
+            "{path}: expected const {expected_const}, got {value}"
+        ));
+    }
+
+    if let Some(enum_values) = obj.get("enum").and_then(serde_json::Value::as_array)
+        && !enum_values.contains(value)
+    {
+        return Err(format!("{path}: value {value} not in enum {enum_values:?}"));
+    }
+
+    if let Some(type_spec) = obj.get("type") {
+        let valid = match type_spec {
+            serde_json::Value::String(expected) => matches_type(value, expected),
+            serde_json::Value::Array(types) => types
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(|expected| matches_type(value, expected)),
+            _ => return Err(format!("{path}: invalid type keyword {type_spec}")),
+        };
+        if !valid {
+            return Err(format!("{path}: expected type {type_spec}, got {value}"));
+        }
+    }
+
+    if let Some(min_len) = obj.get("minLength").and_then(serde_json::Value::as_u64)
+        && let Some(s) = value.as_str()
+        && (s.chars().count() as u64) < min_len
+    {
+        return Err(format!(
+            "{path}: string length {} < minLength {min_len}",
+            s.chars().count()
+        ));
+    }
+
+    if let Some(minimum) = obj.get("minimum").and_then(serde_json::Value::as_i64)
+        && let Some(n) = value.as_i64()
+        && n < minimum
+    {
+        return Err(format!("{path}: integer {n} < minimum {minimum}"));
+    }
+
+    if let Some(maximum) = obj.get("maximum").and_then(serde_json::Value::as_i64)
+        && let Some(n) = value.as_i64()
+        && n > maximum
+    {
+        return Err(format!("{path}: integer {n} > maximum {maximum}"));
+    }
+
+    if let Some(map) = value.as_object() {
+        if let Some(required) = obj.get("required").and_then(serde_json::Value::as_array) {
+            for key in required.iter().filter_map(serde_json::Value::as_str) {
+                if !map.contains_key(key) {
+                    return Err(format!("{path}: missing required property `{key}`"));
+                }
+            }
+        }
+
+        let props = obj.get("properties").and_then(serde_json::Value::as_object);
+        let allow_additional = obj
+            .get("additionalProperties")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+
+        for (key, prop_val) in map {
+            if let Some(prop_schema) = props.and_then(|p| p.get(key)) {
+                validate_against_schema(root, prop_schema, prop_val, &format!("{path}.{key}"))?;
+            } else if !allow_additional {
+                return Err(format!("{path}: unexpected additional property `{key}`"));
+            }
+        }
+    }
+
+    if let Some(items_schema) = obj.get("items")
+        && let Some(arr) = value.as_array()
+    {
+        for (idx, elem) in arr.iter().enumerate() {
+            validate_against_schema(root, items_schema, elem, &format!("{path}[{idx}]"))?;
+        }
+    }
+
+    if let Some(branches) = obj.get("oneOf").and_then(serde_json::Value::as_array) {
+        let mut matches = 0_usize;
+        let mut errors = Vec::new();
+        for branch in branches {
+            match validate_against_schema(root, branch, value, path) {
+                Ok(()) => matches += 1,
+                Err(err) => errors.push(err),
+            }
+        }
+        if matches != 1 {
+            return Err(format!(
+                "{path}: expected exactly 1 oneOf branch to match, got {matches} (errors: {errors:?})"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn decision_to_json(
+    change: &str,
+    decision: &forge_core::next_step::NextStepDecision<'_>,
+) -> serde_json::Value {
+    use forge_core::next_step::{Actor, NextStep, NextStepEvidence};
+
+    let step = match decision.step {
+        NextStep::Wait => "wait",
+        NextStep::Repair => "repair",
+        NextStep::Decide => "decide",
+        NextStep::Unknown => "unknown",
+    };
+    let actor = match decision.actor {
+        Actor::Agent => "agent",
+        Actor::Maintainer => "maintainer",
+        Actor::None => "none",
+    };
+    let evidence = match decision.evidence {
+        NextStepEvidence::MissingOrStale { source, since } => serde_json::json!({
+            "kind": "missing_or_stale",
+            "source": source,
+            "since": since,
+        }),
+        NextStepEvidence::OwnCheckFailed {
+            job,
+            failure,
+            repro_command,
+        } => serde_json::json!({
+            "kind": "own_check_failed",
+            "job": job,
+            "failure": failure,
+            "repro_command": repro_command,
+        }),
+        NextStepEvidence::ConflictsWithTrunk { paths, landing } => serde_json::json!({
+            "kind": "conflicts_with_trunk",
+            "paths": paths,
+            "landing": landing,
+        }),
+        NextStepEvidence::RepairsOpenIncident { incident_id } => serde_json::json!({
+            "kind": "repairs_open_incident",
+            "incident_id": incident_id,
+        }),
+        NextStepEvidence::OpenIncident { incident_id } => serde_json::json!({
+            "kind": "open_incident",
+            "incident_id": incident_id,
+        }),
+        NextStepEvidence::NeedsDecision { decision_owner } => serde_json::json!({
+            "kind": "needs_decision",
+            "decision_owner": decision_owner,
+        }),
+        NextStepEvidence::QueuedSiblingConflict {
+            blocking_change,
+            paths,
+            repair_needed_when,
+        } => serde_json::json!({
+            "kind": "queued_sibling_conflict",
+            "blocking_change": blocking_change,
+            "paths": paths,
+            "repair_needed_when": repair_needed_when,
+        }),
+        NextStepEvidence::QueuedOrRunning {
+            queue_position,
+            normal_duration_ms,
+        } => serde_json::json!({
+            "kind": "queued_or_running",
+            "queue_position": queue_position,
+            "normal_duration_ms": normal_duration_ms,
+        }),
+    };
+
+    serde_json::json!({
+        "change": change,
+        "rule_order": decision.rule_order,
+        "step": step,
+        "reason_code": decision.reason_code,
+        "message": decision.message,
+        "actor": actor,
+        "do_not_push": decision.do_not_push,
+        "evidence_age_ms": decision.evidence_age_ms,
+        "evidence": evidence,
+    })
+}
+
+#[test]
+fn next_json_empty_output_validates_against_next_schema() {
+    let schema = load_next_schema();
+    let out = run(&["next", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse next --json output");
+    validate_against_schema(&schema, &schema, &payload, "$")
+        .expect("empty next --json output must satisfy next.schema.json");
+}
+
+#[test]
+fn next_schema_validates_populated_decisions_for_all_eight_rules() {
+    use forge_core::next_step::{ChangeState, decide_next_step};
+
+    let schema = load_next_schema();
+    let trunk_paths = ["Cargo.toml", "crates/forge-core/src/next_step.rs"];
+    let sibling_paths = ["docs/schemas/next.schema.json"];
+
+    let decisions = [
+        (
+            "pr-1",
+            decide_next_step(&ChangeState {
+                data_missing_or_stale: true,
+                missing_source: Some("trunk_verdict"),
+                missing_since: Some("2026-04-01T11:46:00Z"),
+                evidence_age_ms: 900_000,
+                ..ChangeState::EMPTY
+            }),
+        ),
+        (
+            "pr-2",
+            decide_next_step(&ChangeState {
+                own_check_failed_while_trunk_passes: true,
+                failing_job: Some("check (linux)"),
+                failing_summary: Some("forge-core next_step::tests::case"),
+                repro_command: Some("cargo nextest run -p forge-core"),
+                evidence_age_ms: 1_200,
+                ..ChangeState::EMPTY
+            }),
+        ),
+        (
+            "pr-3",
+            decide_next_step(&ChangeState {
+                conflicts_with_trunk: true,
+                trunk_conflict_paths: &trunk_paths,
+                trunk_conflict_landing: Some("#4884"),
+                evidence_age_ms: 2_000,
+                ..ChangeState::EMPTY
+            }),
+        ),
+        (
+            "pr-4",
+            decide_next_step(&ChangeState {
+                incident_open: true,
+                repairs_open_incident: true,
+                incident_id: Some("inc-42"),
+                evidence_age_ms: 3_000,
+                ..ChangeState::EMPTY
+            }),
+        ),
+        (
+            "pr-5",
+            decide_next_step(&ChangeState {
+                incident_open: true,
+                incident_id: Some("inc-42"),
+                queued: true,
+                evidence_age_ms: 4_000,
+                ..ChangeState::EMPTY
+            }),
+        ),
+        (
+            "pr-6",
+            decide_next_step(&ChangeState {
+                needs_decision: true,
+                decision_owner: Some("@maintainers"),
+                evidence_age_ms: 5_000,
+                ..ChangeState::EMPTY
+            }),
+        ),
+        (
+            "pr-7",
+            decide_next_step(&ChangeState {
+                conflicts_with_change_ahead: true,
+                blocking_change: Some("pr-101"),
+                sibling_conflict_paths: &sibling_paths,
+                repair_needed_when: Some("after pr-101 lands"),
+                evidence_age_ms: 6_000,
+                ..ChangeState::EMPTY
+            }),
+        ),
+        (
+            "pr-8",
+            decide_next_step(&ChangeState {
+                queued: true,
+                queue_position: Some(2),
+                normal_duration_ms: Some(120_000),
+                evidence_age_ms: 7_000,
+                ..ChangeState::EMPTY
+            }),
+        ),
+        (
+            "pr-8-partial",
+            decide_next_step(&ChangeState {
+                queued: true,
+                evidence_age_ms: 8_000,
+                ..ChangeState::EMPTY
+            }),
+        ),
+    ];
+
+    let mut items: Vec<serde_json::Value> = decisions
+        .iter()
+        .map(|(change, d)| decision_to_json(change, d))
+        .collect();
+
+    // Also verify omitted optional evidence fields validate cleanly.
+    items.push(serde_json::json!({
+        "change": "pr-8-omitted",
+        "rule_order": 8,
+        "step": "wait",
+        "reason_code": "queued_or_running",
+        "message": "Checks are running or change is queued. Do not push; pushing loses its place.",
+        "actor": "none",
+        "do_not_push": true,
+        "evidence_age_ms": 9_000,
+        "evidence": {
+            "kind": "queued_or_running"
+        }
+    }));
+
+    let count = items.len();
+    let payload = serde_json::json!({
+        "schema": "ordinality.forge.v1",
+        "command": "next",
+        "ok": true,
+        "data": {
+            "items": items,
+            "total": count,
+            "shown": count,
+            "partial": false,
+        }
+    });
+
+    validate_against_schema(&schema, &schema, &payload, "$")
+        .expect("populated next --json payload must satisfy next.schema.json");
+}
+
+#[test]
+fn next_schema_rejects_malformed_or_incomplete_decision_items() {
+    let schema = load_next_schema();
+    let valid_item = serde_json::json!({
+        "change": "pr-42",
+        "rule_order": 5,
+        "step": "wait",
+        "reason_code": "open_incident",
+        "message": "Not caused by this change. Do not push; pushing loses its place in the queue.",
+        "actor": "none",
+        "do_not_push": true,
+        "evidence_age_ms": 1_000,
+        "evidence": {
+            "kind": "open_incident",
+            "incident_id": "inc-1"
+        }
+    });
+
+    let wrap = |item: serde_json::Value| {
+        serde_json::json!({
+            "schema": "ordinality.forge.v1",
+            "command": "next",
+            "ok": true,
+            "data": {
+                "items": [item],
+                "total": 1,
+                "shown": 1,
+                "partial": false,
+            }
+        })
+    };
+
+    validate_against_schema(&schema, &schema, &wrap(valid_item.clone()), "$")
+        .expect("baseline valid item should pass");
+
+    for missing_field in ["step", "reason_code", "evidence", "evidence_age_ms"] {
+        let mut item = valid_item.clone();
+        item.as_object_mut().unwrap().remove(missing_field);
+        let err = validate_against_schema(&schema, &schema, &wrap(item), "$")
+            .expect_err(&format!("item missing `{missing_field}` must be rejected"));
+        assert!(
+            err.contains(missing_field),
+            "expected error mentioning `{missing_field}`, got: {err}"
+        );
+    }
+
+    let mut extra_item_field = valid_item.clone();
+    extra_item_field
+        .as_object_mut()
+        .unwrap()
+        .insert("unexpected".to_owned(), serde_json::json!(true));
+    assert!(
+        validate_against_schema(&schema, &schema, &wrap(extra_item_field), "$").is_err(),
+        "item with unknown property must be rejected"
+    );
+
+    let mut extra_evidence_field = valid_item.clone();
+    extra_evidence_field["evidence"]
+        .as_object_mut()
+        .unwrap()
+        .insert("unexpected".to_owned(), serde_json::json!("bad"));
+    assert!(
+        validate_against_schema(&schema, &schema, &wrap(extra_evidence_field), "$").is_err(),
+        "evidence with unknown property must be rejected"
+    );
+
+    let mut invalid_evidence_kind = valid_item.clone();
+    invalid_evidence_kind["evidence"] = serde_json::json!({ "kind": "unknown_kind" });
+    assert!(
+        validate_against_schema(&schema, &schema, &wrap(invalid_evidence_kind), "$").is_err(),
+        "evidence with unknown kind must be rejected"
+    );
+
+    let mut invalid_queue_position = valid_item.clone();
+    invalid_queue_position["rule_order"] = serde_json::json!(8);
+    invalid_queue_position["reason_code"] = serde_json::json!("queued_or_running");
+    invalid_queue_position["evidence"] = serde_json::json!({
+        "kind": "queued_or_running",
+        "queue_position": 0,
+        "normal_duration_ms": 1000
+    });
+    assert!(
+        validate_against_schema(&schema, &schema, &wrap(invalid_queue_position), "$").is_err(),
+        "queue_position < 1 must be rejected"
+    );
+
+    let mut negative_age = valid_item;
+    negative_age["evidence_age_ms"] = serde_json::json!(-1);
+    assert!(
+        validate_against_schema(&schema, &schema, &wrap(negative_age), "$").is_err(),
+        "negative evidence_age_ms must be rejected"
     );
 }
 

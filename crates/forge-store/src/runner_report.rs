@@ -110,6 +110,9 @@ mod tests {
             .execute_batch(
                 "DROP TABLE IF EXISTS accounts;
               DROP TABLE IF EXISTS grants;
+              DROP TABLE IF EXISTS mirror_remote_refs;
+              DROP TABLE IF EXISTS mirror_retained_commits;
+              DROP TABLE IF EXISTS repository_mirrors;
               DROP TABLE IF EXISTS push_outbox;
               DROP TABLE IF EXISTS push_record_refs;
               DROP TABLE IF EXISTS push_records;

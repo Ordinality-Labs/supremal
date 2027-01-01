@@ -21,8 +21,9 @@ pub mod runner_report;
 pub mod stop;
 
 pub use account::{
-    AccountHandle, AuthBinding, CancellationToken, CredentialError, CredentialStore,
-    InMemoryCredentialStore, SystemCredentialStore,
+    AccountCredentialStore, AccountHandle, AccountIdentity, AuthBinding, CancellationToken,
+    CredentialError, CredentialRef, CredentialStore, CredentialStoreError, CredentialToken,
+    ForgeProvider, InMemoryAccountCredentialStore, InMemoryCredentialStore, SystemCredentialStore,
 };
 pub use azure_devops::AzureDevOpsConnector;
 pub use contract::{
@@ -36,7 +37,10 @@ pub use forgejo::{
     ForgeFlavor, ForgejoConnector, ForgejoHttpResponse, ForgejoHttpTransport, HostCapabilities,
     HostIdentity, RepositoryRecord, ReviewRecord, UnsupportedActionError, detect_flavor,
 };
-pub use github::{GhCliTransport, GitHubConnector, stale_from_cache, with_offline_fallback};
+pub use github::{
+    DEFAULT_GITHUB_HOST, GhCliAccountConfig, GhCliConfigTransport, GhCliTransport, GitHubConnector,
+    GitHubViewerIdentity, SCRUBBED_GH_ENV_VARS, stale_from_cache, with_offline_fallback,
+};
 pub use gitlab::{
     CurlGitLabTransport, GitLabConnector, GitLabHttpResponse, GitLabHttpTransport,
     GitLabMergeRequest, GitLabPipeline, GitLabTrainAttempt,
@@ -49,8 +53,9 @@ pub use mergify::{
 };
 pub use model::{
     CheckEntry, DEFAULT_BACKGROUND_REMOTE_FLOOR, DEFAULT_FOREGROUND_REMOTE_FLOOR,
-    DEFAULT_HOURLY_BUDGET, FetchOutcome, GraphQlTransport, OPEN_CHANGES_POLL_INTERVAL_MS,
-    ProposalRecord, RateBudget, RateBudgetKey, RateBudgetState, RateBudgetStore, RateLimitSnapshot,
+    DEFAULT_FOREGROUND_RESERVE_PCT, DEFAULT_HISTORY_FLOOR_PCT, DEFAULT_HOURLY_BUDGET, FetchOutcome,
+    GraphQlTransport, OPEN_CHANGES_POLL_INTERVAL_MS, ProposalRecord, REMOTE_LOW_THRESHOLD,
+    RateBudget, RateBudgetKey, RateBudgetState, RateBudgetStore, RateLimitSnapshot,
     RequestPriority, RevisionRecord, TRUNK_POLL_INTERVAL_MS, TransportError, TrunkTip,
     merge_revisions, parse_rfc3339_ms,
 };
