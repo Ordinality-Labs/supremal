@@ -240,12 +240,17 @@ fn enqueue(
     } else {
         Default::default()
     };
+    let candidate = match input.get("candidate") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(wire::parse_candidate(value).ok_or_else(invalid)?),
+    };
     let spec = JobSpec {
         id: field("id")?,
         repository: field("repository")?,
         policy: resolve_job_policy(&trunk, &change, flag("is_fork")?),
         publishes: flag("publishes")?,
         protected_approved: flag("protected_approved")?,
+        candidate,
     };
     Ok(wire::job(&store.enqueue_runner_job(spec)?))
 }

@@ -193,3 +193,247 @@ fn report_rejects_missing_store_path_in_json_mode() {
             .contains("Usage: sup runner report")
     );
 }
+
+#[test]
+fn job_backed_report_verifies_ephemeral_batch_tree_without_git_ref_and_rejects_mismatches() {
+    use std::collections::BTreeMap;
+
+    use forge_core::runner::{
+        CandidateBinding, ChangeRequest, JobBudget, JobOutcome, JobResultSubmission, JobSpec,
+        RunnerConstraints, RunnerRecord, RunnerStatus, TrunkPolicy, resolve_job_policy,
+    };
+
+    let dir = std::env::temp_dir().join(format!("sup-runner-job-report-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let db = dir.join("supremal.db");
+    let target = dir.join("target.json");
+    let result = dir.join("result.json");
+
+    let commit = "1".repeat(40);
+    let tree = "2".repeat(40);
+    let base = "3".repeat(40);
+
+    let mut store = SqliteStore::open(&db).unwrap();
+    let constraints = RunnerConstraints {
+        platform: "linux".into(),
+        arch: "x86_64".into(),
+        tools: vec!["cargo".into()],
+    };
+    store
+        .register_runner(RunnerRecord {
+            id: "runner-1".into(),
+            status: RunnerStatus::Pending,
+            trust_class: TrustClass::Trusted,
+            capabilities: constraints.clone(),
+        })
+        .unwrap();
+    store.approve_runner("runner-1").unwrap();
+
+    let trunk = TrunkPolicy {
+        checks: vec!["whole-tree-check".into()],
+        check_classes: BTreeMap::new(),
+        trust_class: TrustClass::Trusted,
+        runner: constraints,
+        budget: JobBudget {
+            max_duration_secs: 60,
+            max_cost_micro_usd: 100,
+        },
+        secrets: vec![],
+    };
+    let candidate = CandidateBinding {
+        commit: commit.clone(),
+        tree: tree.clone(),
+        base,
+        workflow_digest: "sha256:batch-wf".into(),
+        batch_id: Some("batch-ephemeral-1".into()),
+        included_changes: vec!["pr-7".into(), "pr-8".into()],
+    };
+    store
+        .enqueue_runner_job(JobSpec {
+            id: "job-ephemeral".into(),
+            repository: "owner/repo".into(),
+            policy: resolve_job_policy(&trunk, &ChangeRequest::default(), false),
+            publishes: false,
+            protected_approved: false,
+            candidate: Some(candidate),
+        })
+        .unwrap();
+    let lease = store
+        .lease_runner_job("runner-1", 10, 1_000)
+        .unwrap()
+        .unwrap()
+        .lease
+        .unwrap();
+
+    let invoke = || {
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(["runner", "report", "--json"])
+            .arg(&target)
+            .arg(&result)
+            .arg("--store")
+            .arg(&db)
+            .output()
+            .unwrap()
+    };
+
+    // Unfinished job is rejected.
+    std::fs::write(
+        &target,
+        json!({
+            "job_id": "job-ephemeral",
+            "check": "whole-tree-check",
+            "trust_class": "trusted",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &result,
+        json!({
+            "commit": commit,
+            "tree": tree,
+            "attempt": 1,
+            "conclusion": "success",
+            "log_url": "https://logs.example/job-ephemeral/1",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let unfinished = invoke();
+    assert!(!unfinished.status.success());
+    let body: Value = serde_json::from_slice(&unfinished.stdout).unwrap();
+    assert!(
+        body["data"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("runner job is not finished")
+    );
+
+    // Finish the job in the store.
+    store
+        .submit_runner_result(
+            (&lease).into(),
+            20,
+            JobResultSubmission {
+                outcome: JobOutcome::Passed,
+                artifacts: vec![],
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    // Matching payload succeeds locally without any Git ref or git_dir.
+    let ok = invoke();
+    assert!(ok.status.success(), "{ok:?}");
+    let body: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["data"]["outcome"], "verified");
+
+    // ReplacedRevision: mismatched commit or tree is rejected by RunnerReport::new.
+    for (bad_commit, bad_tree) in [(&tree, &tree), (&commit, &commit)] {
+        std::fs::write(
+            &result,
+            json!({
+                "commit": bad_commit,
+                "tree": bad_tree,
+                "attempt": 1,
+                "conclusion": "success",
+                "log_url": "https://logs.example/job-ephemeral/1",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let out = invoke();
+        assert!(!out.status.success());
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            body["data"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("tested commit or tree is not the current revision"),
+            "{body}"
+        );
+    }
+
+    // Forged attempt, forged conclusion, and forged trust_class are rejected.
+    std::fs::write(
+        &result,
+        json!({
+            "commit": commit,
+            "tree": tree,
+            "attempt": 2,
+            "conclusion": "success",
+            "log_url": "https://logs.example/job-ephemeral/2",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bad_attempt = invoke();
+    assert!(!bad_attempt.status.success());
+    let body: Value = serde_json::from_slice(&bad_attempt.stdout).unwrap();
+    assert!(
+        body["data"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("attempt does not match runner job fence"),
+        "{body}"
+    );
+
+    std::fs::write(
+        &result,
+        json!({
+            "commit": commit,
+            "tree": tree,
+            "attempt": 1,
+            "conclusion": "failure",
+            "log_url": "https://logs.example/job-ephemeral/1",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bad_conclusion = invoke();
+    assert!(!bad_conclusion.status.success());
+    let body: Value = serde_json::from_slice(&bad_conclusion.stdout).unwrap();
+    assert!(
+        body["data"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("conclusion does not match runner job outcome"),
+        "{body}"
+    );
+
+    std::fs::write(
+        &target,
+        json!({
+            "job_id": "job-ephemeral",
+            "check": "whole-tree-check",
+            "trust_class": "protected",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &result,
+        json!({
+            "commit": commit,
+            "tree": tree,
+            "attempt": 1,
+            "conclusion": "success",
+            "log_url": "https://logs.example/job-ephemeral/1",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bad_trust = invoke();
+    assert!(!bad_trust.status.success());
+    let body: Value = serde_json::from_slice(&bad_trust.stdout).unwrap();
+    assert!(
+        body["data"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("trust_class does not match runner job"),
+        "{body}"
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

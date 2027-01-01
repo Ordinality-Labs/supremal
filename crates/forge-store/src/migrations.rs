@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = RUNNER_CANDIDATE_SCHEMA_VERSION;
 
+pub(crate) const RUNNER_CANDIDATE_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -711,6 +712,34 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        RUNNER_CANDIDATE_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            let existing_columns = {
+                let mut stmt = tx.prepare("PRAGMA table_info(runner_jobs)")?;
+                stmt.query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for (column, sql_type) in [
+                ("candidate_commit", "TEXT"),
+                ("candidate_tree", "TEXT"),
+                ("candidate_base", "TEXT"),
+                ("workflow_digest", "TEXT"),
+                ("batch_id", "TEXT"),
+                ("included_changes", "TEXT"),
+                ("check_classes", "TEXT"),
+            ] {
+                if !existing_columns.iter().any(|existing| existing == column) {
+                    tx.execute_batch(&format!(
+                        "ALTER TABLE runner_jobs ADD COLUMN {column} {sql_type};"
+                    ))?;
+                }
+            }
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                 PRAGMA user_version = 24;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -1210,6 +1239,98 @@ mod tests {
                 7
             );
         }
+        drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_four_preserves_legacy_runner_jobs_and_persists_candidate_bindings() {
+        use std::collections::BTreeMap;
+
+        use forge_core::check_class::CheckClass;
+        use forge_core::routing::TrustClass;
+        use forge_core::runner::{
+            CandidateBinding, ChangeRequest, JobBudget, JobSpec, RunnerConstraints, TrunkPolicy,
+            resolve_job_policy,
+        };
+
+        let db = crate::tests::temp_db("migration-runner-candidate");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=PUSH_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        let legacy_policy = serde_json::json!({
+            "effective": {
+                "checks": ["build"],
+                "trust_class": "trusted",
+                "runner": {"platform": "linux", "arch": "x86_64", "tools": ["cargo"]},
+                "budget": {"max_duration_secs": 60, "max_cost_micro_usd": 100},
+                "secrets": []
+            },
+            "ignored_overrides": []
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO runner_jobs (id, repository, policy, publishes, protected_approved, status)
+             VALUES ('legacy-job', 'owner/repo', ?1, 0, 0, 'queued')",
+            [legacy_policy],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let backup = Connection::open(backup_path_for(&db, PUSH_SCHEMA_VERSION)).unwrap();
+        assert_eq!(read_user_version(&backup).unwrap(), PUSH_SCHEMA_VERSION);
+
+        let legacy = store.get_runner_job("legacy-job").unwrap().unwrap();
+        assert_eq!(legacy.spec.candidate, None);
+        assert_eq!(legacy.spec.check_class("build"), CheckClass::WholeTree);
+
+        let candidate = CandidateBinding {
+            commit: "1".repeat(40),
+            tree: "2".repeat(40),
+            base: "3".repeat(40),
+            workflow_digest: "sha256:wf-v24".into(),
+            batch_id: Some("batch-9".into()),
+            included_changes: vec!["change-1".into(), "change-2".into()],
+        };
+        let trunk = TrunkPolicy {
+            checks: vec!["whole-tree-check".into(), "lint".into()],
+            check_classes: BTreeMap::from([("lint".into(), CheckClass::Local)]),
+            trust_class: TrustClass::Trusted,
+            runner: RunnerConstraints {
+                platform: "linux".into(),
+                arch: "x86_64".into(),
+                tools: vec!["cargo".into()],
+            },
+            budget: JobBudget {
+                max_duration_secs: 120,
+                max_cost_micro_usd: 500,
+            },
+            secrets: vec![],
+        };
+        let spec = JobSpec {
+            id: "candidate-job".into(),
+            repository: "owner/repo".into(),
+            policy: resolve_job_policy(&trunk, &ChangeRequest::default(), false),
+            publishes: false,
+            protected_approved: false,
+            candidate: Some(candidate.clone()),
+        };
+        store.enqueue_runner_job(spec).unwrap();
+        let reloaded = store.get_runner_job("candidate-job").unwrap().unwrap();
+        assert_eq!(reloaded.spec.candidate.as_ref(), Some(&candidate));
+        assert_eq!(
+            reloaded.spec.check_class("whole-tree-check"),
+            CheckClass::WholeTree
+        );
+        assert_eq!(reloaded.spec.check_class("lint"), CheckClass::Local);
+
         drop((store, backup));
         crate::tests::cleanup(&db);
     }

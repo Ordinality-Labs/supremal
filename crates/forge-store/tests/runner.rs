@@ -1,14 +1,18 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use forge_core::check_class::CheckClass;
+use forge_core::ci_evidence::{CheckBinding, ReporterTrust};
 use forge_core::routing::TrustClass;
 use forge_core::runner::{
-    CacheLookupOutcome, ChangeRequest, HashedBlobRef, JobBudget, JobLease, JobOutcome,
-    JobResultSubmission, JobSpec, JobStatus, LogChunk, LogStream, RunnerConstraints, RunnerError,
-    RunnerRecord, RunnerStatus, TrunkPolicy, resolve_job_policy,
+    CacheLookupOutcome, CandidateBinding, ChangeRequest, HashedBlobRef, JobBudget, JobLease,
+    JobOutcome, JobResultSubmission, JobSpec, JobStatus, LogChunk, LogStream, RunnerConstraints,
+    RunnerError, RunnerRecord, RunnerStatus, TrunkPolicy, resolve_job_policy,
 };
-use forge_store::runner::{LeaseClaim, RunnerStoreError};
+use forge_store::ci_evidence::CiScope;
+use forge_store::runner::{LeaseClaim, RUNNER_CI_INSTANCE, RUNNER_CI_PROVIDER, RunnerStoreError};
 use forge_store::{SqliteStore, sha256_hex};
 
 struct Fixture(PathBuf);
@@ -45,6 +49,7 @@ fn constraints() -> RunnerConstraints {
 fn policy(trust_class: TrustClass) -> TrunkPolicy {
     TrunkPolicy {
         checks: vec!["test".into()],
+        check_classes: BTreeMap::new(),
         trust_class,
         runner: constraints(),
         budget: JobBudget {
@@ -84,6 +89,7 @@ fn job(id: &str, publishes: bool) -> JobSpec {
             &ChangeRequest::default(),
             false,
         ),
+        candidate: None,
     }
 }
 
@@ -198,6 +204,7 @@ fn a_fork_cannot_upgrade_its_checks_runner_budget_or_secrets() {
                 max_cost_micro_usd: 999,
             }),
             secrets: Some(vec!["release-token".into()]),
+            ..ChangeRequest::default()
         },
         true,
     );
@@ -503,5 +510,189 @@ fn corrupt_cache_is_removed_and_recomputation_produces_the_same_result() {
     assert!(matches!(
         store.submit_runner_result((&lease).into(), 2, pass(vec![reference])),
         Err(RunnerStoreError::Domain(RunnerError::InvalidBlob))
+    ));
+}
+
+#[test]
+fn submit_runner_result_atomically_emits_exact_ci_results_for_candidate_bound_jobs() {
+    let fixture = Fixture::new();
+    let mut store = fixture.store();
+    runner(&mut store, "trusted-runner", TrustClass::Trusted);
+    runner(&mut store, "fork-runner", TrustClass::Untrusted);
+
+    let candidate = CandidateBinding {
+        commit: "a".repeat(40),
+        tree: "b".repeat(40),
+        base: "c".repeat(40),
+        workflow_digest: "sha256:whole-tree-workflow".into(),
+        batch_id: Some("batch-7".into()),
+        included_changes: vec!["101".into(), "102".into()],
+    };
+    let mut trunk = policy(TrustClass::Trusted);
+    trunk.checks = vec!["whole-tree-suite".into(), "lint".into()];
+    trunk.check_classes = BTreeMap::from([("lint".into(), CheckClass::Composable)]);
+    let spec = JobSpec {
+        id: "batch-job".into(),
+        repository: "owner/repo".into(),
+        policy: resolve_job_policy(&trunk, &ChangeRequest::default(), false),
+        publishes: false,
+        protected_approved: false,
+        candidate: Some(candidate.clone()),
+    };
+    store.enqueue_runner_job(spec).unwrap();
+    let leased = lease(&mut store, "trusted-runner", 0);
+    let finished = store
+        .submit_runner_result((&leased).into(), 5, pass(vec![]))
+        .unwrap();
+    assert_eq!(finished.status, JobStatus::Completed);
+    assert_eq!(
+        finished.spec.check_class("whole-tree-suite"),
+        CheckClass::WholeTree
+    );
+    assert_eq!(finished.spec.check_class("lint"), CheckClass::Composable);
+
+    let scope = CiScope {
+        provider: RUNNER_CI_PROVIDER,
+        instance: RUNNER_CI_INSTANCE,
+        repository: "owner/repo",
+    };
+    let results = store.list_ci_results(scope).unwrap();
+    assert_eq!(results.len(), 2);
+    for (result, check) in results.iter().zip(["whole-tree-suite", "lint"]) {
+        let expected = CheckBinding {
+            tree: Some(candidate.tree.clone()),
+            commit: Some(candidate.commit.clone()),
+            base: Some(candidate.base.clone()),
+            check: Some(check.into()),
+            workflow_digest: Some(candidate.workflow_digest.clone()),
+            environment: Some("linux/x86_64".into()),
+            reporter: Some("trusted-runner".into()),
+        };
+        assert_eq!(result.reporter_trust, ReporterTrust::Trusted);
+        assert_eq!(result.attempt, Some(1));
+        assert_eq!(result.conclusion.as_deref(), Some("success"));
+        assert!(result.compare(&expected).satisfies());
+    }
+
+    // Untrusted runner derives ReporterTrust::Untrusted and never satisfies trusted rules.
+    let untrusted_spec = JobSpec {
+        id: "fork-job".into(),
+        repository: "owner/repo".into(),
+        policy: resolve_job_policy(
+            &policy(TrustClass::Untrusted),
+            &ChangeRequest::default(),
+            false,
+        ),
+        publishes: false,
+        protected_approved: false,
+        candidate: Some(candidate.clone()),
+    };
+    store.enqueue_runner_job(untrusted_spec).unwrap();
+    let fork_lease = lease(&mut store, "fork-runner", 10);
+    store
+        .submit_runner_result((&fork_lease).into(), 11, pass(vec![]))
+        .unwrap();
+    let all_results = store.list_ci_results(scope).unwrap();
+    assert_eq!(all_results.len(), 3);
+    assert_eq!(all_results[2].reporter_trust, ReporterTrust::Untrusted);
+    assert!(!all_results[2].compare(&all_results[2].binding).satisfies());
+}
+
+#[test]
+fn failed_submit_runner_result_writes_neither_job_completion_nor_ci_results() {
+    let fixture = Fixture::new();
+    let mut store = fixture.store();
+    runner(&mut store, "r1", TrustClass::Trusted);
+
+    let candidate = CandidateBinding {
+        commit: "d".repeat(40),
+        tree: "e".repeat(40),
+        base: "f".repeat(40),
+        workflow_digest: "sha256:wf-atomic".into(),
+        batch_id: None,
+        included_changes: vec![],
+    };
+    let spec = JobSpec {
+        id: "atomic-job".into(),
+        repository: "owner/repo".into(),
+        policy: resolve_job_policy(
+            &policy(TrustClass::Trusted),
+            &ChangeRequest::default(),
+            false,
+        ),
+        publishes: false,
+        protected_approved: false,
+        candidate: Some(candidate),
+    };
+    store.enqueue_runner_job(spec).unwrap();
+    let active = lease(&mut store, "r1", 0);
+
+    // 1. Stale fence fails atomically without writing job completion or ci_results.
+    let stale = LeaseClaim {
+        fence: active.fence + 99,
+        ..(&active).into()
+    };
+    assert!(matches!(
+        store.submit_runner_result(stale, 1, pass(vec![])),
+        Err(RunnerStoreError::Domain(RunnerError::StaleFence))
+    ));
+    assert_eq!(
+        store.get_runner_job("atomic-job").unwrap().unwrap().status,
+        JobStatus::Leased
+    );
+
+    // 2. Invalid artifact blob digest fails atomically without writing job completion or ci_results.
+    let valid_blob = HashedBlobRef {
+        name: "output.log".into(),
+        sha256: sha256_hex(b"real-output"),
+        size_bytes: 11,
+    };
+    store
+        .runner_blobs((&active).into(), 1)
+        .unwrap()
+        .write_artifact(&valid_blob, b"real-output")
+        .unwrap();
+    let bad_blob = HashedBlobRef {
+        size_bytes: 999,
+        ..valid_blob
+    };
+    assert!(matches!(
+        store.submit_runner_result((&active).into(), 1, pass(vec![bad_blob])),
+        Err(RunnerStoreError::Domain(RunnerError::InvalidBlob))
+    ));
+    let job_after = store.get_runner_job("atomic-job").unwrap().unwrap();
+    assert_eq!(job_after.status, JobStatus::Leased);
+    assert!(job_after.result.is_none());
+
+    let scope = CiScope {
+        provider: RUNNER_CI_PROVIDER,
+        instance: RUNNER_CI_INSTANCE,
+        repository: "owner/repo",
+    };
+    assert!(store.list_ci_results(scope).unwrap().is_empty());
+
+    // 3. Invalid candidate OIDs are rejected at enqueue time.
+    let invalid_spec = JobSpec {
+        id: "bad-oid-job".into(),
+        repository: "owner/repo".into(),
+        policy: resolve_job_policy(
+            &policy(TrustClass::Trusted),
+            &ChangeRequest::default(),
+            false,
+        ),
+        publishes: false,
+        protected_approved: false,
+        candidate: Some(CandidateBinding {
+            commit: "not-an-oid".into(),
+            tree: "e".repeat(40),
+            base: "f".repeat(40),
+            workflow_digest: "sha256:wf".into(),
+            batch_id: None,
+            included_changes: vec![],
+        }),
+    };
+    assert!(matches!(
+        store.enqueue_runner_job(invalid_spec),
+        Err(RunnerStoreError::Domain(RunnerError::InvalidJob))
     ));
 }

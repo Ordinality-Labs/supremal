@@ -24,6 +24,42 @@ impl<'a> CiScope<'a> {
     }
 }
 
+pub(crate) fn insert_ci_result(
+    conn: &rusqlite::Connection,
+    scope: CiScope<'_>,
+    result: &CiResult,
+) -> Result<(), StoreError> {
+    let [provider, instance, repository] = scope.fields()?;
+    let binding = &result.binding;
+    let reporter_trust = match result.reporter_trust {
+        ReporterTrust::Trusted => "trusted",
+        ReporterTrust::Untrusted => "untrusted",
+        ReporterTrust::Unknown => "unknown",
+    };
+    conn.execute(
+        "INSERT INTO ci_results
+         (provider, instance, repository, tree_oid, commit_oid, base_oid, check_name,
+          workflow_digest, environment, reporter, reporter_trust, attempt, conclusion)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            provider,
+            instance,
+            repository,
+            binding.tree,
+            binding.commit,
+            binding.base,
+            binding.check,
+            binding.workflow_digest,
+            binding.environment,
+            binding.reporter,
+            reporter_trust,
+            result.attempt.filter(|attempt| *attempt > 0),
+            result.conclusion,
+        ],
+    )?;
+    Ok(())
+}
+
 impl SqliteStore {
     /// Append the observation without replacing a prior attempt or dropping
     /// results that cannot satisfy a rule.
@@ -32,35 +68,7 @@ impl SqliteStore {
         scope: CiScope<'_>,
         result: &CiResult,
     ) -> Result<(), StoreError> {
-        let [provider, instance, repository] = scope.fields()?;
-        let binding = &result.binding;
-        let reporter_trust = match result.reporter_trust {
-            ReporterTrust::Trusted => "trusted",
-            ReporterTrust::Untrusted => "untrusted",
-            ReporterTrust::Unknown => "unknown",
-        };
-        self.conn.execute(
-            "INSERT INTO ci_results
-             (provider, instance, repository, tree_oid, commit_oid, base_oid, check_name,
-              workflow_digest, environment, reporter, reporter_trust, attempt, conclusion)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
-                provider,
-                instance,
-                repository,
-                binding.tree,
-                binding.commit,
-                binding.base,
-                binding.check,
-                binding.workflow_digest,
-                binding.environment,
-                binding.reporter,
-                reporter_trust,
-                result.attempt.filter(|attempt| *attempt > 0),
-                result.conclusion,
-            ],
-        )?;
-        Ok(())
+        insert_ci_result(&self.conn, scope, result)
     }
 
     pub fn list_ci_results(&self, scope: CiScope<'_>) -> Result<Vec<CiResult>, StoreError> {

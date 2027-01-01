@@ -1,10 +1,12 @@
 //! Trunk authority, runner eligibility, and lease rules.
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::check_class::{CheckClass, can_skip_check};
 use crate::routing::TrustClass;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,9 +52,49 @@ pub struct JobBudget {
     pub max_cost_micro_usd: u64,
 }
 
+/// Validate a lowercase hexadecimal Git object ID (SHA-1 or SHA-256).
+pub fn is_valid_oid(value: &str) -> bool {
+    matches!(value.len(), 40 | 64)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+/// Exact candidate identity and optional batch membership bound to a runner job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateBinding {
+    pub commit: String,
+    pub tree: String,
+    pub base: String,
+    pub workflow_digest: String,
+    pub batch_id: Option<String>,
+    pub included_changes: Vec<String>,
+}
+
+impl CandidateBinding {
+    /// Returns true when all candidate OIDs and metadata are well-formed.
+    pub fn is_valid(&self) -> bool {
+        is_valid_oid(&self.commit)
+            && is_valid_oid(&self.tree)
+            && is_valid_oid(&self.base)
+            && self.commit.len() == self.tree.len()
+            && self.commit.len() == self.base.len()
+            && !self.workflow_digest.trim().is_empty()
+            && self
+                .batch_id
+                .as_deref()
+                .is_none_or(|id| !id.trim().is_empty())
+            && !self
+                .included_changes
+                .iter()
+                .any(|change| change.trim().is_empty())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrunkPolicy {
     pub checks: Vec<String>,
+    pub check_classes: BTreeMap<String, CheckClass>,
     pub trust_class: TrustClass,
     pub runner: RunnerConstraints,
     pub budget: JobBudget,
@@ -60,22 +102,49 @@ pub struct TrunkPolicy {
     pub secrets: Vec<String>,
 }
 
+impl TrunkPolicy {
+    /// Effective [`CheckClass`] for a check, defaulting to [`CheckClass::WholeTree`].
+    pub fn check_class(&self, check: &str) -> CheckClass {
+        self.check_classes
+            .get(check)
+            .copied()
+            .unwrap_or(CheckClass::WholeTree)
+    }
+
+    /// Resolved check classes for every check configured in this trunk policy.
+    pub fn resolved_check_classes(&self) -> BTreeMap<String, CheckClass> {
+        let mut classes = self.check_classes.clone();
+        for check in &self.checks {
+            classes
+                .entry(check.clone())
+                .or_insert(CheckClass::WholeTree);
+        }
+        classes
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChangeRequest {
     pub checks: Option<Vec<String>>,
+    pub check_classes: Option<BTreeMap<String, CheckClass>>,
     pub trust_class: Option<TrustClass>,
     pub runner: Option<RunnerConstraints>,
     pub budget: Option<JobBudget>,
     pub secrets: Option<Vec<String>>,
+    pub candidate: Option<CandidateBinding>,
+    pub workflow_digest: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IgnoredOverride {
     Checks,
+    CheckClasses,
     TrustClass,
     Runner,
     Budget,
     Secrets,
+    Candidate,
+    WorkflowDigest,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,10 +167,19 @@ pub fn resolve_job_policy(
     }
     let ignored_overrides = [
         (change.checks.is_some(), IgnoredOverride::Checks),
+        (
+            change.check_classes.is_some(),
+            IgnoredOverride::CheckClasses,
+        ),
         (change.trust_class.is_some(), IgnoredOverride::TrustClass),
         (change.runner.is_some(), IgnoredOverride::Runner),
         (change.budget.is_some(), IgnoredOverride::Budget),
         (change.secrets.is_some(), IgnoredOverride::Secrets),
+        (change.candidate.is_some(), IgnoredOverride::Candidate),
+        (
+            change.workflow_digest.is_some(),
+            IgnoredOverride::WorkflowDigest,
+        ),
     ]
     .into_iter()
     .filter_map(|(present, field)| present.then_some(field))
@@ -166,11 +244,24 @@ pub struct JobSpec {
     pub policy: ResolvedJobPolicy,
     pub publishes: bool,
     pub protected_approved: bool,
+    pub candidate: Option<CandidateBinding>,
 }
 
 impl JobSpec {
     pub fn has_required_publish_trust(&self) -> bool {
         !self.publishes || self.policy.effective.trust_class == TrustClass::Protected
+    }
+
+    pub fn check_class(&self, check: &str) -> CheckClass {
+        self.policy.effective.check_class(check)
+    }
+
+    pub fn allows_verdict_reuse(&self, check: &str) -> bool {
+        self.check_class(check).allows_reuse()
+    }
+
+    pub fn can_skip_check(&self, check: &str, path_filter_matched: bool) -> bool {
+        can_skip_check(self.check_class(check), path_filter_matched)
     }
 
     pub fn isolation(&self) -> JobIsolationSpec {
@@ -352,6 +443,7 @@ mod tests {
     fn trunk() -> TrunkPolicy {
         TrunkPolicy {
             checks: vec!["test".into()],
+            check_classes: BTreeMap::new(),
             trust_class: TrustClass::Protected,
             runner: RunnerConstraints {
                 platform: "linux".into(),
@@ -371,6 +463,7 @@ mod tests {
         let trunk = trunk();
         let change = ChangeRequest {
             checks: Some(vec![]),
+            check_classes: Some(BTreeMap::from([("test".into(), CheckClass::Local)])),
             trust_class: Some(TrustClass::Trusted),
             runner: Some(RunnerConstraints {
                 platform: "windows".into(),
@@ -381,21 +474,38 @@ mod tests {
                 max_cost_micro_usd: 100,
             }),
             secrets: Some(vec!["admin".into()]),
+            candidate: Some(CandidateBinding {
+                commit: "a".repeat(40),
+                tree: "b".repeat(40),
+                base: "c".repeat(40),
+                workflow_digest: "sha256:forged".into(),
+                batch_id: Some("batch-forged".into()),
+                included_changes: vec!["999".into()],
+            }),
+            workflow_digest: Some("sha256:forged".into()),
         };
         let resolved = resolve_job_policy(&trunk, &change, true);
         assert_eq!(resolved.effective.trust_class, TrustClass::Untrusted);
         assert!(resolved.effective.secrets.is_empty());
         assert_eq!(resolved.effective.checks, trunk.checks);
+        assert_eq!(resolved.effective.check_classes, trunk.check_classes);
+        assert_eq!(
+            resolved.effective.check_class("test"),
+            CheckClass::WholeTree
+        );
         assert_eq!(resolved.effective.runner, trunk.runner);
         assert_eq!(resolved.effective.budget, trunk.budget);
         assert_eq!(
             resolved.ignored_overrides,
             vec![
                 IgnoredOverride::Checks,
+                IgnoredOverride::CheckClasses,
                 IgnoredOverride::TrustClass,
                 IgnoredOverride::Runner,
                 IgnoredOverride::Budget,
-                IgnoredOverride::Secrets
+                IgnoredOverride::Secrets,
+                IgnoredOverride::Candidate,
+                IgnoredOverride::WorkflowDigest,
             ]
         );
         let unchanged = resolve_job_policy(&trunk, &ChangeRequest::default(), false);
@@ -414,6 +524,51 @@ mod tests {
     }
 
     #[test]
+    fn job_spec_binds_candidate_metadata_and_defaults_check_class_to_whole_tree() {
+        let trunk = trunk();
+        let candidate = CandidateBinding {
+            commit: "a".repeat(40),
+            tree: "b".repeat(40),
+            base: "c".repeat(40),
+            workflow_digest: "sha256:workflow-1".into(),
+            batch_id: Some("batch-42".into()),
+            included_changes: vec!["pr-10".into(), "pr-11".into()],
+        };
+        assert!(candidate.is_valid());
+        let relax_attempt = ChangeRequest {
+            check_classes: Some(BTreeMap::from([("test".into(), CheckClass::Composable)])),
+            ..ChangeRequest::default()
+        };
+        let resolved = resolve_job_policy(&trunk, &relax_attempt, false);
+        assert_eq!(
+            resolved.ignored_overrides,
+            vec![IgnoredOverride::CheckClasses]
+        );
+
+        let job = JobSpec {
+            id: "batch-job-1".into(),
+            repository: "owner/repo".into(),
+            policy: resolved,
+            publishes: false,
+            protected_approved: true,
+            candidate: Some(candidate.clone()),
+        };
+        assert_eq!(job.candidate.as_ref(), Some(&candidate));
+        assert_eq!(job.check_class("test"), CheckClass::WholeTree);
+        assert!(!job.allows_verdict_reuse("test"));
+        assert!(!job.can_skip_check("test", false));
+        assert!(!job.can_skip_check("test", true));
+
+        let mut bad_oid = candidate.clone();
+        bad_oid.commit = "A".repeat(40);
+        assert!(!bad_oid.is_valid());
+
+        let mut mismatched_len = candidate;
+        mismatched_len.tree = "b".repeat(64);
+        assert!(!mismatched_len.is_valid());
+    }
+
+    #[test]
     fn approval_eligibility_and_namespaces_follow_trust() {
         let trunk = trunk();
         let mut job = JobSpec {
@@ -422,6 +577,7 @@ mod tests {
             publishes: true,
             protected_approved: false,
             policy: resolve_job_policy(&trunk, &ChangeRequest::default(), false),
+            candidate: None,
         };
         let mut runner = RunnerRecord {
             id: "r".into(),

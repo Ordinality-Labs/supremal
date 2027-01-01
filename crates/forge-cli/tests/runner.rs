@@ -186,3 +186,61 @@ fn invalid_usage_and_missing_trunk_input_have_structured_errors() {
     assert!(default.status.success());
     assert!(fixture.0.join(".supremal/supremal.db").exists());
 }
+
+#[test]
+fn enqueue_and_status_expose_candidate_binding_and_whole_tree_check_classes() {
+    let fixture = Fixture::new();
+    let run = |args: &[&str]| fixture.run(args, 0);
+    let commit = "a".repeat(40);
+    let tree = "b".repeat(40);
+    let base = "c".repeat(40);
+    fixture.write_json(
+        "trunk.json",
+        json!({
+            "id": "batch-preflight",
+            "repository": "owner/repo",
+            "candidate": {
+                "commit": commit,
+                "tree": tree,
+                "base": base,
+                "workflow_digest": "sha256:wf-1",
+                "batch_id": "batch-12",
+                "included_changes": ["pr-1", "pr-2"]
+            },
+            "policy": {
+                "checks": ["file-size-ratchet", "lint"],
+                "check_classes": {"lint": "composable"},
+                "trust_class": "trusted",
+                "runner": {"platform": "linux", "arch": "x86_64", "tools": ["cargo"]},
+                "budget": {"max_duration_secs": 300, "max_cost_micro_usd": 100}
+            }
+        }),
+    );
+    fixture.write_json(
+        "change.json",
+        json!({
+            "check_classes": {"file-size-ratchet": "local"},
+            "workflow_digest": "sha256:forged"
+        }),
+    );
+
+    let queued = run(&["enqueue", "trunk.json", "change.json"]);
+    assert_eq!(queued["candidate"]["commit"], commit);
+    assert_eq!(queued["candidate"]["tree"], tree);
+    assert_eq!(queued["candidate"]["base"], base);
+    assert_eq!(queued["candidate"]["batch_id"], "batch-12");
+    assert_eq!(
+        queued["candidate"]["included_changes"],
+        json!(["pr-1", "pr-2"])
+    );
+    assert_eq!(queued["check_classes"]["file-size-ratchet"], "whole-tree");
+    assert_eq!(queued["check_classes"]["lint"], "composable");
+    assert_eq!(
+        queued["policy"]["ignored_overrides"],
+        json!(["check_classes", "workflow_digest"])
+    );
+
+    let status = run(&["status", "batch-preflight"]);
+    assert_eq!(status["candidate"], queued["candidate"]);
+    assert_eq!(status["check_classes"], queued["check_classes"]);
+}

@@ -1,12 +1,15 @@
 //! JSON representation shared by the local store and CLI.
 
+use std::collections::BTreeMap;
+
+use forge_core::check_class::CheckClass;
 use forge_core::routing::TrustClass;
 use forge_core::runner::{
-    ChangeRequest, HashedBlobRef, IgnoredOverride, JobBudget, JobLease, JobOutcome,
-    JobResultSubmission, JobStatus, LogStream, ResolvedJobPolicy, RunnerConstraints, RunnerRecord,
-    RunnerStatus, TrunkPolicy,
+    CandidateBinding, ChangeRequest, HashedBlobRef, IgnoredOverride, JobBudget, JobLease,
+    JobOutcome, JobResultSubmission, JobStatus, LogStream, ResolvedJobPolicy, RunnerConstraints,
+    RunnerRecord, RunnerStatus, TrunkPolicy,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::RunnerJob;
 
@@ -37,9 +40,65 @@ labels!(outcome, parse_outcome, JobOutcome, {
 });
 labels!(stream, parse_stream, LogStream, {Stdout => "stdout", Stderr => "stderr"});
 labels!(ignored, parse_ignored, IgnoredOverride, {
-    Checks => "checks", TrustClass => "trust_class", Runner => "runner",
-    Budget => "budget", Secrets => "secrets",
+    Checks => "checks", CheckClasses => "check_classes", TrustClass => "trust_class",
+    Runner => "runner", Budget => "budget", Secrets => "secrets",
+    Candidate => "candidate", WorkflowDigest => "workflow_digest",
 });
+
+pub fn check_class(value: CheckClass) -> &'static str {
+    value.as_str()
+}
+
+pub fn parse_check_class(value: &str) -> Option<CheckClass> {
+    CheckClass::parse(value)
+}
+
+pub fn check_classes(value: &BTreeMap<String, CheckClass>) -> Value {
+    let map = value
+        .iter()
+        .map(|(name, class)| (name.clone(), Value::String(check_class(*class).into())))
+        .collect::<Map<String, Value>>();
+    Value::Object(map)
+}
+
+pub fn parse_check_classes(value: &Value) -> Option<BTreeMap<String, CheckClass>> {
+    value
+        .as_object()?
+        .iter()
+        .map(|(name, raw)| Some((name.clone(), parse_check_class(raw.as_str()?)?)))
+        .collect()
+}
+
+pub fn candidate(value: &CandidateBinding) -> Value {
+    json!({
+        "commit": value.commit,
+        "tree": value.tree,
+        "base": value.base,
+        "workflow_digest": value.workflow_digest,
+        "batch_id": value.batch_id,
+        "included_changes": value.included_changes,
+    })
+}
+
+pub fn parse_candidate(value: &Value) -> Option<CandidateBinding> {
+    value.as_object()?;
+    let batch_id = match value.get("batch_id") {
+        None | Some(Value::Null) => None,
+        Some(raw) => Some(raw.as_str()?.into()),
+    };
+    let included_changes = match value.get("included_changes") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(raw) => strings(raw)?,
+    };
+    Some(CandidateBinding {
+        commit: value.get("commit")?.as_str()?.into(),
+        tree: value.get("tree")?.as_str()?.into(),
+        base: value.get("base")?.as_str()?.into(),
+        workflow_digest: value.get("workflow_digest")?.as_str()?.into(),
+        batch_id,
+        included_changes,
+    })
+}
 
 pub fn constraints(value: &RunnerConstraints) -> Value {
     json!({"platform": value.platform, "arch": value.arch, "tools": value.tools})
@@ -82,6 +141,7 @@ fn optional<T>(
 fn policy(value: &TrunkPolicy) -> Value {
     json!({
         "checks": value.checks,
+        "check_classes": check_classes(&value.check_classes),
         "trust_class": trust(value.trust_class),
         "runner": constraints(&value.runner),
         "budget": {
@@ -95,6 +155,7 @@ fn policy(value: &TrunkPolicy) -> Value {
 pub fn parse_policy(value: &Value) -> Option<TrunkPolicy> {
     Some(TrunkPolicy {
         checks: strings(value.get("checks")?)?,
+        check_classes: optional(value, "check_classes", parse_check_classes)?.unwrap_or_default(),
         trust_class: parse_trust(value.get("trust_class")?.as_str()?)?,
         runner: parse_constraints(value.get("runner")?)?,
         budget: parse_budget(value.get("budget")?)?,
@@ -106,10 +167,13 @@ pub fn parse_change(value: &Value) -> Option<ChangeRequest> {
     value.as_object()?;
     Some(ChangeRequest {
         checks: optional(value, "checks", strings)?,
+        check_classes: optional(value, "check_classes", parse_check_classes)?,
         trust_class: optional(value, "trust_class", |v| parse_trust(v.as_str()?))?,
         runner: optional(value, "runner", parse_constraints)?,
         budget: optional(value, "budget", parse_budget)?,
         secrets: optional(value, "secrets", strings)?,
+        candidate: optional(value, "candidate", parse_candidate)?,
+        workflow_digest: optional(value, "workflow_digest", |v| v.as_str().map(String::from))?,
     })
 }
 
@@ -190,6 +254,8 @@ pub fn job(value: &RunnerJob) -> Value {
         "id": value.spec.id, "repository": value.spec.repository, "status": job_status(value.status),
         "current_fence": value.current_fence, "lease": value.lease.as_ref().map(lease),
         "publishes": value.spec.publishes, "protected_approved": value.spec.protected_approved,
+        "candidate": value.spec.candidate.as_ref().map(candidate),
+        "check_classes": check_classes(&value.spec.policy.effective.resolved_check_classes()),
         "policy": resolved_policy(&value.spec.policy), "result": value.result.as_ref().map(result),
         "isolation": {
             "kind": kind, "allow_secrets": isolation.allow_secrets,
