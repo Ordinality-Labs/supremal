@@ -27,3 +27,10 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo build --locked --workspace
       - run: cargo nextest run --locked --workspace --no-tests fail
+      - name: Reproduce recorded failures in isolated containers
+        if: inputs.os == 'ubuntu-latest'
+        env:
+          SUP_REPRODUCTION_TEST_IMAGE: supremal-reproduction-test
+        run: |
+          docker build -t "$SUP_REPRODUCTION_TEST_IMAGE" -f scripts/reproduction/Dockerfile scripts/reproduction
+          cargo nextest run --locked -p forge-cli --test reproduce -E 'test(=live_recorded_failures_and_a_local_pass)' --run-ignored only --no-tests fail

@@ -33,6 +33,13 @@ pub struct SandboxLimits {
     pub processes: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScratchMode {
+    DataOnly,
+    /// Compile and execute tests in the bounded, ephemeral scratch directory.
+    ExecutableBuilds,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxConfig {
     pub runtime: SandboxRuntime,
@@ -176,6 +183,16 @@ pub fn probe_sandbox_runtime(runtime: SandboxRuntime) -> Option<SandboxRuntime> 
     local_engine(runtime).map(|engine| engine.kind)
 }
 
+/// Resolve one local image to immutable content before a multi-step operation.
+/// This never pulls an image or uses remote container endpoints.
+pub fn resolve_local_sandbox_image(
+    runtime: SandboxRuntime,
+    image: &str,
+) -> Option<(SandboxRuntime, String)> {
+    let engine = local_engine(runtime)?;
+    Some((engine.kind, engine.image_id(image)?))
+}
+
 fn unique_name() -> String {
     let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
     format!("supremal-sandbox-{}-{id}", std::process::id())
@@ -200,7 +217,7 @@ fn bind_arg(runtime: SandboxRuntime, source: &Path, target: &str) -> Option<Stri
 
 fn build_container_args(
     runtime: SandboxRuntime,
-    limits: SandboxLimits,
+    (limits, scratch): (SandboxLimits, ScratchMode),
     name: &str,
     image_id: &str,
     check: &TrunkCheckCommand,
@@ -248,8 +265,13 @@ fn build_container_args(
         format!("--memory-swap={}", limits.memory_bytes),
         format!("--pids-limit={}", limits.processes),
         format!(
-            "--tmpfs=/tmp:rw,nosuid,nodev,mode=1777,size={}",
-            limits.disk_bytes
+            "--tmpfs=/tmp:rw,{},nosuid,nodev,mode=1777,size={}",
+            if scratch == ScratchMode::ExecutableBuilds {
+                "exec"
+            } else {
+                "noexec"
+            },
+            limits.disk_bytes,
         ),
         format!("--mount={}", bind_arg(runtime, tree, "/tree")?),
         format!("--mount={}", bind_arg(runtime, tool, "/tool")?),
@@ -269,6 +291,31 @@ pub fn run_check_in_sandbox(
     tool: &Path,
     tree: &Path,
 ) -> CandidateCheckOutcome {
+    run_check_in_sandbox_with_status(config, check, tool, tree, ScratchMode::DataOnly).0
+}
+
+/// Retain the process status for protocols that distinguish a different result
+/// from a missing command. Limits and failed cleanup leave the status unknown.
+pub fn run_check_in_sandbox_with_status(
+    config: &SandboxConfig,
+    check: &TrunkCheckCommand,
+    tool: &Path,
+    tree: &Path,
+    scratch: ScratchMode,
+) -> (CandidateCheckOutcome, Option<u8>) {
+    let mut status = None;
+    let result = run_check(config, check, tool, tree, scratch, &mut status);
+    (result, status)
+}
+
+fn run_check(
+    config: &SandboxConfig,
+    check: &TrunkCheckCommand,
+    tool: &Path,
+    tree: &Path,
+    scratch: ScratchMode,
+    status: &mut Option<u8>,
+) -> CandidateCheckOutcome {
     let unavailable = |diagnostic: &str| {
         outcome(
             check,
@@ -287,7 +334,7 @@ pub fn run_check_in_sandbox(
     let name = unique_name();
     let Some(args) = build_container_args(
         engine.kind,
-        config.limits,
+        (config.limits, scratch),
         &name,
         &image_id,
         check,
@@ -316,8 +363,9 @@ pub fn run_check_in_sandbox(
         return unavailable("container creation returned no container ID");
     }
 
-    let result = run_created_container(&engine, id, check);
+    let result = run_created_container(&engine, id, check, status);
     if engine.control(&["rm", "-f", id]).is_none() {
+        *status = None;
         return outcome(
             check,
             CheckVerdict::NotEvaluated,
@@ -335,6 +383,7 @@ fn run_created_container(
     engine: &Engine,
     id: &str,
     check: &TrunkCheckCommand,
+    status: &mut Option<u8>,
 ) -> CandidateCheckOutcome {
     let started = Instant::now();
     let not_evaluated = |reason, ran_in_sandbox| {
@@ -373,14 +422,20 @@ fn run_created_container(
     };
     match state.split_once(' ') {
         Some((_, "true")) => not_evaluated(NotEvaluatedReason::MemoryLimit, true),
-        Some(("0", "false")) => outcome(check, CheckVerdict::Pass, None, true, None),
-        Some((code, "false")) if code.parse::<u8>().is_ok() => outcome(
-            check,
-            CheckVerdict::Fail,
-            None,
-            true,
-            Some(format!("sandbox check exited with status {code}")),
-        ),
+        Some(("0", "false")) => {
+            *status = Some(0);
+            outcome(check, CheckVerdict::Pass, None, true, None)
+        }
+        Some((code, "false")) if code.parse::<u8>().is_ok() => {
+            *status = code.parse().ok();
+            outcome(
+                check,
+                CheckVerdict::Fail,
+                None,
+                true,
+                Some(format!("sandbox check exited with status {code}")),
+            )
+        }
         _ => not_evaluated(NotEvaluatedReason::SandboxUnavailable, true),
     }
 }
@@ -486,7 +541,7 @@ mod tests {
         };
         let args = build_container_args(
             SandboxRuntime::Docker,
-            limits,
+            (limits, ScratchMode::DataOnly),
             "test-name",
             "test-image",
             &cmd,
@@ -506,7 +561,7 @@ mod tests {
             "--memory-swap=123",
             "--pids-limit=7",
             "--log-driver=none",
-            "--tmpfs=/tmp:rw,nosuid,nodev,mode=1777,size=456",
+            "--tmpfs=/tmp:rw,noexec,nosuid,nodev,mode=1777,size=456",
         ] {
             assert!(args.iter().any(|arg| arg == expected), "missing {expected}");
         }
@@ -518,7 +573,7 @@ mod tests {
         }));
         let podman_args = build_container_args(
             SandboxRuntime::Podman,
-            limits,
+            (limits, ScratchMode::ExecutableBuilds),
             "test-name",
             "test-image",
             &cmd,
@@ -526,6 +581,11 @@ mod tests {
             Path::new("tree directory"),
         )
         .unwrap();
+        assert!(
+            podman_args
+                .iter()
+                .any(|arg| arg == "--tmpfs=/tmp:rw,exec,nosuid,nodev,mode=1777,size=456")
+        );
         assert!(
             podman_args.iter().any(|arg| {
                 arg.ends_with("tree directory,target=/tree,readonly,relabel=shared")
@@ -554,10 +614,13 @@ mod tests {
         assert!(
             build_container_args(
                 SandboxRuntime::Docker,
-                SandboxLimits {
-                    processes: 0,
-                    ..limits
-                },
+                (
+                    SandboxLimits {
+                        processes: 0,
+                        ..limits
+                    },
+                    ScratchMode::DataOnly
+                ),
                 "test-name",
                 "test-image",
                 &cmd,
