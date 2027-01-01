@@ -787,3 +787,92 @@ fn offline_retry_recheck_from_not_sent_refuses_without_second_send() {
     assert_eq!(retried.state, "refused");
     assert_eq!(host.sends.get(), 1);
 }
+
+#[test]
+fn limit_one_grant_allows_retry_after_not_sent_and_blocks_second_action() {
+    let db = Database::new();
+    let mut store = db.open();
+    let host = Host::default();
+    let mut limit_one = grant(vec![ActionKind::AddLabel]);
+    limit_one.rate_limit_count = 1;
+    ActionPipeline::new(&mut store, &host)
+        .create_grant(&limit_one, NOW)
+        .unwrap();
+
+    // First send fails without applying the host effect; clear failure once read-back confirms NotSent.
+    host.fail_send.set(Some(false));
+    let first = request("transient-failure", ActionKind::AddLabel);
+    let record = ActionPipeline::new(&mut store, &host)
+        .execute(&first, |preview| {
+            if host.reads.get() == 1 {
+                host.fail_send.set(None);
+            }
+            conditions(preview)
+        })
+        .unwrap();
+    assert_eq!(
+        ActionState::parse(&record.state),
+        Some(ActionState::Confirmed)
+    );
+    assert_eq!(host.sends.get(), 2);
+    assert_eq!(host.reads.get(), 1);
+    assert_eq!(&*host.labels.borrow(), &["ready"]);
+
+    // A second distinct action must still be refused for hitting the grant rate limit.
+    let second = request("second-distinct", ActionKind::AddLabel);
+    let refused = ActionPipeline::new(&mut store, &host)
+        .execute(&second, conditions)
+        .unwrap();
+    assert_eq!(
+        ActionState::parse(&refused.state),
+        Some(ActionState::Refused)
+    );
+    assert_eq!(refused.outcome.as_deref(), Some("grant rate limit reached"));
+    assert_eq!(host.sends.get(), 2);
+}
+
+#[test]
+fn limit_one_grant_blocks_while_unconfirmed_and_releases_after_not_sent() {
+    let db = Database::new();
+    let mut store = db.open();
+    let host = Host::default();
+    let mut limit_one = grant(vec![ActionKind::AddLabel]);
+    limit_one.rate_limit_count = 1;
+    ActionPipeline::new(&mut store, &host)
+        .create_grant(&limit_one, NOW)
+        .unwrap();
+
+    // First action fails send (unapplied) and fails read-back, remaining Unconfirmed.
+    host.fail_send.set(Some(false));
+    host.fail_read_back.set(true);
+    let first = request("unconfirmed-first", ActionKind::AddLabel);
+    assert_eq!(execute(&mut store, &host, &first), ActionState::Unconfirmed);
+    assert_eq!(host.sends.get(), 1);
+    assert_eq!(host.reads.get(), 1);
+
+    // While the first action is Unconfirmed, a second distinct action is refused for rate limit.
+    let blocked = request("blocked-while-unconfirmed", ActionKind::AddLabel);
+    let refused = ActionPipeline::new(&mut store, &host)
+        .execute(&blocked, conditions)
+        .unwrap();
+    assert_eq!(
+        ActionState::parse(&refused.state),
+        Some(ActionState::Refused)
+    );
+    assert_eq!(refused.outcome.as_deref(), Some("grant rate limit reached"));
+    assert_eq!(host.sends.get(), 1);
+
+    // Once read-back succeeds and confirms absence (and retry also fails unapplied), first ends NotSent.
+    host.fail_read_back.set(false);
+    assert_eq!(execute(&mut store, &host, &first), ActionState::NotSent);
+    assert_eq!(host.sends.get(), 2);
+    assert_eq!(host.reads.get(), 3);
+    assert!(host.labels.borrow().is_empty());
+
+    // With the first action proven NotSent, a new distinct action can now use the grant quota.
+    host.fail_send.set(None);
+    let second = request("allowed-after-not-sent", ActionKind::AddLabel);
+    assert_eq!(execute(&mut store, &host, &second), ActionState::Confirmed);
+    assert_eq!(host.sends.get(), 3);
+    assert_eq!(&*host.labels.borrow(), &["ready"]);
+}
