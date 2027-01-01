@@ -3,7 +3,7 @@ mod http;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -230,6 +230,7 @@ pub struct GitHttpServer {
 }
 
 struct State {
+    addr: SocketAddr,
     config: GitHttpConfig,
     users: Mutex<HashMap<String, usize>>,
     staged_bytes: AtomicU64,
@@ -261,6 +262,7 @@ impl GitHttpServer {
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::new(State {
+            addr,
             config,
             users: Mutex::default(),
             staged_bytes: AtomicU64::new(0),
@@ -325,6 +327,9 @@ fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
         }
         match listener.accept() {
             Ok((stream, peer)) => {
+                if state.addr.ip().is_loopback() && !peer.ip().is_loopback() {
+                    continue;
+                }
                 let state = Arc::clone(state);
                 pre_auth_connections.fetch_add(1, Ordering::Relaxed);
                 let permit = PreAuthPermit(Arc::clone(&pre_auth_connections));
@@ -593,6 +598,7 @@ fn handle<'a>(
 ) -> http::Result<()> {
     let mut buffered = BufReader::new(&mut *stream);
     let request = Request::read(&mut buffered)?;
+    check_access(&request, state)?;
     let route = parse_git_http_route(&request.method, &request.target).ok_or(Fault(404))?;
     let (repo, action) = route.scope();
     let advertise = matches!(route, GitHttpRoute::InfoRefs { .. });
@@ -685,6 +691,72 @@ fn handle<'a>(
     }
     transfer.finish()?;
     stream.end_chunks()
+}
+
+fn check_access(request: &Request, state: &State) -> http::Result<()> {
+    if request.method.eq_ignore_ascii_case("OPTIONS")
+        || request.header("origin").is_some()
+        || request.header("sec-fetch-site").is_some_and(|site| {
+            let site = site.trim();
+            !site.eq_ignore_ascii_case("none") && !site.eq_ignore_ascii_case("same-origin")
+        })
+    {
+        return Err(Fault(403));
+    }
+    if state.addr.ip().is_loopback()
+        && !request.header("host").is_some_and(|host| {
+            is_allowed_loopback_host(host, state.addr, state.config.tls.is_some())
+        })
+    {
+        return Err(Fault(403));
+    }
+    Ok(())
+}
+
+fn is_allowed_loopback_host(host: &str, bound: SocketAddr, tls: bool) -> bool {
+    let host = host.trim();
+    if host.is_empty() {
+        return false;
+    }
+    let (is_loopback_name, port) = if let Some(rest) = host.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = match after {
+            "" => None,
+            _ => match after.strip_prefix(':').and_then(parse_port) {
+                Some(port) => Some(port),
+                None => return false,
+            },
+        };
+        (
+            addr.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback()),
+            port,
+        )
+    } else {
+        let (name, port) = match host.split_once(':') {
+            Some((name, port)) => match parse_port(port) {
+                Some(port) => (name, Some(port)),
+                None => return false,
+            },
+            None => (host, None),
+        };
+        let is_loopback = name.eq_ignore_ascii_case("localhost")
+            || name.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback());
+        (is_loopback, port)
+    };
+    if !is_loopback_name {
+        return false;
+    }
+    let default_port = if tls { 443 } else { 80 };
+    port.unwrap_or(default_port) == bound.port()
+}
+
+fn parse_port(value: &str) -> Option<u16> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
 }
 
 fn repository(root: &Path, repo: &str) -> http::Result<PathBuf> {
@@ -789,4 +861,112 @@ fn now_ms() -> u64 {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_host_validation_handles_names_addresses_and_default_ports() {
+        let http_custom: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        assert!(is_allowed_loopback_host(
+            "127.0.0.1:8080",
+            http_custom,
+            false
+        ));
+        assert!(is_allowed_loopback_host(
+            "127.0.0.2:8080",
+            http_custom,
+            false
+        ));
+        assert!(is_allowed_loopback_host(
+            "localhost:8080",
+            http_custom,
+            false
+        ));
+        assert!(is_allowed_loopback_host(
+            "LOCALHOST:8080",
+            http_custom,
+            false
+        ));
+        assert!(is_allowed_loopback_host("[::1]:8080", http_custom, false));
+        assert!(!is_allowed_loopback_host("127.0.0.1", http_custom, false));
+        assert!(!is_allowed_loopback_host("localhost", http_custom, false));
+        assert!(!is_allowed_loopback_host("[::1]", http_custom, false));
+        assert!(!is_allowed_loopback_host(
+            "127.0.0.1:9090",
+            http_custom,
+            false
+        ));
+        assert!(!is_allowed_loopback_host(
+            "evil.example:8080",
+            http_custom,
+            false
+        ));
+        assert!(!is_allowed_loopback_host(
+            "192.168.1.1:8080",
+            http_custom,
+            false
+        ));
+        assert!(!is_allowed_loopback_host("[::2]:8080", http_custom, false));
+        assert!(!is_allowed_loopback_host("", http_custom, false));
+        assert!(!is_allowed_loopback_host("[::1", http_custom, false));
+        assert!(!is_allowed_loopback_host("127.0.0.1:", http_custom, false));
+        assert!(!is_allowed_loopback_host(
+            "127.0.0.1:8080:8080",
+            http_custom,
+            false
+        ));
+        assert!(!is_allowed_loopback_host(
+            "127.0.0.1:+8080",
+            http_custom,
+            false
+        ));
+
+        let http_default: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        assert!(is_allowed_loopback_host("localhost", http_default, false));
+        assert!(is_allowed_loopback_host(
+            "localhost:80",
+            http_default,
+            false
+        ));
+        assert!(is_allowed_loopback_host("127.0.0.1", http_default, false));
+        assert!(is_allowed_loopback_host(
+            "127.0.0.1:80",
+            http_default,
+            false
+        ));
+        assert!(is_allowed_loopback_host("[::1]", http_default, false));
+        assert!(is_allowed_loopback_host("[::1]:80", http_default, false));
+        assert!(!is_allowed_loopback_host(
+            "localhost:443",
+            http_default,
+            false
+        ));
+        assert!(!is_allowed_loopback_host("localhost", http_default, true));
+        assert!(is_allowed_loopback_host("localhost:80", http_default, true));
+
+        let https_default: SocketAddr = "[::1]:443".parse().unwrap();
+        assert!(is_allowed_loopback_host("localhost", https_default, true));
+        assert!(is_allowed_loopback_host(
+            "localhost:443",
+            https_default,
+            true
+        ));
+        assert!(is_allowed_loopback_host("127.0.0.1", https_default, true));
+        assert!(is_allowed_loopback_host("[::1]", https_default, true));
+        assert!(is_allowed_loopback_host("[::1]:443", https_default, true));
+        assert!(!is_allowed_loopback_host(
+            "localhost:80",
+            https_default,
+            true
+        ));
+        assert!(!is_allowed_loopback_host("localhost", https_default, false));
+        assert!(is_allowed_loopback_host(
+            "localhost:443",
+            https_default,
+            false
+        ));
+    }
 }
