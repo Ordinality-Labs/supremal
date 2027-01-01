@@ -609,25 +609,16 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
     }
 
     fn budget_rate_limited<U>(&self, priority: RequestPriority, now_ms: i64) -> FetchOutcome<U> {
-        let local_exhausted = self.budget.remaining_budget() == 0;
-        let (remaining, message) = if local_exhausted {
-            (
-                self.budget.remaining_budget(),
-                "local hourly API budget exhausted".to_owned(),
-            )
-        } else {
-            let floor = self.budget.remote_floor_for(priority);
-            (
-                self.budget.last_remaining().unwrap_or(0),
-                format!(
-                    "shared GitHub API remaining quota at or below safety floor ({floor} points)"
-                ),
-            )
-        };
+        let remaining =
+            if self.budget.remaining_budget() == 0 || !self.budget.is_remote_gated(1, priority) {
+                self.budget.remaining_budget()
+            } else {
+                self.budget.last_remaining().unwrap_or(0)
+            };
         FetchOutcome::RateLimited {
             remaining,
             reset_at: self.budget.reset_at_raw().map(ToOwned::to_owned),
-            message,
+            message: self.budget_denied_message(priority, None),
             fetched_at_ms: now_ms,
         }
     }
@@ -788,8 +779,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                             checks,
                             checks_complete: false,
                         },
-                        reason: "hourly API budget exhausted before finishing trunk check pages"
-                            .to_owned(),
+                        reason: self.budget_denied_message(priority, Some("trunk check pages")),
                         fetched_at_ms: now_ms,
                     }
                 } else {
@@ -908,7 +898,8 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         }
     }
 
-    /// Read open pull requests with all check pages (including >100 checks).
+    /// Read open pull requests with all check pages (including >100 checks) using
+    /// background polling priority.
     pub fn fetch_open_changes(
         &mut self,
         owner: &str,
@@ -918,7 +909,8 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         self.fetch_open_changes_with_priority(owner, repo, RequestPriority::Background, now_ms)
     }
 
-    /// Read open pull requests with an explicit [`RequestPriority`].
+    /// Read open pull requests with all check pages (including >100 checks) using
+    /// an explicit [`RequestPriority`].
     pub fn fetch_open_changes_with_priority(
         &mut self,
         owner: &str,
@@ -929,7 +921,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         self.fetch_changes_by_state(owner, repo, "OPEN", None, priority, now_ms)
     }
 
-    /// Read closed or merged pull requests on demand.
+    /// Read closed or merged pull requests on demand at `RequestPriority::History`.
     pub fn fetch_closed_history(
         &mut self,
         owner: &str,
@@ -941,7 +933,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             owner,
             repo,
             max_items,
-            RequestPriority::Background,
+            RequestPriority::History,
             now_ms,
         )
     }
@@ -1006,7 +998,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 } else {
                     FetchOutcome::Partial {
                         value: proposals,
-                        reason: "hourly API budget exhausted before finishing PR pages".to_owned(),
+                        reason: self.budget_denied_message(priority, Some("PR pages")),
                         fetched_at_ms: now_ms,
                     }
                 };
@@ -1154,7 +1146,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             if !self.budget.can_spend_for(1, priority, now_ms) {
                 return (
                     collected,
-                    Some("hourly API budget exhausted before finishing check pages".to_owned()),
+                    Some(self.budget_denied_message(priority, Some("check pages"))),
                 );
             }
             let query = checks_page_query(owner, repo, oid, &cur);
@@ -1204,6 +1196,46 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             }
         }
         (collected, None)
+    }
+
+    fn budget_denied_message(&self, priority: RequestPriority, stage: Option<&str>) -> String {
+        if self.budget.remaining_budget() == 0 {
+            return match stage {
+                Some(stage) => format!("hourly API budget exhausted before finishing {stage}"),
+                None => "local hourly API budget exhausted".to_owned(),
+            };
+        }
+        if self.budget.is_remote_gated(1, priority) {
+            if priority != RequestPriority::Foreground {
+                return match stage {
+                    Some(stage) => format!(
+                        "GitHub remaining API allowance is low; budget reserved for higher-priority requests before finishing {stage}"
+                    ),
+                    None => "GitHub remaining API allowance is low; budget reserved for higher-priority requests".to_owned(),
+                };
+            }
+            let floor = self.budget.remote_floor_for(priority);
+            return match stage {
+                Some(stage) => format!(
+                    "shared GitHub API remaining quota at or below safety floor ({floor} points) before finishing {stage}"
+                ),
+                None => format!(
+                    "shared GitHub API remaining quota at or below safety floor ({floor} points)"
+                ),
+            };
+        }
+        if priority != RequestPriority::Foreground {
+            return match stage {
+                Some(stage) => format!(
+                    "local hourly API budget reserved for higher-priority requests before finishing {stage}"
+                ),
+                None => "local hourly API budget reserved for higher-priority requests".to_owned(),
+            };
+        }
+        match stage {
+            Some(stage) => format!("hourly API budget exhausted before finishing {stage}"),
+            None => "local hourly API budget exhausted".to_owned(),
+        }
     }
 }
 
