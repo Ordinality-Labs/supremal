@@ -1,5 +1,6 @@
 //! Bounded, revision-pinned reads of local Git objects. No checkout is created.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -267,6 +268,8 @@ impl RepositoryReader {
             "--root",
             "--line-porcelain",
             "--no-textconv",
+            "--ignore-revs-file",
+            "",
             "-L",
             &range,
             &self.revision,
@@ -317,11 +320,67 @@ impl RepositoryReader {
         }
         let truncated = cut || lines.len() > self.limits.max_items;
         lines.truncate(self.limits.max_items);
+        self.commit_metadata(&mut lines)?;
         Ok(BrowsePage {
             revision: self.revision.clone(),
             items: lines,
             truncated,
         })
+    }
+
+    // Blame applies the working copy's .mailmap even with an explicit commit.
+    // Read display metadata from the actual commits instead, independent of
+    // dirty mailmaps and local mailmap configuration. Small argument batches
+    // also fit Windows process command-line limits.
+    fn commit_metadata(&self, lines: &mut [BlameLine]) -> Result<(), GitError> {
+        let commits: Vec<_> = lines
+            .iter()
+            .map(|line| line.commit.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut metadata = BTreeMap::new();
+        let mut remaining = self.limits.max_bytes;
+        for chunk in commits.chunks(50) {
+            if remaining == 0 {
+                return Err(invalid("blame commit metadata exceeds the size limit"));
+            }
+            let mut args = strings(&[
+                "log",
+                "--no-walk=unsorted",
+                "--no-patch",
+                "--no-show-signature",
+                "-z",
+                "--format=%H%x00%an%x00%s",
+            ]);
+            args.extend(chunk.iter().map(OsString::from));
+            args.push(OsString::from("--"));
+            let (bytes, cut) = self.run(&args, remaining)?;
+            remaining -= bytes.len();
+            let mut fields: Vec<_> = bytes.split(|b| *b == 0).collect();
+            fields.pop();
+            if cut || !bytes.ends_with(&[0]) || fields.len() != chunk.len() * 3 {
+                return Err(invalid("incomplete blame commit metadata"));
+            }
+            for fields in fields.as_chunks::<3>().0 {
+                let oid = text(fields[0]);
+                if !chunk.contains(&oid.as_str())
+                    || metadata
+                        .insert(oid, (text(fields[1]), text(fields[2])))
+                        .is_some()
+                {
+                    return Err(invalid("invalid blame commit metadata"));
+                }
+            }
+        }
+        for line in lines {
+            let (author, summary) = metadata
+                .get(&line.commit)
+                .ok_or_else(|| invalid("missing blame commit metadata"))?;
+            line.author.clone_from(author);
+            line.summary.clone_from(summary);
+        }
+        Ok(())
     }
 
     fn entry(&self, path: &[u8]) -> Result<TreeEntry, GitError> {
@@ -366,6 +425,7 @@ impl RepositoryReader {
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_ALLOW_PROTOCOL", "")
             .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_GRAFT_FILE", crate::null_device())
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env_remove("GIT_CONFIG_COUNT")
             .env_remove("GIT_CONFIG_PARAMETERS")

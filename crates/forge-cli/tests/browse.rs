@@ -1,4 +1,6 @@
 use std::fs;
+#[cfg(unix)]
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +27,45 @@ impl Repo {
         repo.git(&["add", "."]);
         repo.git(&["commit", "-m", "initial"]);
         repo
+    }
+
+    #[cfg(unix)]
+    fn git_input(&self, args: &[&str], bytes: &[u8]) -> String {
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(&self.0)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(bytes).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().into()
+    }
+
+    #[cfg(unix)]
+    fn commit_byte_path(&self, path: &[u8], bytes: &[u8]) {
+        // Git objects support byte names even on filesystems (such as APFS)
+        // that refuse to create those names in a checkout.
+        let blob = self.git_input(&["hash-object", "-w", "--stdin"], bytes);
+        let mut record = format!("100644 {blob}\t").into_bytes();
+        record.extend_from_slice(path);
+        record.push(0);
+        self.git_input(&["update-index", "-z", "--index-info"], &record);
+        let tree = self.git_input(&["write-tree"], b"");
+        let parent = self.git_input(&["rev-parse", "HEAD"], b"");
+        let commit = self.git_input(
+            &["commit-tree", &tree, "-p", &parent, "-m", "byte paths"],
+            b"",
+        );
+        self.git(&["update-ref", "HEAD", &commit, &parent]);
     }
 
     fn git(&self, args: &[&str]) {
@@ -138,17 +179,9 @@ fn incomplete_results_exit_two_and_bad_arguments_never_run_git_options() {
 #[cfg(unix)]
 #[test]
 fn byte_encoded_paths_round_trip_through_the_actual_cli() {
-    use std::ffi::OsString;
-    use std::os::unix::ffi::OsStringExt;
     let repo = Repo::new();
     let path = b"odd-\xff\n\t";
-    fs::write(
-        repo.0.join(OsString::from_vec(path.to_vec())),
-        b"non-UTF-8 path\n",
-    )
-    .unwrap();
-    repo.git(&["add", "."]);
-    repo.git(&["commit", "-m", "byte path"]);
+    repo.commit_byte_path(path, b"non-UTF-8 path\n");
     let tree = data(repo.run("tree", &["--json"]), 0);
     let entry = tree["entries"]
         .as_array()

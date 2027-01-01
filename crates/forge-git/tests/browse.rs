@@ -1,4 +1,6 @@
 use std::fs;
+#[cfg(unix)]
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,6 +36,45 @@ impl Repo {
         repo.git(&["add", "."]);
         repo.git(&["commit", "-m", "initial"]);
         repo
+    }
+
+    #[cfg(unix)]
+    fn git_input(&self, args: &[&str], bytes: &[u8]) -> String {
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(&self.0)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(bytes).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().into()
+    }
+
+    #[cfg(unix)]
+    fn commit_byte_path(&self, path: &[u8], bytes: &[u8]) {
+        // Git objects support byte names even on filesystems (such as APFS)
+        // that refuse to create those names in a checkout.
+        let blob = self.git_input(&["hash-object", "-w", "--stdin"], bytes);
+        let mut record = format!("100644 {blob}\t").into_bytes();
+        record.extend_from_slice(path);
+        record.push(0);
+        self.git_input(&["update-index", "-z", "--index-info"], &record);
+        let tree = self.git_input(&["write-tree"], b"");
+        let parent = self.git_input(&["rev-parse", "HEAD"], b"");
+        let commit = self.git_input(
+            &["commit-tree", &tree, "-p", &parent, "-m", "byte paths"],
+            b"",
+        );
+        self.git(&["update-ref", "HEAD", &commit, &parent]);
     }
 
     fn git(&self, args: &[&str]) -> String {
@@ -191,15 +232,9 @@ fn bare_repositories_and_repository_subdirectories_use_root_relative_paths() {
 #[cfg(unix)]
 #[test]
 fn arbitrary_path_bytes_symlinks_and_hostile_textconv_are_read_as_objects() {
-    use std::ffi::OsString;
-    use std::os::unix::{ffi::OsStringExt, fs::symlink};
+    use std::os::unix::fs::symlink;
     let repo = Repo::new();
     let path = b"dir/odd-\xff\n\t.txt";
-    fs::write(
-        repo.0.join(OsString::from_vec(path.to_vec())),
-        b"byte-path content\n",
-    )
-    .unwrap();
     fs::write(repo.0.join("--output=unsafe"), b"literal option path").unwrap();
     let outside = repo.0.join("outside-secret");
     fs::write(&outside, "must not follow symlinks").unwrap();
@@ -216,7 +251,7 @@ fn arbitrary_path_bytes_symlinks_and_hostile_textconv_are_read_as_objects() {
         &format!("touch {}", marker.display()),
     ]);
     repo.git(&["add", "."]);
-    repo.git(&["commit", "-m", "paths"]);
+    repo.commit_byte_path(path, b"byte-path content\n");
     for setting in ["filter.hostile.clean", "filter.hostile.smudge"] {
         repo.git(&["config", setting, &format!("touch {}", marker.display())]);
     }
@@ -290,4 +325,39 @@ fn sha256_repositories_return_complete_pinned_object_ids() {
             .len(),
         64
     );
+}
+
+#[test]
+fn blame_metadata_ignores_dirty_mailmaps_and_local_revision_exclusions() {
+    let repo = Repo::new();
+    let original = repo.git(&["rev-parse", "HEAD"]);
+    fs::write(repo.0.join("dir/file.txt"), "changed\ntwo\nthree\n").unwrap();
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "second"]);
+    let current = repo.git(&["rev-parse", "HEAD"]);
+    fs::write(repo.0.join(".git/info/grafts"), format!("{current}\n")).unwrap();
+    fs::write(
+        repo.0.join(".mailmap"),
+        "Uncommitted Identity <changed@example.invalid> Reader Test <reader@example.invalid>\n",
+    )
+    .unwrap();
+    let ignored = repo.0.join("ignored-revisions");
+    fs::write(&ignored, format!("{current}\n")).unwrap();
+    repo.git(&["config", "blame.ignoreRevsFile", ignored.to_str().unwrap()]);
+    let blame = repo
+        .reader("HEAD", BrowseLimits::default())
+        .blame(b"dir/file.txt", 1)
+        .unwrap();
+    assert_eq!(
+        repo.reader("HEAD", BrowseLimits::default())
+            .history(None)
+            .unwrap()
+            .items
+            .len(),
+        2
+    );
+    assert_eq!(blame.items[0].commit, current);
+    assert_eq!(blame.items[0].summary, "second");
+    assert_eq!(blame.items[1].commit, original);
+    assert!(blame.items.iter().all(|line| line.author == "Reader Test"));
 }

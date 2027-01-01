@@ -17,8 +17,10 @@ sup browse blame --repo . --rev main --path README.md --start-line 1 --limit 50 
 The revision defaults to `HEAD` and is resolved once to a complete commit ID.
 Every result includes that pinned `revision`; use it for subsequent requests
 and pagination. An old revision and path continue to address the same content
-after a branch moves or the file is renamed. Replacement refs cannot substitute
-different content for the pinned commit. Both SHA-1 and SHA-256 repositories
+after a branch moves or the file is renamed. Replacement refs and local grafts cannot substitute
+different content for the pinned commit. Blame uses original commit authors and
+subjects, ignoring dirty mailmaps and local revision-exclusion configuration.
+Both SHA-1 and SHA-256 repositories
 are supported. Paths are relative to the repository root, including when
 `--repo` points to a working-copy subdirectory.
 
