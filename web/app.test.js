@@ -7,7 +7,8 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { landing, trunk } = require("../fixtures/ui-view.json");
 const messages = require("./messages.js");
-const { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
+const app = require("./app.js");
+const { escapeHtml, formatAge, renderStatus, renderLanding, renderTrunk, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = app;
 
 const read = path => readFileSync(require.resolve(path), "utf8");
 const index = read("./index.html");
@@ -151,27 +152,6 @@ test("bidi controls are visible, escaped and described in RTL and mixed-script t
   for (const html of [badge, landingHtml, trunkHtml]) assert.doesNotMatch(html, /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/);
 });
 
-test("diffs name the file and hunk, summarize changes and label each line once", () => {
-  const diff = renderDiff({ path: "ملف/<x>\u202E", hunks: [{
-    header: "@@ -2,2 +5,2 @@",
-    lines: [
-      { kind: "remove", oldLine: 2, text: "removed" },
-      { kind: "add", newLine: 5, text: "<script>\u2066خط" },
-      { kind: "context", oldLine: 3, newLine: 6, text: "עברית" },
-    ],
-  }] });
-  assert.match(diff, /^<section class="card diff" role="region" aria-label="Diff for ملف\/&lt;x&gt;\[Bidirectional control character U\+202E \(RLO\)\]"/);
-  assert.match(diff, /<h2>Diff for <code><bdi dir="auto">ملف\/&lt;x&gt;.*U\+202E/s);
-  assert.match(diff, /Additions: 1 · Deletions: 1.*<h3><code><bdi dir="auto">@@ -2,2 \+5,2 @@/s);
-  assert.match(diff, /class="sr-only">Removed line 2: <\/span><span aria-hidden="true">2<\/span>/);
-  assert.match(diff, /class="sr-only">Added line 5: <\/span><span aria-hidden="true"><\/span><span aria-hidden="true">5<\/span>/);
-  assert.match(diff, /class="sr-only">Context line 6: .*<bdi dir="auto">עברית<\/bdi>/);
-  assert.match(diff, /<code><bdi dir="auto">&lt;script&gt;.*U\+2066.*خط/);
-  assert.doesNotMatch(diff, /<script>|[\u202E\u2066]/);
-  assert.match(renderDiff({ path: "empty" }), /Additions: 0 · Deletions: 0.*No diff lines/s);
-  assert.match(renderDiff({ path: "empty", hunks: [{ header: "@@", lines: [] }] }), /@@.*No diff lines/s);
-});
-
 test("UTC remains available when hidden and is shown without double-reading when toggled", () => {
   const local = formatAge(0, 0, { showUtc: false });
   assert.match(local, /title="1970-01-01T00:00:00.000Z \(UTC\)"/);
@@ -221,7 +201,8 @@ test("both token themes meet AA for all used foregrounds and component boundarie
   assert.equal(themes.length, 2);
   for (const [index, colors] of themes.entries()) {
     const ratio = (a, b) => (Math.max(colors[a], colors[b]) + .05) / (Math.min(colors[a], colors[b]) + .05);
-    for (const background of ["page", "surface", "inset"]) {
+    for (const background of ["page", "surface", "inset", "diff-added-bg", "diff-removed-bg", "diff-moved-bg", "diff-comment-bg"]) {
+      assert.ok(Number.isFinite(colors[background]), `theme ${index}: missing token --${background}`);
       for (const foreground of ["text", "muted", "accent", "positive", "negative", "caution", "neutral"]) {
         assert.ok(ratio(foreground, background) >= 4.5, `theme ${index}: ${foreground} / ${background} = ${ratio(foreground, background)}`);
       }
@@ -254,6 +235,14 @@ test("view landmarks, section headings, live regions and accessibility styles ar
   assert.match(css, /prefers-reduced-motion: reduce.*animation: none.*transition: none.*scroll-behavior: auto/s);
   assert.match(css, /prefers-contrast: more.*outline-width: 4px/s);
   assert.match(css, /forced-colors: active.*outline-color: Highlight.*CanvasText.*ButtonBorder/s);
+  assert.doesNotMatch(css, /\.diff-line\b/);
+  assert.equal("renderDiff" in app, false);
+  assert.match(css, /\.diff-added\s*\{[^}]*background:\s*var\(--diff-added-bg\)/);
+  assert.match(css, /\.diff-removed\s*\{[^}]*background:\s*var\(--diff-removed-bg\)/);
+  assert.match(css, /\.diff-moved_from,\s*\.diff-moved_to\s*\{[^}]*background:\s*var\(--diff-moved-bg\)/);
+  assert.match(css, /\.diff-split \.diff-cell:first-child\s*\{[^}]*border-inline-end:\s*1px solid var\(--border\)/);
+  assert.match(css, /\.diff-row\.review-comment\s*\{[^}]*border-inline-start:\s*3px solid var\(--accent\)/);
+  assert.match(css, /\.diff-number\s*\{[^}]*font-variant-numeric:\s*tabular-nums/);
 });
 
 function keyboardFixture(t, views = { landing, trunk }) {
@@ -707,7 +696,8 @@ test("Reviews labels real diff sections and lines, and isolates bidi controls in
   assert.equal(root.querySelector("h2").id, "reviewFile-heading");
   assert.equal(root.querySelector("h3").textContent, "@@ -3 +5 @@");
   assert.match(root.textContent, /Additions: 1 · Deletions: 1/);
-  assert.deepEqual(withClass(root, "diff-number").map(el => el.attributes.get("aria-hidden")), ["true", "true"]);
+  assert.deepEqual(withClass(root, "diff-number").map(el => el.attributes.get("aria-hidden")), ["true", "true", "true", "true"]);
+  assert.deepEqual(withClass(root, "diff-number").map(el => el.textContent), ["3", "", "", "5"]);
   assert.match(withClass(root, "diff-removed")[0].textContent, /^Removed line 3:/);
   assert.match(withClass(root, "diff-added")[0].textContent, /^Added line 5:/);
   assert.match(root.querySelector("option").textContent, /ملف\[Bidirectional control character U\+202E \(RLO\)\]/);
@@ -727,9 +717,12 @@ test("Reviews announces both sides of unified context and the corresponding spli
   ])]));
   const labels = () => withClass(root, "sr-only").map(el => el.textContent);
   assert.deepEqual(labels(), ["Context, old line 3, new line 5: ", "Context line 6: "]);
+  assert.deepEqual(withClass(root, "diff-number").map(el => el.textContent), ["3", "5", "", "6"]);
   assert.ok(withClass(root, "diff-number").every(el => el.attributes.get("aria-hidden") === "true"));
   button(root, "Split").onclick();
   assert.deepEqual(labels().slice(0, 2), ["Context line 3: ", "Context line 5: "]);
+  assert.deepEqual(withClass(root, "diff-number").map(el => el.textContent), ["3", "5", "", "6"]);
+  assert.ok(withClass(root, "diff-number").every(el => el.attributes.get("aria-hidden") === "true"));
 });
 
 test("500 files and 10,000 lines mount bounded windows in under one second p95", t => {

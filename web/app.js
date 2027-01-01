@@ -197,32 +197,6 @@ function renderTrunk(data, now = Date.now(), options) {
       ...sourceFields(entry)])}`, "noExposure");
 }
 
-const DIFF_LINES = new Map([
-  ["add", ["addedLine", "+", "positive"]],
-  ["remove", ["removedLine", "−", "negative"]],
-  ["context", ["contextLine", " ", "neutral"]],
-]);
-
-function renderDiff({ path, hunks = [] }) {
-  let additions = 0;
-  let deletions = 0;
-  const markup = hunks.map(({ header, lines }) => {
-    const rows = lines.map(({ kind, oldLine, newLine, text }) => {
-      const [key, sign, tone] = DIFF_LINES.get(kind) ?? DIFF_LINES.get("context");
-      if (kind === "add") additions++;
-      if (kind === "remove") deletions++;
-      const number = escapeHtml((kind === "remove" ? oldLine : newLine ?? oldLine) ?? "");
-      return `<li class="diff-line state-${tone}"><span class="sr-only">${t(key, { number })}: </span><span aria-hidden="true">${escapeHtml(oldLine ?? "")}</span><span aria-hidden="true">${escapeHtml(newLine ?? "")}</span><span aria-hidden="true">${sign}</span><code>${safeText(text ?? "")}</code></li>`;
-    }).join("");
-    return `<h3><code>${safeText(header)}</code></h3>${rows ? `<ul class="diff-lines" role="list">${rows}</ul>` : `<p>${t("noDiff")}</p>`}`;
-  }).join("");
-  return `<section class="card diff" role="region" aria-label="${escapeHtml(t("diff", { path: plainText(path) }))}">
-    <h2>${t("diff", { path: code(path) })}</h2>
-    <p>${t("diffSummary", { additions, deletions })}</p>
-    ${markup || `<p>${t("noDiff")}</p>`}
-  </section>`;
-}
-
 function globalShortcut(event) {
   if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey) return;
   const key = event.key.toLowerCase();
@@ -238,7 +212,7 @@ function filterCommands(commands, value) {
 }
 
 const ROW_HEIGHT = 28;
-const WINDOW_SIZE = 120;
+const WINDOW_SIZE = 100;
 const OVERSCAN = 12;
 const RASTER_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/avif"]);
 const LINE_LABELS = new Map([
@@ -511,9 +485,13 @@ function windowRows(parent, rows, mode) {
             ? t("contextBothLines", { old: entry.old_line, new: entry.new_line })
             : t(marker?.[1] ?? "contextLine", { number: lineNumber ?? "" });
           node(cell, "span", "sr-only", `${lineLabel}: `);
-          const number = mode === "split" ? (side === 0 ? entry.old_line : entry.new_line)
-            : `${entry.old_line ?? ""} ${entry.new_line ?? ""}`;
-          node(cell, "span", "diff-number", number ?? "").setAttribute("aria-hidden", "true");
+          if (mode === "split") {
+            const number = side === 0 ? entry.old_line : entry.new_line;
+            node(cell, "span", "diff-number", number ?? "").setAttribute("aria-hidden", "true");
+          } else {
+            node(cell, "span", "diff-number", entry.old_line ?? "").setAttribute("aria-hidden", "true");
+            node(cell, "span", "diff-number", entry.new_line ?? "").setAttribute("aria-hidden", "true");
+          }
           if (marker) {
             const label = ["+", "−"].includes(marker[0]) ? marker[0] : t(marker[0]);
             const mark = node(cell, "span", "diff-mark", entry.group_id == null ? label : t("moveGroup", { label, group: entry.group_id }));
@@ -923,5 +901,5 @@ function start() {
   fromHash();
 }
 
-if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
+if (typeof module !== "undefined") module.exports = { t, escapeHtml, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderReviews, renderRepositories, repositoryRequest, start };
 else start();

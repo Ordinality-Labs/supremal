@@ -26,6 +26,10 @@
   --negative: #9d2340;
   --caution: #795103;
   --neutral: #435571;
+  --diff-added-bg: #e6f6ec;
+  --diff-removed-bg: #fdecef;
+  --diff-moved-bg: #eaf1fc;
+  --diff-comment-bg: #fef6e4;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -41,5 +45,9 @@
     --negative: #ffacbc;
     --caution: #f4ce80;
     --neutral: #c0cde0;
+    --diff-added-bg: #153226;
+    --diff-removed-bg: #361d26;
+    --diff-moved-bg: #1a2d47;
+    --diff-comment-bg: #2e2a1b;
   }
 }
