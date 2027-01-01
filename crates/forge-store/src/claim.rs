@@ -45,6 +45,12 @@ impl SqliteStore {
         let path = path.as_ref();
         Ok(ClaimStore(Self::open_transactional(path)?, path.to_owned()))
     }
+
+    /// Open claims read-only without acquiring the writer lock or creating files.
+    pub fn open_claims_readonly(path: impl AsRef<Path>) -> Result<ClaimStore, StoreError> {
+        let store = Self::open_readonly(path)?;
+        Ok(ClaimStore(store.conn, store.path))
+    }
 }
 
 impl ClaimStore {
@@ -803,5 +809,74 @@ mod tests {
         ));
         store.release(owner, held[0].id, || 1).unwrap();
         assert!(store.claim(owner, &fourth, &id, 10, || 1).is_ok());
+    }
+
+    #[test]
+    fn open_claims_readonly_reads_readonly_and_writer_locked_db_and_rejects_newer_schema() {
+        let temp = TestDb::new("claim-readonly");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let owner = agent("a");
+        let item = work(Scope::Change, "1");
+        let delegation_id = issue(&mut store, owner, &item, 1);
+        let claimed = store
+            .claim(owner, &item, &delegation_id, 100, || 10)
+            .unwrap();
+        drop(store);
+
+        let writer = SqliteStore::open(&temp.0).unwrap();
+        let reader = SqliteStore::open_claims_readonly(&temp.0).unwrap();
+        assert_eq!(
+            reader.list_claims(20).unwrap(),
+            std::slice::from_ref(&claimed)
+        );
+        drop(reader);
+        drop(writer);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temp.0, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = std::fs::metadata(&temp.0).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&temp.0, perms).unwrap();
+        }
+        let reader = SqliteStore::open_claims_readonly(&temp.0).unwrap();
+        assert_eq!(reader.list_claims(20).unwrap(), [claimed]);
+        drop(reader);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut candidate = temp.0.as_os_str().to_os_string();
+            candidate.push(suffix);
+            let candidate = PathBuf::from(candidate);
+            if candidate.exists() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                }
+                #[cfg(not(unix))]
+                {
+                    let mut perms = std::fs::metadata(&candidate).unwrap().permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    std::fs::set_permissions(&candidate, perms).unwrap();
+                }
+            }
+        }
+
+        let conn = Connection::open(&temp.0).unwrap();
+        conn.pragma_update(None, "user_version", crate::CURRENT_SCHEMA_VERSION + 1)
+            .unwrap();
+        drop(conn);
+        assert!(matches!(
+            SqliteStore::open_claims_readonly(&temp.0),
+            Err(StoreError::SchemaTooNew {
+                found,
+                supported: crate::CURRENT_SCHEMA_VERSION,
+            }) if found == crate::CURRENT_SCHEMA_VERSION + 1
+        ));
     }
 }
