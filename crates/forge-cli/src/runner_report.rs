@@ -2,13 +2,14 @@ use std::env;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 use forge_connect::runner_report::{
     Authorization, CurlTransport, Destination, Host, Outcome, publish,
 };
 use forge_core::routing::TrustClass;
 use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult};
+use forge_git::safe_git_command;
 use forge_store::SqliteStore;
 use serde_json::{Value, json};
 
@@ -155,15 +156,34 @@ fn report(
 }
 
 fn resolve(repository: &Path, revision: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let output = Command::new("git")
-        .current_dir(repository)
-        .args([
+    let mut cmd = safe_git_command(
+        Some(repository),
+        &[
             "--no-replace-objects",
             "rev-parse",
             "--verify",
             "--end-of-options",
             revision,
-        ])
+        ],
+        None,
+        false,
+    );
+    for (key, _) in env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let output = cmd
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .output()?;
     if !output.status.success() {
         return Err("could not resolve the current Git revision or tree".into());
