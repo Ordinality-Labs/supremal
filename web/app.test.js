@@ -60,6 +60,65 @@ test("Landing answers all three questions on the first screen", () => {
   assert.match(html, /30m ago/);
 });
 
+test("Landing renders host gate, stacked open incidents, and inline actor and do-not-push badges", () => {
+  const enriched = {
+    ...landing,
+    trunk: { ...landing.trunk, host_gate: "green" },
+    open_incidents: [
+      {
+        ...landing.open_incident,
+        reason: "Integration suite timed out on shard 2",
+        repairing_change: "PR #223",
+      },
+      {
+        id: "INC-43",
+        check: "Lint check",
+        reason: "New clippy warning on main",
+        culprit_landing: "PR #220",
+        batch: null,
+        batch_ran_check: null,
+        repairing_change: null,
+        affected_count: null,
+        age: now - 12 * 60 * 1000,
+      },
+    ],
+    groups: [
+      { bucket: "decide", count: 1, changes: [{ ...landing.groups[0].changes[0], actor: "maintainer", do_not_push: true }] },
+      { bucket: "repair", count: 1, changes: [{ ...landing.groups[1].changes[0], actor: "agent", do_not_push: false }] },
+      { bucket: "wait", count: 1, changes: [{ ...landing.groups[2].changes[0], actor: "none", do_not_push: true }] },
+      { bucket: "unknown", count: 1, changes: [{ ...landing.groups[3].changes[0], actor: null, do_not_push: false }] },
+    ],
+  };
+  const html = renderLanding(enriched, now);
+  assert.match(html, /Host gate<\/dt><dd><span class="status state-positive"><span aria-hidden="true">✓<\/span> Green<\/span>/);
+  assert.match(html, /Open incidents<span class="incident-count">\(2\)<\/span>/);
+  assert.match(html, /INC-42.*Integration tests.*Reason<\/dt><dd><bdi dir="auto">Integration suite timed out on shard 2<\/bdi>.*Repairing change<\/dt><dd><code><bdi dir="auto">PR #223<\/bdi><\/code>/s);
+  assert.match(html, /INC-43.*Lint check.*Reason<\/dt><dd><bdi dir="auto">New clippy warning on main<\/bdi>.*Repairing change<\/dt><dd><span class="muted">None yet<\/span>/s);
+  assert.match(html, /PR #223<\/bdi><\/strong><span class="badge badge-actor state-accent">Maintainer<\/span><span class="badge badge-warning state-negative"><span aria-hidden="true">!<\/span> Do not push<\/span>/);
+  assert.match(html, /PR #219<\/bdi><\/strong><span class="badge badge-actor state-neutral">Agent<\/span>/);
+  assert.doesNotMatch(html, /PR #219<\/bdi><\/strong>[^<]*<span[^>]*>Agent<\/span><span[^>]*badge-warning/);
+  assert.match(html, /PR #221<\/bdi><\/strong><span class="badge badge-warning state-negative"><span aria-hidden="true">!<\/span> Do not push<\/span>/);
+  assert.match(html, /PR #224<\/bdi><\/strong><\/div>/);
+  assert.equal((html.match(/Do not push/g) ?? []).length, 2);
+  assert.equal((html.match(/badge-actor/g) ?? []).length, 2);
+
+  const redGate = renderLanding({ ...enriched, trunk: { ...landing.trunk, host_gate: "red" } }, now);
+  assert.match(redGate, /Host gate<\/dt><dd><span class="status state-negative"><span aria-hidden="true">×<\/span> Red<\/span>/);
+  const unknownGate = renderLanding({ ...enriched, trunk: { ...landing.trunk, host_gate: "unknown" } }, now);
+  assert.match(unknownGate, /Host gate<\/dt><dd><span class="status state-neutral"><span aria-hidden="true">\?<\/span> Unknown<\/span>/);
+  const noIncidents = renderLanding({ ...enriched, open_incidents: [] }, now);
+  assert.match(noIncidents, /No open incident\./);
+
+  // Escaping and bidi isolation on incident reason and repairing_change.
+  const hostile = `<img src=x onerror="x">\u202E`;
+  const escapedHtml = renderLanding({
+    ...enriched,
+    open_incidents: [{ ...enriched.open_incidents[0], id: hostile, check: hostile, reason: hostile, repairing_change: hostile }],
+  }, now);
+  assert.doesNotMatch(escapedHtml, /<img|\u202E/);
+  assert.equal((escapedHtml.match(/class="bidi-mark"/g) ?? []).length, 4);
+});
+
 test("Trunk shows verdict glyphs with words, accessible history, breakages, and exposure", () => {
   const html = renderTrunk(trunk, now);
   assert.match(html, /Check verdicts.*Integration tests.*×<\/span> Fail/s);

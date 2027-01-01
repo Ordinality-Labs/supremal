@@ -5,7 +5,8 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use forge_core::trunk::{CheckVerdict, TrunkHealth};
+use forge_core::next_step::Actor;
+use forge_core::trunk::{CheckVerdict, HostGateStatus, TrunkHealth};
 use serde_json::{Value, json};
 
 mod redaction;
@@ -73,6 +74,8 @@ pub struct ChangeRow {
     pub account: String,
     pub repository: String,
     pub reason: String,
+    pub actor: Option<Actor>,
+    pub do_not_push: bool,
     pub age: Option<i64>,
 }
 
@@ -80,9 +83,11 @@ pub struct ChangeRow {
 pub struct OpenIncidentView {
     pub id: String,
     pub check: String,
+    pub reason: Option<String>,
     pub culprit_landing: Option<String>,
     pub batch: Option<String>,
     pub batch_ran_check: Option<bool>,
+    pub repairing_change: Option<String>,
     pub affected_count: Option<usize>,
     pub age: Option<i64>,
 }
@@ -90,6 +95,7 @@ pub struct OpenIncidentView {
 #[derive(Debug, Clone)]
 pub struct TrunkSummary {
     pub verdict: TrunkHealth,
+    pub host_gate: Option<HostGateStatus>,
     pub branch: Option<String>,
     pub commit: Option<String>,
     pub passed: usize,
@@ -103,7 +109,7 @@ pub struct LandingView {
     pub data_status: DataStatus,
     pub missing_sources: Vec<String>,
     pub trunk: Option<TrunkSummary>,
-    pub open_incident: Option<OpenIncidentView>,
+    pub open_incidents: Vec<OpenIncidentView>,
     pub changes: Vec<ChangeRow>,
 }
 
@@ -166,15 +172,48 @@ pub struct Views {
     pub diff: Option<Value>,
 }
 
+const fn actor_name(actor: Actor) -> &'static str {
+    match actor {
+        Actor::Maintainer => "maintainer",
+        Actor::Agent => "agent",
+        Actor::None => "none",
+    }
+}
+
+const fn host_gate_name(status: HostGateStatus) -> &'static str {
+    match status {
+        HostGateStatus::Green => "green",
+        HostGateStatus::Red => "red",
+        HostGateStatus::Unknown => "unknown",
+    }
+}
+
+fn open_incident_json(incident: &OpenIncidentView) -> Value {
+    json!({
+        "id": incident.id,
+        "check": incident.check,
+        "reason": incident.reason,
+        "culprit_landing": incident.culprit_landing,
+        "batch": incident.batch,
+        "batch_ran_check": incident.batch_ran_check,
+        "repairing_change": incident.repairing_change,
+        "affected_count": incident.affected_count,
+        "age": incident.age,
+    })
+}
+
 impl LandingView {
     pub fn to_json(&self) -> Value {
         let mut groups = ChangeBucket::ORDER.map(|bucket| (bucket, Vec::new()));
         for change in &self.changes {
             groups[change.bucket as usize].1.push(json!({
                 "change": change.change, "account": change.account, "repository": change.repository,
-                "reason": change.reason, "age": change.age,
+                "reason": change.reason, "actor": change.actor.map(actor_name),
+                "do_not_push": change.do_not_push, "age": change.age,
             }));
         }
+        let open_incidents: Vec<_> = self.open_incidents.iter().map(open_incident_json).collect();
+        let open_incident = open_incidents.first().cloned();
         redaction::redacted(json!({
             "data_status": self.data_status.as_str(),
             "missing_sources": self.missing_sources,
@@ -184,14 +223,12 @@ impl LandingView {
                     TrunkHealth::Broken => "broken",
                     TrunkHealth::Unknown => "unknown",
                 },
+                "host_gate": trunk.host_gate.map(host_gate_name),
                 "branch": trunk.branch, "commit": trunk.commit, "passed": trunk.passed,
                 "failed": trunk.failed, "not_evaluated": trunk.not_evaluated, "age": trunk.age,
             })),
-            "open_incident": self.open_incident.as_ref().map(|incident| json!({
-                "id": incident.id, "check": incident.check, "culprit_landing": incident.culprit_landing,
-                "batch": incident.batch, "batch_ran_check": incident.batch_ran_check,
-                "affected_count": incident.affected_count, "age": incident.age,
-            })),
+            "open_incident": open_incident,
+            "open_incidents": open_incidents,
             "groups": groups.map(|(bucket, changes)| json!({
                 "bucket": bucket.as_str(), "count": changes.len(), "changes": changes,
             })),

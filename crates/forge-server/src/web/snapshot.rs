@@ -1,7 +1,7 @@
 use super::{
-    BreakageView, ChangeBucket, ChangeRow, CheckHistoryEntry, CheckVerdict, DataStatus,
-    ExposureView, LandingView, OpenIncidentView, TrunkCheckView, TrunkHealth, TrunkSummary,
-    TrunkView, Value, Views,
+    Actor, BreakageView, ChangeBucket, ChangeRow, CheckHistoryEntry, CheckVerdict, DataStatus,
+    ExposureView, HostGateStatus, LandingView, OpenIncidentView, TrunkCheckView, TrunkHealth,
+    TrunkSummary, TrunkView, Value, Views,
 };
 
 type Parsed<T> = Result<T, &'static str>;
@@ -88,6 +88,46 @@ fn check_verdict(value: &Value) -> Parsed<CheckVerdict> {
     }
 }
 
+fn optional_bool(value: &Value, error: &'static str) -> Parsed<bool> {
+    if value.is_null() {
+        Ok(false)
+    } else {
+        value.as_bool().ok_or(error)
+    }
+}
+
+fn actor(value: &Value) -> Parsed<Actor> {
+    match value.as_str() {
+        Some("maintainer") => Ok(Actor::Maintainer),
+        Some("agent") => Ok(Actor::Agent),
+        Some("none") => Ok(Actor::None),
+        _ => Err("invalid actor"),
+    }
+}
+
+fn host_gate(value: &Value) -> Parsed<HostGateStatus> {
+    match value.as_str() {
+        Some("green") => Ok(HostGateStatus::Green),
+        Some("red") => Ok(HostGateStatus::Red),
+        Some("unknown") => Ok(HostGateStatus::Unknown),
+        _ => Err("invalid host gate status"),
+    }
+}
+
+fn parse_open_incident(incident: &Value) -> Parsed<OpenIncidentView> {
+    Ok(OpenIncidentView {
+        id: string(&incident["id"])?,
+        check: string(&incident["check"])?,
+        reason: optional(&incident["reason"], string)?,
+        culprit_landing: optional(&incident["culprit_landing"], string)?,
+        batch: optional(&incident["batch"], string)?,
+        batch_ran_check: ran_check(&incident["batch_ran_check"])?,
+        repairing_change: optional(&incident["repairing_change"], string)?,
+        affected_count: optional(&incident["affected_count"], count)?,
+        age: age(&incident["age"])?,
+    })
+}
+
 fn parse_landing(value: &Value) -> Parsed<LandingView> {
     let groups = array(&value["groups"], |group| {
         let bucket = ChangeBucket::ORDER
@@ -101,10 +141,19 @@ fn parse_landing(value: &Value) -> Parsed<LandingView> {
                 account: string(&change["account"])?,
                 repository: string(&change["repository"])?,
                 reason: string(&change["reason"])?,
+                actor: optional(&change["actor"], actor)?,
+                do_not_push: optional_bool(&change["do_not_push"], "expected do_not_push boolean")?,
                 age: age(&change["age"])?,
             })
         })
     })?;
+    let open_incidents = if !value["open_incidents"].is_null() {
+        array(&value["open_incidents"], parse_open_incident)?
+    } else {
+        optional(&value["open_incident"], parse_open_incident)?
+            .into_iter()
+            .collect()
+    };
     Ok(LandingView {
         data_status: data_status(&value["data_status"])?,
         missing_sources: array(&value["missing_sources"], string)?,
@@ -116,6 +165,7 @@ fn parse_landing(value: &Value) -> Parsed<LandingView> {
                     Some("unknown") => TrunkHealth::Unknown,
                     _ => return Err("invalid trunk verdict"),
                 },
+                host_gate: optional(&trunk["host_gate"], host_gate)?,
                 branch: optional(&trunk["branch"], string)?,
                 commit: optional(&trunk["commit"], string)?,
                 passed: count(&trunk["passed"])?,
@@ -124,17 +174,7 @@ fn parse_landing(value: &Value) -> Parsed<LandingView> {
                 age: age(&trunk["age"])?,
             })
         })?,
-        open_incident: optional(&value["open_incident"], |incident| {
-            Ok(OpenIncidentView {
-                id: string(&incident["id"])?,
-                check: string(&incident["check"])?,
-                culprit_landing: optional(&incident["culprit_landing"], string)?,
-                batch: optional(&incident["batch"], string)?,
-                batch_ran_check: ran_check(&incident["batch_ran_check"])?,
-                affected_count: optional(&incident["affected_count"], count)?,
-                age: age(&incident["age"])?,
-            })
-        })?,
+        open_incidents,
         changes: groups.into_iter().flatten().collect(),
     })
 }

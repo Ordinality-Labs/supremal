@@ -30,9 +30,15 @@ fn ui_json_reports_both_snapshot_views() {
     let output = ui(&["--input", fixture.to_str().unwrap(), "--json"]);
     assert!(output.status.success());
     let view: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let expected: Value =
-        serde_json::from_str(include_str!("../../../fixtures/ui-view.json")).unwrap();
+    let raw: Value = serde_json::from_str(include_str!("../../../fixtures/ui-view.json")).unwrap();
+    let expected = forge_server::web::Views::from_json(&raw).unwrap().to_json();
     assert_eq!(view["data"], expected);
+    assert_eq!(view["data"]["trunk"], raw["trunk"]);
+    assert_eq!(view["data"]["landing"]["open_incident"]["id"], "INC-42");
+    assert_eq!(
+        view["data"]["landing"]["open_incidents"],
+        serde_json::json!([view["data"]["landing"]["open_incident"]])
+    );
 }
 
 #[test]

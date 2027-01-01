@@ -19,6 +19,11 @@ const VERDICTS = new Map([
   ["fail", ["fail", "×", "negative"]],
   ["not_evaluated", ["notEvaluated", "–", "neutral"]],
 ]);
+const HOST_GATES = new Map([
+  ["green", ["hostGateGreen", "✓", "positive"]],
+  ["red", ["hostGateRed", "×", "negative"]],
+  ["unknown", ["unknown", "?", "neutral"]],
+]);
 const SECTIONS = [
   ["trunkState", "openIncident", "changes"],
   ["verdicts", "breakages", "exposure"],
@@ -84,6 +89,20 @@ function verdict(value) {
   return VERDICTS.get(value) ?? VERDICTS.get("unknown");
 }
 
+function hostGate(value) {
+  return HOST_GATES.get(value) ?? HOST_GATES.get("unknown");
+}
+
+function actorTag(actor) {
+  if (actor === "maintainer") return `<span class="badge badge-actor state-accent">${t("actorMaintainer")}</span>`;
+  if (actor === "agent") return `<span class="badge badge-actor state-neutral">${t("actorAgent")}</span>`;
+  return "";
+}
+
+function doNotPushBadge(flag) {
+  return flag === true ? `<span class="badge badge-warning state-negative"><span aria-hidden="true">!</span> ${t("doNotPush")}</span>` : "";
+}
+
 function fields(entries) {
   return `<dl class="fields">${entries.map(([key, value]) => `<div><dt>${t(key)}</dt><dd>${value}</dd></div>`).join("")}</dl>`;
 }
@@ -124,25 +143,44 @@ function sectionHeading(key, className = "") {
 function renderLanding(data, now = Date.now(), options) {
   if (!data || data.data_status === "empty") return "";
   const trunk = data.trunk;
-  const incident = data.open_incident;
+  const incidents = Array.isArray(data.open_incidents)
+    ? data.open_incidents
+    : data.open_incident ? [data.open_incident] : [];
   const groups = new Map(data.groups.map(group => [group.bucket, group.changes]));
   const summary = trunk ? fields([
     ["branch", code(trunk.branch)], ["commit", code(trunk.commit)],
     ["checks", t("checkTotals", { passed: escapeHtml(trunk.passed), failed: escapeHtml(trunk.failed), notEvaluated: escapeHtml(trunk.not_evaluated) })],
+    ["hostGate", label(hostGate(trunk.host_gate))],
     ["updated", formatAge(trunk.age, now, options)],
   ]) : `<p class="muted">${t("noTrunkVerdict")}</p>`;
-  const openIncident = incident ? fields([
-    ["incident", code(incident.id)], ["failingCheck", safeText(incident.check)],
-    ["culprit", code(incident.culprit_landing)], ["batch", code(incident.batch)],
-    ["batchRan", batchRan(incident.batch_ran_check)], ["affected", escapeHtml(incident.affected_count)],
-    ["opened", formatAge(incident.age, now, options)],
-  ]) : `<p class="muted">${t(data.data_status === "ready" ? "noIncident" : "noKnownIncident")}</p>`;
+  const openIncidents = incidents.length ? `<ul class="rows incident-list" role="list">${incidents.map(incident => {
+    const entries = [];
+    if (incident.reason != null) entries.push(["reason", safeText(incident.reason)]);
+    entries.push(
+      ["culprit", code(incident.culprit_landing)],
+      ["batch", code(incident.batch)],
+      ["batchRan", batchRan(incident.batch_ran_check)],
+      ["affected", escapeHtml(incident.affected_count)],
+      ["repairingChange", incident.repairing_change == null ? `<span class="muted">${t("noneYet")}</span>` : code(incident.repairing_change)],
+    );
+    return `<li class="incident-item">
+      <div class="incident-header">
+        <span class="incident-id">${code(incident.id)}</span>
+        <strong>${safeText(incident.check)}</strong>
+        <span class="meta incident-opened">${t("opened")}: ${formatAge(incident.age, now, options)}</span>
+      </div>
+      ${fields(entries)}
+    </li>`;
+  }).join("")}</ul>` : `<p class="muted">${t(data.data_status === "ready" ? "noIncident" : "noKnownIncident")}</p>`;
   return `
     <div class="overview">
       <section class="notice state-${verdict(trunk?.verdict)[2]}" aria-labelledby="trunkState-heading">
         ${sectionHeading("trunkState")}${label(verdict(trunk?.verdict))}${summary}
       </section>
-      <section class="card" aria-labelledby="openIncident-heading">${sectionHeading("openIncident")}${openIncident}</section>
+      <section class="card incidents-card" aria-labelledby="openIncident-heading">
+        <h2 id="openIncident-heading" tabindex="-1">${t("openIncident")}${incidents.length ? `<span class="incident-count">${t("groupCount", { count: incidents.length })}</span>` : ""}</h2>
+        ${openIncidents}
+      </section>
     </div>
     <section aria-labelledby="changes-heading">
       ${sectionHeading("changes", "section-title")}
@@ -151,7 +189,7 @@ function renderLanding(data, now = Date.now(), options) {
         return `<section class="card bucket" aria-labelledby="${key}-heading">
           <h3 id="${key}-heading">${label([text, glyph, tone])}<span class="count">${t("groupCount", { count: rows.length })}</span></h3>
           ${rows.length ? `<ul class="rows" role="list">${rows.map(row => `<li class="change">
-            <div><strong>${safeText(row.change)}</strong>
+            <div><div class="change-title"><strong>${safeText(row.change)}</strong>${actorTag(row.actor)}${doNotPushBadge(row.do_not_push)}</div>
             <span class="meta">${t("rowAccount", { account: safeText(row.account) })}</span>
             <span class="meta">${t("rowRepository", { repository: safeText(row.repository) })}</span></div>
             <div>${safeText(row.reason)}</div><div class="meta">${formatAge(row.age, now, options)}</div>

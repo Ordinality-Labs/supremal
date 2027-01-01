@@ -116,11 +116,13 @@ fn review_diff_round_trips_and_uses_the_same_authenticated_views_and_csp() {
     });
     view["diff"] = diff.clone();
     let parsed = Views::from_json(&view).unwrap();
-    assert_eq!(parsed.to_json(), view);
+    let serialized = parsed.to_json();
+    assert_eq!(Views::from_json(&serialized).unwrap().to_json(), serialized);
+    assert_eq!(serialized["diff"], diff);
     let server = WebServer::bind(0, &parsed).unwrap();
     let headers = format!("Authorization: Bearer {}\r\n", server.session_token());
     for (path, expected) in [
-        ("/api/views", &view),
+        ("/api/views", &serialized),
         ("/api/diff", &diff),
         ("/api/v1/views/reviews", &diff),
     ] {
@@ -385,14 +387,141 @@ fn landing_prioritizes_groups_and_retains_required_row_data() {
     assert_eq!(names, ["decide", "repair", "wait", "unknown"]);
     for group in groups {
         assert_eq!(group["count"], 1);
-        for field in ["change", "account", "repository", "reason", "age"] {
+        for field in [
+            "change",
+            "account",
+            "repository",
+            "reason",
+            "actor",
+            "do_not_push",
+            "age",
+        ] {
             assert!(group["changes"][0].get(field).is_some(), "{field}");
         }
+        assert_eq!(group["changes"][0]["actor"], Value::Null);
+        assert_eq!(group["changes"][0]["do_not_push"], false);
     }
     assert_eq!(groups[0]["changes"][0]["account"], "工程 & QA");
     assert_eq!(view["trunk"]["verdict"], "broken");
+    assert_eq!(view["trunk"]["host_gate"], Value::Null);
     assert_eq!(view["open_incident"]["id"], "INC-42");
     assert_eq!(view["open_incident"]["batch_ran_check"], false);
+    assert_eq!(view["open_incidents"], json!([view["open_incident"]]));
+}
+
+#[test]
+fn landing_round_trips_enriched_fields_and_multiple_open_incidents() {
+    let mut fixture = snapshot();
+    fixture["landing"]["trunk"]["host_gate"] = json!("green");
+    fixture["landing"]["open_incidents"] = json!([
+        {
+            "id": "INC-42",
+            "check": "Integration tests",
+            "reason": "Integration suite timed out on shard 2",
+            "culprit_landing": "PR #218",
+            "batch": "batch-77",
+            "batch_ran_check": false,
+            "repairing_change": "PR #223",
+            "affected_count": 12,
+            "age": 1798646400000_i64
+        },
+        {
+            "id": "INC-43",
+            "check": "Lint check",
+            "reason": "New clippy warning on main",
+            "culprit_landing": "PR #220",
+            "batch": null,
+            "batch_ran_check": null,
+            "repairing_change": null,
+            "affected_count": null,
+            "age": 1798647480000_i64
+        }
+    ]);
+    fixture["landing"]["open_incident"] = fixture["landing"]["open_incidents"][0].clone();
+    fixture["landing"]["groups"][0]["changes"][0]["actor"] = json!("maintainer");
+    fixture["landing"]["groups"][0]["changes"][0]["do_not_push"] = json!(true);
+    fixture["landing"]["groups"][1]["changes"][0]["actor"] = json!("agent");
+    fixture["landing"]["groups"][1]["changes"][0]["do_not_push"] = json!(false);
+    fixture["landing"]["groups"][2]["changes"][0]["actor"] = json!("none");
+    fixture["landing"]["groups"][2]["changes"][0]["do_not_push"] = json!(true);
+    fixture["landing"]["groups"][3]["changes"][0]["actor"] = Value::Null;
+    fixture["landing"]["groups"][3]["changes"][0]["do_not_push"] = json!(false);
+
+    let parsed = Views::from_json(&fixture).unwrap();
+    assert_eq!(
+        parsed.landing.trunk.as_ref().unwrap().host_gate,
+        Some(HostGateStatus::Green)
+    );
+    assert_eq!(parsed.landing.open_incidents.len(), 2);
+    assert_eq!(
+        parsed.landing.open_incidents[0].repairing_change.as_deref(),
+        Some("PR #223")
+    );
+    assert_eq!(
+        parsed.landing.open_incidents[1].reason.as_deref(),
+        Some("New clippy warning on main")
+    );
+    assert_eq!(parsed.landing.changes[0].actor, Some(Actor::Maintainer));
+    assert!(parsed.landing.changes[0].do_not_push);
+    assert_eq!(parsed.landing.changes[1].actor, Some(Actor::Agent));
+    assert!(!parsed.landing.changes[1].do_not_push);
+    assert_eq!(parsed.landing.changes[2].actor, Some(Actor::None));
+    assert!(parsed.landing.changes[2].do_not_push);
+    assert_eq!(parsed.landing.changes[3].actor, None);
+
+    let serialized = parsed.to_json();
+    assert_eq!(serialized, fixture);
+    assert_eq!(
+        serialized["landing"]["open_incident"],
+        serialized["landing"]["open_incidents"][0]
+    );
+    assert_eq!(
+        serialized["landing"]["open_incidents"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Invalid additive field values fail parsing with descriptive errors.
+    let mut bad_actor = fixture.clone();
+    bad_actor["landing"]["groups"][0]["changes"][0]["actor"] = json!("bot");
+    assert_eq!(Views::from_json(&bad_actor).unwrap_err(), "invalid actor");
+
+    let mut bad_push = fixture.clone();
+    bad_push["landing"]["groups"][0]["changes"][0]["do_not_push"] = json!("yes");
+    assert_eq!(
+        Views::from_json(&bad_push).unwrap_err(),
+        "expected do_not_push boolean"
+    );
+
+    let mut bad_gate = fixture.clone();
+    bad_gate["landing"]["trunk"]["host_gate"] = json!("amber");
+    assert_eq!(
+        Views::from_json(&bad_gate).unwrap_err(),
+        "invalid host gate status"
+    );
+
+    let mut bad_incidents = fixture.clone();
+    bad_incidents["landing"]["open_incidents"] = json!("not-an-array");
+    assert_eq!(
+        Views::from_json(&bad_incidents).unwrap_err(),
+        "expected an array"
+    );
+
+    // Redaction covers new incident reason and repairing_change fields.
+    let secret = concat!("ghp_", "seededIncidentCredential0123456789");
+    let mut secret_fixture = fixture;
+    secret_fixture["landing"]["open_incidents"][1]["reason"] = json!(secret);
+    secret_fixture["landing"]["open_incidents"][1]["repairing_change"] = json!(secret);
+    let redacted = Views::from_json(&secret_fixture).unwrap().landing.to_json();
+    let body = redacted.to_string();
+    assert!(!body.contains(secret));
+    assert_eq!(redacted["open_incidents"][1]["reason"], "[REDACTED]");
+    assert_eq!(
+        redacted["open_incidents"][1]["repairing_change"],
+        "[REDACTED]"
+    );
 }
 
 #[test]
@@ -419,7 +548,17 @@ fn distinguishes_empty_partial_offline_and_invalid_data() {
     fixture["landing"]["data_status"] = json!("partial");
     fixture["landing"]["missing_sources"] = json!(["queue"]);
     fixture["trunk"]["data_status"] = json!("offline");
-    assert_eq!(Views::from_json(&fixture).unwrap().to_json(), fixture);
+    let round_tripped = Views::from_json(&fixture).unwrap().to_json();
+    assert_eq!(round_tripped["landing"]["data_status"], "partial");
+    assert_eq!(
+        round_tripped["landing"]["missing_sources"],
+        json!(["queue"])
+    );
+    assert_eq!(round_tripped["trunk"]["data_status"], "offline");
+    assert_eq!(
+        Views::from_json(&round_tripped).unwrap().to_json(),
+        round_tripped
+    );
     fixture["trunk"]["data_status"] = json!("typo");
     assert_eq!(
         Views::from_json(&fixture).unwrap_err(),
