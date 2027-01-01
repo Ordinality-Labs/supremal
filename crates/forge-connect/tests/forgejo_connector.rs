@@ -2,10 +2,12 @@ use std::collections::VecDeque;
 use std::fmt::Debug;
 
 use forge_connect::{
-    CapabilitySupport, CommentSide, CurlForgejoTransport, FetchOutcome, ForgeFlavor,
-    ForgejoConnector, ForgejoHttpResponse, ForgejoHttpTransport, RevisionRecord, TransportError,
-    detect_flavor, with_offline_fallback,
+    ActionResult, CapabilityKind, CapabilitySupport, CommentSide, Connector, ConnectorAction,
+    ConnectorScope, CurlForgejoTransport, FetchOutcome, ForgeFlavor, ForgejoConnector,
+    ForgejoHttpResponse, ForgejoHttpTransport, ListChangedRequest, RecordRef, RevisionRecord,
+    TransportError, detect_flavor, with_offline_fallback,
 };
+use forge_core::action::{ActionKind, ActionTarget};
 use serde_json::{Value, json};
 
 const BASE: &str = "https://forge.example/forge";
@@ -160,6 +162,30 @@ fn review_json() -> Value {
     })
 }
 
+fn scope(account: Option<&str>) -> ConnectorScope {
+    ConnectorScope {
+        host: BASE.to_owned(),
+        account: account.map(str::to_owned),
+        repository: Some(format!("{OWNER}/{NAME}")),
+    }
+}
+
+fn action(kind: ActionKind, account: &str) -> ConnectorAction {
+    ConnectorAction {
+        account: account.to_owned(),
+        target: ActionTarget {
+            repository: format!("{OWNER}/{NAME}"),
+            subject: "7".to_owned(),
+        },
+        expected_revision: "new".to_owned(),
+        effect: "requested effect".to_owned(),
+        cost: "one write".to_owned(),
+        action_class: kind.class(),
+        action_kind: kind,
+        idempotency_key: "request-7".to_owned(),
+    }
+}
+
 #[test]
 fn identifies_flavor_and_account_and_declares_support_without_requesting_actions() {
     assert_eq!(detect_flavor("10.0.3+forgejo"), ForgeFlavor::Forgejo);
@@ -173,53 +199,104 @@ fn identifies_flavor_and_account_and_declares_support_without_requesting_actions
     let mut http = MockTransport::default();
     http.get("/version", json!({"version": "10.0.3+forgejo"}), None);
     http.get("/user", json!({"id": 3, "login": OWNER}), None);
-    let mut connector = connect(http, true);
+    let mut connector = connect(http, true)
+        .with_account(Some(OWNER.to_owned()))
+        .expect("valid account");
     let identity = complete(connector.identify(NOW));
     assert_eq!(identity.flavor, ForgeFlavor::Forgejo);
     assert_eq!(identity.version, "10.0.3+forgejo");
     assert_eq!(identity.base_url, BASE);
     assert_eq!(identity.user_id, Some(3));
     assert_eq!(identity.login.as_deref(), Some(OWNER));
-    let capabilities = connector.capabilities();
-    assert_eq!(capabilities.flavor, ForgeFlavor::Forgejo);
-    assert_eq!(
-        capabilities
+    assert_eq!(connector.flavor(), ForgeFlavor::Forgejo);
+
+    let bound_scope = scope(Some(OWNER));
+    let report = Connector::capabilities(&mut connector, &bound_scope);
+    assert_eq!(report.scope, bound_scope);
+    for capability in [
+        CapabilityKind::ReadChanges,
+        CapabilityKind::Checks,
+        CapabilityKind::Reviews,
+        CapabilityKind::InlineComments,
+        CapabilityKind::Act(ActionKind::Comment),
+        CapabilityKind::Act(ActionKind::ApproveReview),
+        CapabilityKind::Act(ActionKind::RequestChanges),
+        CapabilityKind::Act(ActionKind::Merge),
+    ] {
+        let entry = report
             .entries
             .iter()
-            .filter(|entry| entry.support == CapabilitySupport::Native)
-            .count(),
-        9
-    );
-    assert_eq!(connector.unsupported_actions().len(), 3);
-    for name in ["merge_queue", "merge_queue_pause", "merge_queue_resume"] {
-        let entry = capabilities
+            .find(|entry| entry.capability == capability)
+            .expect("declared capability");
+        assert_eq!(entry.support, CapabilitySupport::Native, "{capability:?}");
+    }
+    for capability in [
+        CapabilityKind::DiffAndEdit,
+        CapabilityKind::Act(ActionKind::OpenOrEditPr),
+    ] {
+        let entry = report
             .entries
             .iter()
-            .find(|entry| entry.name == name)
-            .unwrap();
-        assert_eq!(entry.support, CapabilitySupport::Unsupported);
-        let error = connector.check_action_supported(name).unwrap_err();
-        assert_eq!(error.action, name);
-        assert_eq!(Some(error.reason.as_str()), entry.reason.as_deref());
-        assert!(
-            error
-                .reason
-                .contains("rehearse and judge the trunk locally")
+            .find(|entry| entry.capability == capability)
+            .expect("link-only capability");
+        assert_eq!(entry.support, CapabilitySupport::LinkOnly, "{capability:?}");
+    }
+    for capability in [
+        CapabilityKind::MergeQueue,
+        CapabilityKind::Act(ActionKind::AddLabel),
+        CapabilityKind::Act(ActionKind::PauseQueue),
+        CapabilityKind::Act(ActionKind::ResumeQueue),
+        CapabilityKind::Act(ActionKind::ChangePriority),
+    ] {
+        let entry = report
+            .entries
+            .iter()
+            .find(|entry| entry.capability == capability)
+            .expect("unsupported capability");
+        assert_eq!(
+            entry.support,
+            CapabilitySupport::Unsupported,
+            "{capability:?}"
         );
     }
-    assert!(
-        connector
-            .check_action_supported("merge_pull_request")
-            .is_ok()
-    );
-    assert!(connector.check_action_supported("unknown").is_err());
 
+    for kind in [
+        ActionKind::PauseQueue,
+        ActionKind::ResumeQueue,
+        ActionKind::ChangePriority,
+        ActionKind::AddLabel,
+        ActionKind::OpenOrEditPr,
+    ] {
+        let request = action(kind, OWNER);
+        let denial = report.preflight_action(&request).unwrap_err();
+        assert_eq!(
+            Connector::act(&mut connector, &bound_scope, &request),
+            ActionResult::Denied(denial)
+        );
+    }
+
+    // Unauthenticated connectors gate write capabilities as unsupported.
     let mut http = MockTransport::default();
     http.get("/version", json!({"version": "1.23.8"}), None);
-    let identity = complete(connect(http, false).identify(NOW));
+    let mut unauth = connect(http, false)
+        .with_account(Some(OWNER.to_owned()))
+        .expect("valid account");
+    let identity = complete(unauth.identify(NOW));
     assert_eq!(identity.flavor, ForgeFlavor::Gitea);
     assert!(identity.login.is_none());
     assert!(identity.user_id.is_none());
+    let unauth_report = Connector::capabilities(&mut unauth, &bound_scope);
+    let merge_entry = unauth_report
+        .entries
+        .iter()
+        .find(|entry| entry.capability == CapabilityKind::Act(ActionKind::Merge))
+        .unwrap();
+    assert_eq!(merge_entry.support, CapabilitySupport::Unsupported);
+    assert!(!merge_entry.missing_permissions.is_empty());
+    assert!(matches!(
+        Connector::act(&mut unauth, &bound_scope, &action(ActionKind::Merge, OWNER)),
+        ActionResult::Denied(_)
+    ));
 }
 
 #[test]
@@ -501,10 +578,17 @@ fn comments_include_inline_locations_and_flag_failed_secondary_reads() {
     let inline_path = format!("{reviews}/5/comments");
     http.page(ISSUES, 1, json!([issue]), 1);
     http.page(&reviews, 1, json!([review_json()]), 1);
-    http.get(&inline_path, json!([inline, added]), None);
+    http.page(&inline_path, 1, json!([inline, added]), 2);
     http.page(ISSUES, 1, json!([issue]), 1);
     http.page(&reviews, 1, json!([review_json()]), 1);
-    http.reply("GET", inline_path, None, 404, String::new(), None);
+    http.reply(
+        "GET",
+        format!("{inline_path}?page=1&limit=50"),
+        None,
+        404,
+        String::new(),
+        None,
+    );
     http.page(ISSUES, 1, json!([]), 0);
     http.page(&reviews, 1, json!([]), 0);
     let mut connector = connect(http, false);
@@ -526,6 +610,175 @@ fn comments_include_inline_locations_and_flag_failed_secondary_reads() {
         1
     );
     assert_eq!(connector.list_comments(OWNER, NAME, 7, NOW).kind(), "empty");
+}
+
+#[test]
+fn list_comments_paginates_inline_review_comments() {
+    let reviews = reviews_path();
+    let inline_path = format!("{reviews}/5/comments");
+    let first = json!({
+        "id": 21, "body": "page 1 inline", "user": {"login": OWNER},
+        "path": "src/lib.rs", "position": 10, "original_position": 0, "commit_id": "new"
+    });
+    let second = json!({
+        "id": 22, "body": "page 2 inline", "user": {"login": OWNER},
+        "path": "src/lib.rs", "position": 20, "original_position": 0, "commit_id": "new"
+    });
+    let mut http = MockTransport::default();
+    http.page(ISSUES, 1, json!([]), 0);
+    http.page(&reviews, 1, json!([review_json()]), 1);
+    http.page(&inline_path, 1, json!([first]), 2);
+    http.page(&inline_path, 2, json!([second]), 2);
+
+    let mut connector = connect(http, false);
+    let comments = complete(connector.list_comments(OWNER, NAME, 7, NOW));
+    assert_eq!(comments.len(), 2);
+    assert!(comments.iter().all(|c| c.is_inline));
+    assert_eq!(comments[0].id, 21);
+    assert_eq!(comments[0].line, Some(10));
+    assert_eq!(comments[1].id, 22);
+    assert_eq!(comments[1].line, Some(20));
+}
+
+#[test]
+fn populates_bound_account_on_proposal_records_and_trunk_tips() {
+    let mut http = MockTransport::default();
+    http.get(
+        format!("{REPO}/branches/main"),
+        json!({"commit": {"id": "tip-oid", "timestamp": "2026-01-02T03:04:05Z"}}),
+        None,
+    );
+    http.page(
+        &format!("{REPO}/commits/tip-oid/status"),
+        1,
+        json!({"statuses": []}),
+        0,
+    );
+    http.get(
+        format!("{REPO}/pulls?state=open&page=1&limit=10"),
+        json!([pull_json("head-oid", "open", false)]),
+        Some(1),
+    );
+    http.get(PULL, pull_json("head-oid", "open", false), None);
+    http.page(
+        &format!("{REPO}/commits/head-oid/status"),
+        1,
+        json!({"statuses": []}),
+        0,
+    );
+
+    let expected = forge_core::account::AccountId::parse("forgejo:forge.example:3").unwrap();
+    let mut connector = connect(http, true)
+        .with_account(Some(expected.to_string()))
+        .expect("valid bound account");
+    let trunk = complete(connector.get_trunk_tip(OWNER, NAME, "main", NOW));
+    assert_eq!(trunk.account.as_ref(), Some(&expected));
+    let pulls = complete(connector.list_pull_requests(OWNER, NAME, "open", 1, 10, NOW));
+    assert_eq!(pulls[0].account.as_ref(), Some(&expected));
+    let pull = complete(connector.get_pull_request(OWNER, NAME, 7, NOW));
+    assert_eq!(pull.account.as_ref(), Some(&expected));
+}
+
+#[test]
+fn returns_stale_from_internal_cache_on_offline_and_clears_on_confirmed_deletion() {
+    let mut http = MockTransport::default();
+    http.get(PULL, pull_json("head-oid", "open", false), None);
+    http.0.push_back(Request {
+        method: "GET",
+        path: PULL.to_owned(),
+        body: None,
+        response: Err(TransportError::Offline("network down".to_owned())),
+    });
+    http.reply("GET", PULL, None, 404, String::new(), None);
+    http.get(REPO, repo_json(), None);
+    http.0.push_back(Request {
+        method: "GET",
+        path: PULL.to_owned(),
+        body: None,
+        response: Err(TransportError::Offline("still down".to_owned())),
+    });
+
+    let bound_scope = scope(Some(OWNER));
+    let target = RecordRef {
+        provider_id: "7".to_owned(),
+    };
+    let mut connector = connect(http, true)
+        .with_account(Some(OWNER.to_owned()))
+        .expect("valid bound account");
+    let first = complete(Connector::read_one(
+        &mut connector,
+        &bound_scope,
+        &target,
+        NOW,
+    ));
+    assert_eq!(first.provider_id, "7");
+
+    let stale = Connector::read_one(&mut connector, &bound_scope, &target, NOW + 750);
+    assert_eq!(
+        stale,
+        FetchOutcome::Stale {
+            value: first,
+            age_ms: 750,
+            reason: "offline: network down".to_owned(),
+        }
+    );
+
+    let deleted = Connector::read_one(&mut connector, &bound_scope, &target, NOW + 1_000);
+    assert!(matches!(
+        deleted,
+        FetchOutcome::Deleted { target, fetched_at_ms, .. } if target == "7" && fetched_at_ms == NOW + 1_000
+    ));
+
+    let after_delete = Connector::read_one(&mut connector, &bound_scope, &target, NOW + 1_500);
+    assert!(matches!(after_delete, FetchOutcome::Denied { .. }));
+}
+
+#[test]
+fn scopes_http_404_on_pull_request_to_repository_reachability_and_rejects_mismatched_scope() {
+    let mut http = MockTransport::default();
+    // Missing repository on 404 -> Denied (not Deleted).
+    http.reply("GET", PULL, None, 404, String::new(), None);
+    http.reply("GET", REPO, None, 404, String::new(), None);
+    // Same check for inherent get_pull_request.
+    http.reply("GET", PULL, None, 404, String::new(), None);
+    http.reply("GET", REPO, None, 404, String::new(), None);
+
+    let bound_scope = scope(Some(OWNER));
+    let target = RecordRef {
+        provider_id: "7".to_owned(),
+    };
+    let mut connector = connect(http, true)
+        .with_account(Some(OWNER.to_owned()))
+        .expect("valid bound account");
+
+    assert!(matches!(
+        Connector::read_one(&mut connector, &bound_scope, &target, NOW),
+        FetchOutcome::Denied { .. }
+    ));
+    assert!(matches!(
+        connector.get_pull_request(OWNER, NAME, 7, NOW),
+        FetchOutcome::Denied { .. }
+    ));
+
+    // Mismatched host or account scope is denied without contacting transport.
+    let wrong_account = scope(Some("other-account"));
+    assert!(matches!(
+        Connector::identify(&mut connector, &wrong_account, NOW),
+        FetchOutcome::Denied { .. }
+    ));
+    assert!(matches!(
+        Connector::list_changed(
+            &mut connector,
+            &wrong_account,
+            &ListChangedRequest::default(),
+            NOW
+        ),
+        FetchOutcome::Denied { .. }
+    ));
+    assert!(matches!(
+        Connector::read_one(&mut connector, &wrong_account, &target, NOW),
+        FetchOutcome::Denied { .. }
+    ));
 }
 
 #[test]
@@ -704,9 +957,19 @@ fn live_lifecycle(prefix: &str, flavor: ForgeFlavor) {
     let identity = complete(connector.identify(NOW));
     assert_eq!(identity.flavor, flavor);
     assert_eq!(identity.login.as_deref(), Some(OWNER));
-    assert_eq!(connector.capabilities().flavor, flavor);
-    for action in ["merge_queue", "merge_queue_pause", "merge_queue_resume"] {
-        assert!(connector.check_action_supported(action).is_err());
+    assert_eq!(connector.flavor(), flavor);
+    let live_scope = ConnectorScope {
+        host: url.to_owned(),
+        account: None,
+        repository: Some(format!("{OWNER}/{NAME}")),
+    };
+    let report = Connector::capabilities(&mut connector, &live_scope);
+    for kind in [
+        ActionKind::PauseQueue,
+        ActionKind::ResumeQueue,
+        ActionKind::ChangePriority,
+    ] {
+        assert!(report.preflight_action(&action(kind, OWNER)).is_err());
     }
 
     let repo = complete(connector.get_repository(OWNER, NAME, NOW));

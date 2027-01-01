@@ -2,10 +2,18 @@
 
 pub(crate) mod http;
 
-use std::fmt;
+use std::collections::BTreeSet;
 
+use forge_core::account::AccountId;
+use forge_core::action::ActionKind;
 use serde_json::{Value, json};
 
+use crate::contract::{
+    ActionResult, CapabilityEntry, CapabilityKind, CapabilityReport, CapabilitySupport,
+    ChangedPage, Connector, ConnectorAction, ConnectorIdentity, ConnectorRecord, ConnectorScope,
+    ListChangedRequest, RecordRef, denied_read, repository_parts, unsupported_action,
+    valid_identifier,
+};
 use crate::github::outcome_from_transport;
 use crate::model::{
     CheckEntry, FetchOutcome, ProposalRecord, RevisionRecord, TransportError, TrunkTip,
@@ -47,41 +55,6 @@ pub struct HostIdentity {
     pub user_id: Option<u64>,
     pub login: Option<String>,
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CapabilitySupport {
-    Native,
-    Delegated,
-    LinkOnly,
-    Unsupported,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CapabilityEntry {
-    pub name: &'static str,
-    pub support: CapabilitySupport,
-    pub reason: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostCapabilities {
-    pub flavor: ForgeFlavor,
-    pub entries: Vec<CapabilityEntry>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnsupportedActionError {
-    pub action: String,
-    pub reason: String,
-}
-
-impl fmt::Display for UnsupportedActionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.action, self.reason)
-    }
-}
-
-impl std::error::Error for UnsupportedActionError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepositoryRecord {
@@ -128,11 +101,27 @@ pub enum CommentSide {
     New,
 }
 
+type PageKey = (ConnectorScope, ListChangedRequest);
+type PullKey = (ConnectorScope, u64);
+type RepoKey = (String, String);
+type TrunkKey = (String, String, String);
+type PullListKey = (String, String, String, u32, u32);
+type RepoPullKey = (String, String, u64);
+
 pub struct ForgejoConnector<T> {
     transport: T,
     base_url: String,
     authenticated: bool,
     flavor: ForgeFlavor,
+    account: Option<String>,
+    host_identity_cache: Cache<(), HostIdentity>,
+    repository_cache: Cache<RepoKey, RepositoryRecord>,
+    trunk_cache: Cache<TrunkKey, TrunkTip>,
+    pulls_cache: Cache<PullListKey, Vec<ProposalRecord>>,
+    pull_cache: Cache<RepoPullKey, ProposalRecord>,
+    identity_cache: Cache<ConnectorScope, ConnectorIdentity>,
+    changes_cache: Cache<PageKey, ChangedPage>,
+    record_cache: Cache<PullKey, ConnectorRecord>,
 }
 
 impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
@@ -166,6 +155,48 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
             base_url: base_url.to_owned(),
             authenticated,
             flavor,
+            account: None,
+            host_identity_cache: Cache::default(),
+            repository_cache: Cache::default(),
+            trunk_cache: Cache::default(),
+            pulls_cache: Cache::default(),
+            pull_cache: Cache::default(),
+            identity_cache: Cache::default(),
+            changes_cache: Cache::default(),
+            record_cache: Cache::default(),
+        })
+    }
+
+    pub fn with_account(mut self, account: Option<String>) -> Result<Self, TransportError> {
+        if account.as_deref().is_some_and(|id| !valid_identifier(id)) {
+            return Err(TransportError::Failed(
+                "invalid Forgejo/Gitea account binding".to_owned(),
+            ));
+        }
+        self.account = account;
+        Ok(self)
+    }
+
+    pub fn flavor(&self) -> ForgeFlavor {
+        self.flavor
+    }
+
+    fn account_id(&self) -> Option<AccountId> {
+        let bound = self.account.as_deref()?;
+        AccountId::parse(bound).or_else(|| {
+            let provider = match self.flavor {
+                ForgeFlavor::Forgejo => "forgejo",
+                ForgeFlavor::Gitea => "gitea",
+            };
+            let host = self
+                .base_url
+                .split_once("://")?
+                .1
+                .split('/')
+                .next()?
+                .split(':')
+                .next()?;
+            AccountId::new(provider, host, bound)
         })
     }
 
@@ -176,7 +207,7 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
                 .ok_or(ReadError::Invalid("version"))
         }) {
             Ok(version) => version,
-            Err(err) => return err.outcome("/version", now_ms),
+            Err(err) => return self.host_identity_cache.finish_err(&(), err, now_ms),
         };
         if let Some(flavor) = branded_flavor(&version) {
             self.flavor = flavor;
@@ -200,65 +231,11 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
                     identity.user_id = Some(id);
                     identity.login = Some(login);
                 }
-                Err(err) => return err.outcome("/user", now_ms),
+                Err(err) => return self.host_identity_cache.finish_err(&(), err, now_ms),
             }
         }
+        self.host_identity_cache.store((), identity.clone(), now_ms);
         complete(identity, now_ms)
-    }
-
-    pub fn capabilities(&self) -> HostCapabilities {
-        let native = [
-            "repositories",
-            "pull_requests",
-            "revisions",
-            "commit_statuses",
-            "reviews",
-            "comments",
-            "inline_comments",
-            "merge_pull_request",
-            "labels",
-        ];
-        let entries = native
-            .into_iter()
-            .map(|name| CapabilityEntry {
-                name,
-                support: CapabilitySupport::Native,
-                reason: None,
-            })
-            .chain(self.unsupported_actions())
-            .collect();
-        HostCapabilities {
-            flavor: self.flavor,
-            entries,
-        }
-    }
-
-    pub fn unsupported_actions(&self) -> Vec<CapabilityEntry> {
-        ["merge_queue", "merge_queue_pause", "merge_queue_resume"]
-            .into_iter()
-            .map(|name| CapabilityEntry {
-                name,
-                support: CapabilitySupport::Unsupported,
-                reason: Some(NO_QUEUE.to_owned()),
-            })
-            .collect()
-    }
-
-    pub fn check_action_supported(&self, action: &str) -> Result<(), UnsupportedActionError> {
-        match self
-            .capabilities()
-            .entries
-            .into_iter()
-            .find(|entry| entry.name == action)
-        {
-            Some(entry) if entry.support != CapabilitySupport::Unsupported => Ok(()),
-            entry => Err(UnsupportedActionError {
-                action: action.to_owned(),
-                reason: entry
-                    .and_then(|e| e.reason)
-                    .unwrap_or_else(|| "capability is not declared by this connector".to_owned()),
-            }),
-        }
     }
 
     pub fn get_repository(
@@ -267,7 +244,22 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         repo: &str,
         now_ms: i64,
     ) -> FetchOutcome<RepositoryRecord> {
-        self.item(&repository_path(owner, repo), repository, now_ms)
+        let path = repository_path(owner, repo);
+        let key = (owner.to_owned(), repo.to_owned());
+        match self
+            .read(&path)
+            .and_then(|(v, _)| repository(&v).ok_or(ReadError::Invalid("record")))
+        {
+            Ok(value) => {
+                self.repository_cache.store(key, value.clone(), now_ms);
+                complete(value, now_ms)
+            }
+            Err(ReadError::Http(404)) => {
+                self.repository_cache
+                    .finish_err(&key, ReadError::Deleted(path), now_ms)
+            }
+            Err(err) => self.repository_cache.finish_err(&key, err, now_ms),
+        }
     }
 
     pub fn get_trunk_tip(
@@ -282,11 +274,13 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
             repository_path(owner, repo),
             segment(branch)
         );
+        let key = (owner.to_owned(), repo.to_owned(), branch.to_owned());
+        let account = self.account_id();
         let tip = self.read(&path).and_then(|(v, _)| {
             let commit = &v["commit"];
             let oid = field(commit, "id").ok_or(ReadError::Invalid("branch commit"))?;
             Ok(TrunkTip {
-                account: None,
+                account,
                 branch: branch.to_owned(),
                 oid,
                 committed_at: field(commit, "timestamp"),
@@ -296,12 +290,15 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         });
         let mut tip = match tip {
             Ok(tip) => tip,
-            Err(err) => return err.outcome(&path, now_ms),
+            Err(err) => return self.trunk_cache.finish_err(&key, err, now_ms),
         };
         let (checks, reason) =
             checks_with_completeness(self.get_commit_statuses(owner, repo, &tip.oid, now_ms));
         tip.checks = checks;
         tip.checks_complete = reason.is_none();
+        if reason.is_none() {
+            self.trunk_cache.store(key, tip.clone(), now_ms);
+        }
         finish(tip, reason, now_ms)
     }
 
@@ -321,9 +318,17 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         );
         if page == 0 || limit == 0 {
             return ReadError::Invalid("pagination (page and limit must be positive)")
-                .outcome(&path, now_ms);
+                .outcome(now_ms);
         }
-        match self.read_page(&path, proposal) {
+        let key = (
+            owner.to_owned(),
+            repo.to_owned(),
+            state.to_owned(),
+            page,
+            limit,
+        );
+        let account = self.account_id();
+        match self.read_page(&path, |v| proposal(v, account.clone())) {
             Ok(mut batch) => {
                 if (page > 1 && batch.read != 0)
                     || batch
@@ -332,9 +337,12 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
                 {
                     add_reason(&mut batch.reason, "pull request list is paginated");
                 }
+                if batch.reason.is_none() && !batch.items.is_empty() {
+                    self.pulls_cache.store(key, batch.items.clone(), now_ms);
+                }
                 finish_list(batch.items, batch.reason, now_ms)
             }
-            Err(err) => err.outcome(&path, now_ms),
+            Err(err) => self.pulls_cache.finish_err(&key, err, now_ms),
         }
     }
 
@@ -346,12 +354,18 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         now_ms: i64,
     ) -> FetchOutcome<ProposalRecord> {
         let path = pull_path(owner, repo, number);
+        let key = (owner.to_owned(), repo.to_owned(), number);
+        let account = self.account_id();
         let mut proposal = match self
             .read(&path)
-            .and_then(|(v, _)| proposal(&v).ok_or(ReadError::Invalid("pull request")))
+            .and_then(|(v, _)| proposal(&v, account).ok_or(ReadError::Invalid("pull request")))
         {
             Ok(proposal) => proposal,
-            Err(err) => return err.outcome(&path, now_ms),
+            Err(ReadError::Http(404)) => {
+                let err = self.check_pull_404(owner, repo, path);
+                return self.pull_cache.finish_err(&key, err, now_ms);
+            }
+            Err(err) => return self.pull_cache.finish_err(&key, err, now_ms),
         };
         let Some(oid) = &proposal.head_oid else {
             return finish(
@@ -371,6 +385,9 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
             checks_complete: proposal.checks_complete,
         });
         proposal.checks = checks;
+        if reason.is_none() {
+            self.pull_cache.store(key, proposal.clone(), now_ms);
+        }
         finish(proposal, reason, now_ms)
     }
 
@@ -386,7 +403,7 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         let path = format!("{pull}/commits");
         let (commits, mut reason) = match self.read_pages(&path, revision, PageCount::Exact) {
             Ok(result) => result,
-            Err(err) => return err.outcome(&path, now_ms),
+            Err(err) => return err.outcome(now_ms),
         };
         if commits.is_empty() && reason.is_none() {
             return finish_list(commits, None, now_ms);
@@ -517,7 +534,7 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         let (mut comments, mut reason) =
             match self.read_pages(&path, |v| comment(v, false), PageCount::Exact) {
                 Ok(result) => result,
-                Err(err) => return err.outcome(&path, now_ms),
+                Err(err) => return err.outcome(now_ms),
             };
         let reviews_path = format!("{}/reviews", pull_path(owner, repo, number));
         match self.read_pages(&reviews_path, review, PageCount::IncludesHiddenReviews) {
@@ -527,14 +544,11 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
                 }
                 for review in reviews {
                     let path = format!("{reviews_path}/{}/comments", review.id);
-                    match self.read_page(&path, |v| comment(v, true)) {
-                        Ok(inline) => {
-                            comments.extend(inline.items);
-                            if let Some(inline_reason) = inline.reason {
+                    match self.read_pages(&path, |v| comment(v, true), PageCount::Exact) {
+                        Ok((inline, inline_reason)) => {
+                            comments.extend(inline);
+                            if let Some(inline_reason) = inline_reason {
                                 add_reason(&mut reason, &inline_reason);
-                            }
-                            if inline.total.is_some_and(|total| inline.read < total) {
-                                add_reason(&mut reason, "inline comment list is truncated");
                             }
                         }
                         Err(err) => add_reason(&mut reason, &err.message()),
@@ -605,8 +619,6 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         method: &str,
         expected_head_sha: Option<&str>,
     ) -> Result<(), TransportError> {
-        self.check_action_supported("merge_pull_request")
-            .map_err(|err| TransportError::Failed(err.to_string()))?;
         let mut payload = json!({"Do": method});
         if let Some(sha) = expected_head_sha {
             payload["head_commit_id"] = json!(sha);
@@ -616,6 +628,31 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
             &payload,
         )
         .map(|_| ())
+    }
+
+    fn check_scope(&self, scope: &ConnectorScope) -> Result<(), ReadError> {
+        let host = scope.host.trim_end_matches('/');
+        if (host == self.base_url
+            || self
+                .base_url
+                .split_once("://")
+                .is_some_and(|(_, instance)| host == instance))
+            && scope.account == self.account
+        {
+            Ok(())
+        } else {
+            Err(ReadError::Invalid(
+                "scope does not match the configured host and account",
+            ))
+        }
+    }
+
+    fn check_pull_404(&mut self, owner: &str, repo: &str, target: String) -> ReadError {
+        match self.read(&repository_path(owner, repo)) {
+            Ok((value, _)) if value.is_object() => ReadError::Deleted(target),
+            Ok(_) => ReadError::Invalid("repository"),
+            Err(err) => err,
+        }
     }
 
     fn url(&self, path: &str) -> String {
@@ -632,21 +669,6 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
         }
         let value = serde_json::from_str(&response.body).map_err(|_| ReadError::Invalid("JSON"))?;
         Ok((value, response.total_count))
-    }
-
-    fn item<V>(
-        &mut self,
-        path: &str,
-        parse: impl FnOnce(&Value) -> Option<V>,
-        now_ms: i64,
-    ) -> FetchOutcome<V> {
-        match self
-            .read(path)
-            .and_then(|(v, _)| parse(&v).ok_or(ReadError::Invalid("record")))
-        {
-            Ok(value) => complete(value, now_ms),
-            Err(err) => err.outcome(path, now_ms),
-        }
     }
 
     fn read_page<V>(
@@ -748,7 +770,7 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
     ) -> FetchOutcome<Vec<V>> {
         match self.read_pages(path, parse, page_count) {
             Ok((items, reason)) => finish_list(items, reason, now_ms),
-            Err(err) => err.outcome(path, now_ms),
+            Err(err) => err.outcome(now_ms),
         }
     }
 
@@ -780,6 +802,407 @@ impl<T: ForgejoHttpTransport> ForgejoConnector<T> {
     }
 }
 
+impl<T: ForgejoHttpTransport> Connector for ForgejoConnector<T> {
+    fn id(&self) -> &str {
+        "forgejo"
+    }
+
+    fn identify(&mut self, scope: &ConnectorScope, now_ms: i64) -> FetchOutcome<ConnectorIdentity> {
+        if let Err(err) = self.check_scope(scope) {
+            return err.outcome(now_ms);
+        }
+        let result = if self.authenticated {
+            self.read("/user").and_then(|(raw_provider, _)| {
+                if !raw_provider.is_object() {
+                    return Err(ReadError::Invalid("user response is not an object"));
+                }
+                let provider_id = raw_provider["id"]
+                    .as_u64()
+                    .filter(|id| *id != 0)
+                    .ok_or(ReadError::Invalid("user response is missing its ID"))?
+                    .to_string();
+                if self
+                    .account
+                    .as_deref()
+                    .and_then(AccountId::parse)
+                    .is_some_and(|account| {
+                        !matches!(account.provider(), "forgejo" | "gitea")
+                            || account.user_id() != provider_id
+                    })
+                {
+                    return Err(ReadError::Invalid(
+                        "user response does not match the bound account",
+                    ));
+                }
+                Ok(ConnectorIdentity {
+                    provider_id,
+                    name: field(&raw_provider, "login").filter(|s| !s.is_empty()),
+                    raw_provider,
+                })
+            })
+        } else {
+            self.read("/version").and_then(|(raw_provider, _)| {
+                if !raw_provider.is_object() {
+                    return Err(ReadError::Invalid("version response is not an object"));
+                }
+                let version = field(&raw_provider, "version")
+                    .filter(|s| !s.is_empty())
+                    .ok_or(ReadError::Invalid("version"))?;
+                if let Some(flavor) = branded_flavor(&version) {
+                    self.flavor = flavor;
+                }
+                Ok(ConnectorIdentity {
+                    provider_id: self.base_url.clone(),
+                    name: Some(version),
+                    raw_provider,
+                })
+            })
+        };
+        match result {
+            Ok(identity) => {
+                self.identity_cache
+                    .store(scope.clone(), identity.clone(), now_ms);
+                complete(identity, now_ms)
+            }
+            Err(err) => self.identity_cache.finish_err(scope, err, now_ms),
+        }
+    }
+
+    fn list_changed(
+        &mut self,
+        scope: &ConnectorScope,
+        request: &ListChangedRequest,
+        now_ms: i64,
+    ) -> FetchOutcome<ChangedPage> {
+        if let Err(err) = self.check_scope(scope) {
+            return err.outcome(now_ms);
+        }
+        let Some((owner, repo)) = repository_parts(scope) else {
+            return denied_read(
+                "Forgejo/Gitea reads require an owner/repository scope",
+                now_ms,
+            );
+        };
+        let page = match request.cursor.as_deref() {
+            None => 1u32,
+            Some(cursor) => match positive_u32(cursor).filter(|n| *n > 1) {
+                Some(number) => number,
+                None => return denied_read("invalid Forgejo/Gitea page cursor", now_ms),
+            },
+        };
+        let key = (scope.clone(), request.clone());
+        let path = format!(
+            "{}/pulls?state=all&sort=recentupdate&page={page}&limit={PAGE_LIMIT}",
+            repository_path(owner, repo)
+        );
+        let (value, total_count) = match self.read(&path) {
+            Ok(result) => result,
+            Err(err) => return self.changes_cache.finish_err(&key, err, now_ms),
+        };
+        let Value::Array(rows) = value else {
+            return self
+                .changes_cache
+                .finish_err(&key, ReadError::Invalid("list"), now_ms);
+        };
+        let raw_len = rows.len();
+        let mut records = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut reason = None;
+        for row in rows {
+            match connector_record(row, scope) {
+                Some(record) if seen.insert(record.provider_id.clone()) => records.push(record),
+                _ => add_reason(
+                    &mut reason,
+                    "Forgejo/Gitea page contained invalid or duplicate pull requests",
+                ),
+            }
+        }
+        let next_cursor = match total_count {
+            Some(total) => {
+                let seen_so_far = u64::from(page - 1)
+                    .saturating_mul(u64::from(PAGE_LIMIT))
+                    .saturating_add(raw_len as u64);
+                if raw_len > 0 && seen_so_far < total {
+                    match page.checked_add(1) {
+                        Some(next) => Some(next.to_string()),
+                        None => {
+                            add_reason(&mut reason, "pagination cursor overflow");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
+            None if raw_len >= PAGE_LIMIT as usize => match page.checked_add(1) {
+                Some(next) => Some(next.to_string()),
+                None => {
+                    add_reason(&mut reason, "pagination cursor overflow");
+                    None
+                }
+            },
+            None => None,
+        };
+        let page_value = ChangedPage {
+            records,
+            complete: reason.is_none() && next_cursor.is_none(),
+            next_cursor,
+        };
+        if reason.is_none() {
+            self.changes_cache.store(key, page_value.clone(), now_ms);
+        }
+        finish(page_value, reason, now_ms)
+    }
+
+    fn read_one(
+        &mut self,
+        scope: &ConnectorScope,
+        target: &RecordRef,
+        now_ms: i64,
+    ) -> FetchOutcome<ConnectorRecord> {
+        if let Err(err) = self.check_scope(scope) {
+            return err.outcome(now_ms);
+        }
+        let Some((owner, repo)) = repository_parts(scope) else {
+            return denied_read(
+                "Forgejo/Gitea reads require an owner/repository scope",
+                now_ms,
+            );
+        };
+        let Some(number) = positive_u64(&target.provider_id) else {
+            return denied_read("invalid Forgejo/Gitea pull request number", now_ms);
+        };
+        let key = (scope.clone(), number);
+        let path = pull_path(owner, repo, number);
+        let raw_provider = match self.read(&path) {
+            Ok((value, _)) => value,
+            Err(ReadError::Http(404)) => {
+                let err = self.check_pull_404(owner, repo, target.provider_id.clone());
+                return self.record_cache.finish_err(&key, err, now_ms);
+            }
+            Err(err) => return self.record_cache.finish_err(&key, err, now_ms),
+        };
+        match connector_record(raw_provider, scope) {
+            Some(record) if record.provider_id == target.provider_id => {
+                self.record_cache.store(key, record.clone(), now_ms);
+                complete(record, now_ms)
+            }
+            _ => self
+                .record_cache
+                .finish_err(&key, ReadError::Invalid("pull request"), now_ms),
+        }
+    }
+
+    fn capabilities(&mut self, scope: &ConnectorScope) -> CapabilityReport {
+        use CapabilityKind::{
+            Act, Checks, DiffAndEdit, InlineComments, MergeQueue, ReadChanges, Reviews,
+        };
+        use CapabilitySupport::{LinkOnly, Native, Unsupported};
+
+        let available = self.check_scope(scope).is_ok() && repository_parts(scope).is_some();
+        let scope_reason =
+            "scope does not match the configured Forgejo/Gitea host, account, and repository";
+
+        let entry = |capability, support, reason: &str, missing_permissions: Vec<String>| {
+            if available {
+                CapabilityEntry {
+                    capability,
+                    support,
+                    reason: reason.to_owned(),
+                    missing_permissions,
+                }
+            } else {
+                CapabilityEntry {
+                    capability,
+                    support: Unsupported,
+                    reason: scope_reason.to_owned(),
+                    missing_permissions: Vec::new(),
+                }
+            }
+        };
+
+        let write_entry = |kind: ActionKind, native_reason: &str| {
+            if !available {
+                CapabilityEntry {
+                    capability: Act(kind),
+                    support: Unsupported,
+                    reason: scope_reason.to_owned(),
+                    missing_permissions: Vec::new(),
+                }
+            } else if self.authenticated {
+                CapabilityEntry {
+                    capability: Act(kind),
+                    support: Native,
+                    reason: native_reason.to_owned(),
+                    missing_permissions: Vec::new(),
+                }
+            } else {
+                CapabilityEntry {
+                    capability: Act(kind),
+                    support: Unsupported,
+                    reason: "Forgejo/Gitea write actions require an authenticated token".to_owned(),
+                    missing_permissions: vec!["authenticated_token".to_owned()],
+                }
+            }
+        };
+
+        let mut entries = vec![
+            entry(
+                ReadChanges,
+                Native,
+                "Forgejo/Gitea pull request and repository REST API",
+                Vec::new(),
+            ),
+            entry(
+                Checks,
+                Native,
+                "Forgejo/Gitea commit status REST API",
+                Vec::new(),
+            ),
+            entry(
+                Reviews,
+                Native,
+                "Forgejo/Gitea pull request review REST API",
+                Vec::new(),
+            ),
+            entry(
+                InlineComments,
+                Native,
+                "Forgejo/Gitea review comment REST API",
+                Vec::new(),
+            ),
+            entry(
+                DiffAndEdit,
+                LinkOnly,
+                "use the Forgejo/Gitea pull request page to view diffs or edit changes",
+                Vec::new(),
+            ),
+            entry(MergeQueue, Unsupported, NO_QUEUE, Vec::new()),
+            write_entry(
+                ActionKind::Comment,
+                "Forgejo/Gitea issue comment REST API is available when authenticated",
+            ),
+            write_entry(
+                ActionKind::ApproveReview,
+                "Forgejo/Gitea pull request review REST API is available when authenticated",
+            ),
+            write_entry(
+                ActionKind::RequestChanges,
+                "Forgejo/Gitea pull request review REST API is available when authenticated",
+            ),
+            write_entry(
+                ActionKind::Merge,
+                "Forgejo/Gitea direct pull request merge REST API is available when authenticated",
+            ),
+            entry(
+                Act(ActionKind::OpenOrEditPr),
+                LinkOnly,
+                "use the Forgejo/Gitea web interface to open or edit pull requests",
+                Vec::new(),
+            ),
+            entry(
+                Act(ActionKind::AddLabel),
+                Unsupported,
+                "Forgejo/Gitea label writes are not implemented in this connector",
+                Vec::new(),
+            ),
+            entry(
+                Act(ActionKind::PauseQueue),
+                Unsupported,
+                NO_QUEUE,
+                Vec::new(),
+            ),
+            entry(
+                Act(ActionKind::ResumeQueue),
+                Unsupported,
+                NO_QUEUE,
+                Vec::new(),
+            ),
+            entry(
+                Act(ActionKind::ChangePriority),
+                Unsupported,
+                NO_QUEUE,
+                Vec::new(),
+            ),
+        ];
+
+        for kind in [
+            ActionKind::ReplyReview,
+            ActionKind::ResolveThread,
+            ActionKind::RerunJob,
+            ActionKind::DispatchJob,
+            ActionKind::CancelJob,
+            ActionKind::PushBranch,
+            ActionKind::Publish,
+            ActionKind::Spend,
+            ActionKind::ChangePolicy,
+            ActionKind::Delete,
+            ActionKind::SwitchAuthority,
+        ] {
+            entries.push(entry(
+                Act(kind),
+                Unsupported,
+                "Forgejo/Gitea connector does not support this action",
+                Vec::new(),
+            ));
+        }
+
+        CapabilityReport {
+            scope: scope.clone(),
+            entries,
+        }
+    }
+
+    fn act(&mut self, scope: &ConnectorScope, action: &ConnectorAction) -> ActionResult {
+        unsupported_action(&self.capabilities(scope), action)
+    }
+}
+
+struct Cache<K, V>(Option<(K, V, i64)>);
+
+impl<K, V> Default for Cache<K, V> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<K: Eq, V: Clone> Cache<K, V> {
+    fn get(&self, key: &K) -> Option<(&V, i64)> {
+        self.0
+            .as_ref()
+            .filter(|(stored, _, _)| stored == key)
+            .map(|(_, value, fetched)| (value, *fetched))
+    }
+
+    fn store(&mut self, key: K, value: V, fetched_at_ms: i64) {
+        self.0 = Some((key, value, fetched_at_ms));
+    }
+
+    fn remove(&mut self, key: &K) {
+        if self.get(key).is_some() {
+            self.0 = None;
+        }
+    }
+
+    fn finish_err(&mut self, key: &K, err: ReadError, now_ms: i64) -> FetchOutcome<V> {
+        match err {
+            ReadError::Deleted(_) => {
+                self.remove(key);
+                err.outcome(now_ms)
+            }
+            ReadError::Transport(TransportError::Offline(ref detail)) => match self.get(key) {
+                Some((value, fetched)) => FetchOutcome::Stale {
+                    value: value.clone(),
+                    age_ms: now_ms.saturating_sub(fetched).max(0),
+                    reason: format!("offline: {detail}"),
+                },
+                None => err.outcome(now_ms),
+            },
+            other => other.outcome(now_ms),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum PageCount {
     Exact,
@@ -797,6 +1220,7 @@ enum ReadError {
     Transport(TransportError),
     Http(u16),
     Invalid(&'static str),
+    Deleted(String),
 }
 
 impl ReadError {
@@ -805,15 +1229,18 @@ impl ReadError {
             Self::Transport(err) => err.to_string(),
             Self::Http(status) => format!("Forgejo/Gitea API returned HTTP {status}"),
             Self::Invalid(kind) => format!("invalid Forgejo/Gitea response: {kind}"),
+            Self::Deleted(_) => {
+                "target is no longer visible in the selected Forgejo/Gitea scope".to_owned()
+            }
         }
     }
 
-    fn outcome<T>(self, target: &str, fetched_at_ms: i64) -> FetchOutcome<T> {
+    fn outcome<T>(self, fetched_at_ms: i64) -> FetchOutcome<T> {
         let message = self.message();
         match self {
             Self::Transport(err) => outcome_from_transport(err, fetched_at_ms),
-            Self::Http(404) => FetchOutcome::Deleted {
-                target: target.to_owned(),
+            Self::Deleted(target) => FetchOutcome::Deleted {
+                target,
                 message,
                 fetched_at_ms,
             },
@@ -931,7 +1358,58 @@ fn repository(v: &Value) -> Option<RepositoryRecord> {
     })
 }
 
-fn proposal(v: &Value) -> Option<ProposalRecord> {
+fn positive_u32(value: &str) -> Option<u32> {
+    let parsed = value.parse::<u32>().ok()?;
+    (parsed > 0 && value == parsed.to_string()).then_some(parsed)
+}
+
+fn positive_u64(value: &str) -> Option<u64> {
+    let parsed = value.parse::<u64>().ok()?;
+    (parsed > 0 && value == parsed.to_string()).then_some(parsed)
+}
+
+fn connector_record(raw_provider: Value, scope: &ConnectorScope) -> Option<ConnectorRecord> {
+    if !raw_provider.is_object() {
+        return None;
+    }
+    let number = raw_provider["number"].as_u64().filter(|n| *n != 0)?;
+    let state = field(&raw_provider, "state")
+        .filter(|s| !s.is_empty())
+        .map(|state| {
+            if state == "closed" && raw_provider["merged"].as_bool() == Some(true) {
+                "merged".to_owned()
+            } else {
+                state
+            }
+        });
+    let selected = scope.repository.as_deref()?;
+    let observed_repo = field(&raw_provider["base"]["repo"], "full_name")
+        .filter(|name| !name.is_empty() && name.contains('/'));
+    let repository = observed_repo.as_deref().unwrap_or(selected);
+    let moved = !selected.eq_ignore_ascii_case(repository);
+    let transferred = moved
+        && match (selected.split_once('/'), repository.split_once('/')) {
+            (Some((old_owner, _)), Some((new_owner, _))) => {
+                !old_owner.eq_ignore_ascii_case(new_owner)
+            }
+            _ => true,
+        };
+    Some(ConnectorRecord {
+        provider_id: number.to_string(),
+        kind: "pull_request".to_owned(),
+        number: Some(number),
+        title: field(&raw_provider, "title").filter(|s| !s.is_empty()),
+        state,
+        url: field(&raw_provider, "html_url").filter(|s| !s.is_empty()),
+        updated_at: field(&raw_provider, "updated_at").filter(|s| !s.is_empty()),
+        repository: Some(repository.to_owned()),
+        renamed_from: (moved && !transferred).then(|| selected.to_owned()),
+        transferred_from: transferred.then(|| selected.to_owned()),
+        raw_provider,
+    })
+}
+
+fn proposal(v: &Value, account: Option<AccountId>) -> Option<ProposalRecord> {
     let state = field(v, "state")?;
     let state = if state == "closed" && v["merged"].as_bool() == Some(true) {
         "merged".to_owned()
@@ -939,7 +1417,7 @@ fn proposal(v: &Value) -> Option<ProposalRecord> {
         state
     };
     Some(ProposalRecord {
-        account: None,
+        account,
         provider_id: v["id"].as_u64()?.to_string(),
         number: v["number"].as_u64()?,
         title: field(v, "title")?,

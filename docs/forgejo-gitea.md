@@ -27,20 +27,26 @@ or retried offline.
 
 ## Capabilities
 
-These entries describe host features, not the credentials or repository's
-permissions. For example, a host can support merging natively while branch
-protection prevents a particular PR from merging.
+`ForgejoConnector` implements `contract::Connector` with `id = "forgejo"` and
+reports a scope-bound `CapabilityReport`. Read capabilities require a matching
+host, account, and `owner/repository` scope; write capabilities additionally
+require an authenticated token and are preflight-checked through
+`CapabilityReport::preflight_action` before dispatch.
 
 | Capability | Forgejo | Gitea |
 | --- | --- | --- |
-| Repositories, pull requests, revisions | Native | Native |
-| Commit statuses, reviews, comments, inline comments | Native | Native |
-| Direct PR merge, labels | Native | Native |
-| Merge queue, pause, resume | Unsupported | Unsupported |
+| Read changes (repositories, pull requests, revisions) | Native | Native |
+| Checks (commit statuses), reviews, comments, inline comments | Native | Native |
+| Diff viewing and PR editing (`DiffAndEdit`, `OpenOrEditPr`) | Link-only | Link-only |
+| Comment, approve review, request changes, direct PR merge (when authenticated) | Native | Native |
+| Labels (`AddLabel`) | Unsupported | Unsupported |
+| Merge queue, pause, resume, change priority | Unsupported | Unsupported |
 
-The connector reports unsupported queue actions before dispatch.
-Neither forge provides a native merge queue; Supremal can still rehearse and
-judge the trunk locally. Direct PR merge is independent of a queue.
+Both `LinkOnly` and `Unsupported` capabilities are denied by `Connector::act`
+preflight before contacting the host. Write execution remains gated by the
+durable action pipeline and automation-stop fence. Neither forge provides a
+native merge queue; Supremal can still rehearse and judge the trunk locally.
+Direct PR merge is independent of a queue.
 
 ## Disposable integration tests
 

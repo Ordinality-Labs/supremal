@@ -26,15 +26,14 @@ pub use account::{
 };
 pub use azure_devops::AzureDevOpsConnector;
 pub use contract::{
-    ActionResult, CapabilityDenial, CapabilityEntry as ConnectorCapabilityEntry, CapabilityKind,
-    CapabilityReport, CapabilitySupport as ConnectorCapabilitySupport, ChangedPage, Connector,
-    ConnectorAction, ConnectorError, ConnectorIdentity, ConnectorRecord, ConnectorRegistry,
-    ConnectorScope, ListChangedRequest, RecordRef,
+    ActionResult, CapabilityDenial, CapabilityEntry, CapabilityKind, CapabilityReport,
+    CapabilitySupport, ChangedPage, Connector, ConnectorAction, ConnectorError, ConnectorIdentity,
+    ConnectorRecord, ConnectorRegistry, ConnectorScope, ListChangedRequest, RecordRef,
 };
 pub use forgejo::{
-    CapabilityEntry, CapabilitySupport, CommentRecord, CommentSide, CurlForgejoTransport,
-    ForgeFlavor, ForgejoConnector, ForgejoHttpResponse, ForgejoHttpTransport, HostCapabilities,
-    HostIdentity, RepositoryRecord, ReviewRecord, UnsupportedActionError, detect_flavor,
+    CommentRecord, CommentSide, CurlForgejoTransport, ForgeFlavor, ForgejoConnector,
+    ForgejoHttpResponse, ForgejoHttpTransport, HostIdentity, RepositoryRecord, ReviewRecord,
+    detect_flavor,
 };
 pub use github::{
     DEFAULT_GITHUB_HOST, GhCliAccountConfig, GhCliConfigTransport, GhCliTransport, GitHubConnector,

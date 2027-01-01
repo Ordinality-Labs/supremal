@@ -5,9 +5,8 @@ use forge_connect::azure_devops::{
     AzureCredential, AzureHttpResponse, AzureHttpTransport, AzureTokenProvider, CurlAzureTransport,
 };
 use forge_connect::{
-    ActionResult, AzureDevOpsConnector, CapabilityKind, Connector, ConnectorAction,
-    ConnectorCapabilitySupport, ConnectorScope, FetchOutcome, ListChangedRequest, RecordRef,
-    TransportError,
+    ActionResult, AzureDevOpsConnector, CapabilityKind, CapabilitySupport, Connector,
+    ConnectorAction, ConnectorScope, FetchOutcome, ListChangedRequest, RecordRef, TransportError,
 };
 use forge_core::action::{ActionKind, ActionTarget};
 use serde_json::{Value, json};
@@ -342,7 +341,7 @@ fn missing_login_and_unsupported_queue_never_dispatch_http() {
         .iter()
         .find(|entry| entry.capability == CapabilityKind::MergeQueue)
         .unwrap();
-    assert_eq!(queue.support, ConnectorCapabilitySupport::Unsupported);
+    assert_eq!(queue.support, CapabilitySupport::Unsupported);
     assert!(queue.reason.contains("rehearse"));
     for action_kind in [
         ActionKind::PauseQueue,
