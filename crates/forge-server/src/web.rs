@@ -1,7 +1,7 @@
 //! Embedded forge views and local repository management.
 
-use std::io::{self, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -363,8 +363,14 @@ impl WebServer {
     }
 
     fn handle(&self, mut stream: TcpStream) -> io::Result<()> {
+        let result = self.handle_inner(&mut stream);
+        finish_response(&mut stream);
+        result
+    }
+
+    fn handle_inner(&self, stream: &mut TcpStream) -> io::Result<()> {
         stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
-        let response = match Request::head(&mut stream) {
+        let response = match Request::head(stream) {
             Ok((request, buffered)) => match self.authorize(&request) {
                 Err(response) => response,
                 Ok(()) => {
@@ -378,7 +384,7 @@ impl WebServer {
                                 self.actions.as_ref(),
                                 db,
                                 &request,
-                                &mut stream,
+                                stream,
                                 buffered,
                             ),
                             None => Err(Fault::new(
@@ -388,8 +394,8 @@ impl WebServer {
                             )),
                         };
                         return match result {
-                            Ok((status, value)) => self.write_json(&mut stream, status, &value),
-                            Err(error) => self.write_json(&mut stream, error.status, &error.json()),
+                            Ok((status, value)) => self.write_json(stream, status, &value),
+                            Err(error) => self.write_json(stream, error.status, &error.json()),
                         };
                     }
                     if let Some(db) = &self.database
@@ -398,8 +404,8 @@ impl WebServer {
                         && path == "/api/v1/views/reviews"
                     {
                         return match live_reviews_json(db, self.actions.is_some()) {
-                            Ok(value) => self.write_json(&mut stream, 200, &value),
-                            Err(error) => self.write_json(&mut stream, error.status, &error.json()),
+                            Ok(value) => self.write_json(stream, 200, &value),
+                            Err(error) => self.write_json(stream, error.status, &error.json()),
                         };
                     }
                     if request.method == "GET" && path == "/api/v1/views/reviews/diff" {
@@ -407,8 +413,8 @@ impl WebServer {
                             live_review_diff_json(self.database.as_deref(), &params)
                         });
                         return match result {
-                            Ok(value) => self.write_json(&mut stream, 200, &value),
-                            Err(error) => self.write_json(&mut stream, error.status, &error.json()),
+                            Ok(value) => self.write_json(stream, 200, &value),
+                            Err(error) => self.write_json(stream, error.status, &error.json()),
                         };
                     }
                     if let Some(db) = &self.database
@@ -421,14 +427,12 @@ impl WebServer {
                                 "local",
                                 &request,
                                 Query::parse(query)?,
-                                || request.body(&mut stream, buffered),
+                                || request.body(stream, buffered),
                             )
                         });
                         return match result {
-                            Ok((status, value)) => http::json_reply(&mut stream, status, &value),
-                            Err(error) => {
-                                http::json_reply(&mut stream, error.status, &error.json())
-                            }
+                            Ok((status, value)) => http::json_reply(stream, status, &value),
+                            Err(error) => http::json_reply(stream, error.status, &error.json()),
                         };
                     }
                     self.view(&request)
@@ -588,6 +592,19 @@ const UNAUTHORIZED: Response<'static> = (
     "Open the Supremal URL printed at startup.",
     false,
 );
+
+fn finish_response(stream: &mut TcpStream) {
+    let _ = stream.shutdown(Shutdown::Write);
+    if stream.set_nonblocking(true).is_ok() {
+        let mut discard = [0u8; 1024];
+        for _ in 0..16 {
+            match stream.read(&mut discard) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }
+}
 
 fn live_reviews_json(db: &Path, actions_enabled: bool) -> http::Result<Value> {
     if !db.exists() {

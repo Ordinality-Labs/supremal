@@ -152,11 +152,8 @@ fn web_request(server: &WebServer, method: &str, path: &str, headers: &str, body
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
-        write!(
-            stream,
-            "{method} {path} HTTP/1.1\r\nHost: {address}\r\n{headers}\r\n{body}"
-        )
-        .unwrap();
+        let raw = format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\n{headers}\r\n{body}");
+        stream.write_all(raw.as_bytes()).unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         worker.join().unwrap();
