@@ -8,8 +8,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPOS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = SCOPED_RESULT_APPLICABILITY_SCHEMA_VERSION;
 
+pub(crate) const SCOPED_RESULT_APPLICABILITY_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
 const PUSH_SCHEMA_VERSION: u32 = 21;
@@ -499,6 +500,59 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             )?;
             tx.commit()
         }
+        SCOPED_RESULT_APPLICABILITY_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE check_input_declarations_v24 (
+                    provider TEXT NOT NULL DEFAULT '',
+                    instance TEXT NOT NULL DEFAULT '',
+                    repository TEXT NOT NULL DEFAULT '',
+                    check_name TEXT NOT NULL,
+                    declaration TEXT NOT NULL,
+                    history TEXT NOT NULL,
+                    reuse_enabled INTEGER NOT NULL DEFAULT 0 CHECK (reuse_enabled IN (0, 1)),
+                    PRIMARY KEY (provider, instance, repository, check_name)
+                );
+                INSERT OR REPLACE INTO check_input_declarations_v24
+                    (provider, instance, repository, check_name, declaration, history, reuse_enabled)
+                    SELECT '', '', '', check_name, declaration, history, 0
+                    FROM check_input_declarations;
+                DROP TABLE check_input_declarations;
+                ALTER TABLE check_input_declarations_v24 RENAME TO check_input_declarations;
+
+                CREATE TABLE result_reuse_log_v24 (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    provider TEXT NOT NULL DEFAULT '',
+                    instance TEXT NOT NULL DEFAULT '',
+                    repository TEXT NOT NULL DEFAULT '',
+                    check_name TEXT NOT NULL,
+                    source_result_id TEXT NOT NULL,
+                    verdict TEXT NOT NULL DEFAULT 'not-evaluated',
+                    source_tree TEXT NOT NULL,
+                    target_tree TEXT NOT NULL,
+                    base_commit TEXT NOT NULL DEFAULT '',
+                    workflow_digest TEXT NOT NULL DEFAULT '',
+                    environment TEXT NOT NULL DEFAULT '',
+                    reporter TEXT NOT NULL DEFAULT '',
+                    matched_inputs TEXT NOT NULL,
+                    recorded_at_ms INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO result_reuse_log_v24
+                    (seq, provider, instance, repository, check_name, source_result_id, verdict,
+                     source_tree, target_tree, base_commit, workflow_digest, environment, reporter,
+                     matched_inputs, recorded_at_ms)
+                    SELECT seq, '', '', '', check_name, source_result_id, 'not-evaluated',
+                           source_tree, target_tree, '', '', '', '', matched_inputs, 0
+                    FROM result_reuse_log;
+                DROP TABLE result_reuse_log;
+                ALTER TABLE result_reuse_log_v24 RENAME TO result_reuse_log;
+                CREATE INDEX idx_result_reuse_log_scope_check
+                    ON result_reuse_log (provider, instance, repository, check_name, seq);
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
+                PRAGMA user_version = 24;",
+            )?;
+            tx.commit()
+        }
         BUDGET_SCHEMA_VERSION => {
             let tx = conn.transaction()?;
             tx.execute_batch(
@@ -812,9 +866,19 @@ mod tests {
         .unwrap();
         drop(conn);
         let reader = crate::SqliteStore::open_readonly(&db).unwrap();
-        assert!(reader.check_input_declaration("lint").unwrap().is_none());
-        assert!(!reader.result_reuse_policy("lint").unwrap().enabled);
-        assert!(reader.result_reuse_log(None).unwrap().is_empty());
+        let scope = crate::ci_evidence::CiScope {
+            provider: "github",
+            instance: "github.com",
+            repository: "owner/repo",
+        };
+        assert!(
+            reader
+                .check_input_declaration(scope, "lint")
+                .unwrap()
+                .is_none()
+        );
+        assert!(!reader.result_reuse_policy(scope, "lint").unwrap().enabled);
+        assert!(reader.result_reuse_log(scope, None).unwrap().is_empty());
         assert_eq!(reader.schema_version().unwrap(), CI_EVIDENCE_SCHEMA_VERSION);
         drop(reader);
 
@@ -1210,6 +1274,87 @@ mod tests {
                 7
             );
         }
+        drop((store, backup));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_four_scopes_reuse_tables_backs_up_and_disables_legacy_reuse() {
+        let db = crate::tests::temp_db("migration-scoped-reuse");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=HOSTED_REPOS_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO check_input_declarations (check_name, declaration, history, reuse_enabled)
+             VALUES ('lint', '{\"check_name\":\"lint\",\"class\":\"composable\",\"paths\":[\"src/lib.rs\"]}', '[]', 1);
+             INSERT INTO result_reuse_log (check_name, source_result_id, source_tree, target_tree, matched_inputs)
+             VALUES ('lint', 'legacy-run', 'tree-a', 'tree-b', '[]');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let scope = crate::ci_evidence::CiScope {
+            provider: "github",
+            instance: "github.com",
+            repository: "owner/repo",
+        };
+        let reader = crate::SqliteStore::open_readonly(&db).unwrap();
+        assert_eq!(
+            reader.schema_version().unwrap(),
+            HOSTED_REPOS_SCHEMA_VERSION
+        );
+        assert!(
+            reader
+                .check_input_declaration(scope, "lint")
+                .unwrap()
+                .is_none()
+        );
+        assert!(!reader.result_reuse_policy(scope, "lint").unwrap().enabled);
+        assert!(reader.result_reuse_log(scope, None).unwrap().is_empty());
+        drop(reader);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let backup = Connection::open(backup_path_for(&db, HOSTED_REPOS_SCHEMA_VERSION)).unwrap();
+        assert_eq!(
+            read_user_version(&backup).unwrap(),
+            HOSTED_REPOS_SCHEMA_VERSION
+        );
+        let (provider, instance, repository, enabled): (String, String, String, bool) = store
+            .conn
+            .query_row(
+                "SELECT provider, instance, repository, reuse_enabled FROM check_input_declarations WHERE check_name = 'lint'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (provider.as_str(), instance.as_str(), repository.as_str()),
+            ("", "", "")
+        );
+        assert!(!enabled);
+        assert!(
+            store
+                .check_input_declaration(scope, "lint")
+                .unwrap()
+                .is_none()
+        );
+        assert!(!store.result_reuse_policy(scope, "lint").unwrap().enabled);
+        assert!(store.result_reuse_log(scope, None).unwrap().is_empty());
+        let legacy_source: String = store
+            .conn
+            .query_row(
+                "SELECT source_result_id FROM result_reuse_log WHERE check_name = 'lint'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_source, "legacy-run");
         drop((store, backup));
         crate::tests::cleanup(&db);
     }

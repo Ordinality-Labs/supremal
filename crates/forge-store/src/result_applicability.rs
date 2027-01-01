@@ -1,5 +1,7 @@
 //! Local declarations and append-only audit records for cross-tree CI reuse.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use forge_core::check_class::CheckClass;
 use forge_core::result_applicability::{
     Applicability, CandidateSpec, CheckInputDeclaration, DeclarationContradiction, HistoricalRun,
@@ -10,7 +12,8 @@ use forge_core::trunk::CheckVerdict;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
-use crate::{SqliteStore, StoreError, migrations::RESULT_APPLICABILITY_SCHEMA_VERSION};
+use crate::ci_evidence::CiScope;
+use crate::{SqliteStore, StoreError, migrations::SCOPED_RESULT_APPLICABILITY_SCHEMA_VERSION};
 
 #[derive(Debug)]
 pub enum SaveDeclarationError {
@@ -28,14 +31,18 @@ impl SqliteStore {
     /// Replacing a declaration or its evidence requires a new opt-in.
     pub fn save_check_input_declaration(
         &self,
+        scope: CiScope<'_>,
         declaration: &CheckInputDeclaration,
         history: &[HistoricalRun],
     ) -> Result<(), SaveDeclarationError> {
+        let [provider, instance, repository] =
+            scope.fields().map_err(SaveDeclarationError::Store)?;
         if let Err(contradiction) = verify_declaration_against_history(declaration, history) {
             self.conn
                 .execute(
-                    "UPDATE check_input_declarations SET reuse_enabled = 0 WHERE check_name = ?1",
-                    [&declaration.check_name],
+                    "UPDATE check_input_declarations SET reuse_enabled = 0
+                     WHERE provider = ?1 AND instance = ?2 AND repository = ?3 AND check_name = ?4",
+                    params![provider, instance, repository, declaration.check_name],
                 )
                 .map_err(|err| SaveDeclarationError::Store(err.into()))?;
             return Err(SaveDeclarationError::Contradiction(contradiction));
@@ -46,12 +53,16 @@ impl SqliteStore {
         let history: Vec<_> = history.iter().map(result_json).collect();
         self.conn
             .execute(
-                "INSERT INTO check_input_declarations (check_name, declaration, history)
-                    VALUES (?1, ?2, ?3)
-                 ON CONFLICT (check_name) DO UPDATE SET
+                "INSERT INTO check_input_declarations
+                    (provider, instance, repository, check_name, declaration, history)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (provider, instance, repository, check_name) DO UPDATE SET
                     declaration = excluded.declaration, history = excluded.history, reuse_enabled = 0
                  WHERE declaration != excluded.declaration OR history != excluded.history",
                 params![
+                    provider,
+                    instance,
+                    repository,
                     declaration.check_name,
                     declaration_json(declaration).to_string(),
                     json!(history).to_string()
@@ -63,15 +74,18 @@ impl SqliteStore {
 
     pub fn check_input_declaration(
         &self,
+        scope: CiScope<'_>,
         check_name: &str,
     ) -> Result<Option<CheckInputDeclaration>, StoreError> {
-        if self.schema_version()? < RESULT_APPLICABILITY_SCHEMA_VERSION {
+        let [provider, instance, repository] = scope.fields()?;
+        if self.schema_version()? < SCOPED_RESULT_APPLICABILITY_SCHEMA_VERSION {
             return Ok(None);
         }
         self.conn
             .query_row(
-                "SELECT declaration FROM check_input_declarations WHERE check_name = ?1",
-                [check_name],
+                "SELECT declaration FROM check_input_declarations
+                 WHERE provider = ?1 AND instance = ?2 AND repository = ?3 AND check_name = ?4",
+                params![provider, instance, repository, check_name],
                 |row| row.get::<_, String>(0),
             )
             .optional()?
@@ -79,15 +93,21 @@ impl SqliteStore {
             .transpose()
     }
 
-    pub fn result_reuse_policy(&self, check_name: &str) -> Result<ReusePolicy, StoreError> {
-        if self.schema_version()? < RESULT_APPLICABILITY_SCHEMA_VERSION {
+    pub fn result_reuse_policy(
+        &self,
+        scope: CiScope<'_>,
+        check_name: &str,
+    ) -> Result<ReusePolicy, StoreError> {
+        let [provider, instance, repository] = scope.fields()?;
+        if self.schema_version()? < SCOPED_RESULT_APPLICABILITY_SCHEMA_VERSION {
             return Ok(ReusePolicy::default());
         }
         let enabled = self
             .conn
             .query_row(
-                "SELECT reuse_enabled FROM check_input_declarations WHERE check_name = ?1",
-                [check_name],
+                "SELECT reuse_enabled FROM check_input_declarations
+                 WHERE provider = ?1 AND instance = ?2 AND repository = ?3 AND check_name = ?4",
+                params![provider, instance, repository, check_name],
                 |row| row.get(0),
             )
             .optional()?
@@ -97,12 +117,37 @@ impl SqliteStore {
 
     pub fn set_result_reuse_policy(
         &self,
+        scope: CiScope<'_>,
         check_name: &str,
         policy: ReusePolicy,
     ) -> Result<(), StoreError> {
+        let [provider, instance, repository] = scope.fields()?;
+        if policy.enabled {
+            let Some(stored) = self.stored_declaration(scope, check_name)? else {
+                return Err(invalid("no input declaration for this check"));
+            };
+            if stored.declaration.class != CheckClass::Composable {
+                return Err(invalid(
+                    "cross-tree reuse requires a composable check declaration",
+                ));
+            }
+            if stored.declaration.inputs().next().is_none() {
+                return Err(invalid(
+                    "cross-tree reuse requires at least one declared input",
+                ));
+            }
+            let proof = verify_declaration_against_history(&stored.declaration, &stored.history)
+                .map_err(|err| invalid(&err.to_string()))?;
+            if !proof.has_verified_workflows() {
+                return Err(invalid(
+                    "cross-tree reuse requires passing historical evidence across at least two distinct trees for a workflow",
+                ));
+            }
+        }
         let changed = self.conn.execute(
-            "UPDATE check_input_declarations SET reuse_enabled = ?2 WHERE check_name = ?1",
-            params![check_name, policy.enabled],
+            "UPDATE check_input_declarations SET reuse_enabled = ?5
+             WHERE provider = ?1 AND instance = ?2 AND repository = ?3 AND check_name = ?4",
+            params![provider, instance, repository, check_name, policy.enabled],
         )?;
         if changed == 0 {
             return Err(invalid("no input declaration for this check"));
@@ -110,14 +155,39 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Evaluate result applicability without mutating the store or appending audit rows.
     pub fn explain_result(
         &self,
+        scope: CiScope<'_>,
         result: &ResultBinding,
         candidate: &CandidateSpec,
     ) -> Result<Applicability, StoreError> {
+        self.evaluate_result(scope, result, candidate, |_| Ok(()))
+    }
+
+    /// Evaluate result applicability and durably record any cross-tree reuse audit entry.
+    pub fn record_result_reuse(
+        &self,
+        scope: CiScope<'_>,
+        result: &ResultBinding,
+        candidate: &CandidateSpec,
+    ) -> Result<Applicability, StoreError> {
+        self.evaluate_result(scope, result, candidate, |entry| {
+            self.append_result_reuse(scope, entry)
+        })
+    }
+
+    fn evaluate_result(
+        &self,
+        scope: CiScope<'_>,
+        result: &ResultBinding,
+        candidate: &CandidateSpec,
+        append_log: impl FnOnce(&ReuseLogEntry) -> Result<(), StoreError>,
+    ) -> Result<Applicability, StoreError> {
+        scope.fields()?;
         let stored = match result.scope.check_name.as_deref() {
             Some(check) if Some(check) == candidate.check_name.as_deref() => {
-                self.stored_declaration(check)?
+                self.stored_declaration(scope, check)?
             }
             _ => None,
         };
@@ -126,24 +196,24 @@ impl SqliteStore {
         };
         let proof = verify_declaration_against_history(&stored.declaration, &stored.history)
             .map_err(|err| invalid(&err.to_string()))?;
-        compare_result(result, candidate, Some(&proof), stored.policy, |entry| {
-            self.append_result_reuse(entry)
-        })
+        compare_result(result, candidate, Some(&proof), stored.policy, append_log)
     }
 
     fn stored_declaration(
         &self,
+        scope: CiScope<'_>,
         check_name: &str,
     ) -> Result<Option<StoredDeclaration>, StoreError> {
-        if self.schema_version()? < RESULT_APPLICABILITY_SCHEMA_VERSION {
+        let [provider, instance, repository] = scope.fields()?;
+        if self.schema_version()? < SCOPED_RESULT_APPLICABILITY_SCHEMA_VERSION {
             return Ok(None);
         }
         let Some((declaration, history, enabled)) = self
             .conn
             .query_row(
                 "SELECT declaration, history, reuse_enabled FROM check_input_declarations
-                    WHERE check_name = ?1",
-                [check_name],
+                    WHERE provider = ?1 AND instance = ?2 AND repository = ?3 AND check_name = ?4",
+                params![provider, instance, repository, check_name],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -163,17 +233,34 @@ impl SqliteStore {
         }))
     }
 
-    fn append_result_reuse(&self, entry: &ReuseLogEntry) -> Result<(), StoreError> {
+    fn append_result_reuse(
+        &self,
+        scope: CiScope<'_>,
+        entry: &ReuseLogEntry,
+    ) -> Result<(), StoreError> {
+        let [provider, instance, repository] = scope.fields()?;
+        let recorded_at_ms = entry.recorded_at_ms.unwrap_or_else(now_ms);
         self.conn.execute(
             "INSERT INTO result_reuse_log
-                (check_name, source_result_id, source_tree, target_tree, matched_inputs)
-                VALUES (?1, ?2, ?3, ?4, ?5)",
+                (provider, instance, repository, check_name, source_result_id, verdict,
+                 source_tree, target_tree, base_commit, workflow_digest, environment, reporter,
+                 matched_inputs, recorded_at_ms)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
+                provider,
+                instance,
+                repository,
                 entry.check_name,
                 entry.source_result_id,
+                verdict_name(entry.verdict),
                 entry.source_tree,
                 entry.target_tree,
-                fingerprints_json(&entry.matched_inputs).to_string()
+                entry.base_commit,
+                entry.workflow_digest,
+                entry.environment,
+                entry.reporter,
+                fingerprints_json(&entry.matched_inputs).to_string(),
+                recorded_at_ms,
             ],
         )?;
         Ok(())
@@ -181,27 +268,61 @@ impl SqliteStore {
 
     pub fn result_reuse_log(
         &self,
+        scope: CiScope<'_>,
         check_name: Option<&str>,
     ) -> Result<Vec<ReuseLogEntry>, StoreError> {
-        if self.schema_version()? < RESULT_APPLICABILITY_SCHEMA_VERSION {
+        let [provider, instance, repository] = scope.fields()?;
+        if self.schema_version()? < SCOPED_RESULT_APPLICABILITY_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
         let mut statement = self.conn.prepare(
-            "SELECT check_name, source_result_id, source_tree, target_tree, matched_inputs
-                FROM result_reuse_log WHERE ?1 IS NULL OR check_name = ?1 ORDER BY seq",
+            "SELECT check_name, source_result_id, verdict, source_tree, target_tree,
+                    base_commit, workflow_digest, environment, reporter, matched_inputs,
+                    recorded_at_ms
+                FROM result_reuse_log
+                WHERE provider = ?1 AND instance = ?2 AND repository = ?3
+                  AND (?4 IS NULL OR check_name = ?4)
+                ORDER BY seq",
         )?;
-        let mut rows = statement.query([check_name])?;
+        let mut rows = statement.query(params![provider, instance, repository, check_name])?;
         let mut entries = Vec::new();
         while let Some(row) = rows.next()? {
             entries.push(ReuseLogEntry {
                 check_name: row.get(0)?,
                 source_result_id: row.get(1)?,
-                source_tree: row.get(2)?,
-                target_tree: row.get(3)?,
-                matched_inputs: parse_fingerprints(&parse_json(&row.get::<_, String>(4)?)?)?,
+                verdict: parse_verdict(&row.get::<_, String>(2)?)?,
+                source_tree: row.get(3)?,
+                target_tree: row.get(4)?,
+                base_commit: row.get(5)?,
+                workflow_digest: row.get(6)?,
+                environment: row.get(7)?,
+                reporter: row.get(8)?,
+                matched_inputs: parse_fingerprints(&parse_json(&row.get::<_, String>(9)?)?)?,
+                recorded_at_ms: Some(row.get(10)?),
             });
         }
         Ok(entries)
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "Wall clock adapter for durable cross-tree reuse audit timestamps"
+)]
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+fn parse_verdict(value: &str) -> Result<CheckVerdict, StoreError> {
+    match value {
+        "pass" => Ok(CheckVerdict::Pass),
+        "fail" => Ok(CheckVerdict::Fail),
+        "not-evaluated" => Ok(CheckVerdict::NotEvaluated),
+        _ => Err(invalid("expected verdict: pass, fail, or not-evaluated")),
     }
 }
 
@@ -358,9 +479,15 @@ pub fn reuse_entry_json(entry: &ReuseLogEntry) -> Value {
     json!({
         "check_name": entry.check_name,
         "source_result_id": entry.source_result_id,
+        "verdict": verdict_name(entry.verdict),
         "source_tree": entry.source_tree,
         "target_tree": entry.target_tree,
+        "base_commit": entry.base_commit,
+        "workflow_digest": entry.workflow_digest,
+        "environment": entry.environment,
+        "reporter": entry.reporter,
         "matched_inputs": fingerprints_json(&entry.matched_inputs),
+        "recorded_at_ms": entry.recorded_at_ms,
     })
 }
 
@@ -384,6 +511,18 @@ fn invalid(message: &str) -> StoreError {
 mod tests {
     use super::*;
 
+    const SCOPE: CiScope<'static> = CiScope {
+        provider: "github",
+        instance: "github.com",
+        repository: "owner/repo",
+    };
+
+    const OTHER_SCOPE: CiScope<'static> = CiScope {
+        provider: "github",
+        instance: "github.com",
+        repository: "owner/other",
+    };
+
     fn pass(tree: &str) -> ResultBinding {
         parse_result(&json!({
             "id": format!("run-{tree}"), "verdict": "pass", "tree": tree,
@@ -403,90 +542,211 @@ mod tests {
         }))
         .unwrap();
         let result = pass("a");
+        let second_pass = pass("a2");
         let candidate = pass("b").scope;
-        let history = std::slice::from_ref(&result);
-        assert!(store.check_input_declaration("lint").unwrap().is_none());
-        assert!(!store.result_reuse_policy("lint").unwrap().enabled);
-        assert!(store.result_reuse_log(None).unwrap().is_empty());
+        let history = [result.clone(), second_pass];
         assert!(
             store
-                .set_result_reuse_policy("lint", ReusePolicy { enabled: true })
+                .check_input_declaration(SCOPE, "lint")
+                .unwrap()
+                .is_none()
+        );
+        assert!(!store.result_reuse_policy(SCOPE, "lint").unwrap().enabled);
+        assert!(store.result_reuse_log(SCOPE, None).unwrap().is_empty());
+        assert!(
+            store
+                .set_result_reuse_policy(SCOPE, "lint", ReusePolicy { enabled: true })
                 .is_err()
         );
         store
-            .save_check_input_declaration(&declaration, history)
+            .save_check_input_declaration(SCOPE, &declaration, &history)
             .unwrap();
         assert_eq!(
-            store.check_input_declaration("lint").unwrap(),
+            store.check_input_declaration(SCOPE, "lint").unwrap(),
             Some(declaration.clone())
         );
+        assert!(
+            store
+                .check_input_declaration(OTHER_SCOPE, "lint")
+                .unwrap()
+                .is_none()
+        );
         assert!(matches!(
-            store.explain_result(&result, &candidate).unwrap(),
+            store.explain_result(SCOPE, &result, &candidate).unwrap(),
             Applicability::Stale { .. }
         ));
         store
-            .set_result_reuse_policy("lint", ReusePolicy { enabled: true })
+            .set_result_reuse_policy(SCOPE, "lint", ReusePolicy { enabled: true })
             .unwrap();
         store
-            .save_check_input_declaration(&declaration, history)
+            .save_check_input_declaration(SCOPE, &declaration, &history)
             .unwrap();
         for _ in 0..2 {
             assert_eq!(
-                store.explain_result(&result, &candidate).unwrap(),
+                store
+                    .record_result_reuse(SCOPE, &result, &candidate)
+                    .unwrap(),
                 Applicability::Applies {
-                    reused_across_trees: true
+                    verdict: CheckVerdict::Pass,
+                    reused_across_trees: true,
                 }
             );
         }
         drop(store);
 
         let reader = SqliteStore::open_readonly(&db).unwrap();
-        assert!(reader.result_reuse_policy("lint").unwrap().enabled);
-        let entries = reader.result_reuse_log(Some("lint")).unwrap();
-        assert_eq!(
-            entries,
-            vec![
-                ReuseLogEntry {
-                    check_name: "lint".into(),
-                    source_result_id: "run-a".into(),
-                    source_tree: "a".into(),
-                    target_tree: "b".into(),
-                    matched_inputs: result.scope.inputs.clone(),
-                };
-                2
-            ]
+        assert!(reader.result_reuse_policy(SCOPE, "lint").unwrap().enabled);
+        assert!(
+            !reader
+                .result_reuse_policy(OTHER_SCOPE, "lint")
+                .unwrap()
+                .enabled
         );
-        assert!(reader.result_reuse_log(Some("another")).unwrap().is_empty());
-        assert!(reader.explain_result(&result, &candidate).is_err());
-        assert_eq!(reader.result_reuse_log(None).unwrap(), entries);
+        let entries = reader.result_reuse_log(SCOPE, Some("lint")).unwrap();
+        assert_eq!(entries.len(), 2);
+        for entry in &entries {
+            assert_eq!(entry.check_name, "lint");
+            assert_eq!(entry.source_result_id, "run-a");
+            assert_eq!(entry.verdict, CheckVerdict::Pass);
+            assert_eq!(entry.source_tree, "a");
+            assert_eq!(entry.target_tree, "b");
+            assert_eq!(entry.base_commit, "base");
+            assert_eq!(entry.workflow_digest, "workflow");
+            assert_eq!(entry.environment, "linux");
+            assert_eq!(entry.reporter, "runner");
+            assert_eq!(entry.matched_inputs, result.scope.inputs);
+            assert!(entry.recorded_at_ms.is_some_and(|ms| ms > 0));
+        }
+        assert!(
+            reader
+                .result_reuse_log(SCOPE, Some("another"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            reader
+                .result_reuse_log(OTHER_SCOPE, None)
+                .unwrap()
+                .is_empty()
+        );
+        // Read-only explain succeeds without writing duplicate audit entries.
+        assert_eq!(
+            reader.explain_result(SCOPE, &result, &candidate).unwrap(),
+            Applicability::Applies {
+                verdict: CheckVerdict::Pass,
+                reused_across_trees: true,
+            }
+        );
+        // Recording reuse on a read-only handle fails and leaves the log unchanged.
+        assert!(
+            reader
+                .record_result_reuse(SCOPE, &result, &candidate)
+                .is_err()
+        );
+        assert_eq!(reader.result_reuse_log(SCOPE, None).unwrap(), entries);
         drop(reader);
 
         let store = SqliteStore::open(&db).unwrap();
-        let new_history = [result.clone(), pass("c")];
+        let new_history = [result.clone(), pass("c"), pass("c2")];
         store
-            .save_check_input_declaration(&declaration, &new_history)
+            .save_check_input_declaration(SCOPE, &declaration, &new_history)
             .unwrap();
-        assert!(!store.result_reuse_policy("lint").unwrap().enabled);
+        assert!(!store.result_reuse_policy(SCOPE, "lint").unwrap().enabled);
         store
-            .set_result_reuse_policy("lint", ReusePolicy { enabled: true })
+            .set_result_reuse_policy(SCOPE, "lint", ReusePolicy { enabled: true })
             .unwrap();
         let contradictory_run = ResultBinding {
             verdict: CheckVerdict::Fail,
             ..pass("d")
         };
-        let Err(SaveDeclarationError::Contradiction(example)) =
-            store.save_check_input_declaration(&declaration, &[result.clone(), contradictory_run])
-        else {
+        let Err(SaveDeclarationError::Contradiction(example)) = store.save_check_input_declaration(
+            SCOPE,
+            &declaration,
+            &[result.clone(), contradictory_run],
+        ) else {
             panic!("contradiction was not rejected")
         };
         assert_eq!(example.first.id, "run-a");
         assert_eq!(example.second.id, "run-d");
-        assert!(!store.result_reuse_policy("lint").unwrap().enabled);
+        assert!(!store.result_reuse_policy(SCOPE, "lint").unwrap().enabled);
         assert!(matches!(
-            store.explain_result(&result, &candidate).unwrap(),
+            store.explain_result(SCOPE, &result, &candidate).unwrap(),
             Applicability::Stale { .. }
         ));
-        assert_eq!(store.result_reuse_log(None).unwrap(), entries);
+        assert_eq!(store.result_reuse_log(SCOPE, None).unwrap(), entries);
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn set_result_reuse_policy_rejects_ineligible_declarations_and_isolates_repos() {
+        let db = crate::tests::temp_db("result-reuse-eligibility");
+        let store = SqliteStore::open(&db).unwrap();
+        let two_passes = [pass("a"), pass("b")];
+
+        // Non-composable declaration cannot enable reuse.
+        let non_composable = parse_declaration(&json!({
+            "check_name": "lint", "class": "whole-tree", "paths": ["src/lib.rs"],
+        }))
+        .unwrap();
+        store
+            .save_check_input_declaration(SCOPE, &non_composable, &two_passes)
+            .unwrap();
+        assert!(
+            store
+                .set_result_reuse_policy(SCOPE, "lint", ReusePolicy { enabled: true })
+                .is_err()
+        );
+
+        // Empty inputs cannot enable reuse.
+        let empty_inputs = parse_declaration(&json!({
+            "check_name": "lint", "class": "composable",
+        }))
+        .unwrap();
+        store
+            .save_check_input_declaration(SCOPE, &empty_inputs, &two_passes)
+            .unwrap();
+        assert!(
+            store
+                .set_result_reuse_policy(SCOPE, "lint", ReusePolicy { enabled: true })
+                .is_err()
+        );
+
+        // Single-tree history cannot enable reuse.
+        let valid = parse_declaration(&json!({
+            "check_name": "lint", "class": "composable", "paths": ["src/lib.rs"],
+        }))
+        .unwrap();
+        store
+            .save_check_input_declaration(SCOPE, &valid, &[pass("a")])
+            .unwrap();
+        assert!(
+            store
+                .set_result_reuse_policy(SCOPE, "lint", ReusePolicy { enabled: true })
+                .is_err()
+        );
+
+        // Two distinct passing trees allows enabling in SCOPE without leaking to OTHER_SCOPE.
+        store
+            .save_check_input_declaration(SCOPE, &valid, &two_passes)
+            .unwrap();
+        store
+            .set_result_reuse_policy(SCOPE, "lint", ReusePolicy { enabled: true })
+            .unwrap();
+        assert!(store.result_reuse_policy(SCOPE, "lint").unwrap().enabled);
+        assert!(
+            !store
+                .result_reuse_policy(OTHER_SCOPE, "lint")
+                .unwrap()
+                .enabled
+        );
+        assert!(matches!(
+            store
+                .explain_result(OTHER_SCOPE, &pass("a"), &pass("c").scope)
+                .unwrap(),
+            Applicability::Stale { .. }
+        ));
+
         drop(store);
         crate::tests::cleanup(&db);
     }

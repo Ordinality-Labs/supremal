@@ -115,25 +115,47 @@ pub enum UnknownReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Applicability {
-    Applies { reused_across_trees: bool },
-    Stale { reasons: Vec<StaleReason> },
-    CannotTell { reasons: Vec<UnknownReason> },
+    Applies {
+        verdict: CheckVerdict,
+        reused_across_trees: bool,
+    },
+    Stale {
+        reasons: Vec<StaleReason>,
+    },
+    CannotTell {
+        reasons: Vec<UnknownReason>,
+    },
 }
 
 impl Applicability {
     pub const fn satisfies_rule(&self) -> bool {
-        matches!(self, Self::Applies { .. })
+        matches!(
+            self,
+            Self::Applies {
+                verdict: CheckVerdict::Pass,
+                ..
+            }
+        )
     }
 
     pub fn explain(&self) -> String {
         match self {
             Self::Applies {
+                verdict: CheckVerdict::Pass,
                 reused_across_trees,
             } => String::from(if *reused_across_trees {
                 "Applies (reused across trees with identical declared inputs)"
             } else {
                 "Applies"
             }),
+            Self::Applies {
+                verdict: CheckVerdict::Fail,
+                ..
+            } => String::from("Applies (failing verdict; does not satisfy rule)"),
+            Self::Applies {
+                verdict: CheckVerdict::NotEvaluated,
+                ..
+            } => String::from("Applies (not evaluated; does not satisfy rule)"),
             Self::Stale { reasons } => {
                 let mut explanation = String::from("Stale:");
                 for reason in reasons {
@@ -251,6 +273,10 @@ pub struct VerifiedDeclaration<'a> {
 }
 
 impl VerifiedDeclaration<'_> {
+    pub fn has_verified_workflows(&self) -> bool {
+        !self.verified_workflows.is_empty()
+    }
+
     fn covers_workflow(&self, digest: Option<&String>) -> bool {
         known(digest).is_some_and(|digest| self.verified_workflows.contains(digest))
     }
@@ -261,7 +287,8 @@ pub fn verify_declaration_against_history<'a>(
     history: &'a [HistoricalRun],
 ) -> Result<VerifiedDeclaration<'a>, DeclarationContradiction> {
     let keys: Vec<_> = declaration.inputs().collect();
-    let mut seen = BTreeMap::<(&str, Vec<&str>), &HistoricalRun>::new();
+    let mut seen = BTreeMap::<(&str, &str, &str, &str, Vec<&str>), &HistoricalRun>::new();
+    let mut passing_trees = BTreeMap::<&str, BTreeSet<&str>>::new();
     for run in history {
         if !run.scope.reporter_trusted
             || run.verdict == CheckVerdict::NotEvaluated
@@ -269,7 +296,19 @@ pub fn verify_declaration_against_history<'a>(
         {
             continue;
         }
+        let Some(tree) = known(run.scope.tree.as_ref()) else {
+            continue;
+        };
         let Some(workflow) = known(run.scope.workflow_digest.as_ref()) else {
+            continue;
+        };
+        let Some(environment) = known(run.scope.environment.as_ref()) else {
+            continue;
+        };
+        let Some(base_commit) = known(run.scope.base_commit.as_ref()) else {
+            continue;
+        };
+        let Some(reporter) = known(run.scope.reporter.as_ref()) else {
             continue;
         };
         let Some(values) = keys
@@ -279,7 +318,7 @@ pub fn verify_declaration_against_history<'a>(
         else {
             continue;
         };
-        match seen.entry((workflow, values)) {
+        match seen.entry((workflow, environment, base_commit, reporter, values)) {
             alloc::collections::btree_map::Entry::Occupied(first) => {
                 if first.get().verdict != run.verdict {
                     return Err(DeclarationContradiction {
@@ -292,10 +331,17 @@ pub fn verify_declaration_against_history<'a>(
                 entry.insert(run);
             }
         }
+        if run.verdict == CheckVerdict::Pass {
+            passing_trees.entry(workflow).or_default().insert(tree);
+        }
     }
+    let verified_workflows = passing_trees
+        .into_iter()
+        .filter_map(|(workflow, trees)| (trees.len() >= 2).then_some(workflow))
+        .collect();
     Ok(VerifiedDeclaration {
         declaration,
-        verified_workflows: seen.into_keys().map(|(workflow, _)| workflow).collect(),
+        verified_workflows,
     })
 }
 
@@ -308,9 +354,15 @@ pub struct ReusePolicy {
 pub struct ReuseLogEntry {
     pub check_name: String,
     pub source_result_id: String,
+    pub verdict: CheckVerdict,
     pub source_tree: String,
     pub target_tree: String,
+    pub base_commit: String,
+    pub workflow_digest: String,
+    pub environment: String,
+    pub reporter: String,
     pub matched_inputs: InputFingerprints,
+    pub recorded_at_ms: Option<i64>,
 }
 
 /// A cross-tree result cannot be returned as applicable unless its audit entry is recorded.
@@ -407,6 +459,7 @@ fn compare(
         .flat_map(CheckInputDeclaration::inputs)
         .collect();
     let may_reuse = policy.enabled
+        && result.verdict == CheckVerdict::Pass
         && declaration.is_some_and(|decl| decl.class == CheckClass::Composable)
         && !inputs.is_empty()
         && cross_tree
@@ -444,14 +497,30 @@ fn compare(
                 .collect();
             return (
                 Applicability::Applies {
+                    verdict: result.verdict,
                     reused_across_trees: true,
                 },
                 Some(ReuseLogEntry {
                     check_name: declaration.check_name.clone(),
                     source_result_id: result.id.clone(),
+                    verdict: result.verdict,
                     source_tree: tree.recorded,
                     target_tree: tree.candidate,
+                    base_commit: recorded
+                        .base_commit
+                        .clone()
+                        .expect("reuse requires base_commit"),
+                    workflow_digest: recorded
+                        .workflow_digest
+                        .clone()
+                        .expect("reuse requires workflow_digest"),
+                    environment: recorded
+                        .environment
+                        .clone()
+                        .expect("reuse requires environment"),
+                    reporter: recorded.reporter.clone().expect("reuse requires reporter"),
                     matched_inputs,
+                    recorded_at_ms: None,
                 }),
             );
         }
@@ -459,6 +528,7 @@ fn compare(
     if stale.is_empty() {
         (
             Applicability::Applies {
+                verdict: result.verdict,
                 reused_across_trees: false,
             },
             None,
@@ -598,7 +668,8 @@ mod tests {
         assert_eq!(
             check(&result.scope),
             Applicability::Applies {
-                reused_across_trees: false
+                verdict: CheckVerdict::Pass,
+                reused_across_trees: false,
             }
         );
         assert!(check(&result.scope).satisfies_rule());
@@ -649,10 +720,11 @@ mod tests {
     #[test]
     fn enabled_verified_composable_reuse_requires_known_identical_inputs_and_an_audit() {
         let result = run("a", CheckVerdict::Pass);
+        let second_pass = run("p2", CheckVerdict::Pass);
+        let history = [result.clone(), second_pass];
         let mut candidate = run("b", CheckVerdict::Pass).scope;
         let decl = declaration();
-        let proof =
-            verify_declaration_against_history(&decl, core::slice::from_ref(&result)).unwrap();
+        let proof = verify_declaration_against_history(&decl, &history).unwrap();
         let decide = |candidate: &CandidateSpec,
                       proof: Option<&VerifiedDeclaration<'_>>,
                       policy,
@@ -686,8 +758,7 @@ mod tests {
                 class,
                 ..decl.clone()
             };
-            let proof =
-                verify_declaration_against_history(&decl, core::slice::from_ref(&result)).unwrap();
+            let proof = verify_declaration_against_history(&decl, &history).unwrap();
             assert!(matches!(
                 decide(&candidate, Some(&proof), ENABLED, &mut log),
                 Applicability::Stale { .. }
@@ -704,7 +775,8 @@ mod tests {
         assert_eq!(
             decide(&candidate, Some(&proof), ENABLED, &mut log),
             Applicability::Applies {
-                reused_across_trees: true
+                verdict: CheckVerdict::Pass,
+                reused_across_trees: true,
             }
         );
         assert_eq!(
@@ -712,9 +784,15 @@ mod tests {
             vec![ReuseLogEntry {
                 check_name: "lint".into(),
                 source_result_id: "run-a".into(),
+                verdict: CheckVerdict::Pass,
                 source_tree: "a".into(),
                 target_tree: "b".into(),
+                base_commit: "base".into(),
+                workflow_digest: "digest".into(),
+                environment: "linux".into(),
+                reporter: "runner".into(),
                 matched_inputs: result.scope.inputs.clone(),
+                recorded_at_ms: None,
             }]
         );
         assert_eq!(
@@ -762,11 +840,14 @@ mod tests {
         let old = run("old", CheckVerdict::Fail);
         let mut result = run("a", CheckVerdict::Pass);
         result.scope.workflow_digest = Some("new-digest".into());
+        let mut second = run("a2", CheckVerdict::Pass);
+        second.scope.workflow_digest = Some("new-digest".into());
         let mut candidate = result.scope.clone();
         candidate.tree = Some("b".into());
 
         let old_proof =
             verify_declaration_against_history(&decl, core::slice::from_ref(&old)).unwrap();
+        assert!(!old_proof.has_verified_workflows());
         assert!(matches!(
             compare_result(
                 &result,
@@ -779,15 +860,33 @@ mod tests {
             Applicability::Stale { .. }
         ));
 
-        let history = [old, result.clone()];
+        let single_tree_history = [old.clone(), result.clone()];
+        let single_tree_proof =
+            verify_declaration_against_history(&decl, &single_tree_history).unwrap();
+        assert!(!single_tree_proof.has_verified_workflows());
+        assert!(matches!(
+            compare_result(
+                &result,
+                &candidate,
+                Some(&single_tree_proof),
+                ENABLED,
+                |_| -> Result<(), ()> { panic!("a single tree must not authorize reuse") }
+            )
+            .unwrap(),
+            Applicability::Stale { .. }
+        ));
+
+        let history = [old, result.clone(), second];
         let proof = verify_declaration_against_history(&decl, &history).unwrap();
+        assert!(proof.has_verified_workflows());
         assert_eq!(
             compare_result(&result, &candidate, Some(&proof), ENABLED, |_| Ok::<_, ()>(
                 ()
             ))
             .unwrap(),
             Applicability::Applies {
-                reused_across_trees: true
+                verdict: CheckVerdict::Pass,
+                reused_across_trees: true,
             }
         );
     }
@@ -796,6 +895,7 @@ mod tests {
     fn untrusted_history_neither_authorizes_reuse_nor_contradicts_a_declaration() {
         let decl = declaration();
         let result = run("a", CheckVerdict::Pass);
+        let second = run("a2", CheckVerdict::Pass);
         let candidate = run("b", CheckVerdict::Pass).scope;
         let mut untrusted = run("untrusted", CheckVerdict::Fail);
         untrusted.scope.reporter_trusted = false;
@@ -814,7 +914,7 @@ mod tests {
             Applicability::Stale { .. }
         ));
 
-        let history = [result.clone(), untrusted];
+        let history = [result.clone(), second, untrusted];
         let proof = verify_declaration_against_history(&decl, &history).unwrap();
         assert_eq!(
             compare_result(&result, &candidate, Some(&proof), ENABLED, |_| Ok::<_, ()>(
@@ -822,9 +922,86 @@ mod tests {
             ))
             .unwrap(),
             Applicability::Applies {
-                reused_across_trees: true
+                verdict: CheckVerdict::Pass,
+                reused_across_trees: true,
             }
         );
+    }
+
+    #[test]
+    fn failing_verdict_never_satisfies_rule_or_reuses_across_trees() {
+        let decl = declaration();
+        let pass_a = run("a", CheckVerdict::Pass);
+        let pass_b = run("b", CheckVerdict::Pass);
+        let history = [pass_a, pass_b];
+        let proof = verify_declaration_against_history(&decl, &history).unwrap();
+
+        let failing = run("a", CheckVerdict::Fail);
+        let exact = compare_result(
+            &failing,
+            &failing.scope,
+            Some(&proof),
+            ENABLED,
+            |_| -> Result<(), ()> { panic!("exact failing verdict must not be logged") },
+        )
+        .unwrap();
+        assert_eq!(
+            exact,
+            Applicability::Applies {
+                verdict: CheckVerdict::Fail,
+                reused_across_trees: false,
+            }
+        );
+        assert!(!exact.satisfies_rule());
+        assert!(exact.explain().contains("failing verdict"));
+
+        let candidate = run("c", CheckVerdict::Pass).scope;
+        let cross_tree = compare_result(
+            &failing,
+            &candidate,
+            Some(&proof),
+            ENABLED,
+            |_| -> Result<(), ()> { panic!("failing verdict must not reuse across trees") },
+        )
+        .unwrap();
+        assert!(!cross_tree.satisfies_rule());
+        assert!(matches!(cross_tree, Applicability::Stale { .. }));
+    }
+
+    #[test]
+    fn history_keys_by_full_binding_context_and_requires_two_distinct_passing_trees() {
+        let decl = declaration();
+        let linux_pass_a = run("a", CheckVerdict::Pass);
+        let mut linux_pass_a_dup = run("a", CheckVerdict::Pass);
+        linux_pass_a_dup.id = "run-a-2".into();
+        let mut macos_fail_b = run("b", CheckVerdict::Fail);
+        macos_fail_b.scope.environment = Some("macos".into());
+        let mut other_base_fail_c = run("c", CheckVerdict::Fail);
+        other_base_fail_c.scope.base_commit = Some("other-base".into());
+        let mut other_reporter_fail_d = run("d", CheckVerdict::Fail);
+        other_reporter_fail_d.scope.reporter = Some("other-runner".into());
+        let mut empty_tree_pass = run("e", CheckVerdict::Pass);
+        empty_tree_pass.scope.tree = Some("   ".into());
+
+        // Different environment/base/reporter with identical declared inputs must not contradict.
+        // Duplicate tree "a" and blank tree "   " do not count as a second distinct passing tree.
+        let single_tree_history = [
+            linux_pass_a.clone(),
+            linux_pass_a_dup,
+            macos_fail_b.clone(),
+            other_base_fail_c,
+            other_reporter_fail_d,
+            empty_tree_pass,
+        ];
+        let proof = verify_declaration_against_history(&decl, &single_tree_history).unwrap();
+        assert!(!proof.has_verified_workflows());
+
+        // Adding a second distinct passing tree authorizes the workflow while keeping cross-env
+        // failures non-contradictory.
+        let linux_pass_e = run("e", CheckVerdict::Pass);
+        let two_tree_history = [linux_pass_a, linux_pass_e, macos_fail_b];
+        let proof = verify_declaration_against_history(&decl, &two_tree_history).unwrap();
+        assert!(proof.has_verified_workflows());
     }
 
     #[test]

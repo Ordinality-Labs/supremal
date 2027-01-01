@@ -13,7 +13,7 @@ pub struct CiScope<'a> {
 }
 
 impl<'a> CiScope<'a> {
-    fn fields(self) -> Result<[&'a str; 3], StoreError> {
+    pub(crate) fn fields(self) -> Result<[&'a str; 3], StoreError> {
         let fields = [self.provider, self.instance, self.repository];
         if fields.iter().any(|field| field.trim().is_empty()) {
             return Err(StoreError::InvalidInput(
