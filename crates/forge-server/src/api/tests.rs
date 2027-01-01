@@ -818,3 +818,114 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
 }
+
+struct OfflineToggleMock {
+    sends: Arc<AtomicUsize>,
+    offline: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ActionTransport for OfflineToggleMock {
+    fn read_revision(&self, _: &str, _: &str) -> std::result::Result<String, TransportError> {
+        if self.offline.load(Ordering::Relaxed) {
+            return Err(TransportError::Offline("host unreachable".into()));
+        }
+        Ok("head".into())
+    }
+
+    fn read_effect_applied(&self, _: &ActionPreview) -> std::result::Result<bool, TransportError> {
+        Ok(self.sends.load(Ordering::Relaxed) > 0)
+    }
+
+    fn send(
+        &self,
+        _: &ActionPreview,
+        dispatch: Dispatch<'_>,
+    ) -> std::result::Result<String, TransportError> {
+        dispatch.start(|| {
+            self.sends.fetch_add(1, Ordering::Relaxed);
+            Ok("confirmed".into())
+        })
+    }
+}
+
+#[test]
+fn offline_action_returns_non_retryable_503_and_does_not_send_when_online_retry_arrives() {
+    let db = Database::new();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let offline = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let server = Server::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        Some(actions::Actions::new(
+            ActionIdentity {
+                actor: "bot".into(),
+                account: "login".into(),
+            },
+            Box::new(OfflineToggleMock {
+                sends: Arc::clone(&sends),
+                offline: Arc::clone(&offline),
+            }),
+        )),
+    )
+    .unwrap();
+
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    forge_connect::action::ActionPipeline::new(&mut store, &Mock(Arc::clone(&sends)))
+        .create_grant(
+            &Grant {
+                id: "grant".into(),
+                actor: "bot".into(),
+                repository: "org/repo".into(),
+                max_class: ActionClass::A1,
+                kinds: vec![ActionKind::AddLabel],
+                expires_at_ms: i64::MAX,
+                rate_limit_count: 3,
+                rate_limit_window_ms: 60000,
+                issued_by: "alice".into(),
+                issued_by_role: ActorRole::Human,
+            },
+            claims::now_ms(),
+        )
+        .unwrap();
+    drop(store);
+
+    let post = |key: &str, body: &Value| {
+        let body = body.to_string();
+        request(
+            &server,
+            &format!(
+                "{}Idempotency-Key: {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                head(&server, "POST", "/api/v1/actions"),
+                body.len()
+            ),
+        )
+    };
+    let input = json!({
+        "kind": "add_label",
+        "repository": "org/repo",
+        "subject": "pull/42",
+        "expected_revision": "head",
+        "label": "ready",
+        "grant_id": "grant"
+    });
+
+    let first = post("offline-key", &input);
+    assert_eq!(first.0, 503, "{}", first.2);
+    let fault: Value = serde_json::from_str(&first.2).unwrap();
+    assert_eq!(fault["error"]["code"], "action_offline");
+    assert_eq!(fault["error"]["retryable"], false);
+    assert_eq!(sends.load(Ordering::Relaxed), 0);
+
+    // Host comes back online: retrying with the same Idempotency-Key must not send.
+    offline.store(false, Ordering::Relaxed);
+    let retry = post("offline-key", &input);
+    assert_eq!(retry, first);
+    assert_eq!(sends.load(Ordering::Relaxed), 0);
+
+    let store = SqliteStore::open(&db.0).unwrap();
+    let stored = store
+        .get_action_by_idempotency_key("offline-key")
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, "refused");
+}

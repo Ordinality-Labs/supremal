@@ -679,7 +679,7 @@ impl GitHubPrLabelTransport for GhCliTransport {
                 TransportError::Offline("could not invoke gh for the repair label".to_owned())
             })
         })?;
-        let (status, _) = dispatch.wait_for_child(child)?;
+        let (status, _, _) = dispatch.wait_for_child(child)?;
         if !status.success() {
             return Err(TransportError::Failed(
                 "GitHub did not confirm the repair label".to_owned(),
@@ -737,7 +737,7 @@ impl GraphQlTransport for GhCliTransport {
     }
 }
 
-fn is_offline_message(message: &str) -> bool {
+pub(crate) fn is_offline_message(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("no such host")
         || lower.contains("failed to connect")

@@ -9,7 +9,7 @@ use forge_connect::action::{
     GhCliActionTransport, GitHubSubject,
 };
 use forge_core::account::AccountId;
-use forge_core::action::{ActionActors, ActionState};
+use forge_core::action::{ActionActors, ActionDenial, ActionState};
 use forge_store::profile::Profile;
 use forge_store::{ActionRecord, SqliteStore};
 use serde_json::{Value, json};
@@ -222,6 +222,11 @@ fn result(record: &ActionRecord) -> Result<(u16, Value)> {
     match ActionState::parse(&record.state) {
         Some(ActionState::Confirmed) => {
             Ok((200, views::envelope("actions", true, action_json(record))))
+        }
+        Some(ActionState::Refused)
+            if record.outcome.as_deref() == Some(ActionDenial::Offline.reason()) =>
+        {
+            Err(Fault::new(503, "action_offline", ActionDenial::Offline.reason()).non_retryable())
         }
         Some(ActionState::Refused | ActionState::Superseded) => Err(Fault::new(
             403,

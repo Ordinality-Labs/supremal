@@ -10,8 +10,8 @@ use forge_connect::action::{
     Dispatch, GitHubSubject,
 };
 use forge_core::action::{
-    ActionActors, ActionKind, ActionPreview, ActionState, ActorRole, Grant, GrantError,
-    HumanApproval,
+    ActionActors, ActionDenial, ActionKind, ActionPreview, ActionState, ActorRole, Grant,
+    GrantError, HumanApproval,
 };
 use forge_store::SqliteStore;
 
@@ -137,10 +137,15 @@ struct Host {
     fail_send: Cell<Option<bool>>,
     fail_read_back: Cell<bool>,
     deny_permission: Cell<bool>,
+    offline_permission: Cell<bool>,
+    offline_revision: Cell<bool>,
 }
 
 impl ActionTransport for Host {
     fn read_revision(&self, _: &str, _: &str) -> Result<String, TransportError> {
+        if self.offline_revision.get() {
+            return Err(TransportError::Offline("host unreachable".to_owned()));
+        }
         if self.deny_permission.get() {
             return Err(TransportError::Failed("revision access revoked".to_owned()));
         }
@@ -180,6 +185,9 @@ impl ActionTransport for Host {
     }
 
     fn permission_allowed(&self, _: &ActionPreview) -> Result<bool, TransportError> {
+        if self.offline_permission.get() {
+            return Err(TransportError::Offline("host unreachable".to_owned()));
+        }
         Ok(!self.deny_permission.get())
     }
 }
@@ -684,5 +692,98 @@ fn branch_push_requires_a_grant_and_supersedes_when_the_head_moves() {
     host.revision_changed.set(false);
     let req = request("rehearsed-push", ActionKind::PushBranch);
     assert_eq!(execute(&mut store, &host, &req), ActionState::Confirmed);
+    assert_eq!(host.sends.get(), 1);
+}
+
+#[test]
+fn offline_pre_send_checks_refuse_without_queueing_and_never_send_on_retry() {
+    for phase in ["permission_allowed", "read_revision"] {
+        let db = Database::new();
+        let mut store = db.open();
+        let host = Host::default();
+        install(&mut store, &host);
+        host.offline_permission.set(phase == "permission_allowed");
+        host.offline_revision.set(phase == "read_revision");
+
+        let req = request(&format!("offline-{phase}"), ActionKind::AddLabel);
+        let record = ActionPipeline::new(&mut store, &host)
+            .execute(&req, conditions)
+            .unwrap();
+        assert_eq!(record.state, "refused", "{phase}");
+        assert_eq!(
+            record.outcome.as_deref(),
+            Some(ActionDenial::Offline.reason()),
+            "{phase}"
+        );
+        assert_eq!(host.sends.get(), 0, "{phase}");
+
+        let log = store.list_action_log(&req.id).unwrap();
+        assert_eq!(
+            log.iter()
+                .map(|event| event.entry.state.as_str())
+                .collect::<Vec<_>>(),
+            ["drafted", "previewed", "approved", "refused"],
+            "{phase}"
+        );
+        assert_eq!(
+            log.last().unwrap().entry.detail,
+            ActionDenial::Offline.reason(),
+            "{phase}"
+        );
+        for event in &log {
+            assert_eq!(event.entry.initiator, "person");
+            assert_eq!(event.entry.agent.as_deref(), Some("agent"));
+            assert_eq!(event.entry.executor, "local-process");
+            assert_eq!(event.entry.account, "github-login");
+            assert_eq!(event.entry.grant_id.as_deref(), Some("grant"));
+        }
+
+        // Connectivity returns: retrying with the same idempotency key must not send.
+        host.offline_permission.set(false);
+        host.offline_revision.set(false);
+        let retried = ActionPipeline::new(&mut store, &host)
+            .execute(&req, conditions)
+            .unwrap();
+        assert_eq!(retried.state, "refused", "{phase}");
+        assert_eq!(
+            retried.outcome.as_deref(),
+            Some(ActionDenial::Offline.reason()),
+            "{phase}"
+        );
+        assert_eq!(host.sends.get(), 0, "{phase}");
+        assert!(host.labels.borrow().is_empty(), "{phase}");
+    }
+}
+
+#[test]
+fn offline_retry_recheck_from_not_sent_refuses_without_second_send() {
+    let db = Database::new();
+    let mut store = db.open();
+    let host = Host::default();
+    install(&mut store, &host);
+    let req = request("offline-not-sent-retry", ActionKind::AddLabel);
+    host.fail_send.set(Some(false));
+
+    let record = ActionPipeline::new(&mut store, &host)
+        .execute(&req, |preview| {
+            host.offline_revision.set(host.sends.get() == 1);
+            conditions(preview)
+        })
+        .unwrap();
+    assert_eq!(record.state, "refused");
+    assert_eq!(
+        record.outcome.as_deref(),
+        Some(ActionDenial::Offline.reason())
+    );
+    assert_eq!(host.sends.get(), 1);
+    assert_eq!(host.reads.get(), 1);
+
+    // Even when connectivity returns, retrying the refused intent must not send again.
+    host.offline_revision.set(false);
+    host.fail_send.set(None);
+    let retried = ActionPipeline::new(&mut store, &host)
+        .execute(&req, conditions)
+        .unwrap();
+    assert_eq!(retried.state, "refused");
     assert_eq!(host.sends.get(), 1);
 }

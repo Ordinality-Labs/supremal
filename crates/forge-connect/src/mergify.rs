@@ -171,7 +171,7 @@ impl CurlMergifyQueuePauseTransport {
         let child = dispatch.start(|| {
             start_queue_request(method, url, version, body, &self.application_key, "30")
         })?;
-        let (status, stdout) = dispatch.wait_for_child(child)?;
+        let (status, stdout, _) = dispatch.wait_for_child(child)?;
         queue_response(method, status, stdout)
     }
 }

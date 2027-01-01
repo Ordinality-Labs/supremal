@@ -7,7 +7,7 @@ use forge_store::{ActionRecord, SqliteStore};
 use serde_json::Value;
 
 use crate::TransportError;
-use crate::github::GhCliTransport;
+use crate::github::{GhCliTransport, is_offline_message};
 
 use super::{
     ActionConditions, ActionError, ActionPipeline, ActionRequest, ActionTransport, Dispatch,
@@ -201,7 +201,7 @@ impl ActionTransport for RefreshTransport<'_> {
                 .spawn()
                 .map_err(|_| failed("could not run refresh push"))
         })?;
-        let (status, _) = dispatch.wait_for_child(child)?;
+        let (status, _, _) = dispatch.wait_for_child(child)?;
         if !status.success() {
             return Err(failed("refresh push was not confirmed"));
         }
@@ -299,7 +299,7 @@ impl GhCliActionTransport {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         Ok(command)
     }
 }
@@ -358,8 +358,8 @@ impl ActionTransport for GhCliActionTransport {
         let mut command = self.command("POST", &endpoint)?;
         command.args(["--raw-field", &format!("labels[]={}", preview.effect)]);
         let child = dispatch.start(|| spawn(&mut command))?;
-        let (status, stdout) = dispatch.wait_for_child(child)?;
-        let result = parse_response(status, &stdout)?;
+        let (status, stdout, stderr) = dispatch.wait_for_child(child)?;
+        let result = parse_response(status, &stdout, &stderr)?;
         let labels = result
             .as_array()
             .ok_or_else(|| failed("invalid GitHub labels response"))?;
@@ -438,14 +438,20 @@ fn gh_response(child: std::process::Child) -> Result<Value, TransportError> {
     let result = child
         .wait_with_output()
         .map_err(|_| failed("could not wait for gh"))?;
-    parse_response(result.status, &result.stdout)
+    parse_response(result.status, &result.stdout, &result.stderr)
 }
 
 fn parse_response(
     status: std::process::ExitStatus,
     stdout: &[u8],
+    stderr: &[u8],
 ) -> Result<Value, TransportError> {
     if !status.success() {
+        if is_offline_message(&String::from_utf8_lossy(stderr)) {
+            return Err(TransportError::Offline(
+                "gh could not connect to GitHub".to_owned(),
+            ));
+        }
         return Err(failed("gh api request failed"));
     }
     serde_json::from_slice(stdout).map_err(|_| failed("invalid JSON from gh api"))
@@ -488,5 +494,40 @@ mod tests {
         assert!(transport.label_endpoint(&preview).is_err());
         assert!(repository("owner/../user").is_err());
         assert!(subject("issue/0").is_err());
+    }
+
+    #[test]
+    fn parse_response_classifies_offline_stderr_as_offline_error() {
+        #[cfg(unix)]
+        let failing_status = {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(1 << 8)
+        };
+        #[cfg(windows)]
+        let failing_status = {
+            use std::os::windows::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(1)
+        };
+
+        for stderr in [
+            b"error connecting to api.github.com: lookup api.github.com: no such host".as_slice(),
+            b"dial tcp: lookup api.github.com: temporary failure in name resolution".as_slice(),
+            b"Get \"https://api.github.com/repos/o/r\": network is unreachable".as_slice(),
+            b"failed to connect to github.com port 443".as_slice(),
+            b"request timed out".as_slice(),
+        ] {
+            let err = parse_response(failing_status, b"", stderr).unwrap_err();
+            assert!(
+                matches!(err, TransportError::Offline(_)),
+                "expected Offline for stderr {:?}, got {err:?}",
+                String::from_utf8_lossy(stderr)
+            );
+        }
+
+        let err = parse_response(failing_status, b"", b"gh: Not Found (HTTP 404)").unwrap_err();
+        assert!(
+            matches!(err, TransportError::Failed(_)),
+            "expected Failed for HTTP 404 stderr, got {err:?}"
+        );
     }
 }

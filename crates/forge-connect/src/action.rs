@@ -50,14 +50,22 @@ impl<'a> Dispatch<'a> {
     pub(crate) fn wait_for_child(
         &self,
         mut child: Child,
-    ) -> Result<(ExitStatus, Vec<u8>), TransportError> {
+    ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), TransportError> {
         let error = || TransportError::Failed("dispatched request outcome unconfirmed".to_owned());
         let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
         std::thread::scope(|scope| {
-            let read = scope.spawn(move || {
+            let read_stdout = scope.spawn(move || {
                 let mut bytes = Vec::new();
                 if let Some(mut stdout) = stdout {
                     stdout.read_to_end(&mut bytes)?;
+                }
+                Ok::<_, std::io::Error>(bytes)
+            });
+            let read_stderr = scope.spawn(move || {
+                let mut bytes = Vec::new();
+                if let Some(mut stderr) = stderr {
+                    stderr.read_to_end(&mut bytes)?;
                 }
                 Ok::<_, std::io::Error>(bytes)
             });
@@ -76,8 +84,15 @@ impl<'a> Dispatch<'a> {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }?;
-            let bytes = read.join().map_err(|_| error())?.map_err(|_| error())?;
-            Ok((status, bytes))
+            let stdout_bytes = read_stdout
+                .join()
+                .map_err(|_| error())?
+                .map_err(|_| error())?;
+            let stderr_bytes = read_stderr
+                .join()
+                .map_err(|_| error())?
+                .map_err(|_| error())?;
+            Ok((status, stdout_bytes, stderr_bytes))
         })
     }
 }
@@ -305,19 +320,47 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
                     if state == ActionState::NotSent && !self.can_retry(request)? {
                         break;
                     }
-                    if !self.transport.permission_allowed(preview)? {
-                        self.transition(
-                            request,
-                            state,
-                            ActionState::Superseded,
-                            ActionDenial::Permission.reason(),
-                            conditions(preview)?.now_ms,
-                        )?;
-                        break;
+                    match self.transport.permission_allowed(preview) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            self.transition(
+                                request,
+                                state,
+                                ActionState::Superseded,
+                                ActionDenial::Permission.reason(),
+                                conditions(preview)?.now_ms,
+                            )?;
+                            break;
+                        }
+                        Err(TransportError::Offline(_)) => {
+                            self.transition(
+                                request,
+                                state,
+                                ActionState::Refused,
+                                ActionDenial::Offline.reason(),
+                                conditions(preview)?.now_ms,
+                            )?;
+                            break;
+                        }
+                        Err(error) => return Err(error.into()),
                     }
-                    let revision = self
+                    let revision = match self
                         .transport
-                        .read_revision(&preview.target.repository, &preview.target.subject)?;
+                        .read_revision(&preview.target.repository, &preview.target.subject)
+                    {
+                        Ok(revision) => revision,
+                        Err(TransportError::Offline(_)) => {
+                            self.transition(
+                                request,
+                                state,
+                                ActionState::Refused,
+                                ActionDenial::Offline.reason(),
+                                conditions(preview)?.now_ms,
+                            )?;
+                            break;
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
                     let live = conditions(preview)?;
                     match self.authorize(request, &live, Some(&revision))? {
                         Authorization::Allowed => {

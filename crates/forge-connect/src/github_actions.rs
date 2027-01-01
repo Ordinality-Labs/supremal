@@ -222,7 +222,7 @@ impl GhCliActionsTransport {
                 .write_all(&bytes)
                 .map_err(|err| TransportError::Failed(format!("could not write body: {err}")))?;
         }
-        let (status, stdout) = dispatch.wait_for_child(child)?;
+        let (status, stdout, _) = dispatch.wait_for_child(child)?;
         if !status.success() {
             return Err(TransportError::Failed(format!(
                 "gh api POST {endpoint} exited with {status}"

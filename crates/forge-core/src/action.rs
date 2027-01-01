@@ -207,10 +207,16 @@ impl ActionState {
             (self, next),
             (Self::Drafted, Self::Previewed)
                 | (Self::Previewed, Self::Approved | Self::Refused)
-                | (Self::Approved, Self::Sending | Self::Superseded)
+                | (
+                    Self::Approved,
+                    Self::Sending | Self::Superseded | Self::Refused
+                )
                 | (Self::Sending, Self::Confirmed | Self::Unconfirmed)
                 | (Self::Unconfirmed, Self::Confirmed | Self::NotSent)
-                | (Self::NotSent, Self::Sending | Self::Superseded)
+                | (
+                    Self::NotSent,
+                    Self::Sending | Self::Superseded | Self::Refused
+                )
         )
     }
 }
@@ -226,6 +232,7 @@ pub enum ActionDenial {
     Permission,
     Policy,
     Revision,
+    Offline,
 }
 
 impl ActionDenial {
@@ -240,6 +247,7 @@ impl ActionDenial {
             Self::Permission => "live permission denied",
             Self::Policy => "policy disallows the action",
             Self::Revision => "target revision changed",
+            Self::Offline => "host is offline; writes are refused and cannot be queued",
         }
     }
 }
@@ -320,5 +328,23 @@ pub fn authorize_and_recheck(
         Some(reason) if current_revision.is_some() => Authorization::Superseded(reason),
         Some(reason) => Authorization::Refused(reason),
         None => Authorization::Allowed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ActionDenial, ActionState};
+
+    #[test]
+    fn approved_and_not_sent_can_transition_to_refused() {
+        assert!(ActionState::Approved.can_transition_to(ActionState::Refused));
+        assert!(ActionState::NotSent.can_transition_to(ActionState::Refused));
+        assert!(!ActionState::Refused.can_transition_to(ActionState::Sending));
+        assert!(!ActionState::Refused.can_transition_to(ActionState::Approved));
+    }
+
+    #[test]
+    fn offline_denial_has_non_empty_reason() {
+        assert!(!ActionDenial::Offline.reason().trim().is_empty());
     }
 }
