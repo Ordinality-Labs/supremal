@@ -76,6 +76,7 @@ impl ClaimStore {
         delegation.validate_issue(issuer, now_ms)?;
         let mut delegation = delegation.clone();
         delegation.work.repository = delegation.work.normalized_repository();
+        delegation.work.target = delegation.work.normalized_target();
         if tx.execute(
             "INSERT INTO delegations
              (id, agent, scope, repository, target, issued_by, issued_at_ms, expires_at_ms, max_attempts)
@@ -116,8 +117,10 @@ impl ClaimStore {
         }
         let mut work = work.clone();
         work.repository = work.normalized_repository();
+        work.target = work.normalized_target();
         let record = read_delegation(&tx, delegation_id)?;
         let record = record.as_ref().map(|r| (&r.delegation, r.attempts_used));
+        let expires_at_ms = expiry.min(authorize_agent(actor, &work, record, now)?);
         let held = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM claims WHERE scope = ?1 AND repository = ?2
              AND target = ?3 AND expires_at_ms > ?4
@@ -147,7 +150,6 @@ impl ClaimStore {
                 (0, 0)
             };
         check_claim_limits(work.scope, held, active_repairs, attempts)?;
-        let expires_at_ms = expiry.min(authorize_agent(actor, &work, record, now)?);
         tx.execute(
             "INSERT INTO claims (scope, repository, target, owner, owner_role, delegation_id,
              expires_at_ms, heartbeat_at_ms) VALUES (?1, ?2, ?3, ?4, 'agent', ?5, ?6, ?7)",
@@ -554,6 +556,95 @@ mod tests {
         assert!(matches!(
             store.claim(a, &upper, &da, 10, || 6),
             Err(ClaimError::Refused(Refusal::IncidentAttemptLimit))
+        ));
+    }
+
+    #[test]
+    fn target_spellings_share_an_incident_lock_and_attempt_budget() {
+        let temp = TestDb::new("claim-target-case");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let upper = work(Scope::Incident, " INC-42 ");
+        let lower = work(Scope::Incident, "inc-42");
+        let a = agent("a");
+        let b = agent("b");
+        let da = issue(&mut store, a, &upper, 3);
+        let db = issue(&mut store, b, &lower, 3);
+        assert_eq!(
+            store.delegation(&da).unwrap().unwrap().delegation.work,
+            lower
+        );
+        let first = store.claim(a, &lower, &da, 10, || 1).unwrap();
+        assert_eq!(first.work, lower);
+        assert!(matches!(
+            store.claim(b, &upper, &db, 10, || 2),
+            Err(ClaimError::Refused(Refusal::Held))
+        ));
+        store.release(a, first.id, || 3).unwrap();
+        let second = store.claim(b, &upper, &db, 10, || 4).unwrap();
+        assert_eq!(second.work, lower);
+        store.release(b, second.id, || 5).unwrap();
+        assert!(matches!(
+            store.claim(a, &upper, &da, 10, || 6),
+            Err(ClaimError::Refused(Refusal::IncidentAttemptLimit))
+        ));
+    }
+
+    #[test]
+    fn delegation_refusals_precede_lock_and_limit_refusals() {
+        let temp = TestDb::new("claim-auth-first");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let target = work(Scope::Incident, "inc-99");
+        let owner = agent("a");
+        let intruder = agent("intruder");
+        let da = issue(&mut store, owner, &target, 3);
+        let mut expired = delegation(intruder, &target, 2);
+        expired.id = "expired-intruder".into();
+        expired.expires_at_ms = 5;
+        store.issue_delegation(HUMAN, &expired, || 0).unwrap();
+        let mut exhausted = delegation(intruder, &target, 1);
+        exhausted.id = "exhausted-intruder".into();
+        store.issue_delegation(HUMAN, &exhausted, || 0).unwrap();
+
+        // First claim held by owner: unauthorized callers must not observe Refusal::Held.
+        let first = store.claim(owner, &target, &da, 10, || 1).unwrap();
+        assert!(matches!(
+            store.claim(intruder, &target, "missing", 10, || 2),
+            Err(ClaimError::Refused(Refusal::DelegationRequired))
+        ));
+        assert!(matches!(
+            store.claim(intruder, &target, &da, 10, || 2),
+            Err(ClaimError::Refused(Refusal::DelegationMismatch))
+        ));
+        assert!(matches!(
+            store.claim(intruder, &target, &expired.id, 10, || 5),
+            Err(ClaimError::Refused(Refusal::DelegationExpired))
+        ));
+        store.release(owner, first.id, || 6).unwrap();
+
+        // Exhaust intruder's delegation and the incident's two-attempt budget.
+        let second = store
+            .claim(intruder, &target, &exhausted.id, 10, || 7)
+            .unwrap();
+        store.release(intruder, second.id, || 8).unwrap();
+        assert!(matches!(
+            store.claim(intruder, &target, "missing", 10, || 9),
+            Err(ClaimError::Refused(Refusal::DelegationRequired))
+        ));
+        assert!(matches!(
+            store.claim(intruder, &target, &exhausted.id, 10, || 9),
+            Err(ClaimError::Refused(Refusal::DelegationExhausted))
+        ));
+
+        // Fill concurrent repair limit (3 active incidents): unauthorized caller gets DelegationRequired.
+        for n in 1..=3 {
+            let incident = work(Scope::Incident, &format!("concurrent-{n}"));
+            let id = issue(&mut store, owner, &incident, 1);
+            store.claim(owner, &incident, &id, 50, || 10).unwrap();
+        }
+        let fourth = work(Scope::Incident, "concurrent-4");
+        assert!(matches!(
+            store.claim(intruder, &fourth, "missing", 10, || 11),
+            Err(ClaimError::Refused(Refusal::DelegationRequired))
         ));
     }
 
