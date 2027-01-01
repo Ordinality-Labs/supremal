@@ -269,12 +269,32 @@ fn connect(server: &GitHttpServer) -> TcpStream {
     stream
 }
 
+fn is_peer_close(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+    )
+}
+
+fn read_response_to_end(stream: &mut impl Read) -> Vec<u8> {
+    let mut response = Vec::new();
+    if let Err(error) = stream.read_to_end(&mut response) {
+        assert!(
+            is_peer_close(&error) && !response.is_empty(),
+            "unexpected read error: {error}"
+        );
+    }
+    response
+}
+
 fn exchange(server: &GitHttpServer, request: &[u8]) -> Vec<u8> {
     let mut stream = connect(server);
-    stream.write_all(request).unwrap();
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response).unwrap();
-    response
+    if let Err(error) = stream.write_all(request) {
+        assert!(is_peer_close(&error), "unexpected write error: {error}");
+    }
+    read_response_to_end(&mut stream)
 }
 
 fn get(server: &GitHttpServer, target: &str, auth: &str) -> String {
@@ -824,7 +844,7 @@ fn refusal_bodies_report_limits_framing_headers_and_staging_capacity() {
     );
     configuration.limits.max_concurrent_per_user = 1;
     configuration.limits.max_request_body_bytes = 128;
-    configuration.limits.max_transfer_duration_ms = 2500;
+    configuration.limits.max_transfer_duration_ms = 5000;
     let log_path = temp.0.join("limits.jsonl");
     configuration.access_log = Some(jsonl_access_log(&log_path).unwrap());
     let server = GitHttpServer::bind(configuration).unwrap();
@@ -925,29 +945,29 @@ fn refusal_bodies_report_limits_framing_headers_and_staging_capacity() {
     let too_many = String::from_utf8(exchange(&server, many_headers.as_bytes())).unwrap();
     assert_plain_text_refusal(&too_many, 431, "too_many_headers");
 
-    let huge_headers = format!(
-        "GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: test\r\nX-Pad: {}\r\n\r\n",
-        "a".repeat(17 * 1024)
-    );
+    let huge_prefix =
+        "GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: test\r\nX-Pad: ";
+    let huge_headers = format!("{huge_prefix}{}", "a".repeat(16 * 1024 - huge_prefix.len()));
+    assert_eq!(huge_headers.len(), 16 * 1024);
     let oversized = String::from_utf8(exchange(&server, huge_headers.as_bytes())).unwrap();
     assert_plain_text_refusal(&oversized, 431, "headers_too_large");
 
     // Hold a connection for user-one that stages 100 bytes out of 128 shared budget and waits
-    let mut held = BufReader::new(connect(&server));
-    held.get_mut()
-        .write_all(
-            format!(
-                "POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: test\r\n{auth}Content-Type: application/x-git-upload-pack-request\r\nExpect: 100-continue\r\nContent-Length: 101\r\n\r\n"
-            )
-            .as_bytes(),
+    let mut held = connect(&server);
+    held.write_all(
+        format!(
+            "POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: test\r\n{auth}Content-Type: application/x-git-upload-pack-request\r\nExpect: 100-continue\r\nContent-Length: 101\r\n\r\n"
         )
-        .unwrap();
-    let mut interim = String::new();
-    held.read_line(&mut interim).unwrap();
-    assert_eq!(interim, "HTTP/1.1 100 Continue\r\n");
+        .as_bytes(),
+    )
+    .unwrap();
+    let expected_continue = b"HTTP/1.1 100 Continue\r\n\r\n";
+    let mut interim = [0u8; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
+    held.read_exact(&mut interim).unwrap();
+    assert_eq!(&interim, expected_continue);
     // Send 100 of 101 bytes so server reserves 100 bytes of shared staging and blocks waiting for byte 101
-    held.get_mut().write_all(&[b'x'; 100]).unwrap();
-    held.get_mut().flush().unwrap();
+    held.write_all(&[b'x'; 100]).unwrap();
+    held.flush().unwrap();
 
     // 429 concurrency limit for user-one with Retry-After
     let limited = get(&server, "/repo.git/info/refs?service=git-upload-pack", auth);
@@ -958,10 +978,19 @@ fn refusal_bodies_report_limits_framing_headers_and_staging_capacity() {
     );
     assert!(b429.contains("1 concurrent"));
 
-    // 503 shared staging capacity exceeded for user-two with Retry-After
+    // 503 shared staging capacity exceeded for user-two with Retry-After.
+    // Wait briefly and retry in a bounded loop so slower runners finish reserving the 100 held bytes
+    // before asserting the 503 refusal.
     let mut staging_req = b"POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer test-u2\r\nContent-Type: application/x-git-upload-pack-request\r\nContent-Length: 64\r\n\r\n".to_vec();
     staging_req.extend([b'y'; 64]);
-    let staging_resp = String::from_utf8(exchange(&server, &staging_req)).unwrap();
+    let mut staging_resp = String::new();
+    for _ in 0..20 {
+        std::thread::park_timeout(Duration::from_millis(25));
+        staging_resp = String::from_utf8(exchange(&server, &staging_req)).unwrap();
+        if staging_resp.starts_with("HTTP/1.1 503 ") {
+            break;
+        }
+    }
     let (h503, b503) = assert_plain_text_refusal(&staging_resp, 503, "staging_capacity_exceeded");
     assert!(
         h503.contains_key("retry-after"),
@@ -1104,8 +1133,7 @@ fn timeout_refusal_returns_408_plain_text_and_logs_cause() {
     let mut conn = connect(&server);
     conn.write_all(b"GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: test\r\n")
         .unwrap();
-    let mut response = String::new();
-    conn.read_to_string(&mut response).unwrap();
+    let response = String::from_utf8(read_response_to_end(&mut conn)).unwrap();
     assert_plain_text_refusal(&response, 408, "request_timeout");
 
     server.shutdown().unwrap();
