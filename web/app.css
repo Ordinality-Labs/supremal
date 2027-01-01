@@ -199,6 +199,8 @@ dd { margin: 0; }
 }
 #command-palette::backdrop { background: rgb(0 0 0 / 65%); }
 #command-palette label { display: block; margin-block: var(--space-2); }
+#command-palette label.command-toggle { display: flex; align-items: center; gap: var(--space-2); min-height: 2.75rem; cursor: pointer; }
+#character-shortcuts { width: 1.5rem; height: 1.5rem; flex-shrink: 0; margin: 0; cursor: pointer; }
 #command-search {
   width: 100%;
   min-width: 0;
@@ -230,7 +232,7 @@ dd { margin: 0; }
 
 .review-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
 .review-controls label, .review-controls select { max-inline-size: 100%; min-inline-size: 0; }
-.review-controls select { font: inherit; }
+.review-controls select { font: inherit; min-height: 2.75rem; padding: var(--space-1) var(--space-3); border: 1px solid var(--border); border-radius: var(--corner); color: var(--text); background: var(--surface); }
 .review-controls button, .review-file button { border: 1px solid currentColor; border-radius: var(--corner); color: var(--accent); background: var(--surface); padding: var(--space-1) var(--space-3); min-height: 2.75rem; cursor: pointer; }
 .review-controls [aria-pressed="true"] { background: var(--inset); font-weight: 700; }
 .review-file { min-width: 0; display: grid; justify-items: start; gap: var(--space-2); }
@@ -272,14 +274,14 @@ dd { margin: 0; }
 }
 
 @media (prefers-contrast: more) {
-  .card, [role="option"], .bidi-mark, #command-search, #command-palette, .filter-bar, .filter-input, .filter-select, .bucket-jump { border-width: 2px; }
+  .card, [role="option"], .bidi-mark, #command-search, #command-palette, .review-controls select, .filter-bar, .filter-input, .filter-select, .bucket-jump { border-width: 2px; }
   :focus-visible { outline-width: 4px; }
 }
 
 @media (forced-colors: active) {
   :focus-visible { outline-color: Highlight; }
   .skip { color: LinkText; }
-  .card, #command-search, #command-palette, .filter-bar, .filter-input, .filter-select { background: Canvas; color: CanvasText; border-color: ButtonBorder; }
+  .card, #command-search, #command-palette, .review-controls select, .filter-bar, .filter-input, .filter-select { background: Canvas; color: CanvasText; border-color: ButtonBorder; }
   button, .status, .meta, .bidi-mark, .history-mark, .notice, .diff-line, .bucket-jump { color: CanvasText; border-color: ButtonBorder; }
   [role="tab"][aria-selected="true"], .toolbar button[aria-pressed="true"] { color: ButtonText; border-block-end: 3px solid Highlight; }
   #command-options [aria-selected="true"] { border-color: Highlight; }
