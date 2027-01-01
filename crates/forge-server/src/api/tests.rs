@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::sync::atomic::AtomicUsize;
 
@@ -817,4 +817,270 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(sends.load(Ordering::Relaxed), 3);
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
+}
+
+fn open_sse_stream(
+    server: &Server,
+    path: &str,
+    extra_headers: &str,
+) -> (u16, BufReader<TcpStream>) {
+    let mut reader = BufReader::new(connect(
+        server,
+        &format!("{}{extra_headers}\r\n", head(server, "GET", path)),
+    ));
+    let mut status_line = String::new();
+    assert_ne!(reader.read_line(&mut status_line).unwrap(), 0);
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    (status, reader)
+}
+
+fn read_next_sse_id(reader: &mut BufReader<TcpStream>) -> i64 {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        if let Some(id) = line.strip_prefix("id: ") {
+            let seq = id.trim().parse().unwrap();
+            // Consume remaining lines of the SSE frame through the blank separator.
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\n" || line == "\r\n" {
+                    return seq;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sse_streams_do_not_starve_http_requests_and_enforce_sse_slot_cap() {
+    let db = Database::new();
+    let server = db.bind();
+
+    // Open MAX_CONNECTIONS (32) idle SSE streams and verify HTTP API stays responsive (<100ms).
+    let mut streams = Vec::with_capacity(events::MAX_SSE_STREAMS);
+    for _ in 0..MAX_CONNECTIONS {
+        let (status, reader) = open_sse_stream(&server, "/api/v1/events", "");
+        assert_eq!(status, 200);
+        streams.push(reader);
+    }
+
+    let started = Instant::now();
+    assert_eq!(get(&server, "/api/v1/trunk"), views::trunk());
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "GET /api/v1/trunk stalled under {MAX_CONNECTIONS} idle SSE streams: {:?}",
+        started.elapsed()
+    );
+
+    // Fill remaining SSE slots up to MAX_SSE_STREAMS.
+    for _ in MAX_CONNECTIONS..events::MAX_SSE_STREAMS {
+        let (status, reader) = open_sse_stream(&server, "/api/v1/events", "");
+        assert_eq!(status, 200);
+        streams.push(reader);
+    }
+    assert_eq!(
+        server.state.events.active_subscribers(),
+        events::MAX_SSE_STREAMS
+    );
+
+    // HTTP endpoints and once=1 snapshots still succeed while all SSE slots are occupied.
+    let started = Instant::now();
+    assert_eq!(get(&server, "/api/v1/trunk"), views::trunk());
+    assert!(started.elapsed() < Duration::from_millis(100));
+    let (once_status, _, _) = request(
+        &server,
+        &format!("{}\r\n", head(&server, "GET", "/api/v1/events?once=1")),
+    );
+    assert_eq!(once_status, 200);
+
+    // Excess live SSE stream is rejected immediately with retryable HTTP 503.
+    let (excess_status, _, excess_body) = request(
+        &server,
+        &format!("{}\r\n", head(&server, "GET", "/api/v1/events")),
+    );
+    assert_eq!(excess_status, 503, "{excess_body}");
+    let fault: Value = serde_json::from_str(&excess_body).unwrap();
+    assert_eq!(fault["ok"], false);
+    assert_eq!(fault["error"]["status"], 503);
+    assert_eq!(fault["error"]["retryable"], true);
+
+    // Closing one idle SSE client frees its slot within 1 second.
+    let closed = streams.pop().unwrap();
+    let _ = closed.get_ref().shutdown(Shutdown::Both);
+    drop(closed);
+
+    let disconnect_start = Instant::now();
+    let replacement = loop {
+        let (status, reader) = open_sse_stream(&server, "/api/v1/events", "");
+        if status == 200 {
+            break reader;
+        }
+        assert_eq!(status, 503);
+        assert!(
+            disconnect_start.elapsed() < Duration::from_secs(1),
+            "SSE slot was not freed within 1 second of client disconnect"
+        );
+        thread::park_timeout(Duration::from_millis(20));
+    };
+    streams.push(replacement);
+
+    drop(streams);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn sse_hub_fans_out_with_constant_sqlite_queries_and_wakes_on_in_process_actions() {
+    let db = Database::new();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let server = Server::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        Some(actions::Actions::new(
+            ActionIdentity {
+                actor: "bot".into(),
+                account: "login".into(),
+            },
+            Box::new(Mock(Arc::clone(&sends))),
+        )),
+    )
+    .unwrap();
+
+    // Open 8 concurrent live SSE subscribers.
+    let mut subscribers: Vec<_> = (0..8)
+        .map(|_| {
+            let (status, reader) = open_sse_stream(&server, "/api/v1/events", "");
+            assert_eq!(status, 200);
+            reader
+        })
+        .collect();
+
+    // Allow the tailer's initial poll to settle, then verify zero api_events_after queries while idle.
+    thread::park_timeout(Duration::from_millis(30));
+    let queries_idle_start = server.state.events.tailer_query_count();
+    thread::park_timeout(Duration::from_millis(150));
+    let queries_idle_end = server.state.events.tailer_query_count();
+    assert_eq!(
+        queries_idle_end, queries_idle_start,
+        "idle tailer should not run api_events_after without DB changes"
+    );
+
+    // Commit 15 external observations and verify all 8 subscribers receive every event in order.
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    for seq in 1..=15 {
+        append(&mut store, &format!("obs-{seq}"));
+        for sub in &mut subscribers {
+            assert_eq!(read_next_sse_id(sub), seq);
+        }
+    }
+    let queries_after_writes = server.state.events.tailer_query_count() - queries_idle_end;
+    assert!(
+        queries_after_writes <= 30,
+        "expected O(1) tailer queries across 8 subscribers for 15 commits, got {queries_after_writes}"
+    );
+
+    // Commit an in-process action and verify live SSE subscribers wake up and receive it.
+    forge_connect::action::ActionPipeline::new(&mut store, &Mock(Arc::clone(&sends)))
+        .create_grant(
+            &Grant {
+                id: "grant".into(),
+                actor: "bot".into(),
+                repository: "org/repo".into(),
+                max_class: ActionClass::A1,
+                kinds: vec![ActionKind::AddLabel],
+                expires_at_ms: i64::MAX,
+                rate_limit_count: 3,
+                rate_limit_window_ms: 60000,
+                issued_by: "alice".into(),
+                issued_by_role: ActorRole::Human,
+            },
+            claims::now_ms(),
+        )
+        .unwrap();
+    drop(store);
+
+    let body = json!({
+        "kind": "add_label",
+        "repository": "org/repo",
+        "subject": "pull/42",
+        "expected_revision": "head",
+        "label": "ready",
+        "grant_id": "grant"
+    })
+    .to_string();
+    let (action_status, _, action_body) = request(
+        &server,
+        &format!(
+            "{}Idempotency-Key: live-sse-action\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            head(&server, "POST", "/api/v1/actions"),
+            body.len()
+        ),
+    );
+    assert_eq!(action_status, 200, "{action_body}");
+
+    for sub in &mut subscribers {
+        assert!(read_next_sse_id(sub) > 15);
+    }
+
+    drop(subscribers);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn sse_historical_catch_up_transitions_seamlessly_across_ring_overflow() {
+    let db = Database::new();
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    let initial_count = (events::EVENT_RING_CAPACITY + 100) as i64;
+    for seq in 1..=initial_count {
+        append(&mut store, &format!("hist-{seq}"));
+    }
+    drop(store);
+
+    let server = db.bind();
+    let (status_all, mut sub_all) = open_sse_stream(&server, "/api/v1/events?after=0", "");
+    assert_eq!(status_all, 200);
+    let (status_mid, mut sub_mid) =
+        open_sse_stream(&server, "/api/v1/events?after=0", "Last-Event-ID: 500\r\n");
+    assert_eq!(status_mid, 200);
+
+    // Append 5 live events while historical catch-up is in progress.
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    for offset in 1..=5 {
+        append(&mut store, &format!("live-{offset}"));
+    }
+    drop(store);
+
+    let total = initial_count + 5;
+    for expected in 1..=total {
+        assert_eq!(read_next_sse_id(&mut sub_all), expected);
+    }
+    for expected in 501..=total {
+        assert_eq!(read_next_sse_id(&mut sub_mid), expected);
+    }
+
+    let _ = sub_all.get_ref().shutdown(Shutdown::Both);
+    let _ = sub_mid.get_ref().shutdown(Shutdown::Both);
+    drop(sub_all);
+    drop(sub_mid);
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while server.state.events.active_subscribers() > 0 && Instant::now() < deadline {
+        thread::park_timeout(Duration::from_millis(20));
+    }
+    assert_eq!(server.state.events.active_subscribers(), 0);
+    server.shutdown().unwrap();
 }

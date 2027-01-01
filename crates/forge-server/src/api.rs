@@ -2,16 +2,17 @@
 
 mod actions;
 mod contract;
+mod events;
 pub(crate) mod http;
 #[cfg(test)]
 mod tests;
 
 use std::fmt::Write as _;
-use std::io::{self, Write};
+use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -21,12 +22,13 @@ use forge_store::{SqliteStore, StorageConfig};
 use serde_json::{Value, json};
 
 use crate::{claims, views};
+use events::EventHub;
 use http::{Fault, Request, Result, decode};
 
 pub use actions::ActionIdentity;
 pub use contract::openapi_document;
 
-const POLL: Duration = Duration::from_millis(50);
+const ACCEPT_POLL: Duration = Duration::from_millis(5);
 const BACKUP_POLL: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONNECTIONS: usize = 32;
@@ -45,7 +47,17 @@ struct State {
     db: PathBuf,
     storage: StorageConfig,
     stop: AtomicBool,
+    active_http: AtomicUsize,
+    events: Arc<EventHub>,
     actions: Option<actions::Actions>,
+}
+
+struct HttpSlot<'a>(&'a State);
+
+impl Drop for HttpSlot<'_> {
+    fn drop(&mut self) {
+        self.0.active_http.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Server {
@@ -91,6 +103,8 @@ impl Server {
             db: db.to_owned(),
             storage,
             stop: AtomicBool::new(false),
+            active_http: AtomicUsize::new(0),
+            events: Arc::new(EventHub::new()),
             actions,
         });
         let thread = {
@@ -119,7 +133,11 @@ impl Server {
     }
 
     pub fn shutdown(mut self) -> io::Result<()> {
-        self.state.stop.store(true, Ordering::Relaxed);
+        self.state.stop.store(true, Ordering::Release);
+        self.state.events.close();
+        if let Some(thread) = &self.thread {
+            thread.thread().unpark();
+        }
         self.join()
     }
 
@@ -134,7 +152,11 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.state.stop.store(true, Ordering::Relaxed);
+        self.state.stop.store(true, Ordering::Release);
+        self.state.events.close();
+        if let Some(thread) = &self.thread {
+            thread.thread().unpark();
+        }
         let _ = self.join();
     }
 }
@@ -178,35 +200,51 @@ fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
                 }
             }
         }
-        if workers.len() >= MAX_CONNECTIONS {
-            thread::park_timeout(POLL);
+        if state.active_http.load(Ordering::Acquire) >= MAX_CONNECTIONS {
+            thread::park_timeout(ACCEPT_POLL);
             continue;
         }
         match listener.accept() {
             Ok((stream, peer)) if peer.ip().is_loopback() => {
-                let state = Arc::clone(state);
+                state.active_http.fetch_add(1, Ordering::AcqRel);
+                let worker_state = Arc::clone(state);
                 let worker = thread::Builder::new().spawn(move || {
-                    let _ = serve(stream, &state);
+                    let slot = HttpSlot(&worker_state);
+                    let _ = serve_with_slot(stream, &worker_state, Some(slot));
                 });
                 match worker {
                     Ok(worker) => workers.push(worker),
-                    Err(error) => break Err(error),
+                    Err(error) => {
+                        state.active_http.fetch_sub(1, Ordering::AcqRel);
+                        break Err(error);
+                    }
                 }
             }
             Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::park_timeout(POLL),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::park_timeout(ACCEPT_POLL),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => break Err(e),
         }
     };
-    state.stop.store(true, Ordering::Relaxed);
+    state.stop.store(true, Ordering::Release);
+    state.events.close();
     for worker in workers {
         let _ = worker.join();
     }
+    state.events.join_tailer();
     result
 }
 
-fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
+#[cfg(test)]
+fn serve(stream: TcpStream, state: &State) -> io::Result<()> {
+    serve_with_slot(stream, state, None)
+}
+
+fn serve_with_slot(
+    mut stream: TcpStream,
+    state: &State,
+    http_slot: Option<HttpSlot<'_>>,
+) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -227,19 +265,19 @@ fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
                 .transpose()?;
             let once = params.flag("once")?;
             params.only(&["after", "once"])?;
-            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
-            let end = if once {
-                store.latest_api_event().map_err(Fault::store)?
-            } else {
-                i64::MAX
-            };
-            return Ok(events(
+            let cursor = last_id.or(after).unwrap_or(0);
+            if once {
+                let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+                let end = store.latest_api_event().map_err(Fault::store)?;
+                return Ok(events::events_once(&mut stream, state, &store, cursor, end));
+            }
+            let subscription = state.events.subscribe(&state.db)?;
+            drop(http_slot);
+            return Ok(events::events_live(
                 &mut stream,
                 state,
-                &store,
-                last_id.or(after).unwrap_or(0),
-                end,
-                once,
+                &subscription,
+                cursor,
             ));
         }
         let response = reply(route, &request, path, params, buffered, &mut stream, state)?;
@@ -450,48 +488,4 @@ fn decode_cursor(value: &str) -> Result<String> {
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|_| invalid())?;
     String::from_utf8(bytes).map_err(|_| invalid())
-}
-
-fn events(
-    stream: &mut TcpStream,
-    state: &State,
-    store: &SqliteStore,
-    mut after: i64,
-    end: i64,
-    once: bool,
-) -> io::Result<()> {
-    http::headers(stream, 200, "text/event-stream", None)?;
-    let mut last_write = Instant::now();
-    while !state.stop.load(Ordering::Relaxed) {
-        let batch = store
-            .api_events_after(after, MAX_PAGE as u32)
-            .map_err(io::Error::other)?;
-        let mut wrote = false;
-        for event in batch.into_iter().take_while(|event| event.seq <= end) {
-            let data = json!({
-                "seq": event.seq, "source_seq": event.source_seq,
-                "id": views::redact_secrets(&event.changed_id), "state": event.state,
-            });
-            write!(
-                stream,
-                "id: {}\nevent: {}\ndata: {}\n\n",
-                event.seq, event.kind, data
-            )?;
-            after = event.seq;
-            wrote = true;
-        }
-        if once && (!wrote || after >= end) {
-            break;
-        }
-        if wrote {
-            last_write = Instant::now();
-        } else {
-            if last_write.elapsed() >= Duration::from_secs(5) {
-                stream.write_all(b": keep-alive\n\n")?;
-                last_write = Instant::now();
-            }
-            thread::park_timeout(POLL);
-        }
-    }
-    Ok(())
 }

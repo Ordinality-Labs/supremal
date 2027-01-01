@@ -102,12 +102,53 @@ pub struct SqliteStore {
     _writer_lock: Option<WriterLock>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApiEvent {
     pub seq: i64,
     pub kind: String,
     pub source_seq: i64,
     pub changed_id: String,
     pub state: Option<String>,
+}
+
+const API_EVENTS_AFTER_SQL: &str =
+    "SELECT e.seq, e.kind, e.source_seq, COALESCE(a.action_id, o.native_id), a.state
+       FROM api_events e
+       LEFT JOIN action_log a ON e.kind = 'action' AND a.seq = e.source_seq
+       LEFT JOIN observations o ON e.kind = 'observation' AND o.seq = e.source_seq
+      WHERE e.seq > ?1 ORDER BY e.seq LIMIT ?2";
+
+/// Reusable prepared reader for `PRAGMA data_version` and `api_events_after`,
+/// avoiding statement recompilation on every poll tick.
+pub struct ApiEventReader<'conn> {
+    data_version: rusqlite::Statement<'conn>,
+    events_after: rusqlite::Statement<'conn>,
+}
+
+impl ApiEventReader<'_> {
+    /// Read SQLite's `PRAGMA data_version` using the cached prepared statement.
+    pub fn data_version(&mut self) -> Result<i64, StoreError> {
+        Ok(self.data_version.query_row([], |row| row.get(0))?)
+    }
+
+    /// Read a bounded, ordered segment of the committed API change feed using
+    /// the cached prepared statement.
+    pub fn api_events_after(
+        &mut self,
+        after: i64,
+        limit: u32,
+    ) -> Result<Vec<ApiEvent>, StoreError> {
+        let rows = self.events_after.query_map(params![after, limit], |row| {
+            Ok(ApiEvent {
+                seq: row.get(0)?,
+                kind: row.get(1)?,
+                source_seq: row.get(2)?,
+                changed_id: row.get(3)?,
+                state: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
 }
 
 impl SqliteStore {
@@ -329,15 +370,20 @@ impl SqliteStore {
             .map_err(StoreError::from)
     }
 
+    /// Prepare reusable SQLite statements for tailing `api_events` and checking
+    /// `PRAGMA data_version` without recompiling on every tick.
+    pub fn api_event_reader(&self) -> Result<ApiEventReader<'_>, StoreError> {
+        let data_version = self.conn.prepare("PRAGMA data_version")?;
+        let events_after = self.conn.prepare(API_EVENTS_AFTER_SQL)?;
+        Ok(ApiEventReader {
+            data_version,
+            events_after,
+        })
+    }
+
     /// Read a bounded, ordered segment of the committed API change feed.
     pub fn api_events_after(&self, after: i64, limit: u32) -> Result<Vec<ApiEvent>, StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT e.seq, e.kind, e.source_seq, COALESCE(a.action_id, o.native_id), a.state
-               FROM api_events e
-               LEFT JOIN action_log a ON e.kind = 'action' AND a.seq = e.source_seq
-               LEFT JOIN observations o ON e.kind = 'observation' AND o.seq = e.source_seq
-              WHERE e.seq > ?1 ORDER BY e.seq LIMIT ?2",
-        )?;
+        let mut stmt = self.conn.prepare(API_EVENTS_AFTER_SQL)?;
         let rows = stmt.query_map(params![after, limit], |row| {
             Ok(ApiEvent {
                 seq: row.get(0)?,
@@ -348,6 +394,14 @@ impl SqliteStore {
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Read SQLite's `PRAGMA data_version`, which increments whenever another
+    /// connection commits a change to the database.
+    pub fn data_version(&self) -> Result<i64, StoreError> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
     }
 
     pub fn latest_api_event(&self) -> Result<i64, StoreError> {
@@ -1376,6 +1430,64 @@ mod tests {
 
         drop(reader);
         drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn data_version_tracks_other_connection_commits_and_cached_api_events_after() {
+        let db = temp_db("data-version-events");
+        let mut writer = SqliteStore::open(&db).unwrap();
+        let reader_store = SqliteStore::open_readonly(&db).unwrap();
+        let mut reader = reader_store.api_event_reader().unwrap();
+
+        let v0 = reader.data_version().unwrap();
+        assert!(reader.api_events_after(0, 10).unwrap().is_empty());
+        assert_eq!(reader.data_version().unwrap(), v0);
+        assert_eq!(reader_store.data_version().unwrap(), v0);
+
+        writer
+            .append_observation(&ObservationInput {
+                provider: "github".into(),
+                instance: "github.com".into(),
+                account: "acct".into(),
+                native_id: "pr/1".into(),
+                observed_at_ms: 1,
+                occurred_at_ms: 1,
+                payload_digest: "d1".into(),
+                payload: "{}".into(),
+            })
+            .unwrap();
+
+        let v1 = reader.data_version().unwrap();
+        assert_ne!(v1, v0);
+        let first = reader.api_events_after(0, 10).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].seq, 1);
+        assert_eq!(first[0].changed_id, "pr/1");
+
+        writer
+            .append_observation(&ObservationInput {
+                provider: "github".into(),
+                instance: "github.com".into(),
+                account: "acct".into(),
+                native_id: "pr/2".into(),
+                observed_at_ms: 2,
+                occurred_at_ms: 2,
+                payload_digest: "d2".into(),
+                payload: "{}".into(),
+            })
+            .unwrap();
+
+        let v2 = reader.data_version().unwrap();
+        assert_ne!(v2, v1);
+        let second = reader.api_events_after(1, 10).unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].seq, 2);
+        assert_eq!(second[0].changed_id, "pr/2");
+
+        drop(reader);
+        drop(reader_store);
+        drop(writer);
         cleanup(&db);
     }
 }

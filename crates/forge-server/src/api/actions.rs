@@ -149,7 +149,7 @@ pub(super) fn submit(
             return result(&previous);
         }
     }
-    let record = ActionPipeline::new(&mut store, actions.transport.as_ref())
+    let outcome = ActionPipeline::new(&mut store, actions.transport.as_ref())
         .execute(&request, |_| {
             Ok(ActionConditions {
                 now_ms: claims::now_ms(),
@@ -157,7 +157,9 @@ pub(super) fn submit(
                 policy_allowed: true,
             })
         })
-        .map_err(|_| unavailable())?;
+        .map_err(|_| unavailable());
+    state.events.notify_write();
+    let record = outcome?;
     result(&record)
 }
 
