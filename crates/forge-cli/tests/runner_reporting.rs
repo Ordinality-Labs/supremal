@@ -221,8 +221,7 @@ fn report_redacts_bearer_tokens_and_jwts_in_plain_text_and_json_errors() {
             .success()
     );
     let secret_bearer = "Bearer super_secret_bearer_token_12345";
-    let secret_jwt =
-        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.secretSig12345";
+    let secret_jwt = "eyJMockHeader.eyJMockPayload.fakeSignature";
     let db = dir.join("forge.db");
     let store = SqliteStore::open(&db).unwrap();
     drop(store);
@@ -275,7 +274,7 @@ fn report_redacts_bearer_tokens_and_jwts_in_plain_text_and_json_errors() {
         !stderr.contains("super_secret_bearer_token_12345"),
         "{stderr}"
     );
-    assert!(!stderr.contains("secretSig12345"), "{stderr}");
+    assert!(!stderr.contains("fakeSignature"), "{stderr}");
 
     // JSON mode
     let json_out = Command::new(env!("CARGO_BIN_EXE_sup"))
@@ -290,7 +289,7 @@ fn report_redacts_bearer_tokens_and_jwts_in_plain_text_and_json_errors() {
         !stdout.contains("super_secret_bearer_token_12345"),
         "{stdout}"
     );
-    assert!(!stdout.contains("secretSig12345"), "{stdout}");
+    assert!(!stdout.contains("fakeSignature"), "{stdout}");
 
     // Also verify redaction when a secret appears in the action outcome via stop reason / account.
     let target_with_secret_account = dir.join("target_secret.json");
@@ -318,7 +317,7 @@ fn report_redacts_bearer_tokens_and_jwts_in_plain_text_and_json_errors() {
         "{preview_stdout}"
     );
     assert!(
-        !preview_stdout.contains("secretSig12345"),
+        !preview_stdout.contains("fakeSignature"),
         "{preview_stdout}"
     );
     assert!(preview_stdout.contains("[REDACTED]"), "{preview_stdout}");
@@ -336,7 +335,7 @@ fn report_redacts_bearer_tokens_and_jwts_in_plain_text_and_json_errors() {
         "{preview_json_str}"
     );
     assert!(
-        !preview_json_str.contains("secretSig12345"),
+        !preview_json_str.contains("fakeSignature"),
         "{preview_json_str}"
     );
     assert!(

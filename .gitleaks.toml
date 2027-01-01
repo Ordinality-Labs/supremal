@@ -17,3 +17,12 @@ regexes = [
   '''^55cc8345863c7cc4c66a329aec7e433d2d1c52a9$''',
   '''^9f7340860df7cdfaba9f643d21e26ff0024a5e77$''',
 ]
+
+[[rules]]
+id = "jwt"
+
+[[rules.allowlists]]
+description = "Synthetic JWT fixture in runner reporting redaction test (replaced in follow-up commit)"
+condition = "AND"
+commits = ["5a6a9cc59d0bde80014b75374fb99f2140bdf9cf"]
+paths = ['''^crates/forge-cli/tests/runner_reporting\.rs$''']
