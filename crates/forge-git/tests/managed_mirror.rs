@@ -293,7 +293,7 @@ fn relative_storage_and_source_paths_work_from_git_subdirectories() {
     let worktree = mirror.create_worktree(&head).unwrap();
     assert!(worktree.path().is_absolute());
     assert_eq!(git_ok(worktree.path(), &["rev-parse", "HEAD"]), head);
-    assert!(mirror.trial_merge(&head, &head).unwrap().clean);
+    assert!(mirror.trial_merge(&head, &head).unwrap().result().clean);
     drop(worktree);
 
     fs::remove_dir_all(&root).unwrap();
@@ -463,16 +463,95 @@ fn trial_merge_detects_clean_conflict_and_case_only_names_and_cleans_scratch() {
     let mirror = ManagedMirror::ensure_from_local(&data, "repo2", &source).unwrap();
 
     let conflict = mirror.trial_merge(&commit_a, &commit_b).unwrap();
-    assert!(!conflict.clean);
-    assert!(conflict.conflict_paths.contains(&"hello.txt".to_owned()));
+    assert!(!conflict.result().clean);
+    assert!(
+        conflict
+            .result()
+            .conflict_paths
+            .contains(&"hello.txt".to_owned())
+    );
+    drop(conflict);
 
     // Clean merge with case-only filename difference works on Windows via merge-tree.
     let case_merge = mirror.trial_merge(&commit_a, &commit_c).unwrap();
-    assert!(case_merge.clean);
-    assert!(case_merge.tree_oid.is_some());
+    assert!(case_merge.result().clean);
+    assert!(case_merge.result().tree_oid.is_some());
+    drop(case_merge);
 
-    // Scratch directory must be empty after trial merges.
+    // Scratch directory must be empty after trial merges drop.
     assert!(fs::read_dir(mirror.scratch_dir()).unwrap().next().is_none());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn trial_merge_guard_keeps_tree_inspectable_until_dropped() {
+    let root = temp_dir("merge-guard-lifetime");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+    let base = init_repo(&source);
+
+    git_ok(&source, &["checkout", "-b", "branch-a"]);
+    fs::write(source.join("a.txt"), "from-a\n").unwrap();
+    git_ok(&source, &["add", "a.txt"]);
+    git_ok(&source, &["commit", "-m", "a"]);
+    let commit_a = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "-b", "branch-b", &base]);
+    fs::write(source.join("b.txt"), "from-b\n").unwrap();
+    git_ok(&source, &["add", "b.txt"]);
+    git_ok(&source, &["commit", "-m", "b"]);
+    let commit_b = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "repo-guard", &source).unwrap();
+    let guard = mirror.trial_merge(&commit_a, &commit_b).unwrap();
+    assert!(guard.result().clean);
+    let tree_oid = guard
+        .result()
+        .tree_oid
+        .clone()
+        .expect("clean trial merge should produce a tree OID");
+    let scratch_objects = guard.scratch_objects_dir().to_path_buf();
+    assert!(scratch_objects.exists());
+
+    // The merged tree object is readable while the guard is alive.
+    let alive = guard
+        .git_command(&["cat-file", "-t", &tree_oid])
+        .output()
+        .unwrap();
+    assert!(
+        alive.status.success(),
+        "cat-file failed while guard alive: {}",
+        String::from_utf8_lossy(&alive.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&alive.stdout).trim(), "tree");
+
+    // Holding the guard retains the shared disposable lease, so cleanup_stale leaves it intact.
+    mirror.cleanup_stale().unwrap();
+    assert!(scratch_objects.exists());
+    let still_alive = guard
+        .git_command(&["cat-file", "-t", &tree_oid])
+        .output()
+        .unwrap();
+    assert!(still_alive.status.success());
+    assert_eq!(String::from_utf8_lossy(&still_alive.stdout).trim(), "tree");
+
+    drop(guard);
+
+    assert!(!scratch_objects.exists());
+    assert!(fs::read_dir(mirror.scratch_dir()).unwrap().next().is_none());
+
+    // Once the guard drops, the temporary tree object is gone.
+    let after_drop = safe_git_command(
+        Some(mirror.mirror_dir()),
+        &["cat-file", "-t", &tree_oid],
+        None,
+        false,
+    )
+    .output()
+    .unwrap();
+    assert!(!after_drop.status.success());
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -826,12 +905,19 @@ fn fetches_remote_pr_heads_runs_trial_merge_and_preserves_refs_on_local_refresh(
     assert_eq!(mirror.rev_parse(&pr_head_ref(14)).unwrap(), pr14_oid);
 
     let conflict = mirror.trial_merge(&pr12_oid, &pr13_oid).unwrap();
-    assert!(!conflict.clean);
-    assert!(conflict.conflict_paths.contains(&"hello.txt".to_owned()));
+    assert!(!conflict.result().clean);
+    assert!(
+        conflict
+            .result()
+            .conflict_paths
+            .contains(&"hello.txt".to_owned())
+    );
+    drop(conflict);
 
     let clean = mirror.trial_merge(&pr12_oid, &pr14_oid).unwrap();
-    assert!(clean.clean);
-    assert!(clean.tree_oid.is_some());
+    assert!(clean.result().clean);
+    assert!(clean.result().tree_oid.is_some());
+    drop(clean);
 
     // User checkout must remain byte-identical after mirror creation and remote fetch (R7.5).
     assert_eq!(source_before, snapshot_repo(&source));

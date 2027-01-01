@@ -331,9 +331,13 @@ impl ManagedMirror {
     /// Run a trial merge in a temporary scratch object directory using
     /// `git merge-tree --write-tree --name-only --no-messages -z` (never `--quiet`).
     ///
+    /// The scratch object directory and its disposable lease remain alive until
+    /// the returned [`TrialMergeGuard`] is dropped so callers can inspect the
+    /// merged tree before temporary objects are deleted.
+    ///
     /// Handles filenames that differ only by case even on Windows because it
     /// operates on Git trees instead of checking files out onto disk.
-    pub fn trial_merge(&self, base: &str, head: &str) -> Result<TrialMergeResult, GitError> {
+    pub fn trial_merge(&self, base: &str, head: &str) -> Result<TrialMergeGuard, GitError> {
         validate_safe_rev("base", base)?;
         validate_safe_rev("head", head)?;
 
@@ -344,8 +348,8 @@ impl ManagedMirror {
             .scratch_dir
             .join(format!("merge-{}-{id}", std::process::id()));
         fs::create_dir_all(&scratch)?;
-        let _guard = ScratchGuard {
-            path: scratch.clone(),
+        let scratch_guard = ScratchGuard {
+            path: scratch,
             _lease: Some(lease),
         };
 
@@ -361,7 +365,7 @@ impl ManagedMirror {
                 base,
                 head,
             ],
-            Some((&scratch, &objects_dir)),
+            Some((&scratch_guard.path, &objects_dir)),
             false,
         )?;
 
@@ -376,10 +380,14 @@ impl ManagedMirror {
                     .take_while(|path| !path.is_empty())
                     .map(|path| String::from_utf8_lossy(path).into_owned())
                     .collect();
-                Ok(TrialMergeResult {
-                    clean: code == 0,
-                    tree_oid,
-                    conflict_paths,
+                Ok(TrialMergeGuard {
+                    result: TrialMergeResult {
+                        clean: code == 0,
+                        tree_oid,
+                        conflict_paths,
+                    },
+                    mirror_dir: self.mirror_dir.clone(),
+                    scratch: scratch_guard,
                 })
             }
             _ => Err(GitError::CommandFailed {
@@ -560,6 +568,43 @@ impl Drop for WorktreeGuard {
     }
 }
 
+/// RAII guard for a trial merge and its temporary scratch object directory.
+///
+/// The scratch object directory and its shared disposable lease are released
+/// when this guard is dropped.
+#[derive(Debug)]
+pub struct TrialMergeGuard {
+    result: TrialMergeResult,
+    mirror_dir: PathBuf,
+    scratch: ScratchGuard,
+}
+
+impl TrialMergeGuard {
+    /// Return the trial merge outcome.
+    pub fn result(&self) -> &TrialMergeResult {
+        &self.result
+    }
+
+    /// Return the path to the temporary scratch Git object directory.
+    pub fn scratch_objects_dir(&self) -> &Path {
+        &self.scratch.path
+    }
+
+    /// Build a hardened `git` command targeting the mirror with
+    /// `GIT_OBJECT_DIRECTORY` set to the scratch directory and
+    /// `GIT_ALTERNATE_OBJECT_DIRECTORIES` set to the mirror's object directory.
+    pub fn git_command(&self, args: &[&str]) -> Command {
+        let objects_dir = self.mirror_dir.join("objects");
+        safe_git_command(
+            Some(&self.mirror_dir),
+            args,
+            Some((&self.scratch.path, &objects_dir)),
+            false,
+        )
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct ScratchGuard {
     pub(crate) path: PathBuf,
     pub(crate) _lease: Option<fs::File>,

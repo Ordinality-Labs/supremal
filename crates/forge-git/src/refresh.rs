@@ -91,9 +91,12 @@ impl ManagedMirror {
         let ids = resolve_commits(self.mirror_dir(), &[trunk, head])?;
         let [trunk, head] = <[String; 2]>::try_from(ids).expect("two resolved commits");
         let trial = self.trial_merge(&trunk, &head)?;
-        let conflict = if trial.clean {
+        let clean = trial.result().clean;
+        let conflict_paths = trial.result().conflict_paths.clone();
+        drop(trial);
+        let conflict = if clean {
             Some(false)
-        } else if trial.conflict_paths.is_empty() {
+        } else if conflict_paths.is_empty() {
             None
         } else {
             Some(true)
@@ -112,7 +115,7 @@ impl ManagedMirror {
                 return Ok(RefreshPreparation::Agent(RefreshPacket::new(
                     trunk,
                     head,
-                    &trial.conflict_paths,
+                    &conflict_paths,
                 )));
             }
             Err(err) => return Err(err),

@@ -223,8 +223,9 @@ fn baseline_only_conflict_merges_the_same_large_file_in_either_order() {
 
     let mirror = repo.mirror();
     let trial = mirror.trial_merge(&left, &right).unwrap();
-    assert!(!trial.clean);
-    assert_eq!(trial.conflict_paths, [BASELINE]);
+    assert!(!trial.result().clean);
+    assert_eq!(trial.result().conflict_paths, [BASELINE]);
+    drop(trial);
     let before = mirror_refs(&mirror);
     let forward = mirror
         .resolve_derived_files("main", &["left", "right"])
@@ -274,7 +275,7 @@ fn a_clean_merge_cannot_drop_identical_count_edits() {
     let right = repo.commit("right");
 
     let mirror = repo.mirror();
-    assert!(mirror.trial_merge(&left, &right).unwrap().clean);
+    assert!(mirror.trial_merge(&left, &right).unwrap().result().clean);
     let patch = mirror
         .resolve_derived_files("main", &["left", "right"])
         .unwrap()
