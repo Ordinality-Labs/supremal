@@ -10,6 +10,7 @@ mod budget;
 mod claim;
 mod classify;
 mod diff;
+mod dispatch;
 mod export;
 mod fixture;
 mod mirror;
@@ -61,6 +62,7 @@ fn main() -> ExitCode {
         "browse" => return browse::run(&args[1..]),
         "budget" => return budget::run(&args[1..]),
         "classify" => return classify::run(&args[1..]),
+        "dispatch" => return dispatch::run(&args[1..]),
         "fixture" => return fixture::run(&args[1..]),
         "mirror" => return mirror::run(&args[1..]),
         "profile" => return profile::run(&args[1..]),

@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use forge_core::budget::{Cost, Credit, DAY_MS, Limits, Period, Scope, Usage};
 use forge_store::{
     StoreError,
-    budget::{BudgetStore, Job, JobRequest},
+    budget::{BudgetStore, Job, JobRequest, JobState},
 };
 use serde_json::{Value, json};
 
@@ -18,6 +18,7 @@ const USAGE: &str = "Usage: sup budget <command> [--store PATH] [--json]
   set [--day daily|YYYY-MM-DD] [--repository REPO] [--provider PROVIDER] [--agent AGENT]
       [--money USD_MICROS] [--minutes MINUTES]
   list [--day YYYY-MM-DD]
+  pending
   credit --provider PROVIDER --account ACCOUNT
       [--balance USD_MICROS --expires-at-ms UNIX_MS [--billed-job JOB]...]
   reserve --id JOB --repository REPO --provider PROVIDER --account ACCOUNT --agent AGENT
@@ -29,6 +30,7 @@ const USAGE: &str = "Usage: sup budget <command> [--store PATH] [--json]
 enum Request<'a> {
     Set(Scope<'a>, Limits),
     List(Option<i64>),
+    Pending,
     Credit(&'a str, &'a str, Option<Credit>, Vec<&'a str>),
     Reserve(JobRequest<'a>),
     Status(&'a str),
@@ -116,6 +118,7 @@ fn parse<'a>(command: &str, flags: &'a [String]) -> Option<(Request<'a>, &'a str
             None => None,
             Some(day) => Some(parse_day(day)?),
         }),
+        "pending" => Request::Pending,
         "credit" => {
             let provider = opts.remove("provider")?;
             let account = opts.remove("account")?;
@@ -240,6 +243,14 @@ fn execute(request: Request<'_>, path: &str) -> Result<Value, StoreError> {
             }).collect();
             json!({ "budgets": budgets })
         }
+        Request::Pending => {
+            let jobs: Vec<_> = store
+                .list_jobs_by_state(JobState::PendingApproval)?
+                .into_iter()
+                .map(job_json)
+                .collect();
+            json!({ "jobs": jobs })
+        }
         Request::Credit(provider, account, credit, billed_jobs) => {
             if let Some(credit) = credit {
                 store.set_credit(provider, account, credit, &billed_jobs)?;
@@ -268,7 +279,7 @@ fn usage_json(usage: Usage) -> Value {
     json!({ "usd_micros": usage.money.to_string(), "minutes": usage.minutes.to_string() })
 }
 
-fn job_json(job: Job) -> Value {
+pub(crate) fn job_json(job: Job) -> Value {
     json!({
         "id": redact_secrets(&job.id),
         "utc_day_since_epoch": job.day,
@@ -277,7 +288,7 @@ fn job_json(job: Job) -> Value {
         "agent": redact_secrets(&job.agent),
         "account": redact_secrets(&job.account),
         "state": job.state.as_str(),
-        "reason": job.reason,
+        "reason": job.reason.as_deref().map(redact_secrets),
         "estimate": {
             "list_usd_micros": job.estimate.list_money,
             "net_usd_micros": job.estimate.net_money,

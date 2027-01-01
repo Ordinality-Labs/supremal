@@ -220,6 +220,20 @@ impl BudgetStore {
         read_job(&self.0, id)
     }
 
+    /// List jobs in the given state ordered by creation time.
+    pub fn list_jobs_by_state(&self, state: JobState) -> Result<Vec<Job>, StoreError> {
+        let mut stmt = self.0.prepare(
+            "SELECT id, day, repository, provider, agent, account, state, estimate_money,
+                    estimate_minutes, estimate_net, credit_expiry, reason, reserved_money, reserved_minutes,
+                    actual_money, actual_minutes, actual_net
+             FROM spending_jobs
+             WHERE state = ?1
+             ORDER BY rowid, id",
+        )?;
+        let rows = stmt.query_map([state.as_str()], row_to_job)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Read the clock only after acquiring the write transaction.
     pub fn reserve(
         &mut self,
@@ -472,42 +486,46 @@ fn account_holds(conn: &Connection, provider: &str, account: &str) -> Result<Usa
 }
 
 fn read_job(conn: &Connection, id: &str) -> Result<Option<Job>, StoreError> {
-    Ok(conn.query_row(
-        "SELECT id, day, repository, provider, agent, account, state, estimate_money,
-                estimate_minutes, estimate_net, credit_expiry, reason, reserved_money, reserved_minutes,
-                actual_money, actual_minutes, actual_net
-         FROM spending_jobs WHERE id = ?1",
-        [id],
-        |row| {
-            let state = match row.get_ref(6)?.as_str()? {
-                "pending_approval" => JobState::PendingApproval,
-                "reserved" => JobState::Reserved,
-                "denied" => JobState::Denied,
-                "canceled" => JobState::Canceled,
-                "settled" => JobState::Settled,
-                _ => return Err(rusqlite::Error::InvalidQuery),
-            };
-            Ok(Job {
-                id: row.get(0)?,
-                day: row.get(1)?,
-                repository: row.get(2)?,
-                provider: row.get(3)?,
-                agent: row.get(4)?,
-                account: row.get(5)?,
-                state,
-                estimate: Estimate {
-                    list_money: optional_amount(row, 7)?,
-                    minutes: optional_amount(row, 8)?,
-                    net_money: optional_amount(row, 9)?,
-                },
-                credit_expires_at_ms: row.get(10)?,
-                reason: row.get(11)?,
-                authorization: read_cost(row, 12)?,
-                actual: read_cost(row, 14)?,
-                actual_net_money: optional_amount(row, 16)?,
-            })
+    Ok(conn
+        .query_row(
+            "SELECT id, day, repository, provider, agent, account, state, estimate_money,
+                    estimate_minutes, estimate_net, credit_expiry, reason, reserved_money, reserved_minutes,
+                    actual_money, actual_minutes, actual_net
+             FROM spending_jobs WHERE id = ?1",
+            [id],
+            row_to_job,
+        )
+        .optional()?)
+}
+
+fn row_to_job(row: &Row<'_>) -> rusqlite::Result<Job> {
+    let state = match row.get_ref(6)?.as_str()? {
+        "pending_approval" => JobState::PendingApproval,
+        "reserved" => JobState::Reserved,
+        "denied" => JobState::Denied,
+        "canceled" => JobState::Canceled,
+        "settled" => JobState::Settled,
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    Ok(Job {
+        id: row.get(0)?,
+        day: row.get(1)?,
+        repository: row.get(2)?,
+        provider: row.get(3)?,
+        agent: row.get(4)?,
+        account: row.get(5)?,
+        state,
+        estimate: Estimate {
+            list_money: optional_amount(row, 7)?,
+            minutes: optional_amount(row, 8)?,
+            net_money: optional_amount(row, 9)?,
         },
-    ).optional()?)
+        credit_expires_at_ms: row.get(10)?,
+        reason: row.get(11)?,
+        authorization: read_cost(row, 12)?,
+        actual: read_cost(row, 14)?,
+        actual_net_money: optional_amount(row, 16)?,
+    })
 }
 
 fn read_cost(row: &Row<'_>, start: usize) -> rusqlite::Result<Option<Cost>> {
@@ -1173,6 +1191,81 @@ mod tests {
                 .state,
             JobState::PendingApproval
         );
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn list_jobs_by_state_returns_matching_jobs_in_creation_order() {
+        let db = temp_db("budget-list-by-state");
+        let mut store = BudgetStore::open(&db).unwrap();
+        store
+            .set_budget(
+                DAILY,
+                Limits {
+                    money: Some(10),
+                    minutes: Some(100),
+                },
+            )
+            .unwrap();
+        store
+            .set_credit("ci", "account", credit(0, NOW + 40), &[])
+            .unwrap();
+        let now = || Ok(NOW);
+
+        let reserved = store.reserve(job("z-reserved"), now).unwrap();
+        assert_eq!(reserved.state, JobState::Reserved);
+
+        // Insert pending jobs in reverse alphabetical order to verify creation ordering.
+        let p1 = store.reserve(job("job-b"), now).unwrap();
+        let p2 = store.reserve(job("job-a"), now).unwrap();
+        let p3 = store
+            .reserve(
+                JobRequest {
+                    list_money: None,
+                    ..job("job-c")
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(p1.state, JobState::PendingApproval);
+        assert_eq!(p2.state, JobState::PendingApproval);
+        assert_eq!(p3.state, JobState::PendingApproval);
+
+        let pending = store.list_jobs_by_state(JobState::PendingApproval).unwrap();
+        let ids: Vec<&str> = pending.iter().map(|j| j.id.as_str()).collect();
+        assert_eq!(ids, vec!["job-b", "job-a", "job-c"]);
+
+        store.approve("job-a", Limits::default(), now).unwrap();
+        store.deny("job-b").unwrap();
+
+        let pending_after = store.list_jobs_by_state(JobState::PendingApproval).unwrap();
+        assert_eq!(
+            pending_after
+                .iter()
+                .map(|j| j.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["job-c"]
+        );
+        assert_eq!(
+            store
+                .list_jobs_by_state(JobState::Denied)
+                .unwrap()
+                .iter()
+                .map(|j| j.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["job-b"]
+        );
+        assert_eq!(
+            store
+                .list_jobs_by_state(JobState::Reserved)
+                .unwrap()
+                .iter()
+                .map(|j| j.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["z-reserved", "job-a"]
+        );
+
         drop(store);
         cleanup(&db);
     }

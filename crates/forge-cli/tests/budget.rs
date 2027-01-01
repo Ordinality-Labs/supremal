@@ -291,3 +291,69 @@ fn concurrent_cli_processes_keep_one_shared_budget_without_overbooking() {
     let list = cli.run(&["list"], 0);
     assert_eq!(list["budgets"][0]["reserved"]["usd_micros"], "30");
 }
+
+#[test]
+fn pending_lists_only_pending_approval_jobs_with_id_scope_estimate_and_reason() {
+    let cli = BudgetCli::new("pending");
+    assert_eq!(cli.run(&["pending"], 0), json!({"jobs": []}));
+
+    cli.run(
+        &["set", "--day", "daily", "--money", "10", "--minutes", "20"],
+        0,
+    );
+    cli.run(
+        &[
+            "credit",
+            "--provider",
+            "ci",
+            "--account",
+            "shared",
+            "--balance",
+            "0",
+            "--expires-at-ms",
+            "253402300799999",
+        ],
+        0,
+    );
+
+    let reserved = cli.reserve(
+        "job-ok",
+        &["--money", "10", "--minutes", "5", "--quota-minutes", "100"],
+    );
+    assert_eq!(reserved["state"], "reserved");
+
+    let over_budget = cli.reserve(
+        "job-over",
+        &["--money", "8", "--minutes", "4", "--quota-minutes", "100"],
+    );
+    assert_eq!(over_budget["state"], "pending_approval");
+
+    let unknown_price = cli.reserve("job-unknown", &["--minutes", "3", "--quota-minutes", "100"]);
+    assert_eq!(unknown_price["state"], "pending_approval");
+
+    let pending = cli.run(&["pending"], 0);
+    let jobs = pending["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0]["id"], "job-over");
+    assert_eq!(jobs[0]["repository"], "org/repo");
+    assert_eq!(jobs[0]["provider"], "ci");
+    assert_eq!(jobs[0]["agent"], "bot");
+    assert_eq!(jobs[0]["account"], "shared");
+    assert_eq!(jobs[0]["estimate"]["list_usd_micros"], 8);
+    assert_eq!(jobs[0]["estimate"]["minutes"], 4);
+    assert_eq!(jobs[0]["reason"], "budget 1 exceeded by 8 USD microdollars");
+
+    assert_eq!(jobs[1]["id"], "job-unknown");
+    assert_eq!(jobs[1]["estimate"]["list_usd_micros"], Value::Null);
+    assert_eq!(jobs[1]["estimate"]["minutes"], 3);
+    assert!(
+        jobs[1]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("list price is unknown")
+    );
+
+    cli.run(&["approve", "--id", "job-over"], 0);
+    cli.run(&["deny", "--id", "job-unknown"], 0);
+    assert_eq!(cli.run(&["pending"], 0), json!({"jobs": []}));
+}
