@@ -77,6 +77,12 @@ pub fn untrusted_json(source: &str, raw_text: &str, max_bytes: usize) -> String 
 /// Handle a single JSON-RPC 2.0 request line and return the response line, or
 /// `None` for notifications that require no response.
 pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
+    handle_jsonrpc_line_with_replay(line, None)
+}
+
+/// Handle a single JSON-RPC 2.0 request line with optional `WhyReplay` data and
+/// return the response line, or `None` for notifications that require no response.
+pub fn handle_jsonrpc_line_with_replay(line: &str, replay: Option<&WhyReplay>) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -96,7 +102,7 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
         ),
         "tools/call" => {
             let name = mcp_tool_name(trimmed).unwrap_or_default();
-            match dispatch_tool(&name, trimmed) {
+            match dispatch_with_replay(&name, trimmed, replay, None) {
                 Ok(envelope_json) => format!(
                     r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"text","text":"{}"}}],"isError":false}}}}"#,
                     json_escape(&envelope_json),
@@ -143,12 +149,15 @@ fn dispatch_with_replay(
                 replay.map_or_else(|| unknown(change), |replay| replay.explain(change));
             Ok(render_change_json(&explanation))
         }
-        "forge_packet" => {
-            let data = mcp_packet_json(request_json).map_err(|error| error.data_json())?;
-            Ok(format!(
+        "forge_packet" => match mcp_packet_json(request_json) {
+            Ok(data) => Ok(format!(
                 r#"{{"schema":"{SCHEMA}","command":"packet","ok":true,"data":{data}}}"#
-            ))
-        }
+            )),
+            Err(error) => Err(format!(
+                r#"{{"schema":"{SCHEMA}","command":"packet","ok":false,"data":{}}}"#,
+                error.data_json()
+            )),
+        },
         "forge_rehearse" => dispatch_rehearse(request_json),
         "forge_doctor" => {
             let envelope = match doctor_db {
@@ -157,13 +166,35 @@ fn dispatch_with_replay(
             };
             Ok(envelope.to_string())
         }
-        other => Err(format!("unknown or disallowed tool: {other}")),
+        other => Err(json!({
+            "schema": SCHEMA,
+            "command": "mcp",
+            "ok": false,
+            "data": {
+                "reason_code": "unknown_or_disallowed_tool",
+                "tool": other,
+                "message": format!("unknown or disallowed tool: {other}"),
+            }
+        })
+        .to_string()),
     }
 }
 
 /// Run the MCP server loop over standard input/output lines.
 pub fn serve_stdio<R: BufRead, W: Write>(reader: R, writer: W) -> std::io::Result<()> {
-    serve_lines(reader, writer, handle_jsonrpc_line)
+    serve_stdio_with_replay(reader, writer, None)
+}
+
+/// Run the read-only MCP server loop over standard input/output lines with
+/// optional `WhyReplay` data.
+pub fn serve_stdio_with_replay<R: BufRead, W: Write>(
+    reader: R,
+    writer: W,
+    replay: Option<&WhyReplay>,
+) -> std::io::Result<()> {
+    serve_lines(reader, writer, |line| {
+        handle_jsonrpc_line_with_replay(line, replay)
+    })
 }
 
 /// Stateful MCP session. The host binds the actor before accepting requests;
@@ -641,7 +672,54 @@ mod tests {
     #[test]
     fn rejects_unknown_or_write_tools() {
         let err = dispatch_tool("forge_request", "{}").unwrap_err();
-        assert!(err.contains("unknown or disallowed"));
+        let envelope: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(envelope["schema"], SCHEMA);
+        assert_eq!(envelope["command"], "mcp");
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(
+            envelope["data"]["reason_code"],
+            "unknown_or_disallowed_tool"
+        );
+        assert_eq!(envelope["data"]["tool"], "forge_request");
+        assert!(
+            envelope["data"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("unknown or disallowed")
+        );
+
+        let tricky_name = "bad\"tool\n\x07";
+        let tricky_err = dispatch_tool(tricky_name, "{}").unwrap_err();
+        let tricky_envelope: Value = serde_json::from_str(&tricky_err).unwrap();
+        assert_eq!(tricky_envelope["schema"], SCHEMA);
+        assert_eq!(tricky_envelope["command"], "mcp");
+        assert_eq!(tricky_envelope["ok"], false);
+        assert_eq!(
+            tricky_envelope["data"]["reason_code"],
+            "unknown_or_disallowed_tool"
+        );
+        assert_eq!(tricky_envelope["data"]["tool"], tricky_name);
+        assert_eq!(
+            tricky_envelope["data"]["message"],
+            format!("unknown or disallowed tool: {tricky_name}")
+        );
+
+        let rpc = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"bad\"tool\n","arguments":{}}}"#,
+        )
+        .unwrap();
+        let rpc_value: Value = serde_json::from_str(&rpc).unwrap();
+        assert_eq!(rpc_value["result"]["isError"], true);
+        let text = rpc_value["result"]["content"][0]["text"].as_str().unwrap();
+        let rpc_envelope: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(rpc_envelope["schema"], SCHEMA);
+        assert_eq!(rpc_envelope["command"], "mcp");
+        assert_eq!(rpc_envelope["ok"], false);
+        assert_eq!(
+            rpc_envelope["data"]["reason_code"],
+            "unknown_or_disallowed_tool"
+        );
+        assert_eq!(rpc_envelope["data"]["tool"], "bad\"tool\n");
     }
 
     #[test]
@@ -667,14 +745,16 @@ mod tests {
             "glpat-",
         ];
         for prefix in prefixes {
-            let request = format!(r#"{{"log_excerpt":"start {prefix}mockCredential end"}}"#);
+            let request =
+                format!(r#"{{"change":"pr-1","log_excerpt":"start {prefix}mockCredential end"}}"#);
             let response = dispatch_tool("forge_packet", &request).unwrap();
             assert!(response.contains(r#""text":"start [REDACTED] end""#));
         }
-        let request = r#"{"log_excerpt":"Authorization: BeArEr\tabc.X-Y+Z/=; end"}"#;
+        let request =
+            r#"{"change":"pr-1","log_excerpt":"Authorization: BeArEr\tabc.X-Y+Z/=; end"}"#;
         let response = dispatch_tool("forge_packet", request).unwrap();
         assert!(response.contains(r#""text":"Authorization: [REDACTED]; end""#));
-        let request = r#"{"log_excerpt":"untrusted Forgejo token eyJMockHeader.eyJMockPayload.fakeSignature; end"}"#;
+        let request = r#"{"change":"pr-1","log_excerpt":"untrusted Forgejo token eyJMockHeader.eyJMockPayload.fakeSignature; end"}"#;
         let response = dispatch_tool("forge_packet", request).unwrap();
         assert!(response.contains(r#""text":"untrusted Forgejo token [REDACTED]; end""#));
         assert_eq!(redact_log_secrets(""), "");
@@ -682,7 +762,7 @@ mod tests {
 
         let padding = "a".repeat(MAX_TEXT_BYTES - 7);
         let token_body = "x".repeat(100);
-        let request = format!(r#"{{"log_excerpt":"{padding}ghr_{token_body}!"}}"#);
+        let request = format!(r#"{{"change":"pr-1","log_excerpt":"{padding}ghr_{token_body}!"}}"#);
         let response = dispatch_tool("forge_packet", &request).unwrap();
         assert!(response.contains(r#""truncated":true"#));
         assert!(!response.contains("ghr_"));
@@ -734,8 +814,11 @@ mod tests {
             assert!(parse_json_str_body(malformed).is_none());
         }
 
-        let packet =
-            dispatch_tool("forge_packet", r#"{"log_excerpt":"\u0067hr_mockValue"}"#).unwrap();
+        let packet = dispatch_tool(
+            "forge_packet",
+            r#"{"change":"pr-1","log_excerpt":"\u0067hr_mockValue"}"#,
+        )
+        .unwrap();
         assert!(packet.contains(r#""text":"[REDACTED]""#));
     }
 
@@ -750,6 +833,25 @@ mod tests {
         assert!(lines[0].contains(MCP_PROTOCOL_VERSION));
         assert!(lines[1].contains("ordinality.forge.v1"));
         assert!(lines[1].contains("trunk"));
+    }
+
+    #[test]
+    fn serve_stdio_with_replay_serves_why_replay_in_read_only_mode() {
+        let replay = WhyReplay::read(std::io::Cursor::new(
+            r#"{"kind":"pr_landed","number":42,"timestamp_ms":1,"sequence":0}"#,
+        ))
+        .unwrap();
+        let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"forge_why\",\"arguments\":{\"change\":\"42\"}}}\n";
+        let mut output = Vec::new();
+        serve_stdio_with_replay(&input[..], &mut output, Some(&replay)).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let response: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(response["result"]["isError"], false);
+        let envelope: Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(envelope["data"]["reason_code"], "landed");
+        assert_eq!(envelope["data"]["untrusted_context"][0]["text"], "#42");
     }
 
     #[test]
@@ -880,8 +982,65 @@ mod tests {
         let response = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
             "name":"forge_packet","arguments":{"change":"pr-42","revision":"old","current_revision":"new"}
         }}"#).unwrap();
-        assert!(response.contains(r#""isError":true"#));
-        assert!(response.contains("revision_replaced"));
+        let rpc: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(rpc["result"]["isError"], true);
+        let text = rpc["result"]["content"][0]["text"].as_str().unwrap();
+        let envelope: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(envelope["schema"], SCHEMA);
+        assert_eq!(envelope["command"], "packet");
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(envelope["data"]["reason_code"], "revision_replaced");
+        assert_eq!(envelope["data"]["requested"], "old");
+        assert_eq!(envelope["data"]["current"], "new");
+    }
+
+    #[test]
+    fn packet_errors_return_forge_envelopes_for_invalid_and_sensitive_inputs() {
+        let empty_response = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"forge_packet","arguments":{}}}"#,
+        )
+        .unwrap();
+        let empty_rpc: Value = serde_json::from_str(&empty_response).unwrap();
+        assert_eq!(empty_rpc["result"]["isError"], true);
+        let empty_envelope: Value =
+            serde_json::from_str(empty_rpc["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(empty_envelope["schema"], SCHEMA);
+        assert_eq!(empty_envelope["command"], "packet");
+        assert_eq!(empty_envelope["ok"], false);
+        assert_eq!(
+            empty_envelope["data"]["reason_code"],
+            "invalid_packet_input"
+        );
+
+        let sensitive_req = json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "forge_packet",
+                "arguments": {
+                    "change": "pr-42",
+                    "reproduction_command": format!("curl -H 'Authorization: Bearer {}'", "mockAuthValue"),
+                }
+            }
+        });
+        let sensitive_response = handle_jsonrpc_line(&sensitive_req.to_string()).unwrap();
+        let sensitive_rpc: Value = serde_json::from_str(&sensitive_response).unwrap();
+        assert_eq!(sensitive_rpc["result"]["isError"], true);
+        let sensitive_envelope: Value = serde_json::from_str(
+            sensitive_rpc["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sensitive_envelope["schema"], SCHEMA);
+        assert_eq!(sensitive_envelope["command"], "packet");
+        assert_eq!(sensitive_envelope["ok"], false);
+        assert_eq!(
+            sensitive_envelope["data"]["reason_code"],
+            "sensitive_reproduction_data"
+        );
     }
 
     #[test]
