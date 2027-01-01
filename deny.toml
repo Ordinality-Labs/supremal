@@ -19,3 +19,14 @@ allow = [
     "Zlib",
     "CC0-1.0",
 ]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies between unpublished workspace crates are not wildcards in practice.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

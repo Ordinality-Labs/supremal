@@ -2,8 +2,8 @@
 name = "forge-cli"
 version.workspace = true
 edition.workspace = true
+publish.workspace = true
 license.workspace = true
-
 repository.workspace = true
 
 [features]
@@ -26,9 +26,6 @@ forge-store-mongodb = { path = "../forge-store-mongodb", optional = true }
 forge-store-postgres = { path = "../forge-store-postgres", optional = true }
 forge-store-s3 = { path = "../forge-store-s3", optional = true }
 serde_json = "=1.0.158"
-
-[dev-dependencies]
-flate2 = "=1.1.1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
