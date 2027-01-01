@@ -13,6 +13,7 @@ pub mod forgejo;
 pub mod github;
 pub mod github_actions;
 pub mod gitlab;
+pub(crate) mod https;
 pub mod mergify;
 pub mod model;
 pub mod queue_control;

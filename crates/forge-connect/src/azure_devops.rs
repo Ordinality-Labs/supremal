@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use forge_core::action::ActionKind;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::contract::{
     ActionResult, CapabilityEntry, CapabilityKind, CapabilityReport, CapabilitySupport,
@@ -183,6 +183,9 @@ impl<T: AzureHttpTransport> Connector for AzureDevOpsConnector<T> {
     }
 
     fn capabilities(&mut self, scope: &ConnectorScope) -> CapabilityReport {
+        let valid_repo_scope = Locator::parse(scope)
+            .and_then(|locator| locator.repo_url())
+            .is_some();
         let native = [
             (
                 CapabilityKind::ReadChanges,
@@ -214,39 +217,70 @@ impl<T: AzureHttpTransport> Connector for AzureDevOpsConnector<T> {
                 "the Azure DevOps connector does not fetch diffs or edit pull requests",
             ),
         ];
+        let mut entries: Vec<CapabilityEntry> = native
+            .into_iter()
+            .map(|(kind, reason)| (kind, CapabilitySupport::Native, reason))
+            .chain(
+                unsupported
+                    .into_iter()
+                    .map(|(kind, reason)| (kind, CapabilitySupport::Unsupported, reason)),
+            )
+            .map(|(capability, support, reason)| CapabilityEntry {
+                capability,
+                support,
+                reason: reason.to_owned(),
+                missing_permissions: vec![],
+            })
+            .collect();
+        entries.push(if valid_repo_scope {
+            CapabilityEntry {
+                capability: CapabilityKind::Act(ActionKind::ReportRunnerResult),
+                support: CapabilitySupport::Native,
+                reason: "Azure DevOps Git commit statuses".to_owned(),
+                missing_permissions: vec![],
+            }
+        } else {
+            CapabilityEntry {
+                capability: CapabilityKind::Act(ActionKind::ReportRunnerResult),
+                support: CapabilitySupport::Unsupported,
+                reason: "expected an Azure DevOps Services scope with repository org/project/repo"
+                    .to_owned(),
+                missing_permissions: vec!["vso.code_status".to_owned()],
+            }
+        });
         CapabilityReport {
             scope: scope.clone(),
-            entries: native
-                .into_iter()
-                .map(|(kind, reason)| (kind, CapabilitySupport::Native, reason))
-                .chain(
-                    unsupported
-                        .into_iter()
-                        .map(|(kind, reason)| (kind, CapabilitySupport::Unsupported, reason)),
-                )
-                .map(|(capability, support, reason)| CapabilityEntry {
-                    capability,
-                    support,
-                    reason: reason.to_owned(),
-                    missing_permissions: vec![],
-                })
-                .collect(),
+            entries,
         }
     }
 
     fn act(&mut self, scope: &ConnectorScope, action: &ConnectorAction) -> ActionResult {
-        unsupported_action(&self.capabilities(scope), action)
+        if action.action_kind != ActionKind::ReportRunnerResult {
+            return unsupported_action(&self.capabilities(scope), action);
+        }
+        if let Err(denial) = self.capabilities(scope).preflight_action(action) {
+            return ActionResult::Denied(denial);
+        }
+        let Some(repo_url) = Locator::parse(scope).and_then(|locator| locator.repo_url()) else {
+            return unsupported_action(&self.capabilities(scope), action);
+        };
+        match report_commit_status(&mut self.transport, &repo_url, action) {
+            Ok(confirmation) => ActionResult::Confirmed {
+                provider_confirmation: confirmation,
+            },
+            Err(reason) => ActionResult::Unconfirmed { reason },
+        }
     }
 }
 
-struct Locator<'a> {
+pub(crate) struct Locator<'a> {
     org: &'a str,
     project: Option<&'a str>,
     repo: Option<&'a str>,
 }
 
 impl<'a> Locator<'a> {
-    fn parse(scope: &'a ConnectorScope) -> Option<Self> {
+    pub(crate) fn parse(scope: &'a ConnectorScope) -> Option<Self> {
         let host = scope.host.strip_prefix("https://").unwrap_or(&scope.host);
         let host = host.strip_suffix('/').unwrap_or(host);
         let host_org = if host.eq_ignore_ascii_case(HOST) {
@@ -293,7 +327,7 @@ impl<'a> Locator<'a> {
         Some(format!("{}/{}", self.org_url(), encode(self.project?)))
     }
 
-    fn repo_url(&self) -> Option<String> {
+    pub(crate) fn repo_url(&self) -> Option<String> {
         Some(format!(
             "{}/_apis/git/repositories/{}",
             self.project_url()?,
@@ -499,6 +533,80 @@ fn read(
         429 => Err(ReadError::RateLimit(response.retry_after_seconds)),
         status => Err(ReadError::Http(status)),
     }
+}
+
+fn report_commit_status(
+    transport: &mut impl AzureHttpTransport,
+    repo_url: &str,
+    action: &ConnectorAction,
+) -> Result<String, String> {
+    let payload: Value = serde_json::from_str(&action.effect)
+        .map_err(|_| "invalid Azure DevOps runner report action payload".to_owned())?;
+    let commit = action.expected_revision.as_str();
+    let name = action.target.subject.as_str();
+    let conclusion = payload["conclusion"]
+        .as_str()
+        .ok_or_else(|| "missing runner report conclusion".to_owned())?;
+    let state = match conclusion {
+        "success" => "succeeded",
+        "failure" => "failed",
+        "cancelled" => "error",
+        _ => return Err("unknown runner report conclusion".to_owned()),
+    };
+    let description = payload["description"]
+        .as_str()
+        .ok_or_else(|| "missing runner report description".to_owned())?;
+    let target_url = payload["target_url"]
+        .as_str()
+        .ok_or_else(|| "missing runner report target_url".to_owned())?;
+    let statuses_url = format!(
+        "{repo_url}/commits/{}/statuses?api-version=7.1",
+        encode(commit)
+    );
+    let (existing, _) = read(transport, &statuses_url).map_err(|err| err.message())?;
+    let statuses = rows(&existing).map_err(|err| err.message())?;
+    if let Some(matched) = statuses.iter().find(|status| {
+        status["context"]["name"].as_str() == Some(name)
+            && status["context"]["genre"]
+                .as_str()
+                .is_none_or(|genre| genre == "supremal")
+    }) && matched["state"].as_str() == Some(state)
+        && matched["description"].as_str() == Some(description)
+        && matched["targetUrl"].as_str() == Some(target_url)
+    {
+        let id = identifier(matched, "id").unwrap_or_else(|| "reconciled".to_owned());
+        return Ok(format!("azure-devops:status:{id}"));
+    }
+
+    let wanted = json!({
+        "state": state,
+        "description": description,
+        "targetUrl": target_url,
+        "context": {
+            "name": name,
+            "genre": "supremal",
+        },
+    });
+    let response = transport
+        .post(&statuses_url, &wanted)
+        .map_err(|err| match err {
+            TransportError::Offline(_) => ReadError::Offline.message(),
+            TransportError::Failed(msg) => msg,
+        })?;
+    if !(200..300).contains(&response.status) {
+        return Err(if response.status == 429 {
+            ReadError::RateLimit(response.retry_after_seconds).message()
+        } else {
+            format!(
+                "POST runner reporting API returned HTTP {}",
+                response.status
+            )
+        });
+    }
+    let created: Value = serde_json::from_str(&response.body)
+        .map_err(|_| "invalid runner reporting API response".to_owned())?;
+    let id = identifier(&created, "id").unwrap_or_else(|| "created".to_owned());
+    Ok(format!("azure-devops:status:{id}"))
 }
 
 struct Cache<K, V>(Option<(K, V, i64)>);

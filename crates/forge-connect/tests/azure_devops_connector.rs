@@ -469,6 +469,127 @@ fn missing_login_and_unsupported_queue_never_dispatch_http() {
 }
 
 #[test]
+fn reports_and_reconciles_git_commit_statuses_through_connector_act() {
+    struct PostRest(VecDeque<(&'static str, String, Option<Value>, AzureHttpResponse)>);
+
+    impl AzureHttpTransport for PostRest {
+        fn get(&mut self, url: &str) -> Result<AzureHttpResponse, TransportError> {
+            let (method, expected_url, expected_body, response) =
+                self.0.pop_front().expect("unscripted GET");
+            assert_eq!(method, "GET");
+            assert_eq!(url, expected_url);
+            assert!(expected_body.is_none());
+            Ok(response)
+        }
+
+        fn post(&mut self, url: &str, body: &Value) -> Result<AzureHttpResponse, TransportError> {
+            let (method, expected_url, expected_body, response) =
+                self.0.pop_front().expect("unscripted POST");
+            assert_eq!(method, "POST");
+            assert_eq!(url, expected_url);
+            assert_eq!(expected_body.as_ref(), Some(body));
+            Ok(response)
+        }
+    }
+
+    let scope = scope();
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let status_url = format!(
+        "{BASE}/_apis/git/repositories/R%C3%A9sum%C3%A9/commits/{sha}/statuses?api-version=7.1"
+    );
+    let wanted = json!({
+        "state": "succeeded",
+        "description": "tree=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb trust=trusted attempt=1",
+        "targetUrl": "https://logs.example/build",
+        "context": {"name": "supremal/trusted/build", "genre": "supremal"},
+    });
+    let mut connector = AzureDevOpsConnector::new(PostRest(VecDeque::from([
+        (
+            "GET",
+            status_url.clone(),
+            None,
+            AzureHttpResponse {
+                status: 200,
+                body: json!({"count": 0, "value": []}).to_string(),
+                continuation: None,
+                retry_after_seconds: None,
+            },
+        ),
+        (
+            "POST",
+            status_url.clone(),
+            Some(wanted),
+            AzureHttpResponse {
+                status: 200,
+                body: json!({"id": 77}).to_string(),
+                continuation: None,
+                retry_after_seconds: None,
+            },
+        ),
+        (
+            "GET",
+            status_url,
+            None,
+            AzureHttpResponse {
+                status: 200,
+                body: json!({
+                    "count": 1,
+                    "value": [{
+                        "id": 77,
+                        "state": "succeeded",
+                        "description": "tree=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb trust=trusted attempt=1",
+                        "targetUrl": "https://logs.example/build",
+                        "context": {"name": "supremal/trusted/build", "genre": "supremal"},
+                    }]
+                })
+                .to_string(),
+                continuation: None,
+                retry_after_seconds: None,
+            },
+        ),
+    ])));
+
+    let caps = connector.capabilities(&scope);
+    assert!(caps.entries.iter().any(|entry| {
+        entry.capability == CapabilityKind::Act(ActionKind::ReportRunnerResult)
+            && entry.support == ConnectorCapabilitySupport::Native
+    }));
+
+    let action = ConnectorAction {
+        account: "test-account".to_owned(),
+        target: ActionTarget {
+            repository: scope.repository.clone().unwrap(),
+            subject: "supremal/trusted/build".to_owned(),
+        },
+        expected_revision: sha.to_owned(),
+        effect: json!({
+            "conclusion": "success",
+            "description": "tree=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb trust=trusted attempt=1",
+            "target_url": "https://logs.example/build",
+        })
+        .to_string(),
+        cost: "1".to_owned(),
+        action_class: ActionKind::ReportRunnerResult.class(),
+        action_kind: ActionKind::ReportRunnerResult,
+        idempotency_key: "stream-1:1".to_owned(),
+    };
+
+    assert_eq!(
+        connector.act(&scope, &action),
+        ActionResult::Confirmed {
+            provider_confirmation: "azure-devops:status:77".to_owned()
+        }
+    );
+    // Second call reconciles against existing status without posting again.
+    assert_eq!(
+        connector.act(&scope, &action),
+        ActionResult::Confirmed {
+            provider_confirmation: "azure-devops:status:77".to_owned()
+        }
+    );
+}
+
+#[test]
 #[ignore = "requires an az login and a disposable Azure DevOps PR"]
 #[allow(
     clippy::disallowed_methods,

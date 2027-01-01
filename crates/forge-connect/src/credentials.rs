@@ -2,6 +2,9 @@ use forge_store::StoreError;
 use forge_store::roles::{BackendDescriptor, Guarantee, SYSTEM_SECRET_BACKEND, SecretStore};
 
 use crate::TransportError;
+use crate::account::{
+    CredentialRef, CredentialStore as AccountCredentialStore, CredentialStoreError, CredentialToken,
+};
 
 pub(crate) trait CredentialStore: Send + Sync {
     fn get(&self, key: &str) -> Result<String, TransportError>;
@@ -52,6 +55,44 @@ impl CredentialStore for SystemSecretStore {
 
     fn delete(&self, key: &str) -> Result<(), TransportError> {
         self.delete_secret(key).map_err(transport_error)
+    }
+}
+
+impl AccountCredentialStore for SystemSecretStore {
+    fn store(
+        &self,
+        reference: &CredentialRef,
+        token: &CredentialToken,
+    ) -> Result<(), CredentialStoreError> {
+        if reference.service().trim().is_empty() || reference.account_key().trim().is_empty() {
+            return Err(CredentialStoreError::InvalidCredential(
+                "credential reference service and account key must be non-empty".to_owned(),
+            ));
+        }
+        if token.expose().trim().is_empty() {
+            return Err(CredentialStoreError::InvalidCredential(
+                "credential token must be non-empty".to_owned(),
+            ));
+        }
+        let key = reference.to_string();
+        self.store_secret(&key, token.expose())
+            .map_err(|error| CredentialStoreError::Unavailable(error.to_string()))
+    }
+
+    fn load(
+        &self,
+        reference: &CredentialRef,
+    ) -> Result<Option<CredentialToken>, CredentialStoreError> {
+        let key = reference.to_string();
+        self.load_secret(&key)
+            .map(|value| value.map(CredentialToken::new))
+            .map_err(|error| CredentialStoreError::Unavailable(error.to_string()))
+    }
+
+    fn delete(&self, reference: &CredentialRef) -> Result<(), CredentialStoreError> {
+        let key = reference.to_string();
+        self.delete_secret(&key)
+            .map_err(|error| CredentialStoreError::Unavailable(error.to_string()))
     }
 }
 

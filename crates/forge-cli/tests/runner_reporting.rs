@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use forge_connect::runner_report::{Destination, Host};
+use forge_connect::ForgeProvider;
+use forge_connect::runner_report::Destination;
 use forge_core::routing::TrustClass;
 use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult};
 use forge_store::SqliteStore;
@@ -111,7 +112,12 @@ fn report_requires_the_live_commit_and_tree_and_uses_controller_supplied_class()
         TrustClass::Untrusted,
     )
     .unwrap();
-    let dest = Destination::new(Host::Forgejo, "https://forge.example", "owner/repo").unwrap();
+    let dest = Destination::new(
+        ForgeProvider::Forgejo,
+        "https://forge.example",
+        "owner/repo",
+    )
+    .unwrap();
     let state = store
         .latest_runner_delivery(&dest.stream_id(&report))
         .unwrap()
@@ -448,4 +454,103 @@ fn report_does_not_lazy_fetch_in_partial_clone() {
     );
     assert!(!db.exists());
     assert_eq!(pack_entries(), packs_before);
+}
+
+#[test]
+fn report_accepts_azure_devops_host_aliases_and_enforces_revision_and_idempotency() {
+    let temp = TempDir::new("azure-devops-host");
+    let reference = "refs/heads/proposal";
+    let repo = temp.path().join("repo");
+    let (commit, tree) = init_repo_with_commit(&repo, "ado-test\n", reference);
+
+    for host_alias in ["azure-devops", "azure_devops"] {
+        let target = temp.path().join(format!("target-{host_alias}.json"));
+        let result = temp.path().join(format!("result-{host_alias}.json"));
+        let db = temp.path().join(format!("supremal-{host_alias}.db"));
+        std::fs::write(
+            &target,
+            json!({
+                "host": host_alias,
+                "origin": "https://dev.azure.com",
+                "repository": "acme/Project One/repo",
+                "git_dir": repo,
+                "current_ref": reference,
+                "store": db,
+                "check": "build",
+                "trust_class": "trusted",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &result,
+            json!({
+                "commit": commit,
+                "tree": tree,
+                "attempt": 1,
+                "conclusion": "success",
+                "log_url": "https://logs.example/ado",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(["runner", "report"])
+            .arg(&target)
+            .arg(&result)
+            .env_remove("SUP_AZURE_DEVOPS_BEARER_TOKEN")
+            .env_remove("SUP_AZURE_DEVOPS_PAT")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            !stderr.contains("unknown runner result host"),
+            "host alias {host_alias} should be accepted: {stderr}"
+        );
+        assert!(stderr.contains("invalid credentials"), "{stderr}");
+
+        // Pre-seed a newer attempt in SQLite and verify superseded outcome in --json mode.
+        let dest = Destination::new(
+            ForgeProvider::AzureDevOps,
+            "https://dev.azure.com",
+            "acme/Project One/repo",
+        )
+        .unwrap();
+        let revision = Revision {
+            commit: &commit,
+            tree: &tree,
+        };
+        let rep = RunnerReport::new(
+            RunnerResult {
+                tested: revision,
+                check: "build",
+                attempt: 1,
+                conclusion: Conclusion::Success,
+                log_url: "https://logs.example/ado",
+            },
+            revision,
+            TrustClass::Trusted,
+        )
+        .unwrap();
+        let stream = dest.stream_id(&rep);
+        let mut store = SqliteStore::open(&db).unwrap();
+        store.start_runner_delivery(&stream, 2, "newer").unwrap();
+        store.finish_runner_delivery(&stream, 2, None).unwrap();
+        drop(store);
+
+        let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(["runner", "report", "--json"])
+            .arg(&target)
+            .arg(&result)
+            .env_remove("SUP_AZURE_DEVOPS_BEARER_TOKEN")
+            .env_remove("SUP_AZURE_DEVOPS_PAT")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["data"]["outcome"], "superseded");
+    }
 }

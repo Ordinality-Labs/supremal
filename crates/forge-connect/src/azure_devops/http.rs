@@ -1,8 +1,10 @@
-use std::io::Write;
 use std::process::{Command, Stdio};
+
+use serde_json::Value;
 
 use crate::TransportError;
 use crate::auth::SecretString;
+use crate::https::{self, CurlAuth, HardenedHttpRequest};
 
 const AZURE_DEVOPS_RESOURCE: &str = "499b84ac-1321-427f-aa17-267ca6975798";
 
@@ -76,6 +78,13 @@ pub struct AzureHttpResponse {
 
 pub trait AzureHttpTransport {
     fn get(&mut self, url: &str) -> Result<AzureHttpResponse, TransportError>;
+
+    fn post(&mut self, url: &str, body: &Value) -> Result<AzureHttpResponse, TransportError> {
+        let _ = (url, body);
+        Err(failed(
+            "Azure DevOps transport does not support POST requests",
+        ))
+    }
 }
 
 pub struct CurlAzureTransport<P = AzCliTokenProvider> {
@@ -92,10 +101,13 @@ impl<P: AzureTokenProvider> CurlAzureTransport<P> {
     pub fn new(credentials: P) -> Self {
         Self { credentials }
     }
-}
 
-impl<P: AzureTokenProvider> AzureHttpTransport for CurlAzureTransport<P> {
-    fn get(&mut self, url: &str) -> Result<AzureHttpResponse, TransportError> {
+    fn send(
+        &mut self,
+        method: &str,
+        url: &str,
+        body: Option<&Value>,
+    ) -> Result<AzureHttpResponse, TransportError> {
         if !url.starts_with("https://dev.azure.com/") {
             return Err(failed("expected an Azure DevOps Services URL"));
         }
@@ -103,119 +115,72 @@ impl<P: AzureTokenProvider> AzureHttpTransport for CurlAzureTransport<P> {
             .credentials
             .token()
             .map_err(|_| failed("Azure DevOps credential unavailable; check az login"))?;
-        let (secret, basic) = match &credential {
-            AzureCredential::Bearer(token) => (token.expose_secret(), false),
-            AzureCredential::Pat(token) => (token.expose_secret(), true),
-        };
-        if !valid_token(secret) {
-            return Err(failed("invalid Azure DevOps token"));
-        }
-        let mut child = Command::new("curl")
-            .args([
-                "--disable",
-                "--silent",
-                "--proto",
-                "=https",
-                "--globoff",
-                "--connect-timeout",
-                "5",
-                "--max-time",
-                "30",
-                "--max-filesize",
-                "16777216",
-                "--include",
-                "--suppress-connect-headers",
-                "--header",
-                "Accept: application/json",
-                "--header",
-                "X-TFS-FedAuthRedirect: Suppress",
-                "--config",
-                "-",
-                "--url",
-                url,
-            ])
-            .env_remove("SSLKEYLOGFILE")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| failed("could not start curl"))?;
-        let config = if basic {
-            format!("user = \":{secret}\"\n")
-        } else {
-            format!("header = \"Authorization: Bearer {secret}\"\n")
-        };
-        let configured = child
-            .stdin
-            .take()
-            .is_some_and(|mut stdin| stdin.write_all(config.as_bytes()).is_ok());
-        let output = child
-            .wait_with_output()
-            .map_err(|_| failed("could not wait for curl"))?;
-        if !output.status.success() {
-            return Err(match output.status.code() {
-                Some(5 | 6 | 7 | 28 | 52 | 55 | 56) => {
-                    TransportError::Offline("Azure DevOps could not be reached".to_owned())
+        let auth = match &credential {
+            AzureCredential::Bearer(token) => {
+                if !https::valid_token(token.expose_secret()) {
+                    return Err(failed("invalid Azure DevOps token"));
                 }
-                _ => failed("Azure DevOps HTTP request failed"),
-            });
-        }
-        if !configured {
-            return Err(failed("could not configure Azure DevOps HTTP request"));
-        }
-        let response = parse_response(&output.stdout)?;
-        if response.body.contains(secret)
-            || response
-                .continuation
-                .as_ref()
-                .is_some_and(|c| c.contains(secret))
-        {
-            return Err(failed(
-                "Azure DevOps response contained the request credential",
-            ));
-        }
-        Ok(response)
+                CurlAuth::Bearer(token.expose_secret())
+            }
+            AzureCredential::Pat(token) => {
+                if !https::valid_token(token.expose_secret()) {
+                    return Err(failed("invalid Azure DevOps token"));
+                }
+                CurlAuth::BasicPassword(token.expose_secret())
+            }
+        };
+        let response = https::request(HardenedHttpRequest {
+            method,
+            url,
+            auth,
+            extra_headers: &["X-TFS-FedAuthRedirect: Suppress"],
+            body,
+        })
+        .map_err(|err| match err {
+            TransportError::Offline(_) => {
+                TransportError::Offline("Azure DevOps could not be reached".to_owned())
+            }
+            TransportError::Failed(msg) if msg.contains("request credential") => {
+                failed("Azure DevOps response contained the request credential")
+            }
+            TransportError::Failed(_) => failed("Azure DevOps HTTP request failed"),
+        })?;
+        Ok(AzureHttpResponse {
+            status: response.status,
+            continuation: response.header("x-ms-continuationtoken").map(str::to_owned),
+            retry_after_seconds: response
+                .header("retry-after")
+                .and_then(|value| value.parse().ok()),
+            body: response.body,
+        })
+    }
+}
+
+impl<P: AzureTokenProvider> AzureHttpTransport for CurlAzureTransport<P> {
+    fn get(&mut self, url: &str) -> Result<AzureHttpResponse, TransportError> {
+        self.send("GET", url, None)
+    }
+
+    fn post(&mut self, url: &str, body: &Value) -> Result<AzureHttpResponse, TransportError> {
+        self.send("POST", url, Some(body))
     }
 }
 
 fn valid_token(token: &str) -> bool {
-    !token.is_empty()
-        && token
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
+    https::valid_token(token)
 }
 
+#[cfg(test)]
 fn parse_response(bytes: &[u8]) -> Result<AzureHttpResponse, TransportError> {
-    let mut response = std::str::from_utf8(bytes).map_err(|_| failed("invalid HTTP response"))?;
-    while let Some((headers, body)) = response.split_once("\r\n\r\n") {
-        let mut lines = headers.lines();
-        let status: u16 = lines
-            .next()
-            .filter(|line| line.starts_with("HTTP/"))
-            .and_then(|line| line.split_whitespace().nth(1))
-            .and_then(|code| code.parse().ok())
-            .ok_or_else(|| failed("invalid HTTP status"))?;
-        if (100..200).contains(&status) {
-            response = body;
-            continue;
-        }
-        let mut continuation = None;
-        let mut retry_after_seconds = None;
-        for (name, value) in lines.filter_map(|line| line.split_once(':')) {
-            if name.eq_ignore_ascii_case("x-ms-continuationtoken") {
-                continuation = Some(value.trim().to_owned());
-            } else if name.eq_ignore_ascii_case("Retry-After") {
-                retry_after_seconds = value.trim().parse().ok();
-            }
-        }
-        return Ok(AzureHttpResponse {
-            status,
-            body: body.to_owned(),
-            continuation,
-            retry_after_seconds,
-        });
-    }
-    Err(failed("missing HTTP response headers"))
+    let response = https::parse_response(bytes)?;
+    Ok(AzureHttpResponse {
+        status: response.status,
+        continuation: response.header("x-ms-continuationtoken").map(str::to_owned),
+        retry_after_seconds: response
+            .header("retry-after")
+            .and_then(|value| value.parse().ok()),
+        body: response.body,
+    })
 }
 
 fn failed(message: &str) -> TransportError {

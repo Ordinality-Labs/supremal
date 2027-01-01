@@ -752,6 +752,7 @@ fn action_entries() -> Vec<CapabilityEntry> {
         ActionKind::ResumeQueue,
         ActionKind::ChangePriority,
         ActionKind::RerunJob,
+        ActionKind::ReportRunnerResult,
         ActionKind::PushBranch,
         ActionKind::OpenOrEditPr,
         ActionKind::Merge,

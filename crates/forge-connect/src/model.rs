@@ -576,6 +576,12 @@ impl RateBudget {
         self.remote_limit = Some(snapshot.limit);
     }
 
+    /// Record local API spend when the remote provider does not return full quota headers.
+    pub fn record_local_spend(&mut self, cost: u32, now_ms: i64) {
+        self.maybe_reset_window(now_ms);
+        self.spent = self.spent.saturating_add(cost);
+    }
+
     /// Record a terminal remote rate-limit response (when no full `rateLimit`
     /// cost payload was returned) so subsequent requests stay gated until
     /// `reset_at` passes.

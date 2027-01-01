@@ -10,6 +10,7 @@ pub enum ImportSource {
     GitHub,
     GitLab,
     Forgejo,
+    AzureDevOps,
 }
 
 /// Kind of repository record accounted for in an import loss report.
@@ -248,5 +249,36 @@ mod tests {
             source_verdict_approved: true,
         };
         assert!(!approval.counts_as_current_approval());
+    }
+
+    #[test]
+    fn validates_azure_devops_read_only_import_report() {
+        let entries = [
+            RecordLossEntry {
+                kind: ImportRecordKind::Commit,
+                source_count: 42,
+                exact_count: 42,
+                changed_count: 0,
+                dropped_count: 0,
+                note: None,
+            },
+            RecordLossEntry {
+                kind: ImportRecordKind::Change,
+                source_count: 8,
+                exact_count: 5,
+                changed_count: 3,
+                dropped_count: 0,
+                note: Some("Azure DevOps PR iterations normalized"),
+            },
+        ];
+        let report = ImportLossReport {
+            source: ImportSource::AzureDevOps,
+            read_only_source: true,
+            estimated_duration_secs: 60,
+            estimated_api_requests: 120,
+            api_budget_remaining: 1_000,
+            entries: &entries,
+        };
+        assert_eq!(validate_import_report(&report), Ok(()));
     }
 }
