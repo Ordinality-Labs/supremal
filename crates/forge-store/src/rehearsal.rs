@@ -1,6 +1,10 @@
-use rusqlite::{OptionalExtension, params};
+use std::collections::HashMap;
+
+use rusqlite::{OptionalExtension, params, params_from_iter};
 
 use crate::{SqliteStore, StoreError};
+
+const GET_BATCH_CHUNK_SIZE: usize = 200;
 
 #[derive(Debug, Clone, Copy)]
 pub enum RehearsalKind {
@@ -38,7 +42,7 @@ impl RehearsalKey<'_> {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedMerge {
     pub clean: bool,
     /// Identity of the generated tree, not a promise it is available in Git.
@@ -47,31 +51,118 @@ pub struct CachedMerge {
     pub computed_at_ms: i64,
 }
 
+fn parse_conflict_paths(column: usize, json: &str) -> rusqlite::Result<Vec<String>> {
+    serde_json::from_str(json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
+
 impl SqliteStore {
     pub fn get_rehearsal(&self, key: RehearsalKey<'_>) -> Result<Option<CachedMerge>, StoreError> {
         let (kind, left, right) = key.parts()?;
-        let mut statement = self.conn.prepare(
+        let mut statement = self.conn.prepare_cached(
             "SELECT clean, tree_oid, conflict_paths, computed_at_ms FROM rehearsal_cache
              WHERE kind = ?1 AND left_commit = ?2 AND right_commit = ?3 AND attributes = ?4",
         )?;
         Ok(statement
             .query_row(params![kind, left, right, key.attributes], |row| {
                 let json: String = row.get(2)?;
-                let conflict_paths = serde_json::from_str(&json).map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        2,
-                        rusqlite::types::Type::Text,
-                        Box::new(error),
-                    )
-                })?;
                 Ok(CachedMerge {
                     clean: row.get(0)?,
                     tree_oid: row.get(1)?,
-                    conflict_paths,
+                    conflict_paths: parse_conflict_paths(2, &json)?,
                     computed_at_ms: row.get(3)?,
                 })
             })
             .optional()?)
+    }
+
+    pub fn get_rehearsal_batch<'a>(
+        &self,
+        keys: &[RehearsalKey<'a>],
+    ) -> Result<Vec<Option<CachedMerge>>, StoreError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut canonical = Vec::with_capacity(keys.len());
+        for key in keys {
+            let (kind, left, right) = key.parts()?;
+            canonical.push((kind, left, right, key.attributes));
+        }
+        let mut results = Vec::with_capacity(canonical.len());
+        for chunk in canonical.chunks(GET_BATCH_CHUNK_SIZE) {
+            if chunk.len() == 1 {
+                let (kind, left, right, attributes) = chunk[0];
+                let mut statement = self.conn.prepare_cached(
+                    "SELECT clean, tree_oid, conflict_paths, computed_at_ms FROM rehearsal_cache
+                     WHERE kind = ?1 AND left_commit = ?2 AND right_commit = ?3 AND attributes = ?4",
+                )?;
+                let entry = statement
+                    .query_row(params![kind, left, right, attributes], |row| {
+                        let json: String = row.get(2)?;
+                        Ok(CachedMerge {
+                            clean: row.get(0)?,
+                            tree_oid: row.get(1)?,
+                            conflict_paths: parse_conflict_paths(2, &json)?,
+                            computed_at_ms: row.get(3)?,
+                        })
+                    })
+                    .optional()?;
+                results.push(entry);
+                continue;
+            }
+            let mut sql = String::from(
+                "SELECT kind, left_commit, right_commit, attributes, clean, tree_oid, conflict_paths, computed_at_ms
+                 FROM rehearsal_cache
+                 WHERE (kind, left_commit, right_commit, attributes) IN (VALUES ",
+            );
+            for i in 0..chunk.len() {
+                if i > 0 {
+                    sql.push(',');
+                }
+                sql.push_str("(?,?,?,?)");
+            }
+            sql.push(')');
+            let mut bind = Vec::with_capacity(chunk.len() * 4);
+            for &(kind, left, right, attributes) in chunk {
+                bind.push(kind);
+                bind.push(left);
+                bind.push(right);
+                bind.push(attributes);
+            }
+            let mut statement = self.conn.prepare_cached(&sql)?;
+            let mut found: HashMap<(String, String, String, String), CachedMerge> =
+                HashMap::with_capacity(chunk.len());
+            let mut rows = statement.query(params_from_iter(bind))?;
+            while let Some(row) = rows.next()? {
+                let kind: String = row.get(0)?;
+                let left: String = row.get(1)?;
+                let right: String = row.get(2)?;
+                let attributes: String = row.get(3)?;
+                let json: String = row.get(6)?;
+                let entry = CachedMerge {
+                    clean: row.get(4)?,
+                    tree_oid: row.get(5)?,
+                    conflict_paths: parse_conflict_paths(6, &json)?,
+                    computed_at_ms: row.get(7)?,
+                };
+                found.insert((kind, left, right, attributes), entry);
+            }
+            for &(kind, left, right, attributes) in chunk {
+                let key = (
+                    kind.to_owned(),
+                    left.to_owned(),
+                    right.to_owned(),
+                    attributes.to_owned(),
+                );
+                results.push(found.get(&key).cloned());
+            }
+        }
+        Ok(results)
     }
 
     pub fn put_rehearsal_batch<'a>(
@@ -178,6 +269,111 @@ mod tests {
                 })
                 .is_err()
         );
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn batch_lookup_handles_hits_misses_chunking_canonical_pairs_and_validation() {
+        let db = crate::tests::temp_db("rehearsal-batch");
+        let mut store = SqliteStore::open(&db).unwrap();
+        assert!(store.get_rehearsal_batch(&[]).unwrap().is_empty());
+
+        let commits: Vec<String> = (0..220).map(|i| format!("{i:040x}")).collect();
+        let entry_for = |i: usize| CachedMerge {
+            clean: i.is_multiple_of(2),
+            tree_oid: Some(format!("{:040x}", i + 1000)),
+            conflict_paths: if i.is_multiple_of(2) {
+                Vec::new()
+            } else {
+                vec![format!("file-{i}.txt")]
+            },
+            computed_at_ms: i as i64,
+        };
+        let stored: Vec<(usize, CachedMerge)> = (0..210).map(|i| (i, entry_for(i))).collect();
+        store
+            .put_rehearsal_batch(stored.iter().map(|(i, merge)| {
+                (
+                    RehearsalKey {
+                        kind: RehearsalKind::Pair,
+                        left_commit: &commits[*i],
+                        right_commit: &commits[*i + 1],
+                        attributes: "attrs",
+                    },
+                    merge,
+                )
+            }))
+            .unwrap();
+        drop(store);
+
+        let store = SqliteStore::open_readonly(&db).unwrap();
+        // Single-element hit and miss
+        let single_hit = store
+            .get_rehearsal_batch(&[RehearsalKey {
+                kind: RehearsalKind::Pair,
+                left_commit: &commits[1],
+                right_commit: &commits[0],
+                attributes: "attrs",
+            }])
+            .unwrap();
+        assert_eq!(single_hit, vec![Some(entry_for(0))]);
+        let single_miss = store
+            .get_rehearsal_batch(&[RehearsalKey {
+                kind: RehearsalKind::Trunk,
+                left_commit: &commits[0],
+                right_commit: &commits[1],
+                attributes: "attrs",
+            }])
+            .unwrap();
+        assert_eq!(single_miss, vec![None]);
+
+        // Multi-chunk batch (> 200 keys) with reversed pairs, misses, and duplicates
+        let mut keys = Vec::new();
+        for i in 0..215 {
+            keys.push(RehearsalKey {
+                kind: RehearsalKind::Pair,
+                left_commit: &commits[i + 1],
+                right_commit: &commits[i],
+                attributes: "attrs",
+            });
+        }
+        // Duplicate of index 0 and wrong attributes
+        keys.push(RehearsalKey {
+            kind: RehearsalKind::Pair,
+            left_commit: &commits[0],
+            right_commit: &commits[1],
+            attributes: "attrs",
+        });
+        keys.push(RehearsalKey {
+            kind: RehearsalKind::Pair,
+            left_commit: &commits[0],
+            right_commit: &commits[1],
+            attributes: "other",
+        });
+
+        let batch = store.get_rehearsal_batch(&keys).unwrap();
+        assert_eq!(batch.len(), keys.len());
+        for (i, item) in batch.iter().take(210).enumerate() {
+            assert_eq!(item.as_ref(), Some(&entry_for(i)));
+        }
+        for item in &batch[210..215] {
+            assert!(item.is_none());
+        }
+        assert_eq!(batch[215].as_ref(), Some(&entry_for(0)));
+        assert!(batch[216].is_none());
+
+        // Invalid OID fails validation
+        assert!(
+            store
+                .get_rehearsal_batch(&[RehearsalKey {
+                    kind: RehearsalKind::Pair,
+                    left_commit: "not-an-oid",
+                    right_commit: &commits[0],
+                    attributes: "attrs",
+                }])
+                .is_err()
+        );
+
         drop(store);
         crate::tests::cleanup(&db);
     }

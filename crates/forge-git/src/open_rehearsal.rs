@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -33,6 +33,13 @@ pub trait RehearsalCache {
         &self,
         key: CacheKey<'_>,
     ) -> Result<Option<TrialMergeResult>, Box<dyn std::error::Error>>;
+
+    fn get_batch(
+        &self,
+        keys: &[CacheKey<'_>],
+    ) -> Result<Vec<Option<TrialMergeResult>>, Box<dyn std::error::Error>> {
+        keys.iter().map(|&key| self.get(key)).collect()
+    }
 
     fn put(
         &mut self,
@@ -146,6 +153,19 @@ fn command_error(args: &[&str], stderr: impl Into<String>) -> GitError {
     }
 }
 
+fn parse_local_heads(args: &[&str], out: &[u8]) -> Result<Vec<(String, String)>, GitError> {
+    String::from_utf8_lossy(out)
+        .lines()
+        .map(|line| {
+            let (oid, name) = line
+                .split_once(' ')
+                .filter(|(oid, _)| is_oid(oid.as_bytes()))
+                .ok_or_else(|| command_error(args, "invalid local ref record"))?;
+            Ok((name.to_owned(), oid.to_owned()))
+        })
+        .collect()
+}
+
 /// Return full local branch ref names and commit IDs in refname order,
 /// excluding branches already merged into the supplied trunk, if any.
 pub fn local_heads(repo: &Path, trunk: Option<&str>) -> Result<Vec<(String, String)>, GitError> {
@@ -160,16 +180,73 @@ pub fn local_heads(repo: &Path, trunk: Option<&str>) -> Result<Vec<(String, Stri
     }
     args.push("refs/heads/");
     let out = checked_output(&args, run_git(Some(repo), &args, None, false)?)?;
-    String::from_utf8_lossy(&out)
-        .lines()
-        .map(|line| {
-            let (oid, name) = line
-                .split_once(' ')
-                .filter(|(oid, _)| is_oid(oid.as_bytes()))
-                .ok_or_else(|| command_error(&args, "invalid local ref record"))?;
-            Ok((name.to_owned(), oid.to_owned()))
-        })
-        .collect()
+    parse_local_heads(&args, &out)
+}
+
+/// Return full local branch ref names and commit IDs in refname order,
+/// excluding branches already merged into `trunk` and branches that do not
+/// share history with `trunk`.
+pub fn local_heads_sharing_history(
+    repo: &Path,
+    trunk: &str,
+) -> Result<Vec<(String, String)>, GitError> {
+    if !is_oid(trunk.as_bytes()) {
+        return Err(GitError::InvalidArg(
+            "branch discovery requires a full trunk commit ID".into(),
+        ));
+    }
+    let root_args = ["rev-list", "--max-parents=0", trunk];
+    let root_out = checked_output(&root_args, run_git(Some(repo), &root_args, None, false)?)?;
+    let root_text = String::from_utf8_lossy(&root_out);
+    let mut roots = Vec::new();
+    for line in root_text.lines() {
+        let oid = line.trim();
+        if oid.is_empty() {
+            continue;
+        }
+        if !is_oid(oid.as_bytes()) {
+            return Err(command_error(&root_args, "invalid root commit ID"));
+        }
+        roots.push(oid);
+    }
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    const MAX_ROOTS_PER_CALL: usize = 200;
+    if roots.len() <= MAX_ROOTS_PER_CALL {
+        let mut args = Vec::with_capacity(5 + roots.len() * 2);
+        args.extend([
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "--no-merged",
+            trunk,
+        ]);
+        for &root in &roots {
+            args.extend(["--contains", root]);
+        }
+        args.push("refs/heads/");
+        let out = checked_output(&args, run_git(Some(repo), &args, None, false)?)?;
+        return parse_local_heads(&args, &out);
+    }
+    let mut merged = BTreeMap::new();
+    for chunk in roots.chunks(MAX_ROOTS_PER_CALL) {
+        let mut args = Vec::with_capacity(5 + chunk.len() * 2);
+        args.extend([
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "--no-merged",
+            trunk,
+        ]);
+        for &root in chunk {
+            args.extend(["--contains", root]);
+        }
+        args.push("refs/heads/");
+        let out = checked_output(&args, run_git(Some(repo), &args, None, false)?)?;
+        for (name, oid) in parse_local_heads(&args, &out)? {
+            merged.insert(name, oid);
+        }
+    }
+    Ok(merged.into_iter().collect())
 }
 
 /// Whether two commits share history.
@@ -226,6 +303,65 @@ pub fn resolve_commits(repo: &Path, revs: &[&str]) -> Result<Vec<String>, GitErr
         .collect()
 }
 
+/// Resolve the default trunk (`refs/heads/main` if present, otherwise `HEAD`)
+/// followed by `heads` to full commit IDs in one process.
+pub fn resolve_default_trunk_and_commits(
+    repo: &Path,
+    heads: &[&str],
+) -> Result<Vec<String>, GitError> {
+    let mut input = String::from("refs/heads/main^{commit}\nHEAD^{commit}\n");
+    for rev in heads {
+        validate_safe_rev("revision", rev)?;
+        if rev.contains(['\n', '\r']) {
+            return Err(GitError::InvalidArg(
+                "revision contains a line break".into(),
+            ));
+        }
+        input.push_str(rev);
+        input.push_str("^{commit}\n");
+    }
+    let args = ["cat-file", "--batch-check=%(objectname) %(objecttype)"];
+    let mut child = safe_git_command(Some(repo), &args, None, false)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let writer = thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let out = child.wait_with_output();
+    writer.join().expect("Git stdin writer panicked")?;
+    let out = checked_output(&args, out?)?;
+    let out = String::from_utf8_lossy(&out);
+    let mut lines = out.lines();
+    let main_line = lines
+        .next()
+        .ok_or_else(|| command_error(&args, "invalid revision count"))?;
+    let head_line = lines
+        .next()
+        .ok_or_else(|| command_error(&args, "invalid revision count"))?;
+    let parse_commit = |line: &str| {
+        line.strip_suffix(" commit")
+            .filter(|oid| is_oid(oid.as_bytes()))
+            .map(str::to_owned)
+    };
+    let trunk = parse_commit(main_line)
+        .or_else(|| parse_commit(head_line))
+        .ok_or_else(|| GitError::InvalidArg("cannot resolve HEAD to a commit".into()))?;
+    let rest: Vec<&str> = lines.collect();
+    if rest.len() != heads.len() {
+        return Err(command_error(&args, "invalid revision count"));
+    }
+    let mut resolved = Vec::with_capacity(1 + heads.len());
+    resolved.push(trunk);
+    for (line, rev) in rest.into_iter().zip(heads) {
+        resolved
+            .push(parse_commit(line).ok_or_else(|| {
+                GitError::InvalidArg(format!("cannot resolve {rev} to a commit"))
+            })?);
+    }
+    Ok(resolved)
+}
+
 /// Rehearse immutable commit IDs in the supplied order without writing to the
 /// source repository. Duplicate heads are compared only once.
 pub fn rehearse(
@@ -263,9 +399,9 @@ pub fn rehearse(
         report.coverage.hit_time_limit = true;
         return Ok(report);
     }
-    let scratch = Repository::new(repo, trunk.len())?;
+    let mut scratch = LazyRepository::new(repo, trunk.len());
     let attributes = if cache.is_some() {
-        scratch.attribute_key(trunk)?
+        attribute_key(repo, trunk)?
     } else {
         String::new()
     };
@@ -275,7 +411,7 @@ pub fn rehearse(
         right_commit: head,
         attributes: &attributes,
     });
-    let (results, timed_out) = compare(&scratch, trunk, trunk_keys, &budget, &mut cache)?;
+    let (results, timed_out) = compare(&mut scratch, trunk, trunk_keys, &budget, &mut cache)?;
     report.coverage.hit_time_limit = timed_out;
     report.coverage.heads_checked = results.len();
     let eligible: Vec<_> = results
@@ -301,13 +437,14 @@ pub fn rehearse(
                 }
             })
         });
-        let (results, timed_out) = compare(&scratch, trunk, keys, &budget, &mut cache)?;
+        let (results, timed_out) = compare(&mut scratch, trunk, keys, &budget, &mut cache)?;
         report.coverage.hit_time_limit = timed_out;
         report.coverage.pairs_checked = results.len();
         report.pairs = comparisons(results);
     }
     if measure_landing_order && report.coverage.complete() {
-        report.landing_order = landing_order(&scratch, trunk, &eligible, &report.pairs, &budget)?;
+        report.landing_order =
+            landing_order(&mut scratch, trunk, &eligible, &report.pairs, &budget)?;
         report.coverage.hit_time_limit = report.landing_order.is_none();
     }
     Ok(report)
@@ -326,41 +463,71 @@ fn comparisons(results: Vec<(CacheKey<'_>, TrialMergeResult)>) -> Vec<Comparison
 
 type Results<'a> = Vec<(CacheKey<'a>, TrialMergeResult)>;
 
+const CACHE_LOOKUP_BATCH_SIZE: usize = 200;
+
 fn compare<'a>(
-    repo: &Repository,
+    repo: &mut LazyRepository<'_>,
     attribute_source: &str,
-    keys: impl Iterator<Item = CacheKey<'a>>,
+    mut keys: impl Iterator<Item = CacheKey<'a>>,
     budget: &Budget,
     cache: &mut Option<&mut dyn RehearsalCache>,
 ) -> Result<(Results<'a>, bool), RehearsalError> {
     let mut missing = Vec::new();
     let mut slots = Vec::new();
     let mut expired = false;
-    for key in keys {
+    let mut batch = Vec::with_capacity(CACHE_LOOKUP_BATCH_SIZE);
+    loop {
+        batch.clear();
+        for key in keys.by_ref().take(CACHE_LOOKUP_BATCH_SIZE) {
+            batch.push(key);
+        }
+        if batch.is_empty() {
+            break;
+        }
         if budget.remaining().is_none() {
             expired = true;
             break;
         }
-        let result = match cache.as_ref() {
-            Some(cache) => cache.get(key).map_err(RehearsalError::Cache)?,
-            None => None,
-        };
-        if result.is_none() {
-            missing.push((slots.len(), key));
+        match cache.as_ref() {
+            Some(cache) => {
+                let results = cache.get_batch(&batch).map_err(RehearsalError::Cache)?;
+                if results.len() != batch.len() {
+                    return Err(RehearsalError::Cache(
+                        std::io::Error::other("rehearsal cache batch lookup length mismatch")
+                            .into(),
+                    ));
+                }
+                for (key, result) in batch.iter().copied().zip(results) {
+                    if result.is_none() {
+                        missing.push((slots.len(), key));
+                    }
+                    slots.push((key, result));
+                }
+            }
+            None => {
+                for &key in &batch {
+                    missing.push((slots.len(), key));
+                    slots.push((key, None));
+                }
+            }
         }
-        slots.push((key, result));
     }
     if !missing.is_empty() && !expired {
-        let input = missing
-            .iter()
-            .map(|(_, key)| (key.left_commit, key.right_commit));
-        let (results, timed_out) = repo.merge(input, attribute_source, budget)?;
-        expired = timed_out;
-        for ((slot, key), result) in missing.into_iter().zip(results) {
-            if let Some(cache) = cache.as_mut() {
-                cache.put(key, &result).map_err(RehearsalError::Cache)?;
+        if budget.remaining().is_none() {
+            expired = true;
+        } else {
+            let scratch = repo.get_or_init()?;
+            let input = missing
+                .iter()
+                .map(|(_, key)| (key.left_commit, key.right_commit));
+            let (results, timed_out) = scratch.merge(input, attribute_source, budget)?;
+            expired = timed_out;
+            for ((slot, key), result) in missing.into_iter().zip(results) {
+                if let Some(cache) = cache.as_mut() {
+                    cache.put(key, &result).map_err(RehearsalError::Cache)?;
+                }
+                slots[slot].1 = Some(result);
             }
-            slots[slot].1 = Some(result);
         }
     }
     Ok((
@@ -382,6 +549,29 @@ impl Budget {
         self.duration
             .checked_sub(self.start.elapsed())
             .filter(|d| !d.is_zero())
+    }
+}
+
+struct LazyRepository<'a> {
+    source: &'a Path,
+    oid_len: usize,
+    inner: Option<Repository>,
+}
+
+impl<'a> LazyRepository<'a> {
+    fn new(source: &'a Path, oid_len: usize) -> Self {
+        Self {
+            source,
+            oid_len,
+            inner: None,
+        }
+    }
+
+    fn get_or_init(&mut self) -> Result<&Repository, GitError> {
+        if self.inner.is_none() {
+            self.inner = Some(Repository::new(self.source, self.oid_len)?);
+        }
+        Ok(self.inner.as_ref().expect("initialized scratch repository"))
     }
 }
 
@@ -534,28 +724,6 @@ impl Repository {
         Ok((results, false))
     }
 
-    fn attribute_key(&self, commit: &str) -> Result<String, GitError> {
-        let args = [
-            "-c",
-            "core.quotePath=true",
-            "ls-tree",
-            "-r",
-            "--full-tree",
-            commit,
-        ];
-        let out = checked_output(&args, self.command(&args).output()?)?;
-        Ok(String::from_utf8_lossy(&out)
-            .lines()
-            .filter(|line| {
-                line.split_once('\t').is_some_and(|(_, path)| {
-                    let path = path.trim_end_matches('"');
-                    path == ".gitattributes" || path.ends_with("/.gitattributes")
-                })
-            })
-            .collect::<Vec<_>>()
-            .join("\n"))
-    }
-
     fn commit(&self, tree: &str, left: &str, right: &str) -> Result<String, GitError> {
         let args = [
             "commit-tree",
@@ -584,6 +752,59 @@ impl Repository {
     }
 }
 
+fn attribute_key(repo: &Path, commit: &str) -> Result<String, GitError> {
+    const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    const EMPTY_TREE_SHA256: &str =
+        "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
+    let empty_tree = if commit.len() == 64 {
+        EMPTY_TREE_SHA256
+    } else {
+        EMPTY_TREE_SHA1
+    };
+    let args = [
+        "-c",
+        "core.quotePath=true",
+        "diff-tree",
+        "-r",
+        "--raw",
+        "--no-renames",
+        "--no-abbrev",
+        empty_tree,
+        commit,
+        "--",
+        ":(top,glob)**/.gitattributes",
+    ];
+    let mut command = safe_git_command(Some(repo), &args, None, false);
+    command
+        .env_remove("GIT_NAMESPACE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env_remove("GIT_ATTR_SOURCE");
+    let out = checked_output(&args, command.output()?)?;
+    let mut entries = Vec::new();
+    for line in String::from_utf8_lossy(&out).lines() {
+        let Some((meta, path)) = line.split_once('\t') else {
+            return Err(command_error(&args, "invalid diff-tree attribute record"));
+        };
+        let mut fields = meta.split_whitespace();
+        let (Some(_old_mode), Some(mode), Some(_old_oid), Some(oid), Some(_status)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return Err(command_error(&args, "invalid diff-tree attribute metadata"));
+        };
+        let kind = if mode == "160000" { "commit" } else { "blob" };
+        entries.push(format!("{mode} {kind} {oid}\t{path}"));
+    }
+    Ok(entries.join("\n"))
+}
+
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -592,21 +813,6 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
     }
     #[cfg(not(unix))]
     fs::create_dir(path)
-}
-
-#[cfg(all(test, unix))]
-#[test]
-fn scratch_directory_is_private() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("supremal-dir-test-{}-{id}", std::process::id()));
-    create_private_dir(&path).unwrap();
-    let scratch = ScratchGuard { path, _lease: None };
-    assert_eq!(
-        fs::metadata(&scratch.path).unwrap().permissions().mode() & 0o077,
-        0
-    );
 }
 
 fn field(input: &mut impl BufRead, bytes: &mut Vec<u8>) -> std::io::Result<bool> {
@@ -656,12 +862,16 @@ fn read_result(input: &mut impl BufRead) -> std::io::Result<Option<TrialMergeRes
 }
 
 fn landing_order(
-    repo: &Repository,
+    repo: &mut LazyRepository<'_>,
     trunk: &str,
     heads: &[&str],
     pairs: &[Comparison],
     budget: &Budget,
 ) -> Result<Option<LandingComparison>, GitError> {
+    if heads.is_empty() {
+        return Ok(Some(LandingComparison::default()));
+    }
+    let repo = repo.get_or_init()?;
     let indices: std::collections::HashMap<_, _> = heads
         .iter()
         .enumerate()
@@ -693,4 +903,156 @@ fn landing_order(
         }
     }
     Ok(Some(counts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_repo(label: &str) -> ScratchGuard {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "supremal-open-rehearsal-{label}-{}-{id}",
+            std::process::id()
+        ));
+        create_private_dir(&path).unwrap();
+        ScratchGuard { path, _lease: None }
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) -> String {
+        let out = run_git(Some(dir), args, None, false).unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scratch_directory_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = temp_repo("dir-test");
+        assert_eq!(
+            fs::metadata(&scratch.path).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
+
+    #[test]
+    fn attribute_key_matches_ls_tree_for_root_nested_and_quoted_paths() {
+        let repo = temp_repo("attr-key");
+        git_ok(&repo.path, &["init", "-b", "main"]);
+        git_ok(&repo.path, &["config", "user.name", "Test"]);
+        git_ok(
+            &repo.path,
+            &["config", "user.email", "test@example.invalid"],
+        );
+        for rel in [
+            ".gitattributes",
+            "sub/.gitattributes",
+            "a/b/c/.gitattributes",
+            "dir with spaces/.gitattributes",
+            "café/.gitattributes",
+            "foo.gitattributes",
+            "sub/not.gitattributes",
+            "sub/.gitattributes.bak",
+            "unrelated.txt",
+        ] {
+            let full = repo.path.join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&full, format!("* text=auto\n# {rel}\n")).unwrap();
+        }
+        git_ok(&repo.path, &["add", "-A"]);
+        git_ok(&repo.path, &["commit", "-m", "init"]);
+        let commit = git_ok(&repo.path, &["rev-parse", "HEAD"]);
+
+        let ls_tree = run_git(
+            Some(&repo.path),
+            &[
+                "-c",
+                "core.quotePath=true",
+                "ls-tree",
+                "-r",
+                "--full-tree",
+                &commit,
+            ],
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(ls_tree.status.success());
+        let expected = String::from_utf8_lossy(&ls_tree.stdout)
+            .lines()
+            .filter(|line| {
+                line.split_once('\t').is_some_and(|(_, path)| {
+                    let path = path.trim_end_matches('"');
+                    path == ".gitattributes" || path.ends_with("/.gitattributes")
+                })
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert_eq!(attribute_key(&repo.path, &commit).unwrap(), expected);
+        assert_eq!(
+            attribute_key(&repo.path.join("sub"), &commit).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn local_heads_sharing_history_matches_share_history_across_multi_root_and_orphans() {
+        let repo = temp_repo("share-history");
+        git_ok(&repo.path, &["init", "-b", "main"]);
+        git_ok(&repo.path, &["config", "user.name", "Test"]);
+        git_ok(
+            &repo.path,
+            &["config", "user.email", "test@example.invalid"],
+        );
+        git_ok(&repo.path, &["commit", "--allow-empty", "-m", "root1"]);
+        git_ok(&repo.path, &["branch", "already-merged"]);
+        git_ok(&repo.path, &["checkout", "-b", "branch-from-root1"]);
+        git_ok(&repo.path, &["commit", "--allow-empty", "-m", "b1"]);
+
+        git_ok(&repo.path, &["checkout", "--orphan", "other-root"]);
+        git_ok(&repo.path, &["commit", "--allow-empty", "-m", "root2"]);
+        git_ok(&repo.path, &["checkout", "-b", "branch-from-root2"]);
+        git_ok(&repo.path, &["commit", "--allow-empty", "-m", "b2"]);
+
+        git_ok(&repo.path, &["checkout", "--orphan", "pure-orphan"]);
+        git_ok(&repo.path, &["commit", "--allow-empty", "-m", "orphan"]);
+
+        git_ok(&repo.path, &["checkout", "main"]);
+        git_ok(
+            &repo.path,
+            &[
+                "merge",
+                "--allow-unrelated-histories",
+                "other-root",
+                "-m",
+                "merge root2",
+            ],
+        );
+        let trunk = git_ok(&repo.path, &["rev-parse", "HEAD"]);
+
+        let batched = local_heads_sharing_history(&repo.path, &trunk).unwrap();
+        let expected: Vec<_> = local_heads(&repo.path, Some(&trunk))
+            .unwrap()
+            .into_iter()
+            .filter(|(_, oid)| share_history(&repo.path, &trunk, oid).unwrap())
+            .collect();
+        assert_eq!(batched, expected);
+        let names: Vec<_> = batched.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "refs/heads/branch-from-root1",
+                "refs/heads/branch-from-root2"
+            ]
+        );
+    }
 }

@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::derived::host_program;
-use crate::vcs::{VcsAdapter, VcsError};
+use crate::vcs::{VcsAdapter, VcsError, has_ancestor_entry};
 
 const CLI_SCHEMA: &str = "ordinality.cli.v1";
 const REHEARSAL_SCHEMA: &str = "pqvcs/rehearsal/v1";
@@ -70,6 +70,9 @@ impl OrdinalityAdapter {
     }
 
     pub fn probe(&self, repo: &Path) -> Result<bool, VcsError> {
+        if matches!(self.program, Ok(None)) && !has_ancestor_entry(repo, ".ord") {
+            return Ok(false);
+        }
         match self.run(repo, "status", &["status", "--no-snapshot"]) {
             Ok(_) => Ok(true),
             Err(VcsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -182,22 +185,29 @@ pub(crate) fn timed_output(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    fn drain(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<io::Result<Vec<u8>>> {
+    let waiter = thread::current();
+    fn drain(
+        mut pipe: impl Read + Send + 'static,
+        waiter: thread::Thread,
+    ) -> mpsc::Receiver<io::Result<Vec<u8>>> {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let mut bytes = Vec::new();
             let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
             let _ = tx.send(result);
+            waiter.unpark();
         });
         rx
     }
-    let stdout = drain(child.stdout.take().expect("piped stdout"));
-    let stderr = drain(child.stderr.take().expect("piped stderr"));
+    let stdout = drain(child.stdout.take().expect("piped stdout"), waiter.clone());
+    let stderr = drain(child.stderr.take().expect("piped stderr"), waiter);
+    let mut backoff = Duration::from_micros(50);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if !remaining().is_zero() => {
-                thread::park_timeout(remaining().min(Duration::from_millis(10)));
+                thread::park_timeout(remaining().min(backoff));
+                backoff = (backoff * 2).min(Duration::from_millis(10));
             }
             result => {
                 let _ = child.kill();
@@ -489,5 +499,18 @@ mod tests {
         );
         let bare = OrdinalityAdapter::with_command("ord", [] as [&str; 0]);
         assert_eq!(bare.program.unwrap().unwrap(), "ord");
+    }
+
+    #[test]
+    fn has_ancestor_entry_detects_markers_in_self_and_ancestors() {
+        let root = std::env::temp_dir().join(format!("sup-ancestor-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let nested = root.join("a").join("b");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(!has_ancestor_entry(&nested, ".supremal-test-marker"));
+        std::fs::create_dir(root.join(".supremal-test-marker")).unwrap();
+        assert!(has_ancestor_entry(&root, ".supremal-test-marker"));
+        assert!(has_ancestor_entry(&nested, ".supremal-test-marker"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

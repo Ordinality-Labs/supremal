@@ -474,3 +474,95 @@ fn rehearsal_distinguishes_clean_incomplete_and_errors() {
     }
     run(&repo.0.join("absent"), "rehearse", &[], 74);
 }
+
+#[cfg(unix)]
+#[test]
+fn warm_cache_plain_git_rehearsal_spawns_no_merge_base_bare_init_jj_or_ord() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new();
+    for i in 0..5 {
+        repo.git(&["checkout", "-b", &format!("feat-{i}"), "main"]);
+        fs::write(repo.0.join(format!("f{i}.txt")), format!("{i}\n")).unwrap();
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", &format!("feat-{i}")]);
+    }
+    repo.git(&["checkout", "--orphan", "orphan"]);
+    repo.git(&["commit", "--allow-empty", "-m", "orphan"]);
+    repo.git(&["checkout", "main"]);
+
+    let db = repo.0.join("warm.db");
+    let db_str = db.to_str().unwrap();
+    let cold = repo.run("rehearse", &["--json", "--db", db_str], 0);
+    let cold_data = json(&cold, "rehearse", true);
+    assert_eq!(cold_data["coverage"]["heads_checked"], 5);
+    assert_eq!(cold_data["coverage"]["pairs_checked"], 10);
+
+    // Create a PATH shim directory that logs every git/jj/ord invocation
+    let shim_dir = repo.0.join("shims");
+    fs::create_dir(&shim_dir).unwrap();
+    let log_file = repo.0.join("subprocesses.log");
+    let real_git = String::from_utf8(Command::new("which").arg("git").output().unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    let git_shim = shim_dir.join("git");
+    fs::write(
+        &git_shim,
+        format!(
+            "#!/bin/sh\nprintf 'git %s\\n' \"$*\" >> \"{}\"\nexec \"{}\" \"$@\"\n",
+            log_file.display(),
+            real_git
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&git_shim, fs::Permissions::from_mode(0o700)).unwrap();
+
+    for tool in ["jj", "ord"] {
+        let shim = shim_dir.join(tool);
+        fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nprintf '{tool} %s\\n' \"$*\" >> \"{}\"\nexit 1\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let path_env = format!(
+        "{}:{}",
+        shim_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let warm = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env("PATH", &path_env)
+        .env_remove("SUP_ORD_BIN")
+        .args(["rehearse", "--repo"])
+        .arg(&repo.0)
+        .args(["--json", "--db", db_str])
+        .output()
+        .unwrap();
+    assert_eq!(warm.status.code(), Some(0));
+    assert_eq!(warm.stdout, cold.stdout);
+
+    let log = fs::read_to_string(&log_file).unwrap();
+    assert!(
+        !log.contains("merge-base"),
+        "unexpected git merge-base call:\n{log}"
+    );
+    assert!(
+        !log.contains("init --bare"),
+        "unexpected git init --bare call:\n{log}"
+    );
+    assert!(
+        !log.lines().any(|line| line.starts_with("jj ")),
+        "unexpected jj call:\n{log}"
+    );
+    assert!(
+        !log.lines().any(|line| line.starts_with("ord ")),
+        "unexpected ord call:\n{log}"
+    );
+}

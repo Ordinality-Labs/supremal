@@ -11,7 +11,7 @@ use forge_core::vcs::{
 
 use crate::derived::host_program;
 use crate::ordinality::timed_output;
-use crate::vcs::{VcsAdapter, VcsError, pair_verdict};
+use crate::vcs::{VcsAdapter, VcsError, has_ancestor_entry, pair_verdict};
 use crate::{RehearsalLimits, rehearse, resolve_commits, validate_safe_rev};
 
 #[derive(Clone, Default)]
@@ -57,6 +57,9 @@ impl JujutsuAdapter {
     }
 
     pub fn workspace_root(&self, repo: &Path) -> Result<Option<PathBuf>, VcsError> {
+        if self.program.is_none() && !has_ancestor_entry(repo, ".jj") {
+            return Ok(None);
+        }
         match self.run(repo, &["root"]) {
             Ok(output) => parse_path(&output).map(Some),
             Err(VcsError::Io(error))

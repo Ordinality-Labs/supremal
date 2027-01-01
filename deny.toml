@@ -14,3 +14,7 @@ allow = ["Apache-2.0", "MIT"]
 [[licenses.exceptions]]
 name = "unicode-ident"
 allow = ["Unicode-3.0"]
+
+[[licenses.exceptions]]
+name = "foldhash"
+allow = ["Zlib"]

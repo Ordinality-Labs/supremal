@@ -180,6 +180,13 @@ fn git_log(repo: &Path, scope: &[&str]) -> Result<Vec<RevisionRecord>, VcsError>
     Ok(records)
 }
 
+pub(crate) fn has_ancestor_entry(start: &Path, name: &str) -> bool {
+    let Ok(path) = start.canonicalize().or_else(|_| std::path::absolute(start)) else {
+        return true;
+    };
+    path.ancestors().any(|dir| dir.join(name).exists())
+}
+
 pub fn detect_adapter(
     repo: &Path,
     ord: &OrdinalityAdapter,

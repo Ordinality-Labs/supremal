@@ -360,29 +360,20 @@ fn inputs(
     options: &Options<'_>,
     default_trunk: Option<&str>,
 ) -> Result<Inputs, forge_git::GitError> {
-    let trunk_ref = if let Some(trunk) = options.trunk.or(default_trunk) {
-        trunk
+    let commits = if let Some(trunk_ref) = options.trunk.or(default_trunk) {
+        let mut revs = vec![trunk_ref];
+        revs.extend(&options.heads);
+        forge_git::resolve_commits(repo, &revs)?
     } else {
-        let branches = forge_git::local_heads(repo, None)?;
-        if branches.iter().any(|(name, _)| name == "refs/heads/main") {
-            "refs/heads/main"
-        } else {
-            "HEAD"
-        }
+        forge_git::resolve_default_trunk_and_commits(repo, &options.heads)?
     };
-    let mut revs = vec![trunk_ref];
-    revs.extend(&options.heads);
-    let commits = forge_git::resolve_commits(repo, &revs)?;
     let mut commits = commits.into_iter();
     let trunk = commits.next().expect("trunk");
     let candidates: Vec<_> = if options.heads.is_empty() {
-        let mut discovered = Vec::new();
-        for (name, oid) in forge_git::local_heads(repo, Some(&trunk))? {
-            if forge_git::share_history(repo, &trunk, &oid)? {
-                discovered.push((name.trim_start_matches("refs/heads/").to_owned(), oid));
-            }
-        }
-        discovered
+        forge_git::local_heads_sharing_history(repo, &trunk)?
+            .into_iter()
+            .map(|(name, oid)| (name.trim_start_matches("refs/heads/").to_owned(), oid))
+            .collect()
     } else {
         options
             .heads
@@ -882,6 +873,25 @@ impl RehearsalCache for PersistentCache {
                 tree_oid: entry.tree_oid,
                 conflict_paths: entry.conflict_paths,
             }))
+    }
+
+    fn get_batch(
+        &self,
+        keys: &[CacheKey<'_>],
+    ) -> Result<Vec<Option<TrialMergeResult>>, Box<dyn std::error::Error>> {
+        let store_keys: Vec<_> = keys.iter().copied().map(store_key).collect();
+        Ok(self
+            .store
+            .get_rehearsal_batch(&store_keys)?
+            .into_iter()
+            .map(|entry| {
+                entry.map(|entry| TrialMergeResult {
+                    clean: entry.clean,
+                    tree_oid: entry.tree_oid,
+                    conflict_paths: entry.conflict_paths,
+                })
+            })
+            .collect())
     }
 
     fn put(
