@@ -9,8 +9,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = MIRROR_ACCOUNT_SCHEMA_VERSION;
 
+pub const MIRROR_ACCOUNT_SCHEMA_VERSION: u32 = 25;
 pub(crate) const CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
@@ -714,6 +715,24 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             tx.commit()
         }
         CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION => migrate_claim_targets(conn),
+        MIRROR_ACCOUNT_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            let has_account_id: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('repository_mirrors') WHERE name = 'account_id')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_account_id {
+                tx.execute_batch(
+                    "ALTER TABLE repository_mirrors ADD COLUMN account_id TEXT REFERENCES profile_accounts(id);",
+                )?;
+            }
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (25);
+                 PRAGMA user_version = 25;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -1358,6 +1377,52 @@ mod tests {
             .unwrap();
         assert_eq!(rows, vec![("inc-42".into(), 2), ("inc-99".into(), 1)]);
         drop(stmt);
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_five_adds_nullable_account_id_to_existing_mirrors() {
+        let db = crate::tests::temp_db("migration-mirror-account");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO repository_mirrors
+                (repo_id, direction, authority_kind, remote_address, local_path, retention_secs,
+                 state, lag_reason, created_at_ms, updated_at_ms)
+             VALUES
+                ('org/legacy', 'outgoing', 'local', 'https://github.com/org/legacy.git',
+                 '/tmp/legacy.git', 1209600, 'never_synced', 'mirror has never synced', 100, 100);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let readonly_v24 = crate::SqliteStore::open_readonly(&db).unwrap();
+        assert_eq!(
+            readonly_v24.schema_version().unwrap(),
+            CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION
+        );
+        let pre_mirror = readonly_v24.get_mirror("org/legacy").unwrap().unwrap();
+        assert_eq!(pre_mirror.account_id, None);
+        drop(readonly_v24);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db, CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION).exists());
+        let migrated = store.get_mirror("org/legacy").unwrap().unwrap();
+        assert_eq!(migrated.account_id, None);
+        assert_eq!(
+            migrated.config,
+            forge_core::mirror::MirrorConfig::Outgoing {
+                destination: "https://github.com/org/legacy.git".into(),
+            }
+        );
         drop(store);
         crate::tests::cleanup(&db);
     }

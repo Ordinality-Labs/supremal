@@ -184,6 +184,17 @@ impl SqliteStore {
             return Err(invalid("account is not registered in this profile"));
         }
         tx.execute("DELETE FROM repository_cache WHERE account = ?1", [&id])?;
+        tx.execute(
+            "UPDATE repository_mirrors
+             SET state = 'stopped',
+                 stopped_reason = ?2,
+                 lag_reason = ?2
+             WHERE account_id = ?1 AND state != 'stopped'",
+            params![
+                &id,
+                "bound account disconnected; explicitly bind an active account",
+            ],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -466,6 +477,106 @@ mod tests {
         assert!(other.is_account_active(&first).unwrap());
         drop(store);
         drop(other);
+        crate::tests::cleanup(&root);
+    }
+
+    #[test]
+    fn disconnect_account_stops_bound_mirrors_in_same_transaction() {
+        use forge_core::mirror::{MirrorConfig, MirrorState, Refs};
+
+        let root = crate::tests::temp_db("disconnect-stops-mirrors");
+        let profile = Profile::new(&root, "work").unwrap();
+        let mut store = SqliteStore::open_for_test(profile.database()).unwrap();
+        let first = AccountId::new("github", "github.com", "1").unwrap();
+        let second = AccountId::new("github", "github.com", "2").unwrap();
+        store.activate_account(&first).unwrap();
+        store.activate_account(&second).unwrap();
+
+        store
+            .create_mirror(
+                "org/bound-active",
+                &MirrorConfig::Outgoing {
+                    destination: "https://github.com/org/bound-active.git".into(),
+                },
+                "/tmp/bound-active.git",
+                60,
+                1,
+                Some(&first),
+            )
+            .unwrap();
+        store
+            .record_mirror_success("org/bound-active", 2, None, &[], Some(&Refs::new()))
+            .unwrap();
+        store
+            .create_mirror(
+                "org/bound-never",
+                &MirrorConfig::Incoming {
+                    source: "https://github.com/org/bound-never.git".into(),
+                },
+                "/tmp/bound-never.git",
+                60,
+                1,
+                Some(&first),
+            )
+            .unwrap();
+        store
+            .create_mirror(
+                "org/other-account",
+                &MirrorConfig::Outgoing {
+                    destination: "https://github.com/org/other-account.git".into(),
+                },
+                "/tmp/other-account.git",
+                60,
+                1,
+                Some(&second),
+            )
+            .unwrap();
+        store
+            .record_mirror_success("org/other-account", 2, None, &[], Some(&Refs::new()))
+            .unwrap();
+        store
+            .create_mirror(
+                "org/local",
+                &MirrorConfig::Incoming {
+                    source: "/tmp/local-source.git".into(),
+                },
+                "/tmp/local-mirror.git",
+                60,
+                1,
+                None,
+            )
+            .unwrap();
+        store
+            .record_mirror_success("org/local", 2, None, &[], None)
+            .unwrap();
+
+        store.disconnect_account(&first).unwrap();
+
+        for id in ["org/bound-active", "org/bound-never"] {
+            let mirror = store.get_mirror(id).unwrap().unwrap();
+            assert!(
+                matches!(
+                    mirror.state,
+                    MirrorState::Stopped { ref reason } if reason.contains("disconnected")
+                ),
+                "{id}: {:?}",
+                mirror.state
+            );
+        }
+        assert_eq!(
+            store
+                .get_mirror("org/other-account")
+                .unwrap()
+                .unwrap()
+                .state,
+            MirrorState::Active
+        );
+        assert_eq!(
+            store.get_mirror("org/local").unwrap().unwrap().state,
+            MirrorState::Active
+        );
+
+        drop(store);
         crate::tests::cleanup(&root);
     }
 }

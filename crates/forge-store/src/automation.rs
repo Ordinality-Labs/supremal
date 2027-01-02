@@ -543,6 +543,7 @@ mod tests {
                 "/tmp/local-out-active.git",
                 60,
                 1,
+                None,
             )
             .unwrap();
         store
@@ -557,6 +558,7 @@ mod tests {
                 "/tmp/local-out-never.git",
                 60,
                 1,
+                None,
             )
             .unwrap();
         store
@@ -568,6 +570,7 @@ mod tests {
                 "/tmp/local-out-stopped.git",
                 60,
                 1,
+                None,
             )
             .unwrap();
         store
@@ -582,6 +585,7 @@ mod tests {
                 "/tmp/local-in-active.git",
                 60,
                 1,
+                None,
             )
             .unwrap();
         store

@@ -388,6 +388,12 @@ fn outgoing_sync_requires_valid_grant_and_records_action_log() {
         "-m",
         "initial",
     ]);
+    let db_path = dir.0.join("mirror.db");
+    let alice = forge_core::account::AccountId::new("github", "github.com", "42").unwrap();
+    {
+        let mut store = forge_store::SqliteStore::open(&db_path).unwrap();
+        store.activate_account(&alice).unwrap();
+    }
     json(
         dir.sup(&[
             "add",
@@ -399,6 +405,8 @@ fn outgoing_sync_requires_valid_grant_and_records_action_log() {
             "destination.git",
             "--path",
             "local-out.git",
+            "--account",
+            &alice.to_string(),
             "--json",
         ]),
         true,
@@ -420,7 +428,6 @@ fn outgoing_sync_requires_valid_grant_and_records_action_log() {
         .unwrap();
     assert!(dest_refs.stdout.is_empty());
 
-    let db_path = dir.0.join("mirror.db");
     let store = forge_store::SqliteStore::open_readonly(&db_path).unwrap();
     let actions = store.list_actions().unwrap();
     assert_eq!(actions.len(), 1);
@@ -462,7 +469,7 @@ fn outgoing_sync_requires_valid_grant_and_records_action_log() {
             .contains("no matching unexpired grant")
     );
 
-    // 3. Valid grant with separated actors: pushes refs, updates store, records full audit trail.
+    // 3. Valid grant: arbitrary unvalidated --account fails closed, bound active AccountId succeeds.
     save_mirror_grant(
         &db_path,
         "grant-valid",
@@ -470,6 +477,31 @@ fn outgoing_sync_requires_valid_grant_and_records_action_log() {
         "out",
         "push_mirror",
         i64::MAX,
+    );
+    let bad_account = json(
+        dir.sup(&[
+            "sync",
+            "--repo",
+            "out",
+            "--grant-id",
+            "grant-valid",
+            "--initiator",
+            "alice",
+            "--agent",
+            "mirror-bot",
+            "--executor",
+            "sup-cli",
+            "--account",
+            "local:mirror:alice",
+            "--json",
+        ]),
+        false,
+    );
+    assert!(
+        bad_account["error"]
+            .as_str()
+            .unwrap()
+            .contains("does not match")
     );
     let synced = json(
         dir.sup(&[
@@ -485,7 +517,7 @@ fn outgoing_sync_requires_valid_grant_and_records_action_log() {
             "--executor",
             "sup-cli",
             "--account",
-            "local:mirror:alice",
+            &alice.to_string(),
             "--json",
         ]),
         true,
@@ -516,7 +548,7 @@ fn outgoing_sync_requires_valid_grant_and_records_action_log() {
         assert_eq!(entry.entry.initiator, "alice");
         assert_eq!(entry.entry.agent.as_deref(), Some("mirror-bot"));
         assert_eq!(entry.entry.executor, "sup-cli");
-        assert_eq!(entry.entry.account, "local:mirror:alice");
+        assert_eq!(entry.entry.account, alice.to_string());
         assert_eq!(entry.entry.grant_id.as_deref(), Some("grant-valid"));
     }
 }
@@ -847,4 +879,287 @@ fn emergency_stop_pauses_outgoing_mirrors_and_blocks_all_mirror_mutations() {
             .unwrap()
             .contains("automation is stopped")
     );
+}
+
+#[test]
+fn network_mirror_enforces_account_resolution_status_and_disconnect() {
+    let dir = Sandbox::new();
+    let profile = forge_store::profile::Profile::new(&dir.0, "work").unwrap();
+    let db_path = profile.database();
+    let first = forge_core::account::AccountId::new("github", "github.com", "1").unwrap();
+    let second = forge_core::account::AccountId::new("github", "github.com", "2").unwrap();
+    {
+        let mut store = forge_store::SqliteStore::open(&db_path).unwrap();
+        store.activate_account(&first).unwrap();
+        store.activate_account(&second).unwrap();
+    }
+
+    let sup_profile = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .current_dir(&dir.0)
+            .env_remove("SUP_DATA_DIR")
+            .args(["mirror", args[0], "--db", db_path.to_str().unwrap()])
+            .args(&args[1..])
+            .output()
+            .unwrap()
+    };
+
+    // 1. Ambiguous active accounts with no binding: add fails closed without creating bare repo.
+    let bare_path = dir.0.join("never-created.git");
+    let ambiguous = json(
+        sup_profile(&[
+            "add",
+            "--repo",
+            "org/repo",
+            "--direction",
+            "incoming",
+            "--remote",
+            "https://github.com/org/repo.git",
+            "--path",
+            bare_path.to_str().unwrap(),
+            "--json",
+        ]),
+        false,
+    );
+    assert!(
+        ambiguous["error"]
+            .as_str()
+            .unwrap()
+            .contains("more than one account")
+    );
+    assert!(
+        !bare_path.exists(),
+        "failed add must not invoke git init or create bare mirror"
+    );
+
+    // 2. Unsupported SSH remote fails closed.
+    let ssh_err = json(
+        sup_profile(&[
+            "add",
+            "--repo",
+            "org/ssh-repo",
+            "--direction",
+            "outgoing",
+            "--remote",
+            "ssh://git@github.com/org/ssh-repo.git",
+            "--account",
+            &first.to_string(),
+            "--json",
+        ]),
+        false,
+    );
+    assert!(
+        ssh_err["error"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported network mirror remote")
+    );
+
+    // 3. Explicit --account binds mirror and appears in status text and JSON.
+    let added = json(
+        sup_profile(&[
+            "add",
+            "--repo",
+            "org/repo",
+            "--direction",
+            "outgoing",
+            "--remote",
+            "https://github.com/org/repo.git",
+            "--account",
+            &first.to_string(),
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(added["account"], first.to_string());
+    let status_json = json(
+        sup_profile(&["status", "--repo", "org/repo", "--json"]),
+        true,
+    );
+    assert_eq!(status_json["account"], first.to_string());
+    let status_text = human(sup_profile(&["status", "--repo", "org/repo"]), true);
+    assert!(
+        status_text.contains(&format!("account: {first}")),
+        "{status_text}"
+    );
+
+    // 4. Sync with mismatched or unvalidated --account fails closed.
+    let wrong_account = json(
+        sup_profile(&[
+            "sync",
+            "--repo",
+            "org/repo",
+            "--account",
+            &second.to_string(),
+            "--json",
+        ]),
+        false,
+    );
+    assert!(
+        wrong_account["error"]
+            .as_str()
+            .unwrap()
+            .contains("does not match")
+    );
+    let arbitrary = json(
+        sup_profile(&[
+            "sync",
+            "--repo",
+            "org/repo",
+            "--account",
+            "not-a-valid-account",
+            "--json",
+        ]),
+        false,
+    );
+    assert!(
+        arbitrary["error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid --account")
+    );
+
+    // 5. Disconnecting bound account stops the mirror and blocks subsequent syncs.
+    {
+        let mut store = forge_store::SqliteStore::open(&db_path).unwrap();
+        store.disconnect_account(&first).unwrap();
+    }
+    let stopped_status = json(
+        sup_profile(&["status", "--repo", "org/repo", "--json"]),
+        true,
+    );
+    assert_eq!(stopped_status["state"], "stopped");
+    assert!(
+        stopped_status["reason"]
+            .as_str()
+            .unwrap()
+            .contains("disconnected")
+    );
+    let sync_after_disconnect = json(
+        sup_profile(&["sync", "--repo", "org/repo", "--json"]),
+        false,
+    );
+    assert!(
+        sync_after_disconnect["error"]
+            .as_str()
+            .unwrap()
+            .contains("disconnected")
+    );
+
+    // 6. Legacy network mirror with NULL account_id fails closed on sync.
+    {
+        let store = forge_store::SqliteStore::open(&db_path).unwrap();
+        store
+            .create_mirror(
+                "org/legacy",
+                &forge_core::mirror::MirrorConfig::Incoming {
+                    source: "https://github.com/org/legacy.git".to_owned(),
+                },
+                dir.0.join("legacy.git").to_str().unwrap(),
+                60,
+                1,
+                None,
+            )
+            .unwrap();
+    }
+    let null_sync = json(
+        sup_profile(&["sync", "--repo", "org/legacy", "--json"]),
+        false,
+    );
+    assert!(
+        null_sync["error"]
+            .as_str()
+            .unwrap()
+            .contains("no bound account")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn local_mirror_sync_scrubs_ambient_credentials_from_child_git() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = Sandbox::new();
+    dir.git(&["init", "--bare", "destination.git"]);
+    dir.git(&["init", "-b", "main", "work"]);
+    dir.git(&[
+        "-C",
+        "work",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "one",
+    ]);
+    let hook = dir.0.join("destination.git/hooks/pre-receive");
+    fs::write(
+        &hook,
+        "#!/bin/sh\n\
+for v in GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_CONFIG_DIR GIT_ASKPASS SSH_ASKPASS SSH_AUTH_SOCK GIT_SSH_COMMAND; do\n\
+  eval \"val=\\${$v-}\"\n\
+  if [ -n \"$val\" ]; then\n\
+    echo \"leaked $v\" >&2\n\
+    exit 1\n\
+  fi\n\
+done\n\
+exit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    json(
+        dir.sup(&[
+            "add",
+            "--repo",
+            "local-clean",
+            "--direction",
+            "outgoing",
+            "--remote",
+            "destination.git",
+            "--path",
+            "local-out.git",
+            "--json",
+        ]),
+        true,
+    );
+    dir.git(&["-C", "work", "push", "../local-out.git", "main"]);
+    save_mirror_grant(
+        &dir.0.join("mirror.db"),
+        "grant-clean",
+        "local-operator",
+        "local-clean",
+        "push_mirror",
+        i64::MAX,
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_DATA_DIR")
+        .env("GH_TOKEN", "ambient-gh-token")
+        .env("GITHUB_TOKEN", "ambient-github-token")
+        .env("GH_ENTERPRISE_TOKEN", "ambient-ghe-token")
+        .env("GITHUB_ENTERPRISE_TOKEN", "ambient-github-ent-token")
+        .env("GH_CONFIG_DIR", "/tmp/ambient-gh-config")
+        .env("GIT_ASKPASS", "/bin/true")
+        .env("SSH_ASKPASS", "/bin/true")
+        .env("SSH_AUTH_SOCK", "/tmp/ambient-ssh.sock")
+        .env("GIT_SSH_COMMAND", "ssh -F /tmp/ambient")
+        .args([
+            "mirror",
+            "sync",
+            "--db",
+            "mirror.db",
+            "--repo",
+            "local-clean",
+            "--grant-id",
+            "grant-clean",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let synced = json(out, true);
+    assert_eq!(synced["updated_refs"], 1);
 }

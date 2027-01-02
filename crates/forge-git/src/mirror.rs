@@ -9,7 +9,7 @@ use std::process::{Command, Output, Stdio};
 use forge_core::mirror::{Refs, differing_refs, incoming_change, outgoing_conflicts};
 use forge_core::packet::redact_secrets;
 
-use crate::{GitError, open_lock_file, safe_git_command};
+use crate::{GitError, RemoteAuth, open_lock_file, safe_git_command_with_auth};
 
 const INTERNAL: &str = "refs/supremal";
 const FETCH: &str = "refs/supremal/fetch/";
@@ -93,7 +93,11 @@ pub fn init_bare_mirror(path: &Path) -> Result<(), MirrorError> {
     let path = absolute
         .to_str()
         .ok_or_else(|| MirrorError::new("mirror path is not UTF-8"))?;
-    checked(None, &["init", "--bare", "--template=", "--", path], false)?;
+    checked(
+        None,
+        &["init", "--bare", "--template=", "--", path],
+        &RemoteAuth::Anonymous,
+    )?;
     Ok(())
 }
 
@@ -111,12 +115,12 @@ pub fn protect_incoming(path: &Path, remote: &str) -> Result<(), MirrorError> {
             "receive.hideRefs",
             "refs/",
         ],
-        false,
+        &RemoteAuth::Anonymous,
     )?;
     let hidden = git(
         Some(path),
         &["config", "--local", "--get-all", "uploadpack.hideRefs"],
-        false,
+        &RemoteAuth::Anonymous,
     )?;
     if !matches!(hidden.status.code(), Some(0 | 1)) {
         return Err(command_error("config", &hidden));
@@ -134,7 +138,7 @@ pub fn protect_incoming(path: &Path, remote: &str) -> Result<(), MirrorError> {
                 "uploadpack.hideRefs",
                 "refs/supremal/",
             ],
-            false,
+            &RemoteAuth::Anonymous,
         )?;
     }
     install_push_refusal(path, remote)?;
@@ -177,7 +181,7 @@ fn install_push_refusal(path: &Path, remote: &str) -> Result<(), MirrorError> {
             "supremal.mirrorSource",
             remote,
         ],
-        false,
+        &RemoteAuth::Anonymous,
     )?;
     checked(
         Some(path),
@@ -188,7 +192,7 @@ fn install_push_refusal(path: &Path, remote: &str) -> Result<(), MirrorError> {
             "core.hooksPath",
             HOOKS,
         ],
-        false,
+        &RemoteAuth::Anonymous,
     )?;
     Ok(())
 }
@@ -225,6 +229,12 @@ pub fn validate_remote(remote: &str) -> Result<(), MirrorError> {
         ));
     }
     Ok(())
+}
+
+/// Return true when `remote` refers to a local filesystem path or `file://` URL.
+pub fn is_local_remote(remote: &str) -> bool {
+    remote.starts_with("file://")
+        || (!remote.contains("://") && (!remote.contains(':') || Path::new(remote).is_absolute()))
 }
 
 /// Resolve ordinary filesystem remotes relative to the caller, not the mirror.
@@ -274,12 +284,13 @@ pub fn sync_incoming(
     remote: &str,
     retention_secs: u64,
     now_ms: i64,
+    auth: &RemoteAuth,
 ) -> Result<SyncSummary, MirrorError> {
     let remote = resolve_remote(remote)?;
     ensure_bare(path)?;
     reject_same_repository(path, &remote)?;
     let _lock = lock_mirror(path)?;
-    let (mut advertised, head) = remote_refs(path, &remote, &["refs/"], true)?;
+    let (mut advertised, head) = remote_refs(path, &remote, &["refs/"], true, auth)?;
     advertised.retain(|name, _| !internal(name));
     let mut before = local_refs(path, &["refs/"])?;
     before.retain(|name, _| !internal(name));
@@ -301,7 +312,7 @@ pub fn sync_incoming(
             "^refs/supremal",
             "^refs/supremal/*",
         ],
-        true,
+        auth,
     )
     .map_err(|error| {
         MirrorError::new(format!("source fetch failed: {error}")).behind(advertised_behind)
@@ -315,8 +326,12 @@ pub fn sync_incoming(
     let summary = complete_incoming(path, before, after, staged, retention_secs, now_ms)
         .map_err(|err| err.behind(changes))?;
     if let Some(head) = head.filter(|head| summary.remote_refs.contains_key(head)) {
-        checked(Some(path), &["symbolic-ref", "HEAD", &head], false)
-            .map_err(|err| err.behind(0))?;
+        checked(
+            Some(path),
+            &["symbolic-ref", "HEAD", &head],
+            &RemoteAuth::Anonymous,
+        )
+        .map_err(|err| err.behind(0))?;
     }
     Ok(summary)
 }
@@ -473,12 +488,13 @@ pub fn plan_outgoing(
     path: &Path,
     remote: &str,
     expected: &Refs,
+    auth: &RemoteAuth,
 ) -> Result<OutgoingPlan, MirrorError> {
     let remote = resolve_remote(remote)?;
     ensure_bare(path)?;
     reject_same_repository(path, &remote)?;
     let _lock = lock_mirror(path)?;
-    let (actual, _) = remote_refs(path, &remote, &["refs/heads/", "refs/tags/"], false)?;
+    let (actual, _) = remote_refs(path, &remote, &["refs/heads/", "refs/tags/"], false, auth)?;
     let desired = local_refs(path, &["refs/heads/", "refs/tags/"])?;
     let conflicts: Vec<String> = outgoing_conflicts(expected, &actual)
         .into_iter()
@@ -520,11 +536,15 @@ pub fn lock_outgoing_mirror(path: &Path) -> Result<fs::File, MirrorError> {
 }
 
 /// Read current remote refs (`refs/heads/*`, `refs/tags/*`) for revision checks and stop read-back.
-pub fn read_outgoing_remote_refs(path: &Path, remote: &str) -> Result<Refs, MirrorError> {
+pub fn read_outgoing_remote_refs(
+    path: &Path,
+    remote: &str,
+    auth: &RemoteAuth,
+) -> Result<Refs, MirrorError> {
     let remote = resolve_remote(remote)?;
     ensure_bare(path)?;
     reject_same_repository(path, &remote)?;
-    let (actual, _) = remote_refs(path, &remote, &["refs/heads/", "refs/tags/"], false)?;
+    let (actual, _) = remote_refs(path, &remote, &["refs/heads/", "refs/tags/"], false, auth)?;
     Ok(actual)
 }
 
@@ -533,8 +553,9 @@ pub fn verify_outgoing_refs(
     path: &Path,
     remote: &str,
     desired: &Refs,
+    auth: &RemoteAuth,
 ) -> Result<bool, MirrorError> {
-    let actual = read_outgoing_remote_refs(path, remote)?;
+    let actual = read_outgoing_remote_refs(path, remote, auth)?;
     Ok(&actual == desired)
 }
 
@@ -545,6 +566,7 @@ pub fn build_push_command(
     actual: &Refs,
     desired: &Refs,
     changes: &[String],
+    auth: &RemoteAuth,
 ) -> Command {
     let leases: Vec<_> = changes
         .iter()
@@ -573,7 +595,7 @@ pub fn build_push_command(
     args.extend(leases.iter().map(String::as_str));
     args.extend(["--", remote]);
     args.extend(refspecs.iter().map(String::as_str));
-    let mut command = safe_git_command(Some(path), &args, None, true);
+    let mut command = safe_git_command_with_auth(Some(path), &args, None, auth);
     command.env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh");
     command
 }
@@ -582,8 +604,9 @@ pub fn sync_outgoing(
     path: &Path,
     remote: &str,
     expected: &Refs,
+    auth: &RemoteAuth,
 ) -> Result<SyncSummary, MirrorError> {
-    let plan = plan_outgoing(path, remote, expected)?;
+    let plan = plan_outgoing(path, remote, expected, auth)?;
     if let Some(detail) = plan.conflict_detail() {
         return Err(MirrorError::new(detail).behind(plan.updated_refs()));
     }
@@ -594,6 +617,7 @@ pub fn sync_outgoing(
         plan.actual_refs(),
         plan.desired_refs(),
         plan.unblock_refs(),
+        auth,
     )
     .map_err(|err| err.behind(plan.updated_refs()))?;
     push_refs(
@@ -602,6 +626,7 @@ pub fn sync_outgoing(
         plan.actual_refs(),
         plan.desired_refs(),
         plan.remaining_refs(),
+        auth,
     )
     .map_err(|err| err.behind(plan.remaining_refs().len()))?;
     Ok(plan.into_summary())
@@ -613,11 +638,12 @@ fn push_refs(
     actual: &Refs,
     desired: &Refs,
     changes: &[String],
+    auth: &RemoteAuth,
 ) -> Result<(), MirrorError> {
     if changes.is_empty() {
         return Ok(());
     }
-    let mut command = build_push_command(path, remote, actual, desired, changes);
+    let mut command = build_push_command(path, remote, actual, desired, changes, auth);
     let output = command.output()?;
     if !output.status.success() {
         return Err(MirrorError::new(format!(
@@ -664,7 +690,7 @@ fn is_bare(path: &Path) -> Result<bool, MirrorError> {
     let output = git(
         Some(path),
         &["--git-dir=.", "rev-parse", "--is-bare-repository"],
-        false,
+        &RemoteAuth::Anonymous,
     )?;
     Ok(output.status.success() && stdout(&output)?.trim() == "true")
 }
@@ -687,6 +713,7 @@ fn remote_refs(
     remote: &str,
     prefixes: &[&str],
     include_head: bool,
+    auth: &RemoteAuth,
 ) -> Result<(Refs, Option<String>), MirrorError> {
     let patterns: Vec<_> = prefixes.iter().map(|prefix| format!("{prefix}*")).collect();
     let mut args = vec![
@@ -699,7 +726,7 @@ fn remote_refs(
     if include_head {
         args.push("HEAD");
     }
-    let output = checked(Some(path), &args, true)
+    let output = checked(Some(path), &args, auth)
         .map_err(|error| MirrorError::new(format!("lost access to mirror remote: {error}")))?;
     let mut refs = Refs::new();
     let mut head = None;
@@ -726,7 +753,7 @@ fn local_refs(path: &Path, prefixes: &[&str]) -> Result<Refs, MirrorError> {
         "--",
     ];
     args.extend(prefixes);
-    let output = checked(Some(path), &args, false)?;
+    let output = checked(Some(path), &args, &RemoteAuth::Anonymous)?;
     let mut refs = Refs::new();
     for line in stdout(&output)?.lines() {
         let mut parts = line.split('\t');
@@ -763,7 +790,7 @@ fn latest_commit_time(path: &Path, prefix: &str) -> Result<Option<i64>, MirrorEr
             "--",
             prefix,
         ],
-        false,
+        &RemoteAuth::Anonymous,
     )?;
     Ok(stdout(&output)?
         .split_whitespace()
@@ -776,7 +803,7 @@ fn is_ancestor(path: &Path, old: &str, new: &str) -> Result<bool, MirrorError> {
     let output = git(
         Some(path),
         &["merge-base", "--is-ancestor", old, new],
-        false,
+        &RemoteAuth::Anonymous,
     )?;
     match output.status.code() {
         Some(0) => Ok(true),
@@ -800,11 +827,16 @@ fn update_refs(path: &Path, edits: &str) -> Result<(), MirrorError> {
     if edits.is_empty() {
         return Ok(());
     }
-    let mut child = safe_git_command(Some(path), &["update-ref", "--stdin"], None, false)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = safe_git_command_with_auth(
+        Some(path),
+        &["update-ref", "--stdin"],
+        None,
+        &RemoteAuth::Anonymous,
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .spawn()?;
     let written = child.stdin.take().unwrap().write_all(edits.as_bytes());
     let output = child.wait_with_output()?;
     if !output.status.success() {
@@ -825,8 +857,8 @@ fn command_error(command: &str, output: &Output) -> MirrorError {
     ))
 }
 
-fn checked(path: Option<&Path>, args: &[&str], network: bool) -> Result<Output, MirrorError> {
-    let output = git(path, args, network)?;
+fn checked(path: Option<&Path>, args: &[&str], auth: &RemoteAuth) -> Result<Output, MirrorError> {
+    let output = git(path, args, auth)?;
     if output.status.success() {
         Ok(output)
     } else {
@@ -834,8 +866,8 @@ fn checked(path: Option<&Path>, args: &[&str], network: bool) -> Result<Output, 
     }
 }
 
-fn git(path: Option<&Path>, args: &[&str], network: bool) -> Result<Output, MirrorError> {
-    let mut command = safe_git_command(path, args, None, network);
+fn git(path: Option<&Path>, args: &[&str], auth: &RemoteAuth) -> Result<Output, MirrorError> {
+    let mut command = safe_git_command_with_auth(path, args, None, auth);
     command.env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh");
     Ok(command.output()?)
 }

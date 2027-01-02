@@ -473,6 +473,7 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "lag_reason",
             "created_at_ms",
             "updated_at_ms",
+            "account_id",
         ],
         redacted_columns: &["stopped_reason", "lag_reason"],
         order_by: "repo_id",
@@ -1893,7 +1894,9 @@ fn validate_jsonl_file(abs: &Path, rel: &str, spec: &TableSpec) -> Result<usize,
             .as_object()
             .ok_or_else(|| damaged(rel, &format!("line {}: expected JSON object", idx + 1)))?;
         for col in spec.columns {
-            if !obj.contains_key(*col) {
+            if !obj.contains_key(*col)
+                && !(spec.name == "repository_mirrors" && *col == "account_id")
+            {
                 return Err(damaged(
                     rel,
                     &format!("line {}: missing column '{col}'", idx + 1),
@@ -1950,9 +1953,16 @@ fn import_table_jsonl(
 
         let mut params = Vec::with_capacity(spec.columns.len());
         for col in spec.columns {
-            let v = obj.get(*col).ok_or_else(|| {
-                damaged(rel, &format!("line {}: missing column '{col}'", idx + 1))
-            })?;
+            let v = match obj.get(*col) {
+                Some(v) => v,
+                None if spec.name == "repository_mirrors" && *col == "account_id" => &Value::Null,
+                None => {
+                    return Err(damaged(
+                        rel,
+                        &format!("line {}: missing column '{col}'", idx + 1),
+                    ));
+                }
+            };
             params.push(json_to_sql_value(v, rel, idx + 1)?);
         }
         stmt.execute(rusqlite::params_from_iter(params))

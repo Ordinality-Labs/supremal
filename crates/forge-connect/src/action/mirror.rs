@@ -1,18 +1,120 @@
 use std::path::PathBuf;
 use std::process::Stdio;
 
+use forge_core::account::AccountId;
 use forge_core::action::{ActionKind, ActionPreview, ActionTarget};
 use forge_core::mirror::Refs;
 use forge_core::packet::redact_secrets;
+use forge_git::RemoteAuth;
 use forge_git::mirror::{
-    OutgoingPlan, build_push_command, lock_outgoing_mirror, read_outgoing_remote_refs,
+    OutgoingPlan, build_push_command, is_local_remote, lock_outgoing_mirror,
+    read_outgoing_remote_refs,
 };
+use forge_store::profile::Profile;
 
 use crate::TransportError;
+use crate::github::GhCliTransport;
 
 use super::{ActionTransport, Dispatch};
 
 const EFFECT_DIGEST_MARKER: &str = "refs_sha256=";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedNetworkRemote {
+    pub scheme: String,
+    pub host: String,
+    pub repository: String,
+}
+
+pub fn parse_network_remote(remote: &str) -> Result<ParsedNetworkRemote, TransportError> {
+    if is_local_remote(remote) {
+        return Err(failed("expected a network mirror remote"));
+    }
+    let (scheme, host, raw_path) = if let Some((scheme, rest)) = remote.split_once("://") {
+        let (authority, path) = rest
+            .split_once('/')
+            .ok_or_else(|| failed("network mirror remote must include host and owner/repo"))?;
+        let host = if scheme == "ssh" {
+            authority.rsplit_once('@').map_or(authority, |(_, h)| h)
+        } else {
+            if authority.contains('@') {
+                return Err(failed("embedded credentials in mirror URL are not allowed"));
+            }
+            authority
+        };
+        (scheme.to_ascii_lowercase(), host.to_ascii_lowercase(), path)
+    } else {
+        let without_user = remote.rsplit_once('@').map_or(remote, |(_, rest)| rest);
+        let (host, path) = without_user
+            .split_once(':')
+            .ok_or_else(|| failed("network mirror remote must include host and owner/repo"))?;
+        ("ssh".to_owned(), host.to_ascii_lowercase(), path)
+    };
+    if host.is_empty() || host.contains(['/', '?', '#', '@']) {
+        return Err(failed("invalid network mirror remote host"));
+    }
+    let trimmed = raw_path.trim_start_matches('/').trim_end_matches('/');
+    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let Some((owner, repo)) = trimmed.split_once('/') else {
+        return Err(failed(
+            "network mirror remote must identify an owner/repository path",
+        ));
+    };
+    let valid_segment = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    };
+    if !valid_segment(owner) || !valid_segment(repo) {
+        return Err(failed(
+            "network mirror remote must identify an owner/repository path",
+        ));
+    }
+    Ok(ParsedNetworkRemote {
+        scheme,
+        host,
+        repository: format!(
+            "{}/{}",
+            owner.to_ascii_lowercase(),
+            repo.to_ascii_lowercase()
+        ),
+    })
+}
+
+pub fn resolve_mirror_remote_auth(
+    remote: &str,
+    profile: Option<&Profile>,
+    account: Option<&AccountId>,
+) -> Result<RemoteAuth, TransportError> {
+    if is_local_remote(remote) {
+        return Ok(RemoteAuth::Anonymous);
+    }
+    let parsed = parse_network_remote(remote)?;
+    let Some(account) = account else {
+        return Err(failed(
+            "network mirror has no bound account; explicitly bind an active account",
+        ));
+    };
+    if parsed.scheme != "https" || account.provider() != "github" {
+        return Err(failed(
+            "unsupported network mirror remote; only GitHub HTTPS remotes have a configured credential provider",
+        ));
+    }
+    if parsed.host != account.instance() {
+        return Err(failed(
+            "mirror remote host does not match the bound account instance",
+        ));
+    }
+    let Some(profile) = profile else {
+        return Err(failed(
+            "network mirror requires a Supremal profile database",
+        ));
+    };
+    GhCliTransport::new(profile.clone(), account.clone())?.git_remote_auth()
+}
 
 pub fn refs_digest(refs: &Refs) -> String {
     let mut canonical = String::new();
@@ -38,6 +140,7 @@ pub struct MirrorActionTransport {
     account: String,
     expected_refs: Refs,
     plan: OutgoingPlan,
+    auth: RemoteAuth,
 }
 
 impl MirrorActionTransport {
@@ -47,6 +150,7 @@ impl MirrorActionTransport {
         account: impl Into<String>,
         expected_refs: Refs,
         plan: OutgoingPlan,
+        auth: RemoteAuth,
     ) -> Self {
         Self {
             repo_id: repo_id.into(),
@@ -54,6 +158,7 @@ impl MirrorActionTransport {
             account: account.into(),
             expected_refs,
             plan,
+            auth,
         }
     }
 
@@ -141,14 +246,14 @@ impl ActionTransport for MirrorActionTransport {
         if repository != self.repo_id || target != expected_subject {
             return Err(failed("unexpected mirror push target"));
         }
-        let actual = read_outgoing_remote_refs(&self.local_path, self.plan.remote())
+        let actual = read_outgoing_remote_refs(&self.local_path, self.plan.remote(), &self.auth)
             .map_err(|error| TransportError::Failed(error.reason))?;
         Ok(refs_digest(&actual))
     }
 
     fn read_effect_applied(&self, preview: &ActionPreview) -> Result<bool, TransportError> {
         self.validate_preview(preview)?;
-        let actual = read_outgoing_remote_refs(&self.local_path, self.plan.remote())
+        let actual = read_outgoing_remote_refs(&self.local_path, self.plan.remote(), &self.auth)
             .map_err(|error| TransportError::Failed(error.reason))?;
         let live_digest = refs_digest(&actual);
         if live_digest == self.desired_digest() {
@@ -184,6 +289,7 @@ impl ActionTransport for MirrorActionTransport {
                 self.plan.actual_refs(),
                 self.plan.desired_refs(),
                 batch,
+                &self.auth,
             );
             command
                 .stdin(Stdio::null())
@@ -227,5 +333,56 @@ mod tests {
         assert_eq!(parse_effect_desired_digest(&effect), Some(digest.as_str()));
         assert_eq!(parse_effect_desired_digest("no digest here"), None);
         assert_eq!(parse_effect_desired_digest("refs_sha256=not-hex"), None);
+    }
+
+    #[test]
+    fn parses_network_remotes_and_rejects_unsupported_protocols() {
+        let https = parse_network_remote("https://GitHub.com/Org/Repo.git").unwrap();
+        assert_eq!(https.scheme, "https");
+        assert_eq!(https.host, "github.com");
+        assert_eq!(https.repository, "org/repo");
+
+        let ssh = parse_network_remote("git@github.com:org/repo.git").unwrap();
+        assert_eq!(ssh.scheme, "ssh");
+        assert_eq!(ssh.host, "github.com");
+        assert_eq!(ssh.repository, "org/repo");
+
+        assert!(parse_network_remote("/tmp/local.git").is_err());
+        assert!(parse_network_remote("file:///tmp/local.git").is_err());
+
+        let account = AccountId::new("github", "github.com", "1").unwrap();
+        assert_eq!(
+            resolve_mirror_remote_auth("/tmp/local.git", None, None).unwrap(),
+            RemoteAuth::Anonymous
+        );
+        assert_eq!(
+            resolve_mirror_remote_auth("file:///tmp/local.git", None, None).unwrap(),
+            RemoteAuth::Anonymous
+        );
+        assert!(
+            resolve_mirror_remote_auth("https://github.com/org/repo.git", None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("no bound account")
+        );
+        assert!(
+            resolve_mirror_remote_auth("ssh://git@github.com/org/repo.git", None, Some(&account))
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported network mirror remote")
+        );
+        let gitlab = AccountId::new("gitlab", "gitlab.com", "1").unwrap();
+        assert!(
+            resolve_mirror_remote_auth("https://gitlab.com/org/repo.git", None, Some(&gitlab))
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported network mirror remote")
+        );
+        assert!(
+            resolve_mirror_remote_auth("https://other.example/org/repo.git", None, Some(&account))
+                .unwrap_err()
+                .to_string()
+                .contains("does not match")
+        );
     }
 }

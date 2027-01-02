@@ -7,9 +7,10 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use forge_core::mirror::{DEFAULT_RETENTION_SECS, MirrorConfig, PushDecision, Refs};
 use forge_git::mirror::{
-    check_incoming_push, init_bare_mirror, protect_incoming, prune_expired_retained, sync_incoming,
-    sync_outgoing,
+    build_push_command, check_incoming_push, init_bare_mirror, is_local_remote, protect_incoming,
+    prune_expired_retained, sync_incoming, sync_outgoing,
 };
+use forge_git::{RemoteAuth, SCRUBBED_CREDENTIAL_ENV_VARS};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 static ENV_LOCK: RwLock<()> = RwLock::new(());
@@ -174,9 +175,15 @@ fn incoming_empty_and_read_only_then_exact_branch_and_tag_updates() {
     assert!(protect_incoming(&source, address).is_err());
     protect_incoming(&mirror, address).unwrap();
     assert_eq!(
-        sync_incoming(&mirror, address, DEFAULT_RETENTION_SECS, 1)
-            .unwrap()
-            .updated_refs,
+        sync_incoming(
+            &mirror,
+            address,
+            DEFAULT_RETENTION_SECS,
+            1,
+            &RemoteAuth::Anonymous
+        )
+        .unwrap()
+        .updated_refs,
         0
     );
 
@@ -202,16 +209,29 @@ fn incoming_empty_and_read_only_then_exact_branch_and_tag_updates() {
         ],
     );
     assert_eq!(
-        sync_incoming(&mirror, address, DEFAULT_RETENTION_SECS, 2)
-            .unwrap()
-            .updated_refs,
+        sync_incoming(
+            &mirror,
+            address,
+            DEFAULT_RETENTION_SECS,
+            2,
+            &RemoteAuth::Anonymous
+        )
+        .unwrap()
+        .updated_refs,
         4
     );
     assert_eq!(refs(&mirror), refs(&source));
     assert_eq!(git(&mirror, &["show-ref"]), git(&source, &["show-ref"]));
     git(&work, &["commit", "--allow-empty", "-m", "next"]);
     git(&work, &["push", address, "main"]);
-    let summary = sync_incoming(&mirror, address, DEFAULT_RETENTION_SECS, 3).unwrap();
+    let summary = sync_incoming(
+        &mirror,
+        address,
+        DEFAULT_RETENTION_SECS,
+        3,
+        &RemoteAuth::Anonymous,
+    )
+    .unwrap();
     assert_eq!(summary.updated_refs, 1);
     assert!(summary.retained.is_empty());
     assert_eq!(refs(&mirror), refs(&source));
@@ -244,7 +264,14 @@ fn incoming_retains_replaced_and_deleted_objects_for_fourteen_days() {
             "refs/tags/removed",
         ],
     );
-    sync_incoming(&mirror, address, DEFAULT_RETENTION_SECS, 1).unwrap();
+    sync_incoming(
+        &mirror,
+        address,
+        DEFAULT_RETENTION_SECS,
+        1,
+        &RemoteAuth::Anonymous,
+    )
+    .unwrap();
 
     git(&work, &["reset", "--hard", &base]);
     git(&work, &["commit", "--allow-empty", "-m", "replacement"]);
@@ -262,7 +289,14 @@ fn incoming_retains_replaced_and_deleted_objects_for_fourteen_days() {
         ],
     );
     let rewrite = 42;
-    let summary = sync_incoming(&mirror, address, DEFAULT_RETENTION_SECS, rewrite).unwrap();
+    let summary = sync_incoming(
+        &mirror,
+        address,
+        DEFAULT_RETENTION_SECS,
+        rewrite,
+        &RemoteAuth::Anonymous,
+    )
+    .unwrap();
     assert_eq!(summary.updated_refs, 4);
     assert_eq!(refs(&mirror), refs(&source));
     let expiry = rewrite + 14 * 24 * 60 * 60 * 1_000;
@@ -299,17 +333,31 @@ fn lost_access_does_not_change_refs_or_objects() {
     let address = source.to_str().unwrap();
     git(&work, &["commit", "--allow-empty", "-m", "keep"]);
     git(&work, &["push", address, "main"]);
-    sync_incoming(&mirror, address, DEFAULT_RETENTION_SECS, 1).unwrap();
+    sync_incoming(
+        &mirror,
+        address,
+        DEFAULT_RETENTION_SECS,
+        1,
+        &RemoteAuth::Anonymous,
+    )
+    .unwrap();
     let before = git(&mirror, &["show-ref"]);
     let objects = git(&mirror, &["count-objects", "-v"]);
     fs::rename(&source, sandbox.join("offline")).unwrap();
-    let error = sync_incoming(&mirror, address, DEFAULT_RETENTION_SECS, 2).unwrap_err();
+    let error = sync_incoming(
+        &mirror,
+        address,
+        DEFAULT_RETENTION_SECS,
+        2,
+        &RemoteAuth::Anonymous,
+    )
+    .unwrap_err();
     assert!(error.reason.contains("lost access to mirror remote"));
     assert_eq!(error.refs_behind, None);
     assert_eq!(git(&mirror, &["show-ref"]), before);
     assert_eq!(git(&mirror, &["count-objects", "-v"]), objects);
     assert!(
-        sync_outgoing(&mirror, address, &Refs::new())
+        sync_outgoing(&mirror, address, &Refs::new(), &RemoteAuth::Anonymous)
             .unwrap_err()
             .reason
             .contains("lost access")
@@ -351,7 +399,14 @@ fn incoming_protection_preserves_existing_hidden_refs() {
     for _ in 0..2 {
         protect_incoming(&mirror, source.to_str().unwrap()).unwrap();
     }
-    sync_incoming(&mirror, source.to_str().unwrap(), DEFAULT_RETENTION_SECS, 1).unwrap();
+    sync_incoming(
+        &mirror,
+        source.to_str().unwrap(),
+        DEFAULT_RETENTION_SECS,
+        1,
+        &RemoteAuth::Anonymous,
+    )
+    .unwrap();
     assert_eq!(
         git(&mirror, &["config", "--get-all", "uploadpack.hideRefs"]),
         "refs/heads/private\nrefs/supremal/"
@@ -398,7 +453,14 @@ fn incoming_clone_checks_out_the_source_default_branch() {
         &source,
         &["symbolic-ref", "HEAD", "refs/heads/project-default"],
     );
-    sync_incoming(&mirror, source.to_str().unwrap(), DEFAULT_RETENTION_SECS, 1).unwrap();
+    sync_incoming(
+        &mirror,
+        source.to_str().unwrap(),
+        DEFAULT_RETENTION_SECS,
+        1,
+        &RemoteAuth::Anonymous,
+    )
+    .unwrap();
     let clone = sandbox.join("clone");
     git(
         &sandbox,
@@ -417,7 +479,14 @@ fn incoming_syncs_branch_names_that_replace_a_ref_directory() {
     let address = source.to_str().unwrap();
     git(&work, &["commit", "--allow-empty", "-m", "initial"]);
     git(&work, &["push", address, "HEAD:refs/heads/topic"]);
-    sync_incoming(&mirror, address, DEFAULT_RETENTION_SECS, 1).unwrap();
+    sync_incoming(
+        &mirror,
+        address,
+        DEFAULT_RETENTION_SECS,
+        1,
+        &RemoteAuth::Anonymous,
+    )
+    .unwrap();
     git(&work, &["push", address, ":refs/heads/topic"]);
     git(
         &work,
@@ -428,7 +497,14 @@ fn incoming_syncs_branch_names_that_replace_a_ref_directory() {
             "HEAD:refs/heads/topic/two",
         ],
     );
-    let change = sync_incoming(&mirror, address, DEFAULT_RETENTION_SECS, 2).unwrap();
+    let change = sync_incoming(
+        &mirror,
+        address,
+        DEFAULT_RETENTION_SECS,
+        2,
+        &RemoteAuth::Anonymous,
+    )
+    .unwrap();
     assert_eq!(change.updated_refs, 3);
     assert_eq!(change.retained.len(), 1);
     assert_eq!(refs(&mirror), refs(&source));
@@ -442,7 +518,14 @@ fn incoming_syncs_branch_names_that_replace_a_ref_directory() {
         ],
     );
     git(&work, &["push", address, "HEAD:refs/heads/topic"]);
-    let change = sync_incoming(&mirror, address, DEFAULT_RETENTION_SECS, 3).unwrap();
+    let change = sync_incoming(
+        &mirror,
+        address,
+        DEFAULT_RETENTION_SECS,
+        3,
+        &RemoteAuth::Anonymous,
+    )
+    .unwrap();
     assert_eq!(change.updated_refs, 3);
     assert_eq!(change.retained.len(), 2);
     assert_eq!(refs(&mirror), refs(&source));
@@ -459,17 +542,28 @@ fn outgoing_leases_allow_known_changes_but_stop_on_unexpected_remote_writes() {
         &work,
         &["push", source.to_str().unwrap(), "main", "remove-me"],
     );
-    let first = sync_outgoing(&source, destination, &Refs::new()).unwrap();
+    let first = sync_outgoing(&source, destination, &Refs::new(), &RemoteAuth::Anonymous).unwrap();
     assert_eq!(first.updated_refs, 2);
     assert_eq!(refs(&source), refs(&mirror));
     git(&source, &["update-ref", "-d", "refs/tags/remove-me"]);
-    let second = sync_outgoing(&source, destination, &first.remote_refs).unwrap();
+    let second = sync_outgoing(
+        &source,
+        destination,
+        &first.remote_refs,
+        &RemoteAuth::Anonymous,
+    )
+    .unwrap();
     assert_eq!(second.updated_refs, 1);
     assert_eq!(refs(&source), refs(&mirror));
     assert_eq!(
-        sync_outgoing(&source, destination, &second.remote_refs)
-            .unwrap()
-            .updated_refs,
+        sync_outgoing(
+            &source,
+            destination,
+            &second.remote_refs,
+            &RemoteAuth::Anonymous
+        )
+        .unwrap()
+        .updated_refs,
         0
     );
     git(
@@ -486,12 +580,18 @@ fn outgoing_leases_allow_known_changes_but_stop_on_unexpected_remote_writes() {
         &["push", destination, "main", "HEAD:refs/heads/unexpected"],
     );
     let diverged = refs(&mirror);
-    let error = sync_outgoing(&source, destination, &second.remote_refs).unwrap_err();
+    let error = sync_outgoing(
+        &source,
+        destination,
+        &second.remote_refs,
+        &RemoteAuth::Anonymous,
+    )
+    .unwrap_err();
     assert_eq!(error.refs_behind, Some(2));
     assert!(error.reason.contains("refs/heads/main"));
     assert!(error.reason.contains("refs/heads/unexpected"));
     assert_eq!(refs(&mirror), diverged);
-    assert!(sync_outgoing(&source, destination, &Refs::new()).is_err());
+    assert!(sync_outgoing(&source, destination, &Refs::new(), &RemoteAuth::Anonymous).is_err());
 }
 
 #[test]
@@ -504,7 +604,13 @@ fn outgoing_local_push_honors_destination_hook() {
         &mirror.join("hooks/pre-receive"),
         "#!/bin/sh\necho 'destination hook refused' >&2\nexit 1\n",
     );
-    let error = sync_outgoing(&source, mirror.to_str().unwrap(), &Refs::new()).unwrap_err();
+    let error = sync_outgoing(
+        &source,
+        mirror.to_str().unwrap(),
+        &Refs::new(),
+        &RemoteAuth::Anonymous,
+    )
+    .unwrap_err();
     assert!(error.reason.contains("destination hook refused"), "{error}");
     assert!(refs(&mirror).is_empty());
 }
@@ -556,12 +662,23 @@ fn outgoing_local_push_ignores_global_hooks_and_honors_destination_hooks() {
     env.remove("GIT_CONFIG_GLOBAL");
 
     // 1. Plain destination succeeds: global core.hooksPath must not run.
-    let pushed = sync_outgoing(&source, plain_destination.to_str().unwrap(), &Refs::new()).unwrap();
+    let pushed = sync_outgoing(
+        &source,
+        plain_destination.to_str().unwrap(),
+        &Refs::new(),
+        &RemoteAuth::Anonymous,
+    )
+    .unwrap();
     assert_eq!(pushed.updated_refs, 1);
 
     // 2. Destination with hooks/pre-receive runs its own hook, not the global one.
-    let error =
-        sync_outgoing(&source, hooked_destination.to_str().unwrap(), &Refs::new()).unwrap_err();
+    let error = sync_outgoing(
+        &source,
+        hooked_destination.to_str().unwrap(),
+        &Refs::new(),
+        &RemoteAuth::Anonymous,
+    )
+    .unwrap_err();
     assert!(
         error.reason.contains("destination hook refused"),
         "expected destination hook error, got: {error}"
@@ -581,7 +698,8 @@ fn outgoing_local_push_ignores_global_hooks_and_honors_destination_hooks() {
     } else {
         format!("file:///{custom_path}")
     };
-    let error = sync_outgoing(&source, &file_url, &Refs::new()).unwrap_err();
+    let error =
+        sync_outgoing(&source, &file_url, &Refs::new(), &RemoteAuth::Anonymous).unwrap_err();
     assert!(
         error.reason.contains("repo-local hooksPath refused"),
         "expected repo-local hooksPath error, got: {error}"
@@ -623,7 +741,8 @@ fn outgoing_retries_after_destination_accepted_an_unrecorded_push() {
     git(&work, &["commit", "--allow-empty", "-m", "source"]);
     git(&work, &["tag", "old"]);
     git(&work, &["push", source.to_str().unwrap(), "main", "old"]);
-    let baseline = sync_outgoing(&source, destination, &Refs::new()).unwrap();
+    let baseline =
+        sync_outgoing(&source, destination, &Refs::new(), &RemoteAuth::Anonymous).unwrap();
     git(&work, &["commit", "--allow-empty", "-m", "advance"]);
     git(
         &work,
@@ -635,9 +754,21 @@ fn outgoing_retries_after_destination_accepted_an_unrecorded_push() {
             "HEAD:refs/heads/new",
         ],
     );
-    let pushed = sync_outgoing(&source, destination, &baseline.remote_refs).unwrap();
+    let pushed = sync_outgoing(
+        &source,
+        destination,
+        &baseline.remote_refs,
+        &RemoteAuth::Anonymous,
+    )
+    .unwrap();
     assert_eq!(pushed.updated_refs, 3);
-    let retried = sync_outgoing(&source, destination, &baseline.remote_refs).unwrap();
+    let retried = sync_outgoing(
+        &source,
+        destination,
+        &baseline.remote_refs,
+        &RemoteAuth::Anonymous,
+    )
+    .unwrap();
     assert_eq!(retried.updated_refs, 0);
     assert_eq!(retried.remote_refs, pushed.remote_refs);
 }
@@ -653,15 +784,120 @@ fn outgoing_syncs_nested_branch_renames_in_both_directions() {
         &work,
         &["push", source.to_str().unwrap(), "HEAD:refs/heads/topic"],
     );
-    let mut baseline = sync_outgoing(&source, destination, &Refs::new()).unwrap();
+    let mut baseline =
+        sync_outgoing(&source, destination, &Refs::new(), &RemoteAuth::Anonymous).unwrap();
     for (old, new) in [
         ("refs/heads/topic", "refs/heads/topic/child"),
         ("refs/heads/topic/child", "refs/heads/topic"),
     ] {
         git(&source, &["update-ref", "-d", old]);
         git(&source, &["update-ref", new, &commit]);
-        baseline = sync_outgoing(&source, destination, &baseline.remote_refs).unwrap();
+        baseline = sync_outgoing(
+            &source,
+            destination,
+            &baseline.remote_refs,
+            &RemoteAuth::Anonymous,
+        )
+        .unwrap();
         assert_eq!(baseline.updated_refs, 2);
         assert_eq!(refs(&source), refs(&mirror));
     }
+}
+
+#[test]
+fn push_command_scrubs_ambient_credentials_and_scopes_gh_token() {
+    use std::collections::BTreeMap;
+
+    assert!(is_local_remote("/tmp/repo.git"));
+    assert!(is_local_remote("source.git"));
+    assert!(is_local_remote("file:///tmp/repo.git"));
+    assert!(!is_local_remote("https://github.com/org/repo.git"));
+    assert!(!is_local_remote("ssh://git@github.com/org/repo.git"));
+    assert!(!is_local_remote("git@github.com:org/repo.git"));
+
+    let sandbox = Sandbox::new();
+    let actual = Refs::new();
+    let desired = Refs::from([("refs/heads/main".to_owned(), "a".repeat(40))]);
+    let changes = vec!["refs/heads/main".to_owned()];
+
+    let anon_cmd = build_push_command(
+        &sandbox.root,
+        "/tmp/dest.git",
+        &actual,
+        &desired,
+        &changes,
+        &RemoteAuth::Anonymous,
+    );
+    let anon_envs: BTreeMap<String, Option<String>> = anon_cmd
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.map(|val| val.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    for var in SCRUBBED_CREDENTIAL_ENV_VARS {
+        assert_eq!(
+            anon_envs.get(*var),
+            Some(&None),
+            "Anonymous must scrub {var}"
+        );
+    }
+
+    let auth = RemoteAuth::GhToken {
+        config_dir: PathBuf::from("/tmp/profile-work/gh/acct1"),
+        host: "ghe.example.com".to_owned(),
+        token: "fixture-secret-token-value".to_owned(),
+    };
+    assert!(!format!("{auth:?}").contains("fixture-secret-token-value"));
+
+    let token_cmd = build_push_command(
+        &sandbox.root,
+        "https://ghe.example.com/org/repo.git",
+        &actual,
+        &desired,
+        &changes,
+        &auth,
+    );
+    let args: Vec<String> = token_cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        args.contains(
+            &"credential.https://ghe.example.com.helper=!gh auth git-credential".to_owned()
+        )
+    );
+    let envs: BTreeMap<String, Option<String>> = token_cmd
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.map(|val| val.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        envs.get("GH_CONFIG_DIR"),
+        Some(&Some("/tmp/profile-work/gh/acct1".to_owned()))
+    );
+    assert_eq!(
+        envs.get("GH_HOST"),
+        Some(&Some("ghe.example.com".to_owned()))
+    );
+    assert_eq!(
+        envs.get("GH_TOKEN"),
+        Some(&Some("fixture-secret-token-value".to_owned()))
+    );
+    assert_eq!(
+        envs.get("GH_ENTERPRISE_TOKEN"),
+        Some(&Some("fixture-secret-token-value".to_owned()))
+    );
+    assert_eq!(envs.get("GITHUB_TOKEN"), Some(&None));
+    assert_eq!(envs.get("GITHUB_ENTERPRISE_TOKEN"), Some(&None));
+    assert_eq!(envs.get("GIT_ASKPASS"), Some(&None));
+    assert_eq!(envs.get("SSH_ASKPASS"), Some(&None));
+    assert_eq!(envs.get("SSH_AUTH_SOCK"), Some(&None));
+    assert_eq!(envs.get("GIT_SSH_COMMAND"), Some(&None));
 }

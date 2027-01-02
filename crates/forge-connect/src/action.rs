@@ -20,7 +20,10 @@ use forge_store::{
 use crate::TransportError;
 
 pub use github::{AddLabelAction, GhCliActionTransport, GitHubRefresh, GitHubSubject};
-pub use mirror::{MirrorActionTransport, parse_effect_desired_digest, refs_digest};
+pub use mirror::{
+    MirrorActionTransport, ParsedNetworkRemote, parse_effect_desired_digest, parse_network_remote,
+    refs_digest, resolve_mirror_remote_auth,
+};
 
 #[cfg(test)]
 mod stop_tests;

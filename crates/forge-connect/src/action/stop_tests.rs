@@ -54,6 +54,7 @@ fn stop_terminates_in_flight_mirror_push_records_unconfirmed_and_runs_read_back(
     use std::process::Command;
 
     use forge_core::mirror::{MirrorConfig, Refs};
+    use forge_git::RemoteAuth;
     use forge_git::mirror::plan_outgoing;
 
     use crate::stop::{StopActionOutcome, stop_all_automation};
@@ -120,6 +121,7 @@ fn stop_terminates_in_flight_mirror_push_records_unconfirmed_and_runs_read_back(
             local_bare.to_str().unwrap(),
             60,
             10,
+            None,
         )
         .unwrap();
 
@@ -136,13 +138,20 @@ fn stop_terminates_in_flight_mirror_push_records_unconfirmed_and_runs_read_back(
         issued_by_role: ActorRole::Human,
     };
 
-    let plan = plan_outgoing(&local_bare, dest_bare.to_str().unwrap(), &Refs::new()).unwrap();
+    let plan = plan_outgoing(
+        &local_bare,
+        dest_bare.to_str().unwrap(),
+        &Refs::new(),
+        &RemoteAuth::Anonymous,
+    )
+    .unwrap();
     let transport = MirrorActionTransport::new(
         "org/mirror",
         &local_bare,
         "local:mirror:operator",
         Refs::new(),
         plan,
+        RemoteAuth::Anonymous,
     );
     {
         let mut pipeline = ActionPipeline::new(&mut store, &transport);
@@ -333,6 +342,126 @@ fn stop_terminates_in_flight_mirror_push_records_unconfirmed_and_runs_read_back(
         .find(|a| a.id == unknown_id)
         .expect("unknown action present");
     assert_eq!(unknown_action.outcome, StopActionOutcome::Unknown);
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn stop_read_back_fails_closed_for_network_mirror_with_mismatched_or_disconnected_account() {
+    use std::fs;
+
+    use forge_core::account::AccountId;
+    use forge_core::mirror::{MirrorConfig, Refs};
+    use forge_store::profile::Profile;
+
+    use crate::stop::{StopActionOutcome, stop_all_automation};
+
+    let root = std::env::temp_dir().join(format!("sup-mirror-stop-account-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let profile = Profile::new(&root, "work").unwrap();
+    let db_path = profile.database();
+    let mut store = SqliteStore::open(&db_path).unwrap();
+    let bound = AccountId::new("github", "github.com", "1").unwrap();
+    store.activate_account(&bound).unwrap();
+    store
+        .create_mirror(
+            "org/net-mirror",
+            &MirrorConfig::Outgoing {
+                destination: "https://github.com/org/net-mirror.git".to_owned(),
+            },
+            root.join("local.git").to_str().unwrap(),
+            60,
+            10,
+            Some(&bound),
+        )
+        .unwrap();
+
+    let desired_digest = refs_digest(&Refs::from([(
+        "refs/heads/main".to_owned(),
+        "a".repeat(40),
+    )]));
+    let payload = serde_json::json!({
+        "kind": ActionKind::PushMirror.as_str(),
+        "class": ActionClass::A2.as_str(),
+        "repository": "org/net-mirror",
+        "subject": "mirror:https://github.com/org/net-mirror.git",
+        "expected_revision": refs_digest(&Refs::new()),
+        "effect": format!("push 1 refs to https://github.com/org/net-mirror.git (refs_sha256={desired_digest})"),
+        "cost": "remote mirror ref update (no monetary cost)",
+    })
+    .to_string();
+    store
+        .record_action_with_log(
+            &NewAction {
+                id: "push-mirror-mismatch".to_owned(),
+                idempotency_key: "key-mismatch".to_owned(),
+                action_class: ActionClass::A2.as_str().to_owned(),
+                state: ActionState::Unconfirmed.as_str().to_owned(),
+                actor: "mirror-agent".to_owned(),
+                account: "github:github.com:999".to_owned(),
+                grant_id: None,
+                payload: payload.clone(),
+                outcome: None,
+                created_at_ms: 100,
+                updated_at_ms: 100,
+            },
+            &NewActionLogEntry {
+                action_id: "push-mirror-mismatch".to_owned(),
+                idempotency_key: "key-mismatch".to_owned(),
+                event_kind: "unconfirmed".to_owned(),
+                state: ActionState::Unconfirmed.as_str().to_owned(),
+                initiator: "operator".to_owned(),
+                agent: Some("mirror-agent".to_owned()),
+                executor: "sup-mirror-cli".to_owned(),
+                account: "github:github.com:999".to_owned(),
+                grant_id: None,
+                detail: "interrupted".to_owned(),
+                created_at_ms: 100,
+            },
+        )
+        .unwrap();
+    store.disconnect_account(&bound).unwrap();
+    store
+        .record_action_with_log(
+            &NewAction {
+                id: "push-mirror-disconnected".to_owned(),
+                idempotency_key: "key-disconnected".to_owned(),
+                action_class: ActionClass::A2.as_str().to_owned(),
+                state: ActionState::Unconfirmed.as_str().to_owned(),
+                actor: "mirror-agent".to_owned(),
+                account: bound.to_string(),
+                grant_id: None,
+                payload,
+                outcome: None,
+                created_at_ms: 101,
+                updated_at_ms: 101,
+            },
+            &NewActionLogEntry {
+                action_id: "push-mirror-disconnected".to_owned(),
+                idempotency_key: "key-disconnected".to_owned(),
+                event_kind: "unconfirmed".to_owned(),
+                state: ActionState::Unconfirmed.as_str().to_owned(),
+                initiator: "operator".to_owned(),
+                agent: Some("mirror-agent".to_owned()),
+                executor: "sup-mirror-cli".to_owned(),
+                account: bound.to_string(),
+                grant_id: None,
+                detail: "interrupted".to_owned(),
+                created_at_ms: 101,
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    let report = stop_all_automation(&db_path, 200, "halt").unwrap();
+    for id in ["push-mirror-mismatch", "push-mirror-disconnected"] {
+        let action = report
+            .actions
+            .iter()
+            .find(|a| a.id == id)
+            .expect("action present");
+        assert_eq!(action.outcome, StopActionOutcome::Unknown, "{id}");
+    }
 
     let _ = fs::remove_dir_all(root);
 }

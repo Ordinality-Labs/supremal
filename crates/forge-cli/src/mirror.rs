@@ -3,7 +3,9 @@ use std::process::ExitCode;
 
 use forge_connect::action::{
     ActionConditions, ActionError, ActionPipeline, ActionRequest, MirrorActionTransport,
+    parse_network_remote, resolve_mirror_remote_auth,
 };
+use forge_core::account::AccountId;
 use forge_core::action::{ActionActors, ActionClass, ActionDenial, ActionKind, ActionState};
 use forge_core::mirror::{
     DEFAULT_RETENTION_SECS, MirrorConfig, MirrorState, PushDecision, RepositoryAuthority,
@@ -13,6 +15,7 @@ use forge_core::packet::redact_secrets;
 use forge_git::mirror as git;
 use forge_server::{claims::now_ms, views};
 use forge_store::mirror::{RepositoryMirror, RetainedCommit, mirror_repository_name};
+use forge_store::profile::Profile;
 use forge_store::{NewAction, NewActionLogEntry, SqliteStore, StorageConfig, StoreError};
 use serde_json::{Value, json};
 
@@ -20,10 +23,10 @@ use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE};
 
 const DEFAULT_INITIATOR: &str = "local-operator";
 const DEFAULT_EXECUTOR: &str = "sup-mirror-cli";
-const DEFAULT_ACCOUNT: &str = "local:mirror:operator";
+const LOCAL_MIRROR_ACCOUNT: &str = "local:mirror:operator";
 
 const USAGE: &str = "Usage: sup mirror <command> [--db PATH] [--json]
-  add --repo ID --direction incoming|outgoing --remote ADDRESS [--path BARE_PATH] [--retention-days N]
+  add --repo ID --direction incoming|outgoing --remote ADDRESS [--account ID] [--path BARE_PATH] [--retention-days N]
   sync --repo ID [--grant-id ID] [--initiator NAME] [--agent NAME] [--executor NAME] [--account ID] [--idempotency-key KEY]
   status [--repo ID]
   push-check --repo ID
@@ -123,7 +126,7 @@ fn parse(args: &[String]) -> Option<(&str, Options<'_>)> {
             "--initiator" if command == "sync" => &mut options.initiator,
             "--agent" if command == "sync" => &mut options.agent,
             "--executor" if command == "sync" => &mut options.executor,
-            "--account" if command == "sync" => &mut options.account,
+            "--account" if matches!(command, "add" | "sync") => &mut options.account,
             "--idempotency-key" if command == "sync" => &mut options.idempotency_key,
             _ => return None,
         };
@@ -180,7 +183,7 @@ fn execute(command: &str, options: &Options<'_>) -> Result<Reply, Box<dyn std::e
         .or_else(SqliteStore::configured_path);
     let root = StorageConfig::data_root(db.as_deref());
     let db = db.unwrap_or_else(|| root.join("supremal.db"));
-    let mut store = SqliteStore::open(db)?;
+    let mut store = SqliteStore::open(&db)?;
     if command == "status" && options.repo.is_none() {
         let mirrors = store.list_mirrors()?;
         let text = if mirrors.is_empty() {
@@ -213,6 +216,10 @@ fn execute(command: &str, options: &Options<'_>) -> Result<Reply, Box<dyn std::e
             ));
         }
         let remote = git::resolve_remote(options.remote.unwrap())?;
+        let account_id = match resolve_add_account(&mut store, &remote, options.account) {
+            Ok(account) => account,
+            Err(reason) => return Ok(Reply::error(EXIT_FAILED, reason)),
+        };
         let config = match options.direction {
             Some("incoming") => MirrorConfig::Incoming { source: remote },
             _ => MirrorConfig::Outgoing {
@@ -239,7 +246,14 @@ fn execute(command: &str, options: &Options<'_>) -> Result<Reply, Box<dyn std::e
         if let MirrorConfig::Incoming { source } = &config {
             git::protect_incoming(&path, source)?;
         }
-        store.create_mirror(repo, &config, path_str, retention_secs, time)?;
+        store.create_mirror(
+            repo,
+            &config,
+            path_str,
+            retention_secs,
+            time,
+            account_id.as_ref(),
+        )?;
         let mirror = store.get_mirror(repo)?.ok_or("mirror was not saved")?;
         return Ok(Reply::ok(
             format!("Added {}", status_text(&mirror)),
@@ -272,7 +286,7 @@ fn execute(command: &str, options: &Options<'_>) -> Result<Reply, Box<dyn std::e
                 })
             }
         },
-        "sync" => sync(&mut store, &mirror, options, time),
+        "sync" => sync(&mut store, &db, &mirror, options, time),
         "prune-retained" => {
             if store.is_automation_stopped()? {
                 return Ok(Reply::error(
@@ -291,24 +305,162 @@ fn execute(command: &str, options: &Options<'_>) -> Result<Reply, Box<dyn std::e
     }
 }
 
+fn resolve_add_account(
+    store: &mut SqliteStore,
+    remote: &str,
+    requested: Option<&str>,
+) -> Result<Option<AccountId>, String> {
+    if git::is_local_remote(remote) {
+        let Some(raw) = requested else {
+            return Ok(None);
+        };
+        let account = AccountId::parse(raw).ok_or_else(|| {
+            "invalid --account; expected provider:instance:permanent-user-id".to_owned()
+        })?;
+        if !store
+            .is_account_active(&account)
+            .map_err(|err| err.to_string())?
+        {
+            return Err("account is not active in this profile".to_owned());
+        }
+        return Ok(Some(account));
+    }
+    let parsed = parse_network_remote(remote).map_err(|err| err.to_string())?;
+    if parsed.scheme != "https" {
+        return Err(
+            "unsupported network mirror remote; only GitHub HTTPS remotes have a configured credential provider"
+                .to_owned(),
+        );
+    }
+    if let Some(raw) = requested {
+        let account = AccountId::parse(raw).ok_or_else(|| {
+            "invalid --account; expected provider:instance:permanent-user-id".to_owned()
+        })?;
+        if account.provider() != "github" {
+            return Err(
+                "unsupported mirror account provider; only GitHub HTTPS remotes have a configured credential provider"
+                    .to_owned(),
+            );
+        }
+        if account.instance() != parsed.host {
+            return Err(
+                "mirror remote host does not match the requested account instance".to_owned(),
+            );
+        }
+        if !store
+            .is_account_active(&account)
+            .map_err(|err| err.to_string())?
+        {
+            return Err("account is not active in this profile".to_owned());
+        }
+        store
+            .bind_repository(&parsed.repository, &account)
+            .map_err(|err| err.to_string())?;
+        Ok(Some(account))
+    } else {
+        let host = AccountId::new("github", &parsed.host, "0")
+            .ok_or_else(|| "invalid network mirror remote host".to_owned())?;
+        let account = store
+            .resolve_repository_account(&host, &parsed.repository)
+            .map_err(|err| err.to_string())?;
+        Ok(Some(account))
+    }
+}
+
+fn resolve_sync_account(
+    store: &SqliteStore,
+    mirror: &RepositoryMirror,
+    remote: &str,
+    requested: Option<&str>,
+) -> Result<(String, Option<AccountId>), String> {
+    if git::is_local_remote(remote) {
+        if let Some(raw) = requested {
+            let account = AccountId::parse(raw).ok_or_else(|| {
+                "invalid --account; expected an active account in provider:instance:permanent-user-id form"
+                    .to_owned()
+            })?;
+            if mirror.account_id.as_ref() != Some(&account) {
+                return Err(
+                    "requested account does not match the mirror's bound account".to_owned(),
+                );
+            }
+            if !store
+                .is_account_active(&account)
+                .map_err(|err| err.to_string())?
+            {
+                return Err(
+                    "bound account is disconnected; explicitly bind another account".to_owned(),
+                );
+            }
+            return Ok((account.to_string(), Some(account)));
+        }
+        if let Some(bound) = &mirror.account_id {
+            if !store
+                .is_account_active(bound)
+                .map_err(|err| err.to_string())?
+            {
+                return Err(
+                    "bound account is disconnected; explicitly bind another account".to_owned(),
+                );
+            }
+            return Ok((bound.to_string(), Some(bound.clone())));
+        }
+        return Ok((LOCAL_MIRROR_ACCOUNT.to_owned(), None));
+    }
+
+    let parsed = parse_network_remote(remote).map_err(|err| err.to_string())?;
+    let Some(bound) = &mirror.account_id else {
+        return Err(
+            "network mirror has no bound account; explicitly bind an active account".to_owned(),
+        );
+    };
+    if let Some(raw) = requested {
+        let account = AccountId::parse(raw).ok_or_else(|| {
+            "invalid --account; expected an active account in provider:instance:permanent-user-id form"
+                .to_owned()
+        })?;
+        if account != *bound {
+            return Err("requested account does not match the mirror's bound account".to_owned());
+        }
+    }
+    if !store
+        .is_account_active(bound)
+        .map_err(|err| err.to_string())?
+    {
+        return Err("bound account is disconnected; explicitly bind another account".to_owned());
+    }
+    let resolved = store
+        .resolve_repository_account(bound, &parsed.repository)
+        .map_err(|err| err.to_string())?;
+    if resolved != *bound {
+        return Err("repository is bound to a different account in this profile".to_owned());
+    }
+    Ok((bound.to_string(), Some(bound.clone())))
+}
+
 fn sync(
     store: &mut SqliteStore,
+    db_path: &Path,
     mirror: &RepositoryMirror,
     options: &Options<'_>,
     time: i64,
 ) -> Result<Reply, Box<dyn std::error::Error>> {
     match &mirror.config {
-        MirrorConfig::Incoming { source } => sync_incoming(store, mirror, source, time),
+        MirrorConfig::Incoming { source } => {
+            sync_incoming(store, db_path, mirror, source, options, time)
+        }
         MirrorConfig::Outgoing { destination } => {
-            sync_outgoing(store, mirror, destination, options, time)
+            sync_outgoing(store, db_path, mirror, destination, options, time)
         }
     }
 }
 
 fn sync_incoming(
     store: &mut SqliteStore,
+    db_path: &Path,
     mirror: &RepositoryMirror,
     source: &str,
+    options: &Options<'_>,
     time: i64,
 ) -> Result<Reply, Box<dyn std::error::Error>> {
     if store.is_automation_stopped()? {
@@ -317,9 +469,18 @@ fn sync_incoming(
             ActionDenial::AutomationStopped.reason(),
         ));
     }
+    let (_, bound_account) = match resolve_sync_account(store, mirror, source, options.account) {
+        Ok(resolved) => resolved,
+        Err(reason) => return Ok(Reply::error(EXIT_FAILED, reason)),
+    };
+    let profile = Profile::from_database(db_path);
+    let auth = match resolve_mirror_remote_auth(source, profile.as_ref(), bound_account.as_ref()) {
+        Ok(auth) => auth,
+        Err(err) => return Ok(Reply::error(EXIT_FAILED, err.to_string())),
+    };
     let repo = &mirror.repo_id;
     let path = Path::new(&mirror.local_path);
-    match git::sync_incoming(path, source, mirror.retention_secs, time) {
+    match git::sync_incoming(path, source, mirror.retention_secs, time, &auth) {
         Ok(summary) => {
             let retained: Vec<_> = summary
                 .retained
@@ -361,6 +522,7 @@ fn sync_incoming(
 
 fn sync_outgoing(
     store: &mut SqliteStore,
+    db_path: &Path,
     mirror: &RepositoryMirror,
     destination: &str,
     options: &Options<'_>,
@@ -368,11 +530,16 @@ fn sync_outgoing(
 ) -> Result<Reply, Box<dyn std::error::Error>> {
     let repo = &mirror.repo_id;
     let path = Path::new(&mirror.local_path);
+    let (acting_account, bound_account) =
+        match resolve_sync_account(store, mirror, destination, options.account) {
+            Ok(resolved) => resolved,
+            Err(reason) => return Ok(Reply::error(EXIT_FAILED, reason)),
+        };
     let actors = ActionActors {
         initiator: options.initiator.unwrap_or(DEFAULT_INITIATOR).to_owned(),
         agent: options.agent.map(str::to_owned),
         executor: options.executor.unwrap_or(DEFAULT_EXECUTOR).to_owned(),
-        account: options.account.unwrap_or(DEFAULT_ACCOUNT).to_owned(),
+        account: acting_account,
     };
     let grant_id = options.grant_id.map(str::to_owned);
     if store.is_automation_stopped()? {
@@ -391,8 +558,15 @@ fn sync_outgoing(
         ));
     }
 
+    let profile = Profile::from_database(db_path);
+    let auth =
+        match resolve_mirror_remote_auth(destination, profile.as_ref(), bound_account.as_ref()) {
+            Ok(auth) => auth,
+            Err(err) => return Ok(Reply::error(EXIT_FAILED, err.to_string())),
+        };
+
     let expected = store.mirror_remote_refs(repo)?;
-    let plan = match git::plan_outgoing(path, destination, &expected) {
+    let plan = match git::plan_outgoing(path, destination, &expected, &auth) {
         Ok(plan) => plan,
         Err(err) => {
             if !store.is_automation_stopped()? {
@@ -403,7 +577,7 @@ fn sync_outgoing(
     };
     let conflict_detail = plan.conflict_detail();
     let refs_behind = plan.updated_refs();
-    let transport = MirrorActionTransport::new(repo, path, &actors.account, expected, plan);
+    let transport = MirrorActionTransport::new(repo, path, &actors.account, expected, plan, auth);
     let idempotency_key = options.idempotency_key.map_or_else(
         || transport.default_idempotency_key(actors.requesting_actor(), grant_id.as_deref()),
         str::to_owned,
@@ -602,6 +776,7 @@ fn status_data(mirror: &RepositoryMirror) -> Value {
         "direction": mirror.config.direction().as_str(),
         "authority": authority,
         "authoritative_address": address,
+        "account": mirror.account_id.as_ref().map(ToString::to_string),
         "remote": redact_secrets(mirror.config.remote_address()),
         "path": redact_secrets(&mirror.local_path),
         "retention_secs": mirror.retention_secs,
@@ -620,6 +795,9 @@ fn status_text(mirror: &RepositoryMirror) -> String {
     let reason = data["reason"]
         .as_str()
         .map_or_else(String::new, |reason| format!(" — {reason}"));
+    let account = data["account"]
+        .as_str()
+        .map_or_else(|| "none".into(), str::to_owned);
     let behind = data["refs_behind"]
         .as_u64()
         .map_or_else(|| "unknown".into(), |refs| refs.to_string());
@@ -627,7 +805,7 @@ fn status_text(mirror: &RepositoryMirror) -> String {
         .as_u64()
         .map_or_else(|| "unknown".into(), |seconds| format!("{seconds}s"));
     format!(
-        "{} ({}, {} authority): {}; refs behind: {behind}; lag: {lag}{reason}",
+        "{} ({}, {} authority): {}; account: {account}; refs behind: {behind}; lag: {lag}{reason}",
         data["repo_id"].as_str().unwrap(),
         data["direction"].as_str().unwrap(),
         data["authority"].as_str().unwrap(),
