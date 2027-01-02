@@ -11,12 +11,35 @@ use alloc::vec::Vec;
 use crate::queue_control::{RecognizedRepair, TrunkIncident};
 use crate::trunk::CheckVerdict;
 
-/// Reduced failure identity: `(check, kind, subject)`.
+/// Reduced failure identity: `(check, kind, subject)` with optional originating host check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailureSignature<'a> {
     pub check: &'a str,
+    /// Originating host CI check name when `check` is a rewritten logical sub-check
+    /// (for example `"check (linux static)"` when `check` is `"file-size-ratchet"`).
+    pub host_check: Option<&'a str>,
     pub kind: &'a str,
     pub subject: Cow<'a, str>,
+}
+
+impl<'a> FailureSignature<'a> {
+    /// Returns the originating host CI check name, falling back to `self.check`.
+    pub fn host_check(&self) -> &'a str {
+        self.host_check.unwrap_or(self.check)
+    }
+
+    /// Returns `true` when two signatures share the same logical `(check, kind, subject)` identity.
+    pub fn matches_logical(&self, other: &FailureSignature<'_>) -> bool {
+        self.check == other.check
+            && self.kind == other.kind
+            && self.subject.as_ref() == other.subject.as_ref()
+    }
+
+    /// Returns `true` when `event_check` matches either the logical check name
+    /// or the originating host check name.
+    pub fn matches_check(&self, event_check: &str) -> bool {
+        self.check == event_check || self.host_check == Some(event_check)
+    }
 }
 
 /// Cause attribution for a failed queue batch, in strict Design §5 precedence.
@@ -205,7 +228,7 @@ pub fn matches_trunk_signature(
         && batch_signatures.iter().any(|batch_sig| {
             trunk_signatures
                 .iter()
-                .any(|trunk_sig| trunk_sig == batch_sig)
+                .any(|trunk_sig| trunk_sig.matches_logical(batch_sig))
         })
 }
 
@@ -252,7 +275,7 @@ pub fn evaluate_isolated_members<'a>(
                     if entry.signatures.iter().any(|member_sig| {
                         batch_signatures
                             .iter()
-                            .any(|batch_sig| batch_sig == member_sig)
+                            .any(|batch_sig| batch_sig.matches_logical(member_sig))
                     }) {
                         matches_batch_sig = true;
                     }
@@ -341,7 +364,10 @@ pub fn find_historical_culprit<'a>(
 
             for batch in history.iter().filter(|batch| batch.finished) {
                 let has_candidate = batch.members.contains(&candidate);
-                let shows_sig = batch.signatures.iter().any(|sig| sig == target_sig);
+                let shows_sig = batch
+                    .signatures
+                    .iter()
+                    .any(|sig| sig.matches_logical(target_sig));
 
                 if has_candidate {
                     with_candidate += 1;
@@ -468,10 +494,12 @@ pub const fn should_close_incident(later_trunk_verdict: CheckVerdict) -> bool {
     matches!(later_trunk_verdict, CheckVerdict::Pass)
 }
 
-/// Owned reduced failure identity: `(check, kind, subject)`.
+/// Owned reduced failure identity: `(check, kind, subject)` with optional originating host check.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct OwnedFailureSignature {
     pub check: String,
+    /// Originating host CI check name when `check` is a rewritten logical sub-check.
+    pub host_check: Option<String>,
     pub kind: String,
     pub subject: String,
 }
@@ -484,14 +512,22 @@ impl OwnedFailureSignature {
     ) -> Self {
         Self {
             check: check.into(),
+            host_check: None,
             kind: kind.into(),
             subject: subject.into(),
         }
     }
 
+    pub fn with_host_check(mut self, host_check: impl Into<String>) -> Self {
+        let host = host_check.into();
+        self.host_check = (!host.trim().is_empty() && host != self.check).then_some(host);
+        self
+    }
+
     pub fn from_signature(signature: &FailureSignature<'_>) -> Self {
         Self {
             check: signature.check.into(),
+            host_check: signature.host_check.map(Into::into),
             kind: signature.kind.into(),
             subject: signature.subject.as_ref().into(),
         }
@@ -500,9 +536,26 @@ impl OwnedFailureSignature {
     pub fn as_borrowed(&self) -> FailureSignature<'_> {
         FailureSignature {
             check: self.check.as_str(),
+            host_check: self.host_check.as_deref(),
             kind: self.kind.as_str(),
             subject: Cow::Borrowed(self.subject.as_str()),
         }
+    }
+
+    /// Returns the originating host CI check name, falling back to `self.check`.
+    pub fn host_check(&self) -> &str {
+        self.host_check.as_deref().unwrap_or(self.check.as_str())
+    }
+
+    /// Returns `true` when two signatures share the same logical `(check, kind, subject)` identity.
+    pub fn matches_logical(&self, other: &Self) -> bool {
+        self.check == other.check && self.kind == other.kind && self.subject == other.subject
+    }
+
+    /// Returns `true` when `event_check` matches either the logical check name
+    /// or the originating host check name.
+    pub fn matches_check(&self, event_check: &str) -> bool {
+        self.check == event_check || self.host_check.as_deref() == Some(event_check)
     }
 }
 
@@ -526,6 +579,31 @@ impl IncidentCause {
         match self {
             Self::Check { check } => check.as_str(),
             Self::Signature(sig) => sig.check.as_str(),
+        }
+    }
+
+    pub fn host_check(&self) -> &str {
+        match self {
+            Self::Check { check } => check.as_str(),
+            Self::Signature(sig) => sig.host_check(),
+        }
+    }
+
+    /// Returns `true` when `event_check` matches either the logical check name
+    /// or the originating host check name for this cause.
+    pub fn matches_check(&self, event_check: &str) -> bool {
+        match self {
+            Self::Check { check } => check == event_check,
+            Self::Signature(sig) => sig.matches_check(event_check),
+        }
+    }
+
+    /// Returns `true` when two causes have the same logical identity (ignoring host check metadata).
+    pub fn matches_logical(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Check { check: a }, Self::Check { check: b }) => a == b,
+            (Self::Signature(a), Self::Signature(b)) => a.matches_logical(b),
+            _ => false,
         }
     }
 
@@ -738,7 +816,7 @@ struct BatchWindowEntry {
 pub struct IncidentLedger {
     thresholds: IncidentThresholds,
     incidents: Vec<Incident>,
-    occurrences_by_cause: BTreeMap<IncidentCause, u64>,
+    occurrences_by_cause: BTreeMap<String, u64>,
     recent_batches: VecDeque<BatchWindowEntry>,
     latest_trunk_commit_seq: Option<u64>,
 }
@@ -845,7 +923,7 @@ impl IncidentLedger {
         }
         let mut transitions = Vec::new();
         for incident in &mut self.incidents {
-            if !incident.is_open() || incident.cause.check() != event.check {
+            if !incident.is_open() || !incident.cause.matches_check(&event.check) {
                 continue;
             }
             let strictly_later = match incident.opened_commit_seq {
@@ -885,7 +963,13 @@ impl IncidentLedger {
             failing_files: event.failing_files.clone(),
         };
 
-        if let Some(sig) = event.signature {
+        if let Some(mut sig) = event.signature {
+            if sig.host_check.is_none()
+                && !event.check.trim().is_empty()
+                && event.check != sig.check
+            {
+                sig.host_check = Some(event.check);
+            }
             let cause = IncidentCause::Signature(sig);
             return self.open_or_confirm_cause(cause, landing, event.timestamp_ms);
         }
@@ -894,7 +978,7 @@ impl IncidentLedger {
         let mut transitions = Vec::new();
         let mut matched_open = false;
         for incident in &mut self.incidents {
-            if !incident.is_open() || incident.cause.check() != event.check {
+            if !incident.is_open() || !incident.cause.matches_check(&event.check) {
                 continue;
             }
             matched_open = true;
@@ -928,17 +1012,48 @@ impl IncidentLedger {
         self.open_or_confirm_cause(cause, landing, event.timestamp_ms)
     }
 
+    fn find_open_incident_for_cause_mut(&mut self, cause: &IncidentCause) -> Option<&mut Incident> {
+        if let Some(index) = self
+            .incidents
+            .iter()
+            .position(|incident| incident.is_open() && incident.cause.matches_logical(cause))
+        {
+            return self.incidents.get_mut(index);
+        }
+
+        if let IncidentCause::Signature(sig) = cause
+            && let Some(index) = self.incidents.iter().position(|incident| {
+                incident.is_open()
+                    && matches!(
+                        &incident.cause,
+                        IncidentCause::Check { check } if sig.matches_check(check)
+                    )
+            })
+        {
+            return self.incidents.get_mut(index);
+        }
+
+        None
+    }
+
+    fn enrich_host_check(existing: &mut IncidentCause, incoming: &IncidentCause) {
+        if let (IncidentCause::Signature(existing_sig), IncidentCause::Signature(incoming_sig)) =
+            (existing, incoming)
+            && existing_sig.host_check.is_none()
+            && incoming_sig.host_check.is_some()
+        {
+            existing_sig.host_check = incoming_sig.host_check.clone();
+        }
+    }
+
     fn open_or_confirm_cause(
         &mut self,
         cause: IncidentCause,
         landing: FirstBadLanding,
         timestamp_ms: i64,
     ) -> Vec<IncidentTransition> {
-        if let Some(existing) = self
-            .incidents
-            .iter_mut()
-            .find(|incident| incident.is_open() && incident.cause == cause)
-        {
+        if let Some(existing) = self.find_open_incident_for_cause_mut(&cause) {
+            Self::enrich_host_check(&mut existing.cause, &cause);
             existing.observation_count = existing.observation_count.saturating_add(1);
             if existing.severity == IncidentSeverity::Suspected {
                 existing.severity = IncidentSeverity::Confirmed;
@@ -1002,11 +1117,8 @@ impl IncidentLedger {
             }
 
             let cause = IncidentCause::Signature(sig);
-            if let Some(existing) = self
-                .incidents
-                .iter_mut()
-                .find(|incident| incident.is_open() && incident.cause == cause)
-            {
+            if let Some(existing) = self.find_open_incident_for_cause_mut(&cause) {
+                Self::enrich_host_check(&mut existing.cause, &cause);
                 existing.observation_count = existing.observation_count.saturating_add(1);
                 transitions.push(IncidentTransition::Updated {
                     incident_id: existing.id.clone(),
@@ -1031,7 +1143,11 @@ impl IncidentLedger {
         let mut common_members: Option<BTreeSet<u64>> = None;
 
         for entry in &self.recent_batches {
-            if !entry.signatures.contains(sig) {
+            if !entry
+                .signatures
+                .iter()
+                .any(|item| item.matches_logical(sig))
+            {
                 continue;
             }
             matching_count += 1;
@@ -1057,8 +1173,8 @@ impl IncidentLedger {
             }
             let matches = match &event.target {
                 RepairTarget::IncidentId(id) => incident.id == *id,
-                RepairTarget::Cause(cause) => incident.cause == *cause,
-                RepairTarget::Check(check) => incident.cause.check() == check.as_str(),
+                RepairTarget::Cause(cause) => incident.cause.matches_logical(cause),
+                RepairTarget::Check(check) => incident.cause.matches_check(check.as_str()),
             };
             if !matches {
                 continue;
@@ -1080,13 +1196,14 @@ impl IncidentLedger {
         opened_commit_seq: Option<u64>,
         first_bad_landing: Option<FirstBadLanding>,
     ) -> IncidentTransition {
+        let cause_key = cause.key();
         let occurrence = self
             .occurrences_by_cause
-            .entry(cause.clone())
+            .entry(cause_key.clone())
             .and_modify(|count| *count += 1)
             .or_insert(1);
         let occurrence = *occurrence;
-        let id = format!("inc:{}#{occurrence}", cause.key());
+        let id = format!("inc:{cause_key}#{occurrence}");
         let reason = cause.format_reason(&id);
         let transition = IncidentTransition::Opened {
             incident_id: id.clone(),
@@ -1120,14 +1237,14 @@ pub fn parse_failure_signature<'a>(check: &'a str, diagnostic: &'a str) -> Failu
     if let Some(sig) = diagnostic
         .lines()
         .map(str::trim)
-        .find_map(parse_ratchet_signature)
+        .find_map(|line| parse_ratchet_signature(check, line))
     {
         return sig;
     }
     if let Some(sig) = diagnostic
         .lines()
         .map(str::trim)
-        .find_map(parse_visibility_ratchet_signature)
+        .find_map(|line| parse_visibility_ratchet_signature(check, line))
     {
         return sig;
     }
@@ -1164,6 +1281,7 @@ pub fn parse_failure_signature<'a>(check: &'a str, diagnostic: &'a str) -> Failu
     }
     FailureSignature {
         check,
+        host_check: None,
         kind: "error",
         subject: normalize_counts(first_line),
     }
@@ -1255,8 +1373,15 @@ fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
+fn normalized_host_check<'a>(logical_check: &str, host_check: &'a str) -> Option<&'a str> {
+    (!host_check.trim().is_empty() && host_check != logical_check).then_some(host_check)
+}
+
 /// Parse ratchet diagnostics by path and by which side of the cap failed.
-pub fn parse_ratchet_signature(line: &str) -> Option<FailureSignature<'_>> {
+pub fn parse_ratchet_signature<'a>(
+    host_check: &'a str,
+    line: &'a str,
+) -> Option<FailureSignature<'a>> {
     let rest = line.strip_prefix("ERROR: ")?;
     let (path, diagnostic) = rest.split_once(": ")?;
     let kind = if diagnostic.contains("lines exceeds") {
@@ -1268,6 +1393,7 @@ pub fn parse_ratchet_signature(line: &str) -> Option<FailureSignature<'_>> {
     };
     Some(FailureSignature {
         check: "file-size-ratchet",
+        host_check: normalized_host_check("file-size-ratchet", host_check),
         kind,
         subject: path.trim().into(),
     })
@@ -1279,18 +1405,23 @@ pub fn parse_rustc_signature<'a>(check: &'a str, line: &'a str) -> Option<Failur
     let (code, _) = rest.split_once(']')?;
     Some(FailureSignature {
         check,
+        host_check: None,
         kind: "compile-error",
         subject: code.trim().into(),
     })
 }
 
-fn parse_visibility_ratchet_signature(line: &str) -> Option<FailureSignature<'_>> {
+fn parse_visibility_ratchet_signature<'a>(
+    host_check: &'a str,
+    line: &'a str,
+) -> Option<FailureSignature<'a>> {
     let (package, detail) = line.strip_prefix("ERROR: ")?.split_once(": ")?;
     let (count, cap) = detail.split_once(" unreferenced `pub` item(s) exceeds baseline cap of ")?;
     count.parse::<u64>().ok()?;
     cap.split_whitespace().next()?.parse::<u64>().ok()?;
     Some(FailureSignature {
         check: "visibility-ratchet",
+        host_check: normalized_host_check("visibility-ratchet", host_check),
         kind: "over-baseline",
         subject: package.into(),
     })
@@ -1315,6 +1446,7 @@ fn parse_rust_syntax_signature<'a>(check: &'a str, line: &'a str) -> Option<Fail
     .any(|prefix| detail.starts_with(prefix));
     is_syntax_error.then(|| FailureSignature {
         check,
+        host_check: None,
         kind: "compile-error",
         subject: detail.into(),
     })
@@ -1343,6 +1475,7 @@ pub fn parse_clippy_signature<'a>(
     })?;
     Some(FailureSignature {
         check,
+        host_check: None,
         kind: "clippy",
         subject: subject.into(),
     })
@@ -1364,6 +1497,7 @@ pub fn parse_nextest_signature<'a>(check: &'a str, line: &'a str) -> Option<Fail
     let (_, after_count) = rest.split_once(") ")?;
     Some(FailureSignature {
         check,
+        host_check: None,
         kind: "nextest-fail",
         subject: after_count.trim().into(),
     })
@@ -1382,6 +1516,7 @@ pub fn parse_python_unittest_signature<'a>(
     }
     Some(FailureSignature {
         check,
+        host_check: None,
         kind: "unittest-fail",
         subject: subject.into(),
     })
@@ -1645,7 +1780,10 @@ mod tests {
         assert_eq!(high.subject, over.subject);
         assert_ne!(over, high);
         assert_eq!(parse_failure_signature("ratchet", inline_slack), high);
-        assert!(parse_ratchet_signature("ERROR: src/main.rs: cannot read allowlist cap").is_none());
+        assert!(
+            parse_ratchet_signature("ratchet", "ERROR: src/main.rs: cannot read allowlist cap")
+                .is_none()
+        );
     }
 
     #[test]
@@ -1654,6 +1792,7 @@ mod tests {
             parse_failure_signature("check (linux)", "error[E0425]: cannot find value `x`"),
             FailureSignature {
                 check: "check (linux)",
+                host_check: None,
                 kind: "compile-error",
                 subject: "E0425".into(),
             }
@@ -1665,6 +1804,7 @@ mod tests {
             ),
             FailureSignature {
                 check: "check (linux)",
+                host_check: None,
                 kind: "clippy",
                 subject: "clippy::manual-checked-ops".into(),
             }
@@ -1676,6 +1816,7 @@ mod tests {
             ),
             FailureSignature {
                 check: "check (linux)",
+                host_check: None,
                 kind: "nextest-fail",
                 subject: "forge-core trunk::tests::example".into(),
             }
@@ -1684,6 +1825,7 @@ mod tests {
             parse_failure_signature("check (python)", "FAIL: test_replay (scripts.test_replay)"),
             FailureSignature {
                 check: "check (python)",
+                host_check: None,
                 kind: "unittest-fail",
                 subject: "test_replay (scripts.test_replay)".into(),
             }
@@ -1692,6 +1834,7 @@ mod tests {
             parse_failure_signature("other", "unexpected boom"),
             FailureSignature {
                 check: "other",
+                host_check: None,
                 kind: "error",
                 subject: "unexpected boom".into(),
             }
@@ -1767,6 +1910,7 @@ FAILED: static guardrail unit tests";
             sig_4650,
             FailureSignature {
                 check: "file-size-ratchet",
+                host_check: Some("check (linux static)"),
                 kind: "over-baseline",
                 subject: "scripts/experiment-2/selftest-perf.sh".into(),
             }
@@ -1781,6 +1925,7 @@ FAILED: static guardrail unit tests";
             parse_failure_signature("check (linux)", rustc_later),
             FailureSignature {
                 check: "check (linux)",
+                host_check: None,
                 kind: "compile-error",
                 subject: "E0425".into(),
             }
@@ -1791,6 +1936,7 @@ FAILED: static guardrail unit tests";
             parse_failure_signature("check (linux)", nextest_later),
             FailureSignature {
                 check: "check (linux)",
+                host_check: None,
                 kind: "nextest-fail",
                 subject: "forge-core trunk::tests::example".into(),
             }
@@ -1801,6 +1947,7 @@ FAILED: static guardrail unit tests";
             parse_failure_signature("check (linux static)", visibility_ratchet_later),
             FailureSignature {
                 check: "visibility-ratchet",
+                host_check: Some("check (linux static)"),
                 kind: "over-baseline",
                 subject: "forge-core".into(),
             }
@@ -1811,6 +1958,7 @@ FAILED: static guardrail unit tests";
             parse_failure_signature("check (linux)", rust_syntax_later),
             FailureSignature {
                 check: "check (linux)",
+                host_check: None,
                 kind: "compile-error",
                 subject: "expected `;`, found `}`".into(),
             }
@@ -1821,6 +1969,7 @@ FAILED: static guardrail unit tests";
             parse_failure_signature("check (linux static)", unittest_later),
             FailureSignature {
                 check: "check (linux static)",
+                host_check: None,
                 kind: "unittest-fail",
                 subject: "test_repo_tree_has_zero_sys_path_mutations (scripts.test_check_python_imports.CheckPythonImportsTests.test_repo_tree_has_zero_sys_path_mutations)".into(),
             }
@@ -2992,6 +3141,248 @@ unexpected boom";
                 reason,
                 deadline_ms: 66_000,
             })]
+        );
+    }
+
+    #[test]
+    fn check_level_trunk_fail_folds_later_batch_and_trunk_signatures_without_duplicates() {
+        let mut ledger = IncidentLedger::default();
+
+        // 1. Check-level trunk failure opens one Confirmed Check incident.
+        let opened = ledger.apply(trunk_event(
+            "check (linux static)",
+            CheckVerdict::Fail,
+            100,
+            Some(5001),
+            1_000,
+        ));
+        assert_eq!(opened.len(), 1);
+        assert_eq!(ledger.incidents().len(), 1);
+        let original_id = ledger.incidents()[0].id.clone();
+        assert_eq!(original_id, "inc:check (linux static)#1");
+        assert_eq!(ledger.incidents()[0].occurrence, 1);
+        assert_eq!(ledger.incidents()[0].severity, IncidentSeverity::Confirmed);
+        assert_eq!(ledger.incidents()[0].observation_count, 1);
+
+        // 2. Three failing batch outcomes for a ratchet signature under the same host check
+        //    fold into the open Confirmed Check incident instead of opening a duplicate Suspected one.
+        let ratchet: OwnedFailureSignature = parse_failure_signature(
+            "check (linux static)",
+            "ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900",
+        )
+        .into();
+        assert_eq!(ratchet.check, "file-size-ratchet");
+        assert_eq!(ratchet.host_check.as_deref(), Some("check (linux static)"));
+
+        for (batch_id, pr) in [(1, 10), (2, 20)] {
+            let transitions = ledger.apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+                batch_id,
+                members: alloc::vec![pr],
+                timestamp_ms: 2_000 + batch_id as i64 * 1_000,
+                failure_signatures: alloc::vec![ratchet.clone()],
+            }));
+            assert!(transitions.is_empty());
+        }
+        let third_batch = ledger.apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+            batch_id: 3,
+            members: alloc::vec![30],
+            timestamp_ms: 5_000,
+            failure_signatures: alloc::vec![ratchet.clone()],
+        }));
+        assert_eq!(
+            third_batch,
+            alloc::vec![IncidentTransition::Updated {
+                incident_id: original_id.clone(),
+                cause: IncidentCause::Check {
+                    check: "check (linux static)".into(),
+                },
+            }]
+        );
+        assert_eq!(ledger.incidents().len(), 1);
+        assert_eq!(ledger.open_incidents().count(), 1);
+        assert_eq!(ledger.incidents()[0].id, original_id);
+        assert_eq!(ledger.incidents()[0].occurrence, 1);
+        assert_eq!(ledger.incidents()[0].severity, IncidentSeverity::Confirmed);
+        assert_eq!(ledger.incidents()[0].observation_count, 2);
+
+        // 3. A subsequent signature-level TrunkVerdictEvent for the same check also folds
+        //    into the existing open Check incident and emits Updated.
+        let trunk_sig = ledger.apply(IncidentEvent::TrunkVerdict(TrunkVerdictEvent {
+            check: "check (linux static)".into(),
+            verdict: CheckVerdict::Fail,
+            commit_seq: 101,
+            commit_oid: "oid-101".into(),
+            landing_pr: Some(5002),
+            timestamp_ms: 6_000,
+            signature: Some(ratchet),
+            failing_files: alloc::vec!["docs/prototypes/app.js".into()],
+        }));
+        assert_eq!(
+            trunk_sig,
+            alloc::vec![IncidentTransition::Updated {
+                incident_id: original_id.clone(),
+                cause: IncidentCause::Check {
+                    check: "check (linux static)".into(),
+                },
+            }]
+        );
+        assert_eq!(ledger.incidents().len(), 1);
+        assert_eq!(ledger.incidents()[0].id, original_id);
+        assert_eq!(ledger.incidents()[0].occurrence, 1);
+        assert_eq!(ledger.incidents()[0].observation_count, 3);
+    }
+
+    #[test]
+    fn host_check_verdicts_promote_attach_repair_and_close_ratchet_incidents() {
+        for (diagnostic, expected_check) in [
+            (
+                "ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900",
+                "file-size-ratchet",
+            ),
+            (
+                "ERROR: forge-core: 4 unreferenced `pub` item(s) exceeds baseline cap of 2",
+                "visibility-ratchet",
+            ),
+        ] {
+            let mut ledger = IncidentLedger::default();
+            let sig: OwnedFailureSignature =
+                parse_failure_signature("check (linux static)", diagnostic).into();
+            assert_eq!(sig.check, expected_check);
+            assert_eq!(sig.host_check.as_deref(), Some("check (linux static)"));
+
+            // Open Suspected via 3 failing batches.
+            for (batch_id, pr) in [(1, 10), (2, 20), (3, 30)] {
+                ledger.apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+                    batch_id,
+                    members: alloc::vec![pr],
+                    timestamp_ms: batch_id as i64 * 1_000,
+                    failure_signatures: alloc::vec![sig.clone()],
+                }));
+            }
+            assert_eq!(ledger.incidents().len(), 1);
+            assert_eq!(ledger.incidents()[0].severity, IncidentSeverity::Suspected);
+            let incident_id = ledger.incidents()[0].id.clone();
+
+            // Host check failure promotes Suspected -> Confirmed.
+            let promoted = ledger.apply(trunk_event(
+                "check (linux static)",
+                CheckVerdict::Fail,
+                200,
+                Some(6001),
+                4_000,
+            ));
+            assert_eq!(
+                promoted,
+                alloc::vec![IncidentTransition::PromotedToConfirmed {
+                    incident_id: incident_id.clone(),
+                    cause: IncidentCause::Signature(sig.clone()),
+                }]
+            );
+            assert_eq!(ledger.incidents().len(), 1);
+            assert_eq!(ledger.incidents()[0].severity, IncidentSeverity::Confirmed);
+
+            // RepairTarget::Check with host check name attaches repair.
+            let repaired = ledger.apply(IncidentEvent::RepairRecognized(RepairRecognizedEvent {
+                target: RepairTarget::Check("check (linux static)".into()),
+                repair: IncidentRepair {
+                    pull_request: 6002,
+                    revision_oid: Some("rev-6002".into()),
+                    has_priority_label: true,
+                    recognized_at_ms: 5_000,
+                },
+            }));
+            assert_eq!(
+                repaired,
+                alloc::vec![IncidentTransition::RepairAttached {
+                    incident_id: incident_id.clone(),
+                    pull_request: 6002,
+                }]
+            );
+
+            // NotEvaluated and non-later host check passes do not close the incident.
+            assert!(
+                ledger
+                    .apply(trunk_event(
+                        "check (linux static)",
+                        CheckVerdict::NotEvaluated,
+                        205,
+                        None,
+                        5_500,
+                    ))
+                    .is_empty()
+            );
+            assert!(
+                ledger
+                    .apply(trunk_event(
+                        "check (linux static)",
+                        CheckVerdict::Pass,
+                        200,
+                        None,
+                        5_600,
+                    ))
+                    .is_empty()
+            );
+            assert!(ledger.incident(&incident_id).unwrap().is_open());
+
+            // Strictly later host check pass closes the incident cleanly.
+            let closed = ledger.apply(trunk_event(
+                "check (linux static)",
+                CheckVerdict::Pass,
+                201,
+                Some(6002),
+                6_000,
+            ));
+            assert_eq!(
+                closed,
+                alloc::vec![IncidentTransition::Closed {
+                    incident_id: incident_id.clone(),
+                    cause: IncidentCause::Signature(sig),
+                    commit_seq: 201,
+                }]
+            );
+            assert!(!ledger.incident(&incident_id).unwrap().is_open());
+            assert_eq!(ledger.trunk_incident(), TrunkIncident::Passing);
+        }
+    }
+
+    #[test]
+    fn host_check_ratchet_signature_matches_standalone_trunk_signature_logically() {
+        let batch_sig = parse_failure_signature(
+            "check (linux static)",
+            "ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900",
+        );
+        let standalone_trunk_sig = FailureSignature {
+            check: "file-size-ratchet",
+            host_check: None,
+            kind: "over-baseline",
+            subject: Cow::Borrowed("docs/prototypes/app.js"),
+        };
+        assert_eq!(batch_sig.host_check, Some("check (linux static)"));
+        assert!(matches_trunk_signature(
+            CheckVerdict::Fail,
+            core::slice::from_ref(&standalone_trunk_sig),
+            core::slice::from_ref(&batch_sig),
+        ));
+
+        let isolated = evaluate_isolated_members(
+            &["pr-1", "pr-2"],
+            core::slice::from_ref(&batch_sig),
+            &[
+                MemberVerdict {
+                    change_id: "pr-1",
+                    verdict: CheckVerdict::Fail,
+                    signatures: core::slice::from_ref(&standalone_trunk_sig),
+                },
+                MemberVerdict {
+                    change_id: "pr-2",
+                    verdict: CheckVerdict::Pass,
+                    signatures: &[],
+                },
+            ],
+        );
+        assert_eq!(
+            isolated.attribution,
+            Attribution::OneChange { change_id: "pr-1" }
         );
     }
 }
