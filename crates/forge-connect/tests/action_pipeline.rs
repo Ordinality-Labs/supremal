@@ -116,13 +116,13 @@ impl Database {
             let empty_store = EMPTY_STORE.get_or_init(|| {
                 let seed = Self::new();
                 let path = seed.0.join("store.db");
-                drop(SqliteStore::open(&path).unwrap());
+                drop(SqliteStore::open_for_test(&path).unwrap());
                 std::fs::read(path).unwrap()
             });
             std::fs::create_dir_all(&self.0).unwrap();
             std::fs::write(&path, empty_store).unwrap();
         }
-        SqliteStore::open(path).unwrap()
+        SqliteStore::open_for_test(path).unwrap()
     }
 }
 

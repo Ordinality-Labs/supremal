@@ -46,7 +46,7 @@ fn obs(native_id: &str, observed_at_ms: i64, payload: &str) -> ObservationInput 
 
 fn seed_reference_workload(root: &Path) -> (String, String) {
     let db_path = root.join("supremal.db");
-    let mut store = SqliteStore::open(&db_path).unwrap();
+    let mut store = SqliteStore::open_for_test(&db_path).unwrap();
 
     // 1. Observations & derived views (including a closed incident)
     let seq1 = store
@@ -444,7 +444,7 @@ fn export_captures_one_consistent_snapshot_while_writes_continue() {
     let dst = temp_dir("concurrent-dst");
 
     let db_path = src.join("supremal.db");
-    let mut store = SqliteStore::open(&db_path).unwrap();
+    let mut store = SqliteStore::open_for_test(&db_path).unwrap();
     store
         .append_observation(&obs("seed-0", 1_700_000_000_000, r#"{"n":0}"#))
         .unwrap();
@@ -455,7 +455,7 @@ fn export_captures_one_consistent_snapshot_while_writes_continue() {
     let db_writer = db_path.clone();
 
     let writer = thread::spawn(move || {
-        let mut s = SqliteStore::open(&db_writer).unwrap();
+        let mut s = SqliteStore::open_for_test(&db_writer).unwrap();
         let mut n = 1i64;
         while !stop_writer.load(Ordering::Relaxed) && n <= 200 {
             let payload = format!(r#"{{"n":{n}}}"#);
@@ -570,7 +570,7 @@ fn export_redacts_tokens_in_free_text_and_json_columns() {
     let dst = temp_dir("redact-dst");
 
     let db_path = src.join("supremal.db");
-    let mut store = SqliteStore::open(&db_path).unwrap();
+    let mut store = SqliteStore::open_for_test(&db_path).unwrap();
 
     // Dynamically construct synthetic tokens so static scanners do not treat test fixtures as live credentials.
     let gh_tok = format!("{}{}", "ghp_", "ExportRedactionFixture0123456789abcd");

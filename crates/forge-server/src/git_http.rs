@@ -232,13 +232,24 @@ pub struct GitHttpServer {
 struct State {
     addr: SocketAddr,
     config: GitHttpConfig,
+    pre_auth_timeout: Duration,
     users: Mutex<HashMap<String, usize>>,
     staged_bytes: AtomicU64,
     stop: Arc<AtomicBool>,
 }
 
 impl GitHttpServer {
-    pub fn bind(mut config: GitHttpConfig) -> io::Result<Self> {
+    pub fn bind(config: GitHttpConfig) -> io::Result<Self> {
+        Self::bind_with_pre_auth_timeout(config, http::PRE_AUTH_TIMEOUT)
+    }
+
+    pub fn bind_with_pre_auth_timeout(
+        mut config: GitHttpConfig,
+        pre_auth_timeout: Duration,
+    ) -> io::Result<Self> {
+        if pre_auth_timeout.is_zero() {
+            return Err(invalid("Git pre-authentication timeout must be positive"));
+        }
         if config.tls.is_none() && !config.bind.ip().is_loopback() {
             return Err(invalid("Git HTTP requires TLS on non-loopback addresses"));
         }
@@ -264,6 +275,7 @@ impl GitHttpServer {
         let state = Arc::new(State {
             addr,
             config,
+            pre_auth_timeout,
             users: Mutex::default(),
             staged_bytes: AtomicU64::new(0),
             stop: Arc::clone(&stop),
@@ -543,9 +555,14 @@ fn serve(socket: TcpStream, peer: SocketAddr, state: &State, permit: PreAuthPerm
                     }
                 }
             });
-            if let Ok(mut stream) =
-                Stream::open(socket, state.config.tls.as_ref(), start, duration, timeout)
-            {
+            if let Ok(mut stream) = Stream::open(
+                socket,
+                state.config.tls.as_ref(),
+                start,
+                duration,
+                timeout,
+                state.pre_auth_timeout,
+            ) {
                 let result = handle(
                     &mut stream,
                     state,

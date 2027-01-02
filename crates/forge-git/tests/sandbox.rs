@@ -259,7 +259,7 @@ fn local_container_reports_failure_and_removes_timed_out_checks() {
     assert_eq!(failure.verdict, CheckVerdict::Fail, "{failure:?}");
     assert!(failure.ran_in_sandbox);
     let mut slow = check("/bin/sleep", &["60"], true);
-    slow.timeout = Duration::from_secs(2);
+    slow.timeout = Duration::from_millis(500);
     let timeout = run(&slow);
     assert_eq!(
         timeout.reason,

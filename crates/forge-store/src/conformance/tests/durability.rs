@@ -58,7 +58,7 @@ impl RecordsFixture for LosesRecords {
 fn lost_accepted_records_and_double_application_after_lost_reply_refuse_admission() {
     for duplicate in [false, true] {
         let fixture = LosesRecords {
-            local: LocalRecords::new(),
+            local: LocalRecords::new_durable(),
             duplicate,
             lost: AtomicBool::new(false),
         };

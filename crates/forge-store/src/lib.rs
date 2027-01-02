@@ -98,9 +98,9 @@ pub(crate) enum WriteBoundary {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SynchronousMode {
+pub(crate) enum SynchronousMode {
     Full,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     Off,
 }
 
@@ -108,7 +108,7 @@ impl SynchronousMode {
     fn pragma_value(self) -> &'static str {
         match self {
             Self::Full => "FULL",
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Off => "OFF",
         }
     }
@@ -169,6 +169,13 @@ pub struct ApiEvent {
 
 impl SqliteStore {
     fn open_transactional(path: &Path) -> Result<Connection, StoreError> {
+        Self::open_transactional_with_synchronous(path, SynchronousMode::Full)
+    }
+
+    pub(crate) fn open_transactional_with_synchronous(
+        path: &Path,
+        synchronous: SynchronousMode,
+    ) -> Result<Connection, StoreError> {
         let timeout = Duration::from_secs(5);
         let started = Instant::now();
         loop {
@@ -177,7 +184,10 @@ impl SqliteStore {
                 conn.busy_timeout(timeout)?;
                 let found = migrations::read_user_version(&conn)?;
                 if found == CURRENT_SCHEMA_VERSION {
-                    conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
+                    conn.execute_batch(&format!(
+                        "PRAGMA synchronous = {}; PRAGMA foreign_keys = ON;",
+                        synchronous.pragma_value(),
+                    ))?;
                     return Ok(conn);
                 }
                 if found > CURRENT_SCHEMA_VERSION {
@@ -187,7 +197,7 @@ impl SqliteStore {
                     });
                 }
             }
-            match Self::open(path) {
+            match Self::open_with_synchronous(path, synchronous) {
                 Ok(store) => {
                     store.conn.busy_timeout(timeout)?;
                     return Ok(store.conn);
@@ -208,10 +218,10 @@ impl SqliteStore {
         Self::open_with_synchronous(path, SynchronousMode::Full)
     }
 
-    /// Open the store for non-durability unit tests with `PRAGMA synchronous = OFF`
+    /// Open the store for non-durability tests with `PRAGMA synchronous = OFF`
     /// to avoid per-transaction fsync overhead during migrations and test writes.
-    #[cfg(test)]
-    pub(crate) fn open_for_test(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_for_test(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::open_with_synchronous(path, SynchronousMode::Off)
     }
 

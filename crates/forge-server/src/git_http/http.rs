@@ -12,7 +12,7 @@ use super::TlsConfig;
 pub(super) type Result<T> = std::result::Result<T, Fault>;
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_CHUNK_LINE: usize = 1024;
-const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const RESPONSE_PAYLOAD: usize = 64 * 1024;
 pub(super) const RESPONSE_OVERHEAD: usize = 9;
 pub(super) const RESPONSE_PREFIX: usize = 7;
@@ -41,6 +41,7 @@ impl Stream {
         start: Instant,
         duration: Duration,
         io_timeout: Duration,
+        pre_auth_timeout: Duration,
     ) -> io::Result<Self> {
         socket.set_nonblocking(false)?;
         socket.set_nodelay(true)?;
@@ -49,6 +50,7 @@ impl Stream {
             start,
             duration,
             io_timeout,
+            pre_auth_timeout,
             authenticated: false,
         };
         socket.socket.set_read_timeout(Some(io_timeout))?;
@@ -149,6 +151,7 @@ pub(super) struct DeadlineSocket {
     start: Instant,
     duration: Duration,
     io_timeout: Duration,
+    pre_auth_timeout: Duration,
     authenticated: bool,
 }
 
@@ -157,7 +160,7 @@ impl DeadlineSocket {
         let duration = if self.authenticated {
             self.duration
         } else {
-            self.duration.min(PRE_AUTH_TIMEOUT)
+            self.duration.min(self.pre_auth_timeout)
         };
         let remaining = duration.saturating_sub(self.start.elapsed());
         if remaining.is_zero() {

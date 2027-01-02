@@ -100,28 +100,38 @@ fn connection_info(name: &str, conn: &rusqlite::Connection) -> BackendInfo {
 pub fn sqlite_info(name: &str, path: &Path) -> BackendInfo {
     connection_info(name, &rusqlite::Connection::open(path).unwrap())
 }
-pub struct LocalRecords(pub Root);
+pub struct LocalRecords(pub Root, bool);
 impl LocalRecords {
     pub fn new() -> Self {
-        Self(Root::new())
+        Self(Root::new(), false)
+    }
+    pub fn new_durable() -> Self {
+        Self(Root::new(), true)
     }
     fn path(&self) -> PathBuf {
         self.0.0.join("records.db")
     }
+    fn open_store(&self) -> Result<SqliteStore, StoreError> {
+        if self.1 {
+            SqliteStore::open(self.path())
+        } else {
+            SqliteStore::open_for_test(self.path())
+        }
+    }
 }
 impl RecordsFixture for LocalRecords {
     fn info(&self) -> BackendInfo {
-        let store = SqliteStore::open(self.path()).unwrap();
+        let store = self.open_store().unwrap();
         connection_info("sqlite", &store.conn)
     }
     fn open(&self) -> Result<Box<dyn RecordsStore>, StoreError> {
-        Ok(Box::new(SqliteStore::open(self.path())?))
+        Ok(Box::new(self.open_store()?))
     }
     fn interrupt_append(&self, input: &ObservationInput, fault: Fault) -> Result<(), StoreError> {
         match fault {
             Fault::KillPrepared | Fault::KillDurable => self.0.kill_at(json!({"kind":"append","boundary":if fault == Fault::KillPrepared {"prepared"} else {"durable"},"input":observation(input)})),
             Fault::DropConnection => {
-                let mut store = SqliteStore::open(self.path())?;
+                let mut store = self.open_store()?;
                 let result = store.append_traced(input, |stage| {
                     if stage == WriteBoundary::Prepared { Err(StoreError::Io(io::Error::from(io::ErrorKind::ConnectionAborted))) } else { Ok(()) }
                 });
@@ -129,7 +139,7 @@ impl RecordsFixture for LocalRecords {
                 if result.is_err() { Ok(()) } else { Err(failure("connection interruption did not fail the write")) }
             }
             Fault::StorageFull => {
-                let mut store = SqliteStore::open(self.path())?;
+                let mut store = self.open_store()?;
                 let pages: i64 = store.conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
                 store.conn.pragma_update(None, "max_page_count", pages)?;
                 match store.append_observation(input) {

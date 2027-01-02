@@ -49,6 +49,14 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::new_with_synchronous(false)
+    }
+
+    fn new_durable() -> Self {
+        Self::new_with_synchronous(true)
+    }
+
+    fn new_with_synchronous(durable: bool) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let root = loop {
             let candidate = std::env::temp_dir().join(format!(
@@ -64,7 +72,11 @@ impl Fixture {
         };
         let git_dir = root.join("repo.git");
         let src_dir = root.join("source.git");
-        let repo = PushRepository::open(root.join("store.db"), "repo", &git_dir).unwrap();
+        let repo = if durable {
+            PushRepository::open(root.join("store.db"), "repo", &git_dir).unwrap()
+        } else {
+            PushRepository::open_for_test(root.join("store.db"), "repo", &git_dir).unwrap()
+        };
         let git = BareGitDataStore::open(&git_dir).unwrap();
         let src = BareGitDataStore::open(&src_dir).unwrap();
         let tree = git.write_object(GitObjectKind::Tree, b"").unwrap();
@@ -749,7 +761,7 @@ fn crash_fixture(fixture: &Fixture, checkpoint: &str, accepted: bool, recorded: 
 
 #[test]
 fn process_stops_before_publication() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::new_durable();
     for checkpoint in [
         "Authenticated",
         "CreateQuarantine",
@@ -771,7 +783,7 @@ fn process_stops_during_publication() {
         "ObjectsDurable",
         "CommitRefs",
     ] {
-        crash_fixture(&Fixture::new(), checkpoint, false, false);
+        crash_fixture(&Fixture::new_durable(), checkpoint, false, false);
     }
 }
 
@@ -783,7 +795,7 @@ fn process_stops_after_publication() {
         ("Record", false),
         ("Recorded", true),
     ] {
-        crash_fixture(&Fixture::new(), checkpoint, true, recorded);
+        crash_fixture(&Fixture::new_durable(), checkpoint, true, recorded);
     }
 }
 

@@ -26,7 +26,7 @@ use http::{Fault, Request, Result, decode};
 pub use actions::ActionIdentity;
 pub use contract::openapi_document;
 
-const POLL: Duration = Duration::from_millis(50);
+const POLL: Duration = Duration::from_millis(5);
 const BACKUP_POLL: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONNECTIONS: usize = 32;
@@ -46,11 +46,21 @@ struct State {
     storage: StorageConfig,
     stop: AtomicBool,
     actions: Option<actions::Actions>,
+    io_timeout: Duration,
 }
 
 impl Server {
     pub fn bind(addr: SocketAddr, db: impl AsRef<Path>) -> io::Result<Self> {
         Self::start(addr, db.as_ref(), None)
+    }
+
+    #[cfg(test)]
+    fn bind_with_io_timeout(
+        addr: SocketAddr,
+        db: impl AsRef<Path>,
+        io_timeout: Duration,
+    ) -> io::Result<Self> {
+        Self::start_with_io_timeout(addr, db.as_ref(), None, io_timeout)
     }
 
     /// Bind a write-enabled session to a trusted, launch-time actor and account.
@@ -64,6 +74,15 @@ impl Server {
     }
 
     fn start(addr: SocketAddr, db: &Path, actions: Option<actions::Actions>) -> io::Result<Self> {
+        Self::start_with_io_timeout(addr, db, actions, IO_TIMEOUT)
+    }
+
+    fn start_with_io_timeout(
+        addr: SocketAddr,
+        db: &Path,
+        actions: Option<actions::Actions>,
+        io_timeout: Duration,
+    ) -> io::Result<Self> {
         if !addr.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -92,6 +111,7 @@ impl Server {
             storage,
             stop: AtomicBool::new(false),
             actions,
+            io_timeout,
         });
         let thread = {
             let state = Arc::clone(&state);
@@ -208,10 +228,10 @@ fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
 
 fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    stream.set_read_timeout(Some(state.io_timeout))?;
+    stream.set_write_timeout(Some(state.io_timeout))?;
     let handled: Result<io::Result<()>> = (|| {
-        let (request, buffered) = Request::head(&mut stream)?;
+        let (request, buffered) = Request::head_with_timeout(&mut stream, state.io_timeout)?;
         check_access(&request, state)?;
         let (path, query) = request
             .target

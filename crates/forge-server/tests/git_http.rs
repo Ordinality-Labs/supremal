@@ -434,7 +434,7 @@ fn deadline_releases_user_slot_without_blocking_other_git_clients() {
         ]),
     );
     configuration.limits.max_concurrent_per_user = 1;
-    configuration.limits.max_transfer_duration_ms = 2000;
+    configuration.limits.max_transfer_duration_ms = 300;
     let (cancelled, cancellation) = mpsc::channel();
     configuration.access_log = Some(Arc::new(move |entry| {
         if entry.user == Some("first") && (entry.status == 408 || entry.outcome == "cancelled") {
@@ -472,17 +472,20 @@ fn deadline_releases_user_slot_without_blocking_other_git_clients() {
 fn incomplete_headers_release_the_pre_authentication_slots() {
     let temp = Temp::new();
     init(&temp.0, "sha1");
-    let server = GitHttpServer::bind(config(
-        &temp.0,
-        json!([token(
-            "reader",
-            "reader",
-            "repo",
-            "test-admit",
-            "read",
-            u64::MAX
-        )]),
-    ))
+    let server = GitHttpServer::bind_with_pre_auth_timeout(
+        config(
+            &temp.0,
+            json!([token(
+                "reader",
+                "reader",
+                "repo",
+                "test-admit",
+                "read",
+                u64::MAX
+            )]),
+        ),
+        Duration::from_millis(250),
+    )
     .unwrap();
     let stalled_head = format!(
         "GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: {}\r\n",

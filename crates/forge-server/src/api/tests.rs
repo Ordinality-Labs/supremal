@@ -112,7 +112,7 @@ fn hosted_repo_reads_allow_session_actor_names_with_spaces() {
     .unwrap();
     assert_eq!(get(&server, "/v1/repos")["data"]["items"], json!([]));
 
-    let mut store = SqliteStore::open(profile.database()).unwrap();
+    let mut store = SqliteStore::open_for_test(profile.database()).unwrap();
     for (name, visibility) in [
         ("Public", RepoVisibility::Public),
         ("Private", RepoVisibility::Private),
@@ -151,7 +151,9 @@ fn hosted_repo_reads_allow_session_actor_names_with_spaces() {
 #[test]
 fn nonblocking_accepted_socket_waits_for_the_rest_of_a_request() {
     let db = Database::new();
-    let server = db.bind();
+    let io_timeout = Duration::from_millis(200);
+    let server =
+        Server::bind_with_io_timeout("127.0.0.1:0".parse().unwrap(), &db.0, io_timeout).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     client
@@ -168,7 +170,7 @@ fn nonblocking_accepted_socket_waits_for_the_rest_of_a_request() {
     let mut response = String::new();
     client.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 408 "));
-    assert!(started.elapsed() >= IO_TIMEOUT / 2);
+    assert!(started.elapsed() >= io_timeout / 2);
 }
 
 #[test]
@@ -339,7 +341,7 @@ fn hosted_repository_lifecycle_and_private_lookup() {
         (status, serde_json::from_str::<Value>(&body).unwrap())
     };
     assert_eq!(get(&server, "/v1/repos")["data"]["items"], json!([]));
-    SqliteStore::open(&db.0)
+    SqliteStore::open_for_test(&db.0)
         .unwrap()
         .create_hosted_repo(
             "alice",
@@ -449,7 +451,7 @@ fn hosted_repository_lifecycle_and_private_lookup() {
 #[test]
 fn reviews_keep_four_facts_and_foreign_approval_context_separate() {
     let db = Database::new();
-    let mut store = SqliteStore::open(&db.0).unwrap();
+    let mut store = SqliteStore::open_for_test(&db.0).unwrap();
     let source = ReviewAccount {
         provider: "git".into(),
         instance: "forge-b.example".into(),
@@ -574,7 +576,7 @@ fn event_ids(body: &str) -> Vec<i64> {
 #[test]
 fn events_catch_up_follow_disconnect_resume_and_shutdown() {
     let db = Database::new();
-    let mut store = SqliteStore::open(&db.0).unwrap();
+    let mut store = SqliteStore::open_for_test(&db.0).unwrap();
     append(&mut store, "one");
     append(&mut store, "two");
     drop(store);
@@ -598,7 +600,7 @@ fn events_catch_up_follow_disconnect_resume_and_shutdown() {
             head(&server, "GET", "/api/v1/events")
         ),
     ));
-    let mut store = SqliteStore::open(&db.0).unwrap();
+    let mut store = SqliteStore::open_for_test(&db.0).unwrap();
     append(&mut store, "three");
     let mut line = String::new();
     loop {
@@ -759,7 +761,7 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     let mut input = json!({"kind":"add_label","repository":"org/repo","subject":"pull/42","expected_revision":"head","label":"ready"});
     assert_eq!(post(&server, "no-grant", &input).0, 403);
     assert_eq!(sends.load(Ordering::Relaxed), 0);
-    let mut store = SqliteStore::open(&db.0).unwrap();
+    let mut store = SqliteStore::open_for_test(&db.0).unwrap();
     forge_connect::action::ActionPipeline::new(&mut store, &Mock(Arc::clone(&sends)))
         .create_grant(
             &Grant {
@@ -852,7 +854,7 @@ fn claims_endpoint_reads_readonly_and_writer_locked_databases() {
         .unwrap();
     drop(store);
 
-    let writer = SqliteStore::open(&db.0).unwrap();
+    let writer = SqliteStore::open_for_test(&db.0).unwrap();
     let locked = get(&server, "/api/v1/claims");
     assert_eq!(locked["data"]["items"][0]["claim_id"], claim.id);
     drop(writer);

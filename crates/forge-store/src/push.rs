@@ -142,6 +142,26 @@ impl PushRepository {
         repository: impl Into<String>,
         git_dir: impl AsRef<Path>,
     ) -> Result<Self, StoreError> {
+        Self::open_with_synchronous(database, repository, git_dir, crate::SynchronousMode::Full)
+    }
+
+    /// Open a managed bare repository for non-durability tests with
+    /// `PRAGMA synchronous = OFF` to avoid per-transaction fsync overhead.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_for_test(
+        database: impl AsRef<Path>,
+        repository: impl Into<String>,
+        git_dir: impl AsRef<Path>,
+    ) -> Result<Self, StoreError> {
+        Self::open_with_synchronous(database, repository, git_dir, crate::SynchronousMode::Off)
+    }
+
+    fn open_with_synchronous(
+        database: impl AsRef<Path>,
+        repository: impl Into<String>,
+        git_dir: impl AsRef<Path>,
+        synchronous: crate::SynchronousMode,
+    ) -> Result<Self, StoreError> {
         let name = repository.into();
         let root = std::path::absolute(git_dir)?;
         let git = BareGitDataStore::open_with_format(&root, Some("reftable"))?;
@@ -157,7 +177,10 @@ impl PushRepository {
             name,
             git,
             root,
-            db: Mutex::new(SqliteStore::open_transactional(database.as_ref())?),
+            db: Mutex::new(SqliteStore::open_transactional_with_synchronous(
+                database.as_ref(),
+                synchronous,
+            )?),
         };
         repo.repair_from_git()?;
         Ok(repo)

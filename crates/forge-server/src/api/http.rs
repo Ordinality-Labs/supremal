@@ -59,6 +59,10 @@ pub(crate) struct Request {
 
 impl Request {
     pub fn head(stream: &mut TcpStream) -> Result<(Self, Vec<u8>)> {
+        Self::head_with_timeout(stream, READ_BUDGET)
+    }
+
+    pub fn head_with_timeout(stream: &mut TcpStream, budget: Duration) -> Result<(Self, Vec<u8>)> {
         let mut bytes = Vec::new();
         let start = Instant::now();
         let mut buffer = [0; 1024];
@@ -72,7 +76,7 @@ impl Request {
                 ));
             }
             let capacity = buffer.len().min(remaining);
-            let count = read(stream, &mut buffer[..capacity], start)?;
+            let count = read(stream, &mut buffer[..capacity], start, budget)?;
             bytes.extend_from_slice(&buffer[..count]);
             if let Some((request, end)) = Self::parse_head(&bytes)? {
                 return Ok((request, bytes.split_off(end)));
@@ -124,7 +128,16 @@ impl Request {
         self.headers.get(key).map(String::as_str)
     }
 
-    pub fn body(&self, stream: &mut TcpStream, mut buffered: Vec<u8>) -> Result<Value> {
+    pub fn body(&self, stream: &mut TcpStream, buffered: Vec<u8>) -> Result<Value> {
+        self.body_with_timeout(stream, buffered, READ_BUDGET)
+    }
+
+    pub fn body_with_timeout(
+        &self,
+        stream: &mut TcpStream,
+        mut buffered: Vec<u8>,
+        budget: Duration,
+    ) -> Result<Value> {
         if self
             .header("content-type")
             .and_then(|t| t.split(';').next())
@@ -152,14 +165,19 @@ impl Request {
         let mut read_to = buffered.len().min(count);
         buffered.resize(count, 0);
         while read_to < count {
-            read_to += read(stream, &mut buffered[read_to..], start)?;
+            read_to += read(stream, &mut buffered[read_to..], start, budget)?;
         }
         serde_json::from_slice(&buffered).map_err(|_| Fault::bad_request("invalid JSON body"))
     }
 }
 
-fn read(stream: &mut TcpStream, buffer: &mut [u8], start: Instant) -> Result<usize> {
-    let remaining = READ_BUDGET.saturating_sub(start.elapsed());
+fn read(
+    stream: &mut TcpStream,
+    buffer: &mut [u8],
+    start: Instant,
+    budget: Duration,
+) -> Result<usize> {
+    let remaining = budget.saturating_sub(start.elapsed());
     let timeout = || Fault::new(408, "request_timeout", "request read timed out");
     if remaining.is_zero() {
         return Err(timeout());
