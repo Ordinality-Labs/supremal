@@ -1342,6 +1342,11 @@ fn next_schema_rejects_malformed_or_incomplete_decision_items() {
         "queue_position < 1 must be rejected"
     );
 
+    let mut null_age = valid_item.clone();
+    null_age["evidence_age_ms"] = serde_json::Value::Null;
+    validate_against_schema(&schema, &schema, &wrap(null_age), "$")
+        .expect("null evidence_age_ms must be accepted");
+
     let mut negative_age = valid_item;
     negative_age["evidence_age_ms"] = serde_json::json!(-1);
     assert!(

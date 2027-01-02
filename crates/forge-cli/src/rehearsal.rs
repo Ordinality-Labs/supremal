@@ -172,22 +172,22 @@ fn run_local(
         if let Err(error) = cache.flush() {
             return failure(command, options.json, EXIT_FAILED, &error.to_string());
         }
-        cache.into_timestamps()
+        Some(cache.into_timestamps())
     } else {
-        HashMap::new()
+        None
     };
     if command == "next" {
-        let now_ms = if cache_timestamps.is_empty() {
-            0
+        let now_ms = if cache_timestamps.as_ref().is_some_and(|ts| !ts.is_empty()) {
+            cache_timestamp_ms().ok()
         } else {
-            cache_timestamp_ms().unwrap_or(0)
+            None
         };
         return output_next(
             &options,
             &heads,
             &labels,
             &report,
-            &cache_timestamps,
+            cache_timestamps.as_ref(),
             now_ms,
             backend.as_ref(),
         );
@@ -756,10 +756,11 @@ fn head_evidence_age_ms(
     head: &str,
     report: &Rehearsal,
     cache_timestamps: &CacheTimestamps,
-    now_ms: i64,
-) -> u64 {
+    now_ms: Option<i64>,
+) -> Option<u64> {
+    let now_ms = now_ms?;
     if cache_timestamps.is_empty() {
-        return 0;
+        return None;
     }
     let trunk_ts = report
         .trunk
@@ -783,10 +784,37 @@ fn head_evidence_age_ms(
                 &row.right_commit,
             ))
         });
-    let Some(&oldest_ms) = trunk_ts.chain(pair_ts).min() else {
-        return 0;
+    let oldest_ms = *trunk_ts.chain(pair_ts).min()?;
+    Some(u64::try_from(now_ms.saturating_sub(oldest_ms).max(0)).unwrap_or(0))
+}
+
+fn format_evidence_age(evidence_age_ms: Option<u64>) -> String {
+    let Some(ms) = evidence_age_ms else {
+        return "unknown".to_owned();
     };
-    u64::try_from(now_ms.saturating_sub(oldest_ms).max(0)).unwrap_or(0)
+    if ms < 1_000 {
+        return format!("{ms}ms");
+    }
+    let secs = ms / 1_000;
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let mins = secs / 60;
+    if mins < 60 {
+        let rem_secs = secs % 60;
+        return if rem_secs == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m{rem_secs}s")
+        };
+    }
+    let hours = mins / 60;
+    let rem_mins = mins % 60;
+    if rem_mins == 0 {
+        format!("{hours}h")
+    } else {
+        format!("{hours}h{rem_mins}m")
+    }
 }
 
 fn format_next_text_line(
@@ -794,6 +822,7 @@ fn format_next_text_line(
     message: &str,
     trunk_conflict_paths: &[String],
     sibling_conflicts: &[SiblingConflict],
+    evidence_age_ms: Option<u64>,
 ) -> String {
     let mut details = Vec::new();
     if !trunk_conflict_paths.is_empty() {
@@ -819,11 +848,11 @@ fn format_next_text_line(
             .collect();
         details.push(format!("sibling conflicts: {}", peers.join("; ")));
     }
-    if details.is_empty() {
-        format!("{label}: {message}")
-    } else {
-        format!("{label}: {message} [{}]", details.join("; "))
-    }
+    details.push(format!(
+        "evidence age: {}",
+        format_evidence_age(evidence_age_ms)
+    ));
+    format!("{label}: {message} [{}]", details.join("; "))
 }
 
 fn output_next(
@@ -831,8 +860,8 @@ fn output_next(
     heads: &[String],
     labels: &Labels,
     report: &Rehearsal,
-    cache_timestamps: &CacheTimestamps,
-    now_ms: i64,
+    cache_timestamps: Option<&CacheTimestamps>,
+    now_ms: Option<i64>,
     jj: Option<&JujutsuGitBackend>,
 ) -> ExitCode {
     if !options.json
@@ -878,7 +907,17 @@ fn output_next(
             } else {
                 Some("ci_and_queue")
             };
-            let evidence_age_ms = head_evidence_age_ms(head, report, cache_timestamps, now_ms);
+            let evidence_age_ms = match cache_timestamps {
+                Some(timestamps) => head_evidence_age_ms(head, report, timestamps, now_ms),
+                None => {
+                    let rehearsed = report.trunk.iter().any(|row| row.right_commit == *head)
+                        || report
+                            .pairs
+                            .iter()
+                            .any(|row| row.left_commit == *head || row.right_commit == *head);
+                    rehearsed.then_some(0)
+                }
+            };
             let decision = decide_next_step(&ChangeState {
                 data_missing_or_stale,
                 missing_source,
@@ -886,7 +925,7 @@ fn output_next(
                 trunk_conflict_paths: &trunk_paths,
                 conflicts_with_change_ahead: false,
                 queued: false,
-                evidence_age_ms,
+                evidence_age_ms: evidence_age_ms.unwrap_or(0),
                 ..ChangeState::EMPTY
             });
             if !options.json {
@@ -897,6 +936,7 @@ fn output_next(
                         decision.message,
                         trunk_conflict_paths,
                         head_sibling_conflicts,
+                        evidence_age_ms,
                     )
                 );
             }
@@ -914,7 +954,7 @@ fn output_next(
                 "reason_code": decision.reason_code,
                 "message": decision.message,
                 "do_not_push": decision.do_not_push,
-                "evidence_age_ms": decision.evidence_age_ms,
+                "evidence_age_ms": evidence_age_ms,
                 "evidence": evidence_json(decision.evidence),
                 "conflict_paths": trunk_conflict_paths,
                 "sibling_conflicts": head_sibling_conflicts
@@ -1317,18 +1357,67 @@ mod tests {
             12_000,
         );
         assert_eq!(
-            head_evidence_age_ms(&"a".repeat(40), &report, &timestamps, 15_500),
-            5_500
+            head_evidence_age_ms(&"a".repeat(40), &report, &timestamps, Some(15_500)),
+            Some(5_500)
         );
-        // Future timestamp (clock skew) clamps to 0.
+        // Future timestamp (clock skew) clamps to Some(0).
         assert_eq!(
-            head_evidence_age_ms(&"a".repeat(40), &report, &timestamps, 9_000),
-            0
+            head_evidence_age_ms(&"a".repeat(40), &report, &timestamps, Some(9_000)),
+            Some(0)
         );
-        // Missing cache returns 0.
+        // Missing cache returns None.
         assert_eq!(
-            head_evidence_age_ms(&"a".repeat(40), &report, &CacheTimestamps::new(), 15_500),
-            0
+            head_evidence_age_ms(
+                &"a".repeat(40),
+                &report,
+                &CacheTimestamps::new(),
+                Some(15_500)
+            ),
+            None
+        );
+        // Missing head in cache returns None.
+        assert_eq!(
+            head_evidence_age_ms(&"c".repeat(40), &report, &timestamps, Some(15_500)),
+            None
+        );
+        // Missing wall-clock timestamp returns None.
+        assert_eq!(
+            head_evidence_age_ms(&"a".repeat(40), &report, &timestamps, None),
+            None
+        );
+    }
+
+    #[test]
+    fn format_next_text_line_includes_formatted_evidence_age() {
+        assert_eq!(
+            format_next_text_line("clean", "Message.", &[], &[], Some(0)),
+            "clean: Message. [evidence age: 0ms]"
+        );
+        assert_eq!(
+            format_next_text_line("cached", "Message.", &[], &[], Some(5_400)),
+            "cached: Message. [evidence age: 5s]"
+        );
+        assert_eq!(
+            format_next_text_line("older", "Message.", &[], &[], Some(125_000)),
+            "older: Message. [evidence age: 2m5s]"
+        );
+        assert_eq!(
+            format_next_text_line("stale", "Message.", &[], &[], Some(3_900_000)),
+            "stale: Message. [evidence age: 1h5m]"
+        );
+        assert_eq!(
+            format_next_text_line("skipped", "Message.", &[], &[], None),
+            "skipped: Message. [evidence age: unknown]"
+        );
+        assert_eq!(
+            format_next_text_line(
+                "conflict",
+                "Message.",
+                &["path.txt".to_owned()],
+                &[],
+                Some(5_000)
+            ),
+            "conflict: Message. [trunk conflicts: path.txt; evidence age: 5s]"
         );
     }
 }
