@@ -128,7 +128,7 @@ impl SqliteStore {
             ],
         )?;
         let initialized = (|| {
-            BareGitDataStore::open(&path)?;
+            BareGitDataStore::open_with_format(&path, Some("reftable"))?;
             let size = disk_size(&path)?;
             check_repo_size_limit(size, limits)?;
             Ok(size)
@@ -410,6 +410,71 @@ impl SqliteStore {
         Ok(size)
     }
 
+    /// Return the on-disk bare Git directory path (`<hosted_root>/<32-hex-id>.git`) for a hosted repo.
+    pub fn hosted_repo_path(&self, id: &HostedRepoId) -> std::result::Result<PathBuf, StoreError> {
+        repo_path(&self.hosted_root(), id)
+    }
+
+    /// Safely migrate any existing `files`-format hosted repositories in this store to `reftable`.
+    /// Returns the number of repositories migrated.
+    pub fn migrate_hosted_repos_to_reftable(&mut self) -> std::result::Result<usize, StoreError> {
+        if self._writer_lock.is_none() {
+            return Err(StoreError::InvalidInput(
+                "hosted repository migration requires a writer".into(),
+            ));
+        }
+        if self.schema_version()? < crate::migrations::HOSTED_REPOS_SCHEMA_VERSION {
+            return Ok(0);
+        }
+        let ids: Vec<HostedRepoId> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM hosted_repos WHERE state IN ('active', 'archived')")?;
+            stmt.query_map([], |row| Ok(HostedRepoId(row.get(0)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let root = self.hosted_root();
+        let mut migrated = 0usize;
+        for id in &ids {
+            let path = repo_path(&root, id)?;
+            if !path.join("HEAD").try_exists()? {
+                continue;
+            }
+            let git = BareGitDataStore::open(&path)?;
+            if git.migrate_to_reftable()? {
+                let size = disk_size(&path)?;
+                self.conn.execute(
+                    "UPDATE hosted_repos SET size_bytes = ?2 WHERE id = ?1",
+                    params![id.0, to_sql_size(size)?],
+                )?;
+                migrated += 1;
+            }
+        }
+        Ok(migrated)
+    }
+
+    /// Measure and persist `hosted_repos.size_bytes` after a push using a transactional connection,
+    /// enforcing `limits`.
+    pub fn record_hosted_repo_push_size(
+        database: &Path,
+        id: &HostedRepoId,
+        limits: RepoLimits,
+    ) -> Result<u64> {
+        let conn = Self::open_transactional(database)?;
+        let root = hosted_root_for_db(database);
+        let path = repo_path(&root, id)?;
+        let size = disk_size(&path)?;
+        conn.execute(
+            "UPDATE hosted_repos SET size_bytes = ?2 WHERE id = ?1",
+            params![id.0, to_sql_size(size)?],
+        )?;
+        check_repo_size_limit(size, limits)?;
+        Ok(size)
+    }
+
     fn lookup_hosted_repo(&self, owner: &str, name: &str) -> Result<Option<RepoLookup>> {
         if self.schema_version()? < crate::migrations::HOSTED_REPOS_SCHEMA_VERSION {
             return Ok(None);
@@ -488,10 +553,7 @@ impl SqliteStore {
     }
 
     fn hosted_root(&self) -> PathBuf {
-        let name = self.path().file_name().unwrap_or_default();
-        self.path()
-            .with_file_name("hosted-repos")
-            .join(crate::sha256_hex(name.as_encoded_bytes()))
+        hosted_root_for_db(self.path())
     }
 
     fn owns_hosted_root(&self) -> std::result::Result<bool, StoreError> {
@@ -610,6 +672,13 @@ fn now_ms() -> i64 {
         .map_or(0, |duration| {
             i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
         })
+}
+
+fn hosted_root_for_db(db_path: &Path) -> PathBuf {
+    let name = db_path.file_name().unwrap_or_default();
+    db_path
+        .with_file_name("hosted-repos")
+        .join(crate::sha256_hex(name.as_encoded_bytes()))
 }
 
 fn root_conflict() -> StoreError {
@@ -1118,6 +1187,48 @@ mod tests {
                 .size_bytes,
             repo.size_bytes + 5
         );
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn new_hosted_repos_use_reftable_and_existing_files_repos_migrate_safely() {
+        let db = temp_db("hosted-reftable-migration");
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
+        let limits = RepoLimits::default();
+        let repo = create(&mut store, "Modern", limits).unwrap();
+        let path = store.hosted_repo_path(&repo.id).unwrap();
+        let git = BareGitDataStore::open(&path).unwrap();
+        assert_eq!(git.ref_format().unwrap(), "reftable");
+
+        // Simulate a legacy files-format hosted repository on disk with a commit and ref.
+        let legacy = create(&mut store, "Legacy", limits).unwrap();
+        let legacy_path = store.hosted_repo_path(&legacy.id).unwrap();
+        fs::remove_dir_all(&legacy_path).unwrap();
+        let legacy_git = BareGitDataStore::open_with_format(&legacy_path, Some("files")).unwrap();
+        assert_eq!(legacy_git.ref_format().unwrap(), "files");
+        let tree = legacy_git.write_object(GitObjectKind::Tree, b"").unwrap();
+        let commit = legacy_git
+            .write_object(
+                GitObjectKind::Commit,
+                format!(
+                    "tree {tree}\nauthor Tester <test@example.invalid> 1 +0000\ncommitter Tester <test@example.invalid> 1 +0000\n\nLegacy commit\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        legacy_git
+            .update_ref_if_expected("refs/heads/main", None, &commit)
+            .unwrap();
+
+        assert_eq!(store.migrate_hosted_repos_to_reftable().unwrap(), 1);
+        assert_eq!(legacy_git.ref_format().unwrap(), "reftable");
+        assert_eq!(
+            legacy_git.read_ref("refs/heads/main").unwrap().as_deref(),
+            Some(commit.as_str())
+        );
+        // Running migration a second time is a safe no-op.
+        assert_eq!(store.migrate_hosted_repos_to_reftable().unwrap(), 0);
         drop(store);
         cleanup(&db);
     }

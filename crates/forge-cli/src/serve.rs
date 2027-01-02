@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use forge_core::git_http::GitTransferLimits;
+use forge_core::hosted_repo::RepoLimits;
 use forge_server::api::{ActionIdentity, Server};
 use forge_server::git_http::{
     GitHttpConfig, GitHttpServer, GitTokenStore, TlsConfig, jsonl_access_log, jsonl_access_writer,
@@ -106,7 +107,7 @@ pub fn run(args: &[String]) -> ExitCode {
 fn run_git(args: &[String]) -> ExitCode {
     let Some(options) = git_options(args) else {
         eprintln!(
-            "Usage: sup serve --git --repos-dir PATH [--bind ADDR] [--tls-cert PATH --tls-key PATH] [--access-log PATH] [--token-file PATH] [--max-concurrent-per-user N] [--transfer-timeout-secs N] [--max-memory-mb N] [--json]"
+            "Usage: sup serve --git (--repos-dir PATH | --db PATH) [--bind ADDR] [--tls-cert PATH --tls-key PATH] [--access-log PATH] [--token-file PATH] [--max-concurrent-per-user N] [--transfer-timeout-secs N] [--max-memory-mb N] [--json]"
         );
         return ExitCode::from(EXIT_USAGE);
     };
@@ -145,7 +146,8 @@ fn run_git(args: &[String]) -> ExitCode {
 
 struct GitOptions<'a> {
     bind: SocketAddr,
-    root: &'a str,
+    root: Option<&'a str>,
+    db: Option<&'a str>,
     tls: Option<(&'a str, &'a str)>,
     access_log: Option<&'a str>,
     tokens: Option<&'a str>,
@@ -171,7 +173,9 @@ impl GitOptions<'_> {
             .unwrap_or_else(|| jsonl_access_writer(io::stderr()));
         GitHttpServer::bind(GitHttpConfig {
             bind: self.bind,
-            repos_root: self.root.into(),
+            repos_root: self.root.map(PathBuf::from).unwrap_or_default(),
+            database: self.db.map(PathBuf::from),
+            repo_limits: RepoLimits::default(),
             tls,
             limits: self.limits,
             tokens: Arc::new(tokens),
@@ -188,6 +192,7 @@ fn git_options(args: &[String]) -> Option<GitOptions<'_>> {
             "--git" | "--json" => "",
             "--bind"
             | "--repos-dir"
+            | "--db"
             | "--tls-cert"
             | "--tls-key"
             | "--access-log"
@@ -204,6 +209,11 @@ fn git_options(args: &[String]) -> Option<GitOptions<'_>> {
         }
     }
     let value = |key| values.get(key).copied();
+    let (root, db) = match (value("--repos-dir"), value("--db")) {
+        (Some(root), None) => (Some(root), None),
+        (None, Some(db)) => (None, Some(db)),
+        _ => return None,
+    };
     let tls = match (value("--tls-cert"), value("--tls-key")) {
         (Some(cert), Some(key)) => Some((cert, key)),
         (None, None) => None,
@@ -221,7 +231,8 @@ fn git_options(args: &[String]) -> Option<GitOptions<'_>> {
     }
     Some(GitOptions {
         bind: value("--bind").unwrap_or("127.0.0.1:0").parse().ok()?,
-        root: value("--repos-dir")?,
+        root,
+        db,
         tls,
         access_log: value("--access-log"),
         tokens: value("--token-file"),

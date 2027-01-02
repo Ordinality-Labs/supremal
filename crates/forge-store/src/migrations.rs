@@ -9,8 +9,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = WRITE_POLICY_SCHEMA_VERSION;
 
+pub const WRITE_POLICY_SCHEMA_VERSION: u32 = 25;
 pub(crate) const CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
@@ -714,6 +715,52 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             tx.commit()
         }
         CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION => migrate_claim_targets(conn),
+        WRITE_POLICY_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS repo_write_policies (
+                    repo_id TEXT PRIMARY KEY NOT NULL REFERENCES hosted_repos(id) ON DELETE CASCADE,
+                    default_max_push_bytes INTEGER CHECK (default_max_push_bytes IS NULL OR default_max_push_bytes >= 0),
+                    default_max_blob_bytes INTEGER CHECK (default_max_blob_bytes IS NULL OR default_max_blob_bytes >= 0),
+                    scan_secrets_globally INTEGER NOT NULL DEFAULT 1 CHECK (scan_secrets_globally IN (0, 1)),
+                    allow_owner_override INTEGER NOT NULL DEFAULT 0 CHECK (allow_owner_override IN (0, 1)),
+                    updated_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS repo_ref_protection_rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    repo_id TEXT NOT NULL REFERENCES hosted_repos(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    pattern TEXT NOT NULL,
+                    allow_direct_push INTEGER NOT NULL DEFAULT 1 CHECK (allow_direct_push IN (0, 1)),
+                    allow_force_push INTEGER NOT NULL DEFAULT 0 CHECK (allow_force_push IN (0, 1)),
+                    allow_delete INTEGER NOT NULL DEFAULT 0 CHECK (allow_delete IN (0, 1)),
+                    require_signature INTEGER NOT NULL DEFAULT 0 CHECK (require_signature IN (0, 1)),
+                    max_push_bytes INTEGER CHECK (max_push_bytes IS NULL OR max_push_bytes >= 0),
+                    max_blob_bytes INTEGER CHECK (max_blob_bytes IS NULL OR max_blob_bytes >= 0),
+                    scan_secrets INTEGER NOT NULL DEFAULT 1 CHECK (scan_secrets IN (0, 1)),
+                    priority INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE (repo_id, name)
+                );
+                CREATE INDEX IF NOT EXISTS repo_ref_protection_rules_repo
+                    ON repo_ref_protection_rules (repo_id, priority, id);
+                CREATE TABLE IF NOT EXISTS policy_audit_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    repo_id TEXT NOT NULL,
+                    write_path TEXT NOT NULL CHECK (write_path IN ('git_push', 'api', 'web', 'landing_queue')),
+                    actor TEXT NOT NULL,
+                    ref_name TEXT NOT NULL,
+                    outcome TEXT NOT NULL CHECK (outcome IN ('allowed', 'overridden', 'refused')),
+                    rule TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS policy_audit_events_repo_time
+                    ON policy_audit_events (repo_id, created_at_ms, id);
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (25);
+                PRAGMA user_version = 25;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),

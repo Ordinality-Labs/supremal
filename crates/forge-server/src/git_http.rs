@@ -1,4 +1,5 @@
 mod http;
+mod receive_pack;
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -18,10 +19,19 @@ use forge_core::git_http::{
     GitAccessLogEntry, GitAccessToken, GitAction, GitHttpRoute, GitTransferLimits,
     authorize_git_request, parse_git_http_route, validate_repo_path,
 };
+use forge_core::hosted_repo::{HostedRepo, RepoLimits, RepoState, check_repo_size_limit};
+use forge_core::push::PushAccess;
+use forge_core::write_policy::{ActorRole, OverrideRequest};
+use forge_store::hosted_repo::HostedRepoError;
+use forge_store::push::{
+    PushAuthorizer, PushError, PushRepository, PushRequest, WritePolicyPushContext,
+};
+use forge_store::{BareGitDataStore, SqliteStore};
 use native_tls::{Identity, Protocol, TlsAcceptor};
 use serde_json::{Value, json};
 
 use self::http::{Fault, RESPONSE_OVERHEAD, RESPONSE_PAYLOAD, RESPONSE_PREFIX, Request, Stream};
+use self::receive_pack::{encode_report_status, parse_receive_pack_request};
 
 const MAX_CONNECTIONS: usize = 64;
 const MAX_PRE_AUTH_CONNECTIONS: usize = 16;
@@ -217,6 +227,8 @@ pub fn jsonl_access_writer(writer: impl Write + Send + 'static) -> AccessLogger 
 pub struct GitHttpConfig {
     pub bind: SocketAddr,
     pub repos_root: PathBuf,
+    pub database: Option<PathBuf>,
+    pub repo_limits: RepoLimits,
     pub tls: Option<TlsConfig>,
     pub limits: GitTransferLimits,
     pub tokens: Arc<GitTokenStore>,
@@ -253,9 +265,17 @@ impl GitHttpServer {
                 "Git transfer limits must be positive; memory must be at least 1 MiB",
             ));
         }
-        config.repos_root = config.repos_root.canonicalize()?;
-        if !config.repos_root.is_dir() {
-            return Err(invalid("Git repository root must be a directory"));
+        if let Some(db_path) = &config.database {
+            let mut store = SqliteStore::open(db_path).map_err(io::Error::other)?;
+            store
+                .migrate_hosted_repos_to_reftable()
+                .map_err(io::Error::other)?;
+            drop(store);
+        } else {
+            config.repos_root = config.repos_root.canonicalize()?;
+            if !config.repos_root.is_dir() {
+                return Err(invalid("Git repository root must be a directory"));
+            }
         }
         let listener = TcpListener::bind(config.bind)?;
         let addr = listener.local_addr()?;
@@ -368,7 +388,7 @@ impl<'a> UserTransfer<'a> {
         let mut users = state.users.lock().unwrap();
         let count = users.entry(user.to_owned()).or_default();
         if *count >= state.config.limits.max_concurrent_per_user {
-            return Err(Fault(429));
+            return Err(Fault::status(429));
         }
         *count += 1;
         Ok(Self {
@@ -406,9 +426,9 @@ impl Transfer {
     fn start(&self, mut command: Command) -> http::Result<std::process::ChildStdout> {
         let mut slot = self.child.lock().unwrap();
         if self.cancelled.load(Ordering::Relaxed) {
-            return Err(Fault(408));
+            return Err(Fault::status(408));
         }
-        let mut child = command.spawn().map_err(|_| Fault(500))?;
+        let mut child = command.spawn().map_err(|_| Fault::status(500))?;
         let stdout = child.stdout.take().expect("Git stdout is piped");
         *slot = Some(child);
         Ok(stdout)
@@ -418,7 +438,7 @@ impl Transfer {
         if self.wait()?.success() {
             Ok(())
         } else {
-            Err(Fault(500))
+            Err(Fault::status(500))
         }
     }
 
@@ -426,7 +446,12 @@ impl Transfer {
         loop {
             {
                 let mut child = self.child.lock().unwrap();
-                if let Some(status) = child.as_mut().unwrap().try_wait().map_err(|_| Fault(500))? {
+                if let Some(status) = child
+                    .as_mut()
+                    .unwrap()
+                    .try_wait()
+                    .map_err(|_| Fault::status(500))?
+                {
                     child.take();
                     return Ok(status);
                 }
@@ -456,7 +481,7 @@ impl StagingReservation<'_> {
             let next = used
                 .checked_add(bytes)
                 .filter(|&next| next <= self.limit)
-                .ok_or(Fault(503))?;
+                .ok_or_else(|| Fault::status(503))?;
             match self
                 .total
                 .compare_exchange_weak(used, next, Ordering::Relaxed, Ordering::Relaxed)
@@ -490,9 +515,9 @@ fn staging_reservations_share_a_limit_and_release_on_drop() {
     let mut second = reservation();
     first.reserve(80).unwrap();
     second.reserve(48).unwrap();
-    assert!(matches!(second.reserve(1), Err(Fault(503))));
+    assert!(matches!(second.reserve(1), Err(Fault { status: 503, .. })));
     drop(reservation());
-    assert!(matches!(second.reserve(1), Err(Fault(503))));
+    assert!(matches!(second.reserve(1), Err(Fault { status: 503, .. })));
     drop(first);
     second.reserve(80).unwrap();
     drop(second);
@@ -554,10 +579,10 @@ fn serve(socket: TcpStream, peer: SocketAddr, state: &State, permit: PreAuthPerm
                     permit,
                     &mut staging,
                 );
-                if let Err(Fault(status)) = result {
+                if let Err(fault) = result {
                     if entry.status == 0 {
-                        entry.status = status;
-                        let _ = stream.error(status);
+                        entry.status = fault.status;
+                        let _ = stream.error(&fault);
                     }
                     entry.outcome = if entry.status == 200 {
                         "interrupted"
@@ -599,7 +624,8 @@ fn handle<'a>(
     let mut buffered = BufReader::new(&mut *stream);
     let request = Request::read(&mut buffered)?;
     check_access(&request, state)?;
-    let route = parse_git_http_route(&request.method, &request.target).ok_or(Fault(404))?;
+    let route =
+        parse_git_http_route(&request.method, &request.target).ok_or_else(|| Fault::status(404))?;
     let (repo, action) = route.scope();
     let advertise = matches!(route, GitHttpRoute::InfoRefs { .. });
     entry.service = Some(action.service());
@@ -619,78 +645,408 @@ fn handle<'a>(
         .config
         .tokens
         .authenticate(request.header("authorization"))
-        .ok_or(Fault(401))?;
+        .ok_or_else(|| Fault::status(401))?;
     let scope = token.scope();
     entry.user = Some(scope.user);
-    if scope.repo == repo {
+    let now = now_ms();
+    let resolved = if let Some(db_path) = &state.config.database {
+        let resolved = resolve_hosted_repository(db_path, &scope, repo, action, now)?;
         entry.repo = Some(scope.repo);
-    }
-    authorize_git_request(Some(&scope), repo, action, now_ms()).map_err(|_| Fault(403))?;
+        resolved
+    } else {
+        if scope.repo == repo {
+            entry.repo = Some(scope.repo);
+        }
+        authorize_git_request(Some(&scope), repo, action, now).map_err(|_| Fault::status(403))?;
+        ResolvedRepo::Legacy(repository(&state.config.repos_root, repo)?)
+    };
     buffered.get_mut().authenticated().map_err(Fault::io)?;
     drop(permit);
     let _permit = UserTransfer::acquire(state, scope.user)?;
-    let path = repository(&state.config.repos_root, repo)?;
     let limits = &state.config.limits;
     let body = request.body(advertise, action, limits.max_request_body_bytes)?;
     let protocol = request.protocol()?;
-    if action == GitAction::Write {
-        check_receive_pack(&path, transfer)?;
-    }
-    let mut command = git_command(&path, action, advertise, protocol, limits);
-    if !advertise {
-        if body.expect_continue {
-            buffered
-                .get_mut()
-                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-                .map_err(Fault::io)?;
+
+    match resolved {
+        ResolvedRepo::Hosted {
+            db_path,
+            repo: hosted,
+            path,
+        } if !advertise && action == GitAction::Write => {
+            if body.expect_continue {
+                buffered
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    .map_err(Fault::io)?;
+            }
+            let mut body_bytes = Vec::new();
+            body.copy(
+                &mut buffered,
+                limits.max_request_body_bytes,
+                &mut entry.bytes_in,
+                |bytes| {
+                    staging.reserve(bytes.len() as u64)?;
+                    body_bytes.extend_from_slice(bytes);
+                    Ok(())
+                },
+            )?;
+            // Re-verify repository state after staging in case it was archived or deleted.
+            let fresh_store =
+                SqliteStore::open_readonly(&db_path).map_err(|_| Fault::status(500))?;
+            let fresh_repo = fresh_store
+                .get_hosted_repo_by_id(scope.user, &hosted.id)
+                .map_err(|err| match err {
+                    HostedRepoError::NotFound => Fault::status(404),
+                    _ => Fault::status(500),
+                })?;
+            if fresh_repo.state == RepoState::Archived {
+                return Err(Fault::with_message(
+                    403,
+                    "repository is archived and read-only\n",
+                ));
+            }
+            if fresh_repo.state != RepoState::Active {
+                return Err(Fault::status(404));
+            }
+            let write_policy = fresh_store
+                .get_write_policy(&fresh_repo.id)
+                .map_err(|_| Fault::status(500))?;
+            drop(fresh_store);
+
+            let response_bytes = handle_hosted_receive_pack(
+                &db_path,
+                &fresh_repo,
+                &path,
+                &scope,
+                &write_policy,
+                state.config.repo_limits,
+                &body_bytes,
+            )?;
+            stream.success(action, false)?;
+            entry.status = 200;
+            if !response_bytes.is_empty() {
+                stream.chunk(&response_bytes, &mut entry.bytes_out)?;
+            }
+            stream.end_chunks()
         }
-        let mut input = tempfile::tempfile().map_err(|_| Fault(500))?;
-        body.copy(
-            &mut buffered,
-            limits.max_request_body_bytes,
-            &mut entry.bytes_in,
-            |bytes| {
-                staging.reserve(bytes.len() as u64)?;
-                input.write_all(bytes).map_err(|_| Fault(500))
-            },
-        )?;
-        input.rewind().map_err(|_| Fault(500))?;
-        command.stdin(Stdio::from(input));
-        if action == GitAction::Write {
-            check_receive_pack(&path, transfer)?;
+        ResolvedRepo::Hosted { path, .. } | ResolvedRepo::Legacy(path) => {
+            if action == GitAction::Write && state.config.database.is_none() {
+                check_receive_pack(&path, transfer)?;
+            }
+            let mut command = git_command(&path, action, advertise, protocol, limits);
+            if !advertise {
+                if body.expect_continue {
+                    buffered
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                        .map_err(Fault::io)?;
+                }
+                let mut input = tempfile::tempfile().map_err(|_| Fault::status(500))?;
+                body.copy(
+                    &mut buffered,
+                    limits.max_request_body_bytes,
+                    &mut entry.bytes_in,
+                    |bytes| {
+                        staging.reserve(bytes.len() as u64)?;
+                        input.write_all(bytes).map_err(|_| Fault::status(500))
+                    },
+                )?;
+                input.rewind().map_err(|_| Fault::status(500))?;
+                command.stdin(Stdio::from(input));
+                if action == GitAction::Write && state.config.database.is_none() {
+                    check_receive_pack(&path, transfer)?;
+                }
+            }
+            let mut stdout = transfer.start(command)?;
+            let mut frame = [0; RESPONSE_PAYLOAD + RESPONSE_OVERHEAD];
+            let payload = RESPONSE_PREFIX..RESPONSE_PREFIX + RESPONSE_PAYLOAD;
+            let first = stdout
+                .read(&mut frame[payload.clone()])
+                .map_err(|_| Fault::status(500))?;
+            if first == 0 && advertise {
+                return Err(Fault::status(500));
+            }
+            if first == 0 {
+                transfer.finish()?;
+                stream.success(action, advertise)?;
+                entry.status = 200;
+                return stream.end_chunks();
+            }
+            stream.success(action, advertise)?;
+            entry.status = 200;
+            if advertise && (action == GitAction::Write || protocol != Some("version=2")) {
+                let announcement = format!("# service={}\n", action.service());
+                let prelude = format!("{:04x}{announcement}0000", 4 + announcement.len());
+                stream.chunk(prelude.as_bytes(), &mut entry.bytes_out)?;
+            }
+            let mut count = first;
+            while count != 0 {
+                stream.response_chunk(&mut frame, count, &mut entry.bytes_out)?;
+                count = stdout
+                    .read(&mut frame[payload.clone()])
+                    .map_err(|_| Fault::status(500))?;
+            }
+            transfer.finish()?;
+            stream.end_chunks()
         }
     }
-    let mut stdout = transfer.start(command)?;
-    let mut frame = [0; RESPONSE_PAYLOAD + RESPONSE_OVERHEAD];
-    let payload = RESPONSE_PREFIX..RESPONSE_PREFIX + RESPONSE_PAYLOAD;
-    let first = stdout
-        .read(&mut frame[payload.clone()])
-        .map_err(|_| Fault(500))?;
-    if first == 0 && advertise {
-        return Err(Fault(500));
+}
+
+enum ResolvedRepo {
+    Legacy(PathBuf),
+    Hosted {
+        db_path: PathBuf,
+        repo: Box<HostedRepo>,
+        path: PathBuf,
+    },
+}
+
+fn resolve_hosted_repository(
+    db_path: &Path,
+    scope: &GitAccessToken<'_>,
+    requested_repo: &str,
+    action: GitAction,
+    now_ms: u64,
+) -> http::Result<ResolvedRepo> {
+    if scope.expires_at_ms <= now_ms {
+        return Err(Fault::status(403));
     }
-    if first == 0 {
-        transfer.finish()?;
-        stream.success(action, advertise)?;
-        entry.status = 200;
-        return stream.end_chunks();
+    if action == GitAction::Write && scope.allowed_action == GitAction::Read {
+        return Err(Fault::status(403));
     }
-    stream.success(action, advertise)?;
-    entry.status = 200;
-    if advertise && (action == GitAction::Write || protocol != Some("version=2")) {
-        let announcement = format!("# service={}\n", action.service());
-        let prelude = format!("{:04x}{announcement}0000", 4 + announcement.len());
-        stream.chunk(prelude.as_bytes(), &mut entry.bytes_out)?;
+    let Some((owner, name)) = split_owner_repo(requested_repo) else {
+        return Err(Fault::status(404));
+    };
+    let store = SqliteStore::open_readonly(db_path).map_err(|_| Fault::status(500))?;
+    let lookup = store
+        .get_hosted_repo(scope.user, owner, name)
+        .map_err(|err| match err {
+            HostedRepoError::NotFound | HostedRepoError::Rule(_) => Fault::status(404),
+            _ => Fault::status(500),
+        })?;
+    let canonical_slug = format!("{}/{}", lookup.repo.owner, lookup.repo.name);
+    let repo_allowed = scope.repo.eq_ignore_ascii_case(requested_repo)
+        || (lookup.redirected_from.is_some() && scope.repo.eq_ignore_ascii_case(&canonical_slug));
+    if !repo_allowed {
+        return Err(Fault::status(403));
     }
-    let mut count = first;
-    while count != 0 {
-        stream.response_chunk(&mut frame, count, &mut entry.bytes_out)?;
-        count = stdout
-            .read(&mut frame[payload.clone()])
-            .map_err(|_| Fault(500))?;
+    match lookup.repo.state {
+        RepoState::Active => {}
+        RepoState::Archived => {
+            if action == GitAction::Write {
+                return Err(Fault::with_message(
+                    403,
+                    "repository is archived and read-only\n",
+                ));
+            }
+        }
+        RepoState::Creating | RepoState::Deleting | RepoState::Deleted | RepoState::Purging => {
+            return Err(Fault::status(404));
+        }
     }
-    transfer.finish()?;
-    stream.end_chunks()
+    let path = store
+        .hosted_repo_path(&lookup.repo.id)
+        .map_err(|_| Fault::status(500))?;
+    if !is_bare_git_dir(&path) {
+        return Err(Fault::status(404));
+    }
+    Ok(ResolvedRepo::Hosted {
+        db_path: db_path.to_owned(),
+        repo: Box::new(lookup.repo),
+        path,
+    })
+}
+
+fn split_owner_repo(repo: &str) -> Option<(&str, &str)> {
+    let (owner, name) = repo.split_once('/')?;
+    if owner.is_empty() || name.is_empty() || name.contains('/') {
+        return None;
+    }
+    Some((owner, name))
+}
+
+fn is_bare_git_dir(path: &Path) -> bool {
+    path.join("HEAD").is_file()
+        && path.join("objects").is_dir()
+        && (path.join("refs").is_dir() || path.join("reftable").is_dir())
+}
+
+struct AuthenticatedHttpAuthorizer<'a> {
+    expected_repo_id: &'a str,
+    actor: &'a str,
+}
+
+impl PushAuthorizer for AuthenticatedHttpAuthorizer<'_> {
+    fn authorize(&self, repository: &str, _credential: &str) -> Option<PushAccess> {
+        (repository == self.expected_repo_id).then(|| PushAccess {
+            actor: self.actor.to_owned(),
+            can_write: true,
+            can_update_protected_refs: true,
+        })
+    }
+}
+
+fn handle_hosted_receive_pack(
+    db_path: &Path,
+    repo: &HostedRepo,
+    git_dir: &Path,
+    scope: &GitAccessToken<'_>,
+    write_policy: &forge_store::write_policy::StoredWritePolicy,
+    repo_limits: RepoLimits,
+    body: &[u8],
+) -> http::Result<Vec<u8>> {
+    if body.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parsed = parse_receive_pack_request(body)
+        .map_err(|msg| Fault::with_message(400, format!("{msg}\n")))?;
+    if parsed.updates.is_empty() {
+        return Ok(encode_report_status(&parsed.capabilities, "ok", &[], &[]));
+    }
+
+    let projected_size = repo.size_bytes.saturating_add(parsed.pack.len() as u64);
+    if check_repo_size_limit(projected_size, repo_limits).is_err() {
+        let reason = "hosted repository size limit exceeded";
+        let statuses: Vec<(&str, Result<(), &str>)> = parsed
+            .updates
+            .iter()
+            .map(|u| (u.name.as_str(), Err(reason)))
+            .collect();
+        return Ok(encode_report_status(
+            &parsed.capabilities,
+            "ok",
+            &statuses,
+            &[reason],
+        ));
+    }
+
+    // Ensure repository uses reftable format before opening PushRepository.
+    if let Ok(git_store) = BareGitDataStore::open(git_dir)
+        && git_store.ref_format().is_ok_and(|fmt| fmt != "reftable")
+    {
+        git_store
+            .migrate_to_reftable()
+            .map_err(|_| Fault::status(500))?;
+    }
+
+    let push_repo =
+        PushRepository::open(db_path, &repo.id.0, git_dir).map_err(|_| Fault::status(500))?;
+
+    let role = if scope.user.eq_ignore_ascii_case(&repo.owner) {
+        ActorRole::Owner
+    } else {
+        ActorRole::Contributor
+    };
+
+    let override_reason = parsed
+        .push_options
+        .iter()
+        .find_map(|opt| opt.strip_prefix("override-reason="));
+    let override_request = override_reason.map(|reason| OverrideRequest { reason });
+
+    let authorizer = AuthenticatedHttpAuthorizer {
+        expected_repo_id: &repo.id.0,
+        actor: scope.user,
+    };
+    let mut push_req = PushRequest::new(scope.id, &parsed.updates, parsed.pack);
+    push_req.atomic = true;
+
+    let result = push_repo.push_with_write_policy(
+        &authorizer,
+        WritePolicyPushContext {
+            role,
+            policy: write_policy,
+            override_request,
+            now_ms: i64::try_from(now_ms()).unwrap_or(i64::MAX),
+        },
+        push_req,
+    );
+
+    match result {
+        Ok(receipt) => {
+            let size_warning =
+                match SqliteStore::record_hosted_repo_push_size(db_path, &repo.id, repo_limits) {
+                    Ok(_) => None,
+                    Err(HostedRepoError::Rule(_)) => {
+                        Some("warning: repository now exceeds configured size limit")
+                    }
+                    Err(_) => None,
+                };
+            let statuses: Vec<(&str, Result<(), &str>)> = parsed
+                .updates
+                .iter()
+                .map(|u| {
+                    if receipt.updated.contains(&u.name) {
+                        (u.name.as_str(), Ok(()))
+                    } else {
+                        (u.name.as_str(), Err("ref update not applied"))
+                    }
+                })
+                .collect();
+            let messages: Vec<&str> = size_warning.into_iter().collect();
+            Ok(encode_report_status(
+                &parsed.capabilities,
+                "ok",
+                &statuses,
+                &messages,
+            ))
+        }
+        Err(ref err @ PushError::WritePolicyRefused { ref ref_name, .. }) => {
+            let message = err.to_string();
+            let statuses: Vec<(&str, Result<(), &str>)> = parsed
+                .updates
+                .iter()
+                .map(|u| {
+                    if &u.name == ref_name {
+                        (u.name.as_str(), Err(message.as_str()))
+                    } else {
+                        (u.name.as_str(), Err("atomic push failed"))
+                    }
+                })
+                .collect();
+            Ok(encode_report_status(
+                &parsed.capabilities,
+                "ok",
+                &statuses,
+                &[message.as_str()],
+            ))
+        }
+        Err(PushError::RefConflict(conflicts)) => {
+            let statuses: Vec<(&str, Result<(), &str>)> = parsed
+                .updates
+                .iter()
+                .map(|u| {
+                    if conflicts.contains(&u.name) {
+                        (u.name.as_str(), Err("ref conflict"))
+                    } else {
+                        (u.name.as_str(), Err("atomic push failed"))
+                    }
+                })
+                .collect();
+            Ok(encode_report_status(
+                &parsed.capabilities,
+                "ok",
+                &statuses,
+                &["push rejected due to ref conflict"],
+            ))
+        }
+        Err(PushError::Unauthorized) => Err(Fault::status(403)),
+        Err(err @ (PushError::Policy(_) | PushError::Storage(_))) => {
+            let message = err.to_string();
+            let statuses: Vec<(&str, Result<(), &str>)> = parsed
+                .updates
+                .iter()
+                .map(|u| (u.name.as_str(), Err("unpack failed")))
+                .collect();
+            Ok(encode_report_status(
+                &parsed.capabilities,
+                &message,
+                &statuses,
+                &[message.as_str()],
+            ))
+        }
+        Err(PushError::PublicationUncertain(_)) => Err(Fault::status(500)),
+    }
 }
 
 fn check_access(request: &Request, state: &State) -> http::Result<()> {
@@ -701,14 +1057,14 @@ fn check_access(request: &Request, state: &State) -> http::Result<()> {
             !site.eq_ignore_ascii_case("none") && !site.eq_ignore_ascii_case("same-origin")
         })
     {
-        return Err(Fault(403));
+        return Err(Fault::status(403));
     }
     if state.addr.ip().is_loopback()
         && !request.header("host").is_some_and(|host| {
             is_allowed_loopback_host(host, state.addr, state.config.tls.is_some())
         })
     {
-        return Err(Fault(403));
+        return Err(Fault::status(403));
     }
     Ok(())
 }
@@ -761,12 +1117,8 @@ fn parse_port(value: &str) -> Option<u16> {
 
 fn repository(root: &Path, repo: &str) -> http::Result<PathBuf> {
     let path = root.join(format!("{repo}.git"));
-    if path.canonicalize().ok().as_deref() != Some(&path)
-        || !path.join("HEAD").is_file()
-        || !path.join("objects").is_dir()
-        || !path.join("refs").is_dir()
-    {
-        return Err(Fault(404));
+    if path.canonicalize().ok().as_deref() != Some(&path) || !is_bare_git_dir(&path) {
+        return Err(Fault::status(404));
     }
     Ok(path)
 }
@@ -810,11 +1162,11 @@ fn check_receive_pack(path: &Path, transfer: &Transfer) -> http::Result<()> {
     stdout
         .take(8)
         .read_to_string(&mut value)
-        .map_err(|_| Fault(500))?;
+        .map_err(|_| Fault::status(500))?;
     match (transfer.wait()?.code(), value.trim()) {
         (Some(0), "true") | (Some(1), "") => Ok(()),
-        (Some(0), "false") => Err(Fault(403)),
-        _ => Err(Fault(500)),
+        (Some(0), "false") => Err(Fault::status(403)),
+        _ => Err(Fault::status(500)),
     }
 }
 
@@ -834,9 +1186,12 @@ fn git_command(
         &format!("core.packedGitLimit={pack_memory}"),
         "-c",
         "pack.threads=1",
-    ])
-    .arg(action.service().trim_start_matches("git-"))
-    .arg("--stateless-rpc");
+    ]);
+    if advertise && action == GitAction::Write {
+        git.args(["-c", "receive.advertisePushOptions=true"]);
+    }
+    git.arg(action.service().trim_start_matches("git-"))
+        .arg("--stateless-rpc");
     if advertise {
         git.arg("--advertise-refs");
     }

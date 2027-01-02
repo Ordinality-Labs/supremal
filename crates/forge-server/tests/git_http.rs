@@ -72,6 +72,8 @@ fn config(root: &Path, tokens: Value) -> GitHttpConfig {
     GitHttpConfig {
         bind: "127.0.0.1:0".parse().unwrap(),
         repos_root: root.to_owned(),
+        database: None,
+        repo_limits: forge_core::hosted_repo::RepoLimits::default(),
         tls: None,
         limits: GitTransferLimits::default(),
         tokens: Arc::new(GitTokenStore::from_reader(tokens.to_string().as_bytes()).unwrap()),
@@ -714,4 +716,587 @@ fn loopback_security_guards_reject_cross_origin_rebinding_and_emit_defensive_hea
     let not_found = get(&server, "/not-a-git-route", auth);
     assert!(not_found.starts_with("HTTP/1.1 404 "));
     assert_defensive_headers(&not_found);
+}
+
+fn hosted_config(
+    db: &Path,
+    tokens: Value,
+    repo_limits: forge_core::hosted_repo::RepoLimits,
+) -> GitHttpConfig {
+    GitHttpConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        repos_root: PathBuf::new(),
+        database: Some(db.to_owned()),
+        repo_limits,
+        tls: None,
+        limits: GitTransferLimits::default(),
+        tokens: Arc::new(GitTokenStore::from_reader(tokens.to_string().as_bytes()).unwrap()),
+        access_log: None,
+    }
+}
+
+#[test]
+fn hosted_owner_name_clone_push_redirects_and_size_accounting() {
+    use forge_core::hosted_repo::{RepoLimits, RepoVisibility};
+    use forge_core::write_policy::{AuditOutcome, WritePath};
+    use forge_store::hosted_repo::NewHostedRepo;
+    use forge_store::{BareGitDataStore, SqliteStore};
+
+    let temp = Temp::new();
+    let db = temp.0.join("sup.db");
+    let mut store = SqliteStore::open(&db).unwrap();
+    let repo = store
+        .create_hosted_repo(
+            "Alice",
+            NewHostedRepo {
+                owner: "Alice",
+                name: "alpha",
+                visibility: RepoVisibility::Public,
+                description: "hosted test",
+            },
+            RepoLimits::default(),
+            100,
+        )
+        .unwrap();
+    let bare_path = store.hosted_repo_path(&repo.id).unwrap();
+    assert_eq!(
+        BareGitDataStore::open(&bare_path)
+            .unwrap()
+            .ref_format()
+            .unwrap(),
+        "reftable"
+    );
+    let initial_size = repo.size_bytes;
+    drop(store);
+
+    let server = GitHttpServer::bind(hosted_config(
+        &db,
+        json!([
+            token(
+                "alice-w",
+                "Alice",
+                "Alice/alpha",
+                "tok-alice-w",
+                "write",
+                u64::MAX
+            ),
+            token(
+                "alice-beta-w",
+                "Alice",
+                "Alice/beta",
+                "tok-alice-beta",
+                "write",
+                u64::MAX
+            ),
+            token("bob-r", "Bob", "Alice/beta", "tok-bob-r", "read", u64::MAX),
+        ]),
+        RepoLimits::default(),
+    ))
+    .unwrap();
+
+    let source = temp.0.join("source");
+    checked(git(&temp.0).args(["init", "--initial-branch=main", "source"]));
+    fs::write(source.join("hello.txt"), "hello hosted supremal\n").unwrap();
+    checked(git(&source).args(["add", "hello.txt"]));
+    checked(git(&source).args(["commit", "-m", "initial"]));
+
+    let alpha_url = format!("http://{}/Alice/alpha.git", server.local_addr());
+    checked(client(&source, "tok-alice-w", "2", false).args(["push", &alpha_url, "main"]));
+
+    let store = SqliteStore::open_readonly(&db).unwrap();
+    let after_push = store.get_hosted_repo_by_id("Alice", &repo.id).unwrap();
+    assert!(
+        after_push.size_bytes > initial_size,
+        "expected size_bytes to grow after push ({} > {})",
+        after_push.size_bytes,
+        initial_size
+    );
+    let audits = store.list_policy_audit_events(&repo.id.0).unwrap();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].write_path, WritePath::GitPush);
+    assert_eq!(audits[0].actor, "Alice");
+    assert_eq!(audits[0].ref_name, "refs/heads/main");
+    assert_eq!(audits[0].outcome, AuditOutcome::Allowed);
+    drop(store);
+
+    // Rename Alice/alpha -> Alice/beta and verify clone via old redirect alias succeeds.
+    let mut store = SqliteStore::open(&db).unwrap();
+    store
+        .rename_hosted_repo("Alice", "Alice", "alpha", "beta", 200)
+        .unwrap();
+    drop(store);
+
+    checked(client(&temp.0, "tok-bob-r", "2", false).args([
+        "clone",
+        "-b",
+        "main",
+        &alpha_url,
+        "cloned-via-redirect",
+    ]));
+    assert_eq!(
+        fs::read_to_string(temp.0.join("cloned-via-redirect/hello.txt")).unwrap(),
+        "hello hosted supremal\n"
+    );
+
+    // Push a second commit to the canonical renamed URL.
+    fs::write(source.join("second.txt"), "second commit\n").unwrap();
+    checked(git(&source).args(["add", "second.txt"]));
+    checked(git(&source).args(["commit", "-m", "second"]));
+    let beta_url = format!("http://{}/Alice/beta.git", server.local_addr());
+    checked(client(&source, "tok-alice-beta", "2", false).args(["push", &beta_url, "main"]));
+
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn hosted_visibility_archived_and_deleted_enforcement() {
+    use forge_core::hosted_repo::{RepoLimits, RepoVisibility};
+    use forge_store::SqliteStore;
+    use forge_store::hosted_repo::NewHostedRepo;
+
+    let temp = Temp::new();
+    let db = temp.0.join("sup.db");
+    let mut store = SqliteStore::open(&db).unwrap();
+    let _private = store
+        .create_hosted_repo(
+            "Alice",
+            NewHostedRepo {
+                owner: "Alice",
+                name: "secret",
+                visibility: RepoVisibility::Private,
+                description: "private",
+            },
+            RepoLimits::default(),
+            100,
+        )
+        .unwrap();
+    let archived = store
+        .create_hosted_repo(
+            "Alice",
+            NewHostedRepo {
+                owner: "Alice",
+                name: "frozen",
+                visibility: RepoVisibility::Public,
+                description: "archived",
+            },
+            RepoLimits::default(),
+            100,
+        )
+        .unwrap();
+    let archived_path = store.hosted_repo_path(&archived.id).unwrap();
+    store
+        .archive_hosted_repo("Alice", "Alice", "frozen", 150)
+        .unwrap();
+    let _deleted = store
+        .create_hosted_repo(
+            "Alice",
+            NewHostedRepo {
+                owner: "Alice",
+                name: "gone",
+                visibility: RepoVisibility::Public,
+                description: "deleted",
+            },
+            RepoLimits::default(),
+            100,
+        )
+        .unwrap();
+    store
+        .delete_hosted_repo("Alice", "Alice", "gone", 160)
+        .unwrap();
+    drop(store);
+
+    let server = GitHttpServer::bind(hosted_config(
+        &db,
+        json!([
+            token(
+                "bob-priv",
+                "Bob",
+                "Alice/secret",
+                "tok-bob-priv",
+                "read",
+                u64::MAX
+            ),
+            token(
+                "bob-arch",
+                "Bob",
+                "Alice/frozen",
+                "tok-bob-arch",
+                "read",
+                u64::MAX
+            ),
+            token(
+                "alice-arch",
+                "Alice",
+                "Alice/frozen",
+                "tok-alice-arch",
+                "write",
+                u64::MAX
+            ),
+            token(
+                "alice-del",
+                "Alice",
+                "Alice/gone",
+                "tok-alice-del",
+                "write",
+                u64::MAX
+            ),
+        ]),
+        RepoLimits::default(),
+    ))
+    .unwrap();
+
+    // Unauthorized access to private repository returns 404 without leaking existence.
+    let priv_resp = get(
+        &server,
+        "/Alice/secret.git/info/refs?service=git-upload-pack",
+        "Authorization: Bearer tok-bob-priv\r\n",
+    );
+    assert!(priv_resp.starts_with("HTTP/1.1 404 "), "{priv_resp}");
+
+    // Deleted repository returns 404.
+    let del_resp = get(
+        &server,
+        "/Alice/gone.git/info/refs?service=git-upload-pack",
+        "Authorization: Bearer tok-alice-del\r\n",
+    );
+    assert!(del_resp.starts_with("HTTP/1.1 404 "), "{del_resp}");
+
+    // Archived repository allows reads (200) but refuses writes (403 read-only) before quarantine.
+    let arch_read = get(
+        &server,
+        "/Alice/frozen.git/info/refs?service=git-upload-pack",
+        "Authorization: Bearer tok-bob-arch\r\n",
+    );
+    assert!(arch_read.starts_with("HTTP/1.1 200 "), "{arch_read}");
+
+    let arch_write_info = get(
+        &server,
+        "/Alice/frozen.git/info/refs?service=git-receive-pack",
+        "Authorization: Bearer tok-alice-arch\r\n",
+    );
+    assert!(
+        arch_write_info.starts_with("HTTP/1.1 403 "),
+        "{arch_write_info}"
+    );
+    assert!(
+        arch_write_info.contains("archived") && arch_write_info.contains("read-only"),
+        "{arch_write_info}"
+    );
+
+    let post_archived = format!(
+        "POST /Alice/frozen.git/git-receive-pack HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer tok-alice-arch\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Length: 4\r\n\r\n0000",
+        server.local_addr()
+    );
+    let arch_post_resp = String::from_utf8(exchange(&server, post_archived.as_bytes())).unwrap();
+    assert!(
+        arch_post_resp.starts_with("HTTP/1.1 403 "),
+        "{arch_post_resp}"
+    );
+    assert!(
+        arch_post_resp.contains("archived") && arch_post_resp.contains("read-only"),
+        "{arch_post_resp}"
+    );
+
+    // Ensure no quarantine directories were created in objects/.
+    let has_quarantine = fs::read_dir(archived_path.join("objects"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|e| e.file_name().to_string_lossy().starts_with("incoming-"));
+    assert!(!has_quarantine);
+
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn hosted_write_policy_enforces_rules_and_records_audits() {
+    use forge_core::hosted_repo::{RepoLimits, RepoVisibility};
+    use forge_core::write_policy::AuditOutcome;
+    use forge_store::SqliteStore;
+    use forge_store::hosted_repo::NewHostedRepo;
+    use forge_store::write_policy::{StoredRefProtectionRule, StoredWritePolicy};
+
+    let temp = Temp::new();
+    let db = temp.0.join("sup.db");
+    let mut store = SqliteStore::open(&db).unwrap();
+    let repo = store
+        .create_hosted_repo(
+            "Alice",
+            NewHostedRepo {
+                owner: "Alice",
+                name: "guarded",
+                visibility: RepoVisibility::Public,
+                description: "policy test",
+            },
+            RepoLimits::default(),
+            100,
+        )
+        .unwrap();
+    drop(store);
+
+    let server = GitHttpServer::bind(hosted_config(
+        &db,
+        json!([
+            token(
+                "alice-w",
+                "Alice",
+                "Alice/guarded",
+                "tok-alice",
+                "write",
+                u64::MAX
+            ),
+            token(
+                "bob-w",
+                "Bob",
+                "Alice/guarded",
+                "tok-bob",
+                "write",
+                u64::MAX
+            ),
+        ]),
+        RepoLimits::default(),
+    ))
+    .unwrap();
+    let url = format!("http://{}/Alice/guarded.git", server.local_addr());
+
+    // Seed initial main branch before enabling strict protection rules.
+    let source = temp.0.join("source");
+    checked(git(&temp.0).args(["init", "--initial-branch=main", "source"]));
+    fs::write(source.join("readme.txt"), "seed\n").unwrap();
+    checked(git(&source).args(["add", "readme.txt"]));
+    checked(git(&source).args(["commit", "-m", "seed"]));
+    checked(client(&source, "tok-alice", "2", false).args(["push", &url, "main"]));
+
+    // Persist branch protection & write policy rules in SQLite.
+    let mut store = SqliteStore::open(&db).unwrap();
+    store
+        .set_write_policy(
+            &repo.id,
+            &StoredWritePolicy {
+                rules: vec![
+                    StoredRefProtectionRule {
+                        name: "protect-main".into(),
+                        pattern: "refs/heads/main".into(),
+                        allow_direct_push: false,
+                        allow_force_push: false,
+                        allow_delete: false,
+                        require_signature: false,
+                        max_push_bytes: None,
+                        max_blob_bytes: None,
+                        scan_secrets: true,
+                        priority: 1,
+                    },
+                    StoredRefProtectionRule {
+                        name: "signed-releases".into(),
+                        pattern: "refs/heads/release/*".into(),
+                        allow_direct_push: true,
+                        allow_force_push: false,
+                        allow_delete: false,
+                        require_signature: true,
+                        max_push_bytes: None,
+                        max_blob_bytes: None,
+                        scan_secrets: true,
+                        priority: 2,
+                    },
+                    StoredRefProtectionRule {
+                        name: "no-force-dev".into(),
+                        pattern: "refs/heads/dev".into(),
+                        allow_direct_push: true,
+                        allow_force_push: false,
+                        allow_delete: false,
+                        require_signature: false,
+                        max_push_bytes: None,
+                        max_blob_bytes: None,
+                        scan_secrets: true,
+                        priority: 3,
+                    },
+                ],
+                default_max_push_bytes: None,
+                default_max_blob_bytes: Some(256),
+                scan_secrets_globally: true,
+                allow_owner_override: true,
+            },
+            200,
+        )
+        .unwrap();
+    drop(store);
+
+    // 1. Direct push to protected main by contributor is refused with rule name and next step.
+    fs::write(source.join("readme.txt"), "direct edit\n").unwrap();
+    checked(git(&source).args(["add", "readme.txt"]));
+    checked(git(&source).args(["commit", "-m", "direct"]));
+    let direct_out = client(&source, "tok-bob", "2", false)
+        .args(["push", &url, "main"])
+        .output()
+        .unwrap();
+    assert!(!direct_out.status.success());
+    let direct_err = String::from_utf8_lossy(&direct_out.stderr);
+    assert!(direct_err.contains("protect-main"), "{direct_err}");
+    assert!(direct_err.contains("next step:"), "{direct_err}");
+
+    // 2. Delete of protected main is refused.
+    let del_out = client(&source, "tok-bob", "2", false)
+        .args(["push", &url, ":main"])
+        .output()
+        .unwrap();
+    assert!(!del_out.status.success());
+    let del_err = String::from_utf8_lossy(&del_out.stderr);
+    assert!(del_err.contains("protect-main"), "{del_err}");
+
+    // 3. Unsigned commit to signature-required release/* branch is refused.
+    let unsigned_out = client(&source, "tok-bob", "2", false)
+        .args(["push", &url, "HEAD:refs/heads/release/v1"])
+        .output()
+        .unwrap();
+    assert!(!unsigned_out.status.success());
+    let unsigned_err = String::from_utf8_lossy(&unsigned_out.stderr);
+    assert!(
+        unsigned_err.contains("required-signature"),
+        "{unsigned_err}"
+    );
+
+    // 4. Oversized blob (> 256 bytes) on unprotected feature branch is refused.
+    checked(git(&source).args(["checkout", "-b", "oversized", "HEAD~1"]));
+    fs::write(source.join("big.txt"), "x".repeat(400)).unwrap();
+    checked(git(&source).args(["add", "big.txt"]));
+    checked(git(&source).args(["commit", "-m", "big blob"]));
+    let big_out = client(&source, "tok-bob", "2", false)
+        .args(["push", &url, "oversized"])
+        .output()
+        .unwrap();
+    assert!(!big_out.status.success());
+    let big_err = String::from_utf8_lossy(&big_out.stderr);
+    assert!(big_err.contains("max-blob-bytes"), "{big_err}");
+
+    // 5. Leaked secret in blob is refused without echoing the secret value.
+    checked(git(&source).args(["checkout", "-b", "leaked", "HEAD~1"]));
+    let secret_value = format!("{}{}", "ghp_", "0123456789abcdef");
+    fs::write(source.join("creds.txt"), format!("token={secret_value}\n")).unwrap();
+    checked(git(&source).args(["add", "creds.txt"]));
+    checked(git(&source).args(["commit", "-m", "oops"]));
+    let secret_out = client(&source, "tok-bob", "2", false)
+        .args(["push", &url, "leaked"])
+        .output()
+        .unwrap();
+    assert!(!secret_out.status.success());
+    let secret_err = String::from_utf8_lossy(&secret_out.stderr);
+    assert!(secret_err.contains("secret-github-token"), "{secret_err}");
+    assert!(!secret_err.contains(&secret_value), "{secret_err}");
+
+    // 6. Force-push to no-force-dev is refused.
+    checked(git(&source).args(["checkout", "-b", "dev", "main"]));
+    checked(client(&source, "tok-bob", "2", false).args(["push", &url, "dev"]));
+    checked(git(&source).args(["reset", "--hard", "HEAD~1"]));
+    fs::write(source.join("diverge.txt"), "diverged\n").unwrap();
+    checked(git(&source).args(["add", "diverge.txt"]));
+    checked(git(&source).args(["commit", "-m", "diverged"]));
+    let force_out = client(&source, "tok-bob", "2", false)
+        .args(["push", "--force", &url, "dev"])
+        .output()
+        .unwrap();
+    assert!(!force_out.status.success());
+    let force_err = String::from_utf8_lossy(&force_out.stderr);
+    assert!(force_err.contains("no-force-dev"), "{force_err}");
+
+    // 7. Owner override with reason succeeds and records an Overridden audit event.
+    checked(git(&source).args(["checkout", "main"]));
+    checked(client(&source, "tok-alice", "2", false).args([
+        "push",
+        "-o",
+        "override-reason=emergency-trunk-fix",
+        &url,
+        "main",
+    ]));
+
+    let store = SqliteStore::open_readonly(&db).unwrap();
+    let audits = store.list_policy_audit_events(&repo.id.0).unwrap();
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.outcome == AuditOutcome::Refused && a.rule == "protect-main")
+    );
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.outcome == AuditOutcome::Refused && a.rule == "required-signature")
+    );
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.outcome == AuditOutcome::Refused && a.rule == "max-blob-bytes")
+    );
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.outcome == AuditOutcome::Refused && a.rule == "secret-github-token")
+    );
+    assert!(audits.iter().any(|a| {
+        a.outcome == AuditOutcome::Overridden
+            && a.rule == "protect-main"
+            && a.detail == "emergency-trunk-fix"
+    }));
+    // Ensure no audit event ever contains the secret value.
+    assert!(audits.iter().all(|a| !a.detail.contains(&secret_value)));
+    drop(store);
+
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn hosted_repo_limits_reject_push_exceeding_max_repo_bytes() {
+    use forge_core::hosted_repo::{RepoLimits, RepoVisibility};
+    use forge_store::SqliteStore;
+    use forge_store::hosted_repo::NewHostedRepo;
+
+    let temp = Temp::new();
+    let db = temp.0.join("sup.db");
+    let mut store = SqliteStore::open(&db).unwrap();
+    let repo = store
+        .create_hosted_repo(
+            "Alice",
+            NewHostedRepo {
+                owner: "Alice",
+                name: "quota",
+                visibility: RepoVisibility::Public,
+                description: "quota test",
+            },
+            RepoLimits::default(),
+            100,
+        )
+        .unwrap();
+    let tight_limits = RepoLimits {
+        max_repos: 10,
+        max_repo_bytes: repo.size_bytes + 32,
+    };
+    drop(store);
+
+    let server = GitHttpServer::bind(hosted_config(
+        &db,
+        json!([token(
+            "alice-w",
+            "Alice",
+            "Alice/quota",
+            "tok-alice",
+            "write",
+            u64::MAX
+        )]),
+        tight_limits,
+    ))
+    .unwrap();
+    let url = format!("http://{}/Alice/quota.git", server.local_addr());
+
+    let source = temp.0.join("source");
+    checked(git(&temp.0).args(["init", "--initial-branch=main", "source"]));
+    fs::write(source.join("data.bin"), "a".repeat(2048)).unwrap();
+    checked(git(&source).args(["add", "data.bin"]));
+    checked(git(&source).args(["commit", "-m", "over quota"]));
+
+    let out = client(&source, "tok-alice", "2", false)
+        .args(["push", &url, "main"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("size limit exceeded"), "{stderr}");
+
+    server.shutdown().unwrap();
 }

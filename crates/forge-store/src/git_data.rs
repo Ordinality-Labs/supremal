@@ -30,6 +30,39 @@ impl BareGitDataStore {
         Self::open_with_format(path.as_ref(), None)
     }
 
+    pub fn ref_format(&self) -> Result<String, StoreError> {
+        Ok(output_str(&self.run(&["rev-parse", "--show-ref-format"])?)?
+            .trim_end()
+            .to_owned())
+    }
+
+    /// Safely migrate an existing bare repository from `files` to `reftable` under the
+    /// repository lock. Returns `Ok(true)` if a migration was performed, `Ok(false)` if
+    /// the repository already uses `reftable`.
+    pub fn migrate_to_reftable(&self) -> Result<bool, StoreError> {
+        let _lock = lock_repository(&self.0)?;
+        if self.ref_format()? == "reftable" {
+            return Ok(false);
+        }
+        self.run(&["refs", "migrate", "--ref-format=reftable"])?;
+        if self.ref_format()? != "reftable" {
+            return Err(backend(
+                "repository ref format is not reftable after migration",
+            ));
+        }
+        sync_file(&self.0.join("HEAD"))?;
+        sync_file(&self.0.join("config"))?;
+        let reftable = self.0.join("reftable");
+        if reftable.try_exists()? {
+            for entry in std::fs::read_dir(&reftable)? {
+                sync_file(&entry?.path())?;
+            }
+            sync_dir(&reftable)?;
+        }
+        sync_dir(&self.0)?;
+        Ok(true)
+    }
+
     pub(crate) fn open_with_format(path: &Path, format: Option<&str>) -> Result<Self, StoreError> {
         Self::descriptor().validate()?;
         let path = std::path::absolute(path)?;

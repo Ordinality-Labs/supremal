@@ -192,3 +192,130 @@ fn git_mode_rejects_malformed_options_and_plaintext_remote_bind() {
             .contains("requires TLS")
     );
 }
+
+#[test]
+fn git_mode_with_db_serves_hosted_repo_clone_and_push() {
+    use forge_core::hosted_repo::{RepoLimits, RepoVisibility};
+    use forge_store::hosted_repo::NewHostedRepo;
+
+    let root = std::env::temp_dir().join(format!("sup-cli-git-db-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    let db = root.join("sup.db");
+    let mut store = SqliteStore::open(&db).unwrap();
+    let repo = store
+        .create_hosted_repo(
+            "Alice",
+            NewHostedRepo {
+                owner: "Alice",
+                name: "cli-repo",
+                visibility: RepoVisibility::Public,
+                description: "cli db test",
+            },
+            RepoLimits::default(),
+            100,
+        )
+        .unwrap();
+    drop(store);
+
+    let tokens_path = root.join("tokens.json");
+    std::fs::write(
+        &tokens_path,
+        serde_json::json!([{
+            "id": "alice-w",
+            "user": "Alice",
+            "repo": "Alice/cli-repo",
+            "secret": "cli-test-secret",
+            "allowed_action": "write",
+            "expires_at_ms": u64::MAX
+        }])
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut child = Process(
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(["serve", "--git", "--db"])
+            .arg(&db)
+            .arg("--token-file")
+            .arg(&tokens_path)
+            .arg("--json")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let startup: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(startup["command"], "serve");
+    assert_eq!(startup["ok"], true);
+    let url = format!(
+        "{}/Alice/cli-repo.git",
+        startup["data"]["url"].as_str().unwrap()
+    );
+
+    let source = root.join("source");
+    let git_cmd = |dir: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("NO_PROXY", "127.0.0.1")
+            .args([
+                "-c",
+                "user.name=Alice",
+                "-c",
+                "user.email=alice@example.com",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git_cmd(&root, &["init", "--initial-branch=main", "source"]);
+    std::fs::write(source.join("hello.txt"), "from cli\n").unwrap();
+    git_cmd(&source, &["add", "hello.txt"]);
+    git_cmd(&source, &["commit", "-m", "init"]);
+    git_cmd(
+        &source,
+        &[
+            "-c",
+            "http.extraHeader=Authorization: Bearer cli-test-secret",
+            "push",
+            &url,
+            "main",
+        ],
+    );
+    git_cmd(
+        &root,
+        &[
+            "-c",
+            "http.extraHeader=Authorization: Bearer cli-test-secret",
+            "clone",
+            "-b",
+            "main",
+            &url,
+            "cloned",
+        ],
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("cloned/hello.txt")).unwrap(),
+        "from cli\n"
+    );
+
+    let store = SqliteStore::open_readonly(&db).unwrap();
+    assert_eq!(store.list_policy_audit_events(&repo.id.0).unwrap().len(), 1);
+    drop(store);
+    drop(child);
+    std::fs::remove_dir_all(root).unwrap();
+}
