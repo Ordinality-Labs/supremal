@@ -8,6 +8,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::failure_class::ExitReason;
 use crate::queue_control::{RecognizedRepair, TrunkIncident};
 use crate::trunk::CheckVerdict;
 
@@ -101,6 +102,8 @@ pub struct HistoricalBatch<'a> {
 /// Typed evidence inputs used to attribute a failed queue batch (Design §5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttributionInput<'a> {
+    /// Trusted check/job exit reason reported by the runner or provider.
+    pub exit_reason: ExitReason,
     /// Raw failure diagnostic lines or excerpts from the failed batch.
     pub diagnostics: &'a [&'a str],
     /// Parsed failure signatures observed in the failed batch.
@@ -159,34 +162,59 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
         .any(|window| window.eq_ignore_ascii_case(ned))
 }
 
+/// Match a single diagnostic line against the shared runner-loss, network,
+/// quota, and host-resource exhaustion patterns.
+///
+/// Quota patterns are checked before generic infrastructure patterns so a line
+/// containing both classifies as quota exhaustion rather than a retryable
+/// infrastructure failure.
+pub(crate) fn match_infrastructure_line(line: &str) -> Option<InfrastructureKind> {
+    if QUOTA_EXHAUSTED_PATTERNS
+        .iter()
+        .any(|pattern| contains_ascii_ignore_case(line, pattern))
+    {
+        return Some(InfrastructureKind::QuotaExhausted);
+    }
+    if RUNNER_LOSS_PATTERNS
+        .iter()
+        .any(|pattern| contains_ascii_ignore_case(line, pattern))
+    {
+        return Some(InfrastructureKind::RunnerLoss);
+    }
+    if NETWORK_FAILURE_PATTERNS
+        .iter()
+        .any(|pattern| contains_ascii_ignore_case(line, pattern))
+    {
+        return Some(InfrastructureKind::NetworkFailure);
+    }
+    if RESOURCE_EXHAUSTED_PATTERNS
+        .iter()
+        .any(|pattern| contains_ascii_ignore_case(line, pattern))
+    {
+        return Some(InfrastructureKind::ResourceExhausted);
+    }
+    None
+}
+
+/// Return `true` when `signature` represents a structured code or test failure
+/// rather than a generic fallback (`kind == "error"`).
+pub(crate) fn is_structured_code_signature(signature: &FailureSignature<'_>) -> bool {
+    let is_test =
+        !signature.subject.is_empty() && matches!(signature.kind, "nextest-fail" | "unittest-fail");
+    is_test
+        || matches!(
+            signature.kind,
+            "over-baseline" | "cap-too-high" | "compile-error" | "clippy"
+        )
+}
+
 /// Detect known runner loss, network failure, quota exhaustion, or host resource
 /// exhaustion patterns in batch diagnostics (Design §5 rule 1).
 pub fn detect_infrastructure_failure(diagnostics: &[&str]) -> Option<InfrastructureKind> {
     for diagnostic in diagnostics {
         for line in diagnostic.lines() {
-            if RUNNER_LOSS_PATTERNS
-                .iter()
-                .any(|pattern| contains_ascii_ignore_case(line, pattern))
-            {
-                return Some(InfrastructureKind::RunnerLoss);
-            }
-            if NETWORK_FAILURE_PATTERNS
-                .iter()
-                .any(|pattern| contains_ascii_ignore_case(line, pattern))
-            {
-                return Some(InfrastructureKind::NetworkFailure);
-            }
-            if QUOTA_EXHAUSTED_PATTERNS
-                .iter()
-                .any(|pattern| contains_ascii_ignore_case(line, pattern))
-            {
-                return Some(InfrastructureKind::QuotaExhausted);
-            }
-            if RESOURCE_EXHAUSTED_PATTERNS
-                .iter()
-                .any(|pattern| contains_ascii_ignore_case(line, pattern))
-            {
-                return Some(InfrastructureKind::ResourceExhausted);
+            if let Some(kind) = match_infrastructure_line(line) {
+                return Some(kind);
             }
         }
     }
@@ -381,7 +409,10 @@ pub fn find_historical_culprit<'a>(
 /// when the trunk verdict is missing or failing, when sibling verdicts are
 /// incomplete, or when stale history conflicts with direct isolated results.
 pub fn attribute_batch<'a>(input: &AttributionInput<'a>) -> AttributionDecision<'a> {
-    if detect_infrastructure_failure(input.diagnostics).is_some() {
+    if matches!(
+        input.exit_reason,
+        ExitReason::Infrastructure | ExitReason::Quota
+    ) {
         return AttributionDecision {
             attribution: Attribution::Infrastructure,
             reason: AttributionReason::InfrastructurePatternMatched,
@@ -396,6 +427,18 @@ pub fn attribute_batch<'a>(input: &AttributionInput<'a>) -> AttributionDecision<
         return AttributionDecision {
             attribution: Attribution::Trunk,
             reason: AttributionReason::TrunkSignatureMatched,
+        };
+    }
+
+    let has_structured_code_signature = input
+        .batch_signatures
+        .iter()
+        .any(is_structured_code_signature);
+    if !has_structured_code_signature && detect_infrastructure_failure(input.diagnostics).is_some()
+    {
+        return AttributionDecision {
+            attribution: Attribution::Infrastructure,
+            reason: AttributionReason::InfrastructurePatternMatched,
         };
     }
 
@@ -1911,6 +1954,7 @@ FAILED: static guardrail unit tests";
 
         // 1. Infrastructure beats Trunk, OneChange, and Combination.
         let infra = attribute_batch(&AttributionInput {
+            exit_reason: ExitReason::Infrastructure,
             diagnostics: &["Lost communication with the runner"],
             batch_signatures: &batch_sigs,
             batch_members: &members,
@@ -1927,6 +1971,7 @@ FAILED: static guardrail unit tests";
 
         // 2. Trunk beats OneChange when trunk verdict is Fail and signature matches.
         let trunk = attribute_batch(&AttributionInput {
+            exit_reason: ExitReason::Failed,
             diagnostics: &["ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900"],
             batch_signatures: &batch_sigs,
             batch_members: &members,
@@ -1941,6 +1986,7 @@ FAILED: static guardrail unit tests";
         // 3. OneChange attaches the exact blamed change identity when trunk passes
         //    and all siblings explicitly pass alone.
         let one_change = attribute_batch(&AttributionInput {
+            exit_reason: ExitReason::Failed,
             diagnostics: &["ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900"],
             batch_signatures: &batch_sigs,
             batch_members: &members,
@@ -1959,6 +2005,7 @@ FAILED: static guardrail unit tests";
 
         // 4. Combination requires trunk Pass, >= 2 members, and every member passing alone.
         let combination = attribute_batch(&AttributionInput {
+            exit_reason: ExitReason::Failed,
             diagnostics: &["ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900"],
             batch_signatures: &batch_sigs,
             batch_members: &members,
@@ -1975,6 +2022,7 @@ FAILED: static guardrail unit tests";
 
         // 5. Unknown when no isolated or historical evidence identifies a cause.
         let unknown = attribute_batch(&AttributionInput {
+            exit_reason: ExitReason::Failed,
             diagnostics: &["ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900"],
             batch_signatures: &batch_sigs,
             batch_members: &members,
@@ -2032,6 +2080,7 @@ FAILED: static guardrail unit tests";
             },
         ];
         let probe_trunk_unevaluated = attribute_batch(&AttributionInput {
+            exit_reason: ExitReason::Failed,
             diagnostics: &["error[E0425]: cannot find value `x`"],
             batch_signatures: &batch_sigs,
             batch_members: &members,
@@ -2059,6 +2108,7 @@ FAILED: static guardrail unit tests";
             },
         ];
         let probe_combination_trunk_unevaluated = attribute_batch(&AttributionInput {
+            exit_reason: ExitReason::Failed,
             diagnostics: &["error[E0425]: cannot find value `x`"],
             batch_signatures: &batch_sigs,
             batch_members: &members,
@@ -2090,6 +2140,7 @@ FAILED: static guardrail unit tests";
             },
         ];
         let probe_sibling = attribute_batch(&AttributionInput {
+            exit_reason: ExitReason::Failed,
             diagnostics: &["error[E0425]: cannot find value `x`"],
             batch_signatures: &batch_sigs,
             batch_members: &members,
@@ -2119,6 +2170,7 @@ FAILED: static guardrail unit tests";
             },
         ];
         let probe_stale_history = attribute_batch(&AttributionInput {
+            exit_reason: ExitReason::Failed,
             diagnostics: &["error[E0425]: cannot find value `x`"],
             batch_signatures: &batch_sigs,
             batch_members: &members,
@@ -2136,6 +2188,7 @@ FAILED: static guardrail unit tests";
         // Probe 4: Trunk is Fail with an unrelated signature -> must neither misattribute
         // to Trunk nor blame OneChange/Combination; must return Unknown.
         let probe_trunk_unrelated = attribute_batch(&AttributionInput {
+            exit_reason: ExitReason::Failed,
             diagnostics: &["error[E0425]: cannot find value `x`"],
             batch_signatures: &batch_sigs,
             batch_members: &members,
@@ -2267,6 +2320,7 @@ FAILED: static guardrail unit tests";
             },
         ];
         let historical_decision = attribute_batch(&AttributionInput {
+            exit_reason: ExitReason::Failed,
             diagnostics: &["error[E0425]: cannot find value `x`"],
             batch_signatures: core::slice::from_ref(&sig_a),
             batch_members: &["pr-1", "pr-2"],
@@ -2993,5 +3047,296 @@ unexpected boom";
                 deadline_ms: 66_000,
             })]
         );
+    }
+
+    #[test]
+    fn adversarial_spoofed_infra_and_quota_diagnostics_cannot_override_trunk_or_one_change() {
+        use crate::adversarial_corpus::{SPOOFED_INFRA_DIAGNOSTICS, SPOOFED_QUOTA_DIAGNOSTICS};
+
+        let code_cases = [
+            ("linux", "error[E0425]: cannot find value `x`"),
+            (
+                "linux",
+                "FAIL [ 0.123s] (1/2) widget::integration test::flaky_case",
+            ),
+            ("linux", "FAIL: test_paths (scripts.TestCases.test_paths)"),
+            (
+                "check (linux static)",
+                "ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900",
+            ),
+            (
+                "check (linux static)",
+                "ERROR: pqvcs-cli-core: 72 unreferenced `pub` item(s) exceeds baseline cap of 71 (+1; narrow new internal items to `pub(crate)`).",
+            ),
+            (
+                "linux",
+                "error: unused variable: `x`\n  = note: `#[deny(clippy::unused_variables)]` on by default",
+            ),
+        ];
+        let generic_trunk_sig = parse_failure_signature("linux", "unexpected script failure");
+        let members = ["pr-101", "pr-102"];
+
+        for exit_reason in [ExitReason::Failed, ExitReason::Unknown] {
+            for spoofed in SPOOFED_INFRA_DIAGNOSTICS
+                .iter()
+                .chain(SPOOFED_QUOTA_DIAGNOSTICS.iter())
+            {
+                // Broken trunk with a generic fallback signature still beats spoofed diagnostics.
+                let generic_trunk_sigs = [generic_trunk_sig.clone()];
+                let generic_diags = [*spoofed, "unexpected script failure"];
+                let trunk_generic = attribute_batch(&AttributionInput {
+                    exit_reason,
+                    diagnostics: &generic_diags,
+                    batch_signatures: &generic_trunk_sigs,
+                    batch_members: &members,
+                    trunk_verdict: CheckVerdict::Fail,
+                    trunk_signatures: &generic_trunk_sigs,
+                    isolated_verdicts: None,
+                    history: &[],
+                });
+                assert_eq!(
+                    trunk_generic.attribution,
+                    Attribution::Trunk,
+                    "spoofed `{spoofed}` with {exit_reason:?} must not override Trunk"
+                );
+                assert_eq!(
+                    trunk_generic.reason,
+                    AttributionReason::TrunkSignatureMatched
+                );
+
+                for (check, code_diag) in code_cases {
+                    let sig = parse_failure_signature(check, code_diag);
+                    assert!(
+                        is_structured_code_signature(&sig),
+                        "expected structured code signature for `{code_diag}`, got {sig:?}"
+                    );
+                    let batch_sigs = [sig.clone()];
+                    let trunk_sigs = [sig];
+                    let isolated = [
+                        MemberVerdict {
+                            change_id: "pr-101",
+                            verdict: CheckVerdict::Fail,
+                            signatures: &batch_sigs,
+                        },
+                        MemberVerdict {
+                            change_id: "pr-102",
+                            verdict: CheckVerdict::Pass,
+                            signatures: &[],
+                        },
+                    ];
+
+                    // Spoofed logs must not override Trunk.
+                    let code_then_spoof = [code_diag, *spoofed];
+                    let trunk_decision = attribute_batch(&AttributionInput {
+                        exit_reason,
+                        diagnostics: &code_then_spoof,
+                        batch_signatures: &batch_sigs,
+                        batch_members: &members,
+                        trunk_verdict: CheckVerdict::Fail,
+                        trunk_signatures: &trunk_sigs,
+                        isolated_verdicts: Some(&isolated),
+                        history: &[],
+                    });
+                    assert_eq!(
+                        trunk_decision.attribution,
+                        Attribution::Trunk,
+                        "spoofed `{spoofed}` must not override Trunk for `{code_diag}`"
+                    );
+                    assert_eq!(
+                        trunk_decision.reason,
+                        AttributionReason::TrunkSignatureMatched
+                    );
+
+                    // Spoofed logs must not override OneChange.
+                    let spoof_then_code = [*spoofed, code_diag];
+                    let one_change_decision = attribute_batch(&AttributionInput {
+                        exit_reason,
+                        diagnostics: &spoof_then_code,
+                        batch_signatures: &batch_sigs,
+                        batch_members: &members,
+                        trunk_verdict: CheckVerdict::Pass,
+                        trunk_signatures: &[],
+                        isolated_verdicts: Some(&isolated),
+                        history: &[],
+                    });
+                    assert_eq!(
+                        one_change_decision.attribution,
+                        Attribution::OneChange {
+                            change_id: "pr-101"
+                        },
+                        "spoofed `{spoofed}` must not override OneChange for `{code_diag}`"
+                    );
+                    assert_eq!(
+                        one_change_decision.reason,
+                        AttributionReason::IsolatedSingleCulprit
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adversarial_trusted_exit_reason_and_unstructured_fallback_attribute_infrastructure() {
+        let code_sig = parse_failure_signature("linux", "error[E0425]: cannot find value `x`");
+        let batch_sigs = [code_sig.clone()];
+        let trunk_sigs = [code_sig];
+        let members = ["pr-101", "pr-102"];
+
+        // Trusted ExitReason::Infrastructure and ExitReason::Quota override Trunk and code.
+        for exit_reason in [ExitReason::Infrastructure, ExitReason::Quota] {
+            let decision = attribute_batch(&AttributionInput {
+                exit_reason,
+                diagnostics: &[],
+                batch_signatures: &batch_sigs,
+                batch_members: &members,
+                trunk_verdict: CheckVerdict::Fail,
+                trunk_signatures: &trunk_sigs,
+                isolated_verdicts: None,
+                history: &[],
+            });
+            assert_eq!(decision.attribution, Attribution::Infrastructure);
+            assert_eq!(
+                decision.reason,
+                AttributionReason::InfrastructurePatternMatched
+            );
+        }
+
+        // Generic fallback signature (`kind == "error"`) still permits diagnostic fallback
+        // when trunk does not match.
+        let generic_sig =
+            parse_failure_signature("linux", "fatal: Lost communication with the runner");
+        assert_eq!(generic_sig.kind, "error");
+        let generic_sigs = [generic_sig];
+        let fallback_decision = attribute_batch(&AttributionInput {
+            exit_reason: ExitReason::Unknown,
+            diagnostics: &["fatal: Lost communication with the runner"],
+            batch_signatures: &generic_sigs,
+            batch_members: &members,
+            trunk_verdict: CheckVerdict::Pass,
+            trunk_signatures: &[],
+            isolated_verdicts: None,
+            history: &[],
+        });
+        assert_eq!(fallback_decision.attribution, Attribution::Infrastructure);
+        assert_eq!(
+            fallback_decision.reason,
+            AttributionReason::InfrastructurePatternMatched
+        );
+    }
+
+    #[test]
+    fn provider_failure_patterns_stay_in_parity_with_failure_class() {
+        use crate::failure_class::{Attempt, FailureClass, classify};
+
+        let expected: [(&str, InfrastructureKind, FailureClass); 17] = [
+            (
+                "runner lost",
+                InfrastructureKind::RunnerLoss,
+                FailureClass::Infrastructure,
+            ),
+            (
+                "lost communication with the runner",
+                InfrastructureKind::RunnerLoss,
+                FailureClass::Infrastructure,
+            ),
+            (
+                "the runner has received a shutdown signal",
+                InfrastructureKind::RunnerLoss,
+                FailureClass::Infrastructure,
+            ),
+            (
+                "runner died",
+                InfrastructureKind::RunnerLoss,
+                FailureClass::Infrastructure,
+            ),
+            (
+                "connection timed out",
+                InfrastructureKind::NetworkFailure,
+                FailureClass::Infrastructure,
+            ),
+            (
+                "connection reset",
+                InfrastructureKind::NetworkFailure,
+                FailureClass::Infrastructure,
+            ),
+            (
+                "connection refused",
+                InfrastructureKind::NetworkFailure,
+                FailureClass::Infrastructure,
+            ),
+            (
+                "could not resolve host",
+                InfrastructureKind::NetworkFailure,
+                FailureClass::Infrastructure,
+            ),
+            (
+                "network is unreachable",
+                InfrastructureKind::NetworkFailure,
+                FailureClass::Infrastructure,
+            ),
+            (
+                "temporary failure in name resolution",
+                InfrastructureKind::NetworkFailure,
+                FailureClass::Infrastructure,
+            ),
+            (
+                "tls handshake timeout",
+                InfrastructureKind::NetworkFailure,
+                FailureClass::Infrastructure,
+            ),
+            (
+                "quota exceeded",
+                InfrastructureKind::QuotaExhausted,
+                FailureClass::Quota,
+            ),
+            (
+                "rate limit exceeded",
+                InfrastructureKind::QuotaExhausted,
+                FailureClass::Quota,
+            ),
+            (
+                "usage limit exceeded",
+                InfrastructureKind::QuotaExhausted,
+                FailureClass::Quota,
+            ),
+            (
+                "api rate limit",
+                InfrastructureKind::QuotaExhausted,
+                FailureClass::Quota,
+            ),
+            (
+                "spending limit",
+                InfrastructureKind::QuotaExhausted,
+                FailureClass::Quota,
+            ),
+            (
+                "no space left on device",
+                InfrastructureKind::ResourceExhausted,
+                FailureClass::Infrastructure,
+            ),
+        ];
+
+        for (pattern, expected_kind, expected_class) in expected {
+            assert_eq!(
+                detect_infrastructure_failure(&[pattern]),
+                Some(expected_kind),
+                "detect_infrastructure_failure mismatch for `{pattern}`"
+            );
+            let diagnostics = [pattern];
+            let report = classify(&[Attempt {
+                id: "parity-check",
+                check: "linux",
+                scope: None,
+                exit_reason: ExitReason::Failed,
+                diagnostics: &diagnostics,
+                passed_tests: &[],
+                delayed_landings: &[],
+            }]);
+            assert_eq!(report.failures.len(), 1);
+            assert_eq!(
+                report.failures[0].class, expected_class,
+                "failure_class::classify mismatch for `{pattern}`"
+            );
+        }
     }
 }
