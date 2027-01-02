@@ -271,17 +271,26 @@ pub(crate) fn check_write_fencing_conn(
     let mut mirror_direction: Option<String> = None;
     let mut hosted_repo_id: Option<HostedRepoId> = None;
 
-    // 1. Look up mirror by local_path (raw and canonicalized) or repo_id.
+    // 1. Look up mirror by local_path (raw, canonicalized, and Windows non-verbatim) or repo_id.
     if let Some(path) = local_path {
         let mut candidates = Vec::new();
+        let mut push_candidate = |candidate: &str| {
+            if !candidates.iter().any(|existing| existing == candidate) {
+                candidates.push(candidate.to_owned());
+            }
+            if let Some(stripped) = strip_windows_verbatim_str(candidate)
+                && !candidates.iter().any(|existing| existing == &stripped)
+            {
+                candidates.push(stripped);
+            }
+        };
         if let Some(raw) = path.to_str() {
-            candidates.push(raw.to_owned());
+            push_candidate(raw);
         }
         if let Ok(canon) = path.canonicalize()
             && let Some(canon_str) = canon.to_str()
-            && !candidates.iter().any(|c| c == canon_str)
         {
-            candidates.push(canon_str.to_owned());
+            push_candidate(canon_str);
         }
         for candidate in &candidates {
             if let Some((dir, linked_id)) =
@@ -439,4 +448,16 @@ fn lookup_hosted_repo_id(
             |row| row.get::<_, String>(0).map(HostedRepoId),
         )
         .optional()?)
+}
+
+fn strip_windows_verbatim_str(raw: &str) -> Option<String> {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return Some(format!(r"\\{unc}"));
+    }
+    let rest = raw.strip_prefix(r"\\?\")?;
+    let bytes = rest.as_bytes();
+    if bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':') {
+        return Some(rest.to_owned());
+    }
+    None
 }

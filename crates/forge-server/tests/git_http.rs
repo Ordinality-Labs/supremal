@@ -751,8 +751,8 @@ fn git_http_enforces_authority_switch_fencing_and_allows_reads_during_remote_and
     fs::write(seed.join("README.md"), "seed\n").unwrap();
     checked(git(&seed).args(["add", "README.md"]));
     checked(git(&seed).args(["commit", "-m", "initial"]));
-    checked(git(&seed).args(["push", canonical_path.to_str().unwrap(), "main"]));
-    checked(git(&canonical_path).args(["symbolic-ref", "HEAD", "refs/heads/main"]));
+    checked(git(&seed).args(["push", hosted_path.to_str().unwrap(), "main"]));
+    checked(git(&hosted_path).args(["symbolic-ref", "HEAD", "refs/heads/main"]));
 
     // Attach incoming mirror (starts SwitchState at Mirror / Remote / epoch 1).
     store

@@ -787,7 +787,30 @@ fn resolve_repository(state: &State, repo: &str) -> http::Result<PathBuf> {
     if !is_bare_git_dir(&path) {
         return Err(Fault(404));
     }
-    Ok(path)
+    Ok(strip_windows_verbatim(path))
+}
+
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(raw) = path.to_str()
+        && let Some(stripped) = strip_verbatim_prefix(raw)
+    {
+        return PathBuf::from(stripped);
+    }
+    path
+}
+
+#[cfg(any(windows, test))]
+fn strip_verbatim_prefix(raw: &str) -> Option<String> {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return Some(format!(r"\\{unc}"));
+    }
+    let rest = raw.strip_prefix(r"\\?\")?;
+    let bytes = rest.as_bytes();
+    if bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':') {
+        return Some(rest.to_owned());
+    }
+    None
 }
 
 fn repository(root: &Path, repo: &str) -> http::Result<PathBuf> {
@@ -1016,5 +1039,19 @@ mod tests {
             https_default,
             false
         ));
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_handles_windows_drive_and_unc_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\C:\Users\runneradmin\repo.git").as_deref(),
+            Some(r"C:\Users\runneradmin\repo.git")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\UNC\server\share\repo.git").as_deref(),
+            Some(r"\\server\share\repo.git")
+        );
+        assert_eq!(strip_verbatim_prefix(r"\\?\Volume{1234}\repo.git"), None);
+        assert_eq!(strip_verbatim_prefix("/tmp/repo.git"), None);
     }
 }
