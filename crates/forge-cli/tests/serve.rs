@@ -206,13 +206,20 @@ fn doctor_cli_and_http_report_identical_hosting_health_while_readonly() {
         destination: "https://example.invalid/org/fresh.git".into(),
     };
     store
-        .create_mirror("org/stopped", &incoming, "/tmp/stopped.git", 60, 1_000)
+        .create_mirror(
+            "org/stopped",
+            &incoming,
+            "/tmp/stopped.git",
+            60,
+            1_000,
+            None,
+        )
         .unwrap();
     store
         .record_mirror_stop("org/stopped", 2_000, "remote auth failure", Some(3))
         .unwrap();
     store
-        .create_mirror("org/fresh", &outgoing, "/tmp/fresh.git", 60, 1_000)
+        .create_mirror("org/fresh", &outgoing, "/tmp/fresh.git", 60, 1_000, None)
         .unwrap();
 
     // Verify `sup doctor --json` succeeds even while another writer holds the lock.

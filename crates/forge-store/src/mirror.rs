@@ -1,8 +1,10 @@
 //! Persist direction, sync observations, retention, and outgoing leases.
 
+use forge_core::account::AccountId;
 use forge_core::mirror::{MirrorConfig, MirrorState, Refs, RepositoryAuthority};
 use rusqlite::{OptionalExtension, Row, params};
 
+use crate::migrations::MIRROR_ACCOUNT_SCHEMA_VERSION;
 use crate::{SqliteStore, StoreError};
 
 pub fn mirror_repository_name(repo_id: &str) -> String {
@@ -14,7 +16,12 @@ pub fn mirror_repository_name(repo_id: &str) -> String {
 
 const SELECT: &str = "SELECT repo_id, direction, remote_address, local_path, retention_secs,
     state, stopped_reason, last_attempt_at_ms, last_success_at_ms, last_source_commit_at_ms,
-    refs_behind FROM repository_mirrors";
+    refs_behind, account_id FROM repository_mirrors";
+
+const SELECT_PRE_ACCOUNT: &str =
+    "SELECT repo_id, direction, remote_address, local_path, retention_secs,
+    state, stopped_reason, last_attempt_at_ms, last_success_at_ms, last_source_commit_at_ms,
+    refs_behind, NULL FROM repository_mirrors";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct RepositoryMirror {
@@ -27,6 +34,7 @@ pub struct RepositoryMirror {
     pub last_success_at_ms: Option<i64>,
     pub last_source_commit_at_ms: Option<i64>,
     pub refs_behind: Option<usize>,
+    pub account_id: Option<AccountId>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,6 +55,7 @@ impl SqliteStore {
         local_path: &str,
         retention_secs: u64,
         now_ms: i64,
+        account_id: Option<&AccountId>,
     ) -> Result<(), StoreError> {
         let retention_secs = i64::try_from(retention_secs).map_err(|_| {
             StoreError::InvalidInput("retention exceeds SQLite integer range".into())
@@ -55,11 +64,12 @@ impl SqliteStore {
             RepositoryAuthority::Remote { .. } => "remote",
             RepositoryAuthority::Local => "local",
         };
+        let account_id = account_id.map(ToString::to_string);
         self.conn.execute(
             "INSERT INTO repository_mirrors
                 (repo_id, direction, authority_kind, remote_address, local_path, retention_secs,
-                 state, lag_reason, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'never_synced', 'mirror has never synced', ?7, ?7)",
+                 state, lag_reason, created_at_ms, updated_at_ms, account_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'never_synced', 'mirror has never synced', ?7, ?7, ?8)",
             params![
                 repo_id,
                 config.direction().as_str(),
@@ -67,17 +77,44 @@ impl SqliteStore {
                 config.remote_address(),
                 local_path,
                 retention_secs,
-                now_ms
+                now_ms,
+                account_id,
             ],
         )?;
         Ok(())
     }
 
+    pub fn bind_mirror_account(
+        &self,
+        repo_id: &str,
+        account_id: &AccountId,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        if !self.is_account_active(account_id)? {
+            return Err(StoreError::InvalidInput(
+                "choose an active account in this profile".into(),
+            ));
+        }
+        let updated = self.conn.execute(
+            "UPDATE repository_mirrors SET account_id = ?2, updated_at_ms = ?3 WHERE repo_id = ?1",
+            params![repo_id, account_id.to_string(), now_ms],
+        )?;
+        if updated != 1 {
+            return Err(StoreError::InvalidInput("mirror not found".into()));
+        }
+        Ok(())
+    }
+
     pub fn get_mirror(&self, repo_id: &str) -> Result<Option<RepositoryMirror>, StoreError> {
+        let select = if self.schema_version()? < MIRROR_ACCOUNT_SCHEMA_VERSION {
+            SELECT_PRE_ACCOUNT
+        } else {
+            SELECT
+        };
         Ok(self
             .conn
             .query_row(
-                &format!("{SELECT} WHERE repo_id = ?1"),
+                &format!("{select} WHERE repo_id = ?1"),
                 [repo_id],
                 read_mirror,
             )
@@ -85,7 +122,12 @@ impl SqliteStore {
     }
 
     pub fn list_mirrors(&self) -> Result<Vec<RepositoryMirror>, StoreError> {
-        let mut statement = self.conn.prepare(&format!("{SELECT} ORDER BY repo_id"))?;
+        let select = if self.schema_version()? < MIRROR_ACCOUNT_SCHEMA_VERSION {
+            SELECT_PRE_ACCOUNT
+        } else {
+            SELECT
+        };
+        let mut statement = self.conn.prepare(&format!("{select} ORDER BY repo_id"))?;
         Ok(statement
             .query_map([], read_mirror)?
             .collect::<Result<Vec<_>, _>>()?)
@@ -238,6 +280,10 @@ fn read_mirror(row: &Row<'_>) -> rusqlite::Result<RepositoryMirror> {
             .map(usize::try_from)
             .transpose()
             .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        account_id: row
+            .get::<_, Option<String>>(11)?
+            .map(|id| AccountId::parse(&id).ok_or(rusqlite::Error::InvalidQuery))
+            .transpose()?,
     })
 }
 
@@ -276,10 +322,16 @@ mod tests {
         let config = MirrorConfig::Incoming {
             source: "source".into(),
         };
-        store.create_mirror("a", &config, "path", 10, 1).unwrap();
+        store
+            .create_mirror("a", &config, "path", 10, 1, None)
+            .unwrap();
         assert_eq!(store.get_mirror("a").unwrap().unwrap().config, config);
         assert!(store.get_mirror("missing").unwrap().is_none());
-        assert!(store.create_mirror("b", &config, "path", 10, 2).is_err());
+        assert!(
+            store
+                .create_mirror("b", &config, "path", 10, 2, None)
+                .is_err()
+        );
         assert!(
             store
                 .conn
@@ -301,6 +353,7 @@ mod tests {
                 "path",
                 10,
                 0,
+                None,
             )
             .unwrap();
         let commit = RetainedCommit {
@@ -346,6 +399,7 @@ mod tests {
                 "path",
                 10,
                 0,
+                None,
             )
             .unwrap();
         assert!(store.mirror_remote_refs("a").unwrap().is_empty());

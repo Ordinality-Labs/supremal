@@ -337,6 +337,16 @@ impl GhCliTransport {
         Ok(())
     }
 
+    pub fn git_remote_auth(&self) -> Result<forge_git::RemoteAuth, TransportError> {
+        self.require_active()?;
+        let token = self.token()?;
+        Ok(forge_git::RemoteAuth::GhToken {
+            config_dir: self.profile.gh_config(&self.account),
+            host: self.account.instance().to_owned(),
+            token,
+        })
+    }
+
     fn scrub_environment(command: &mut Command) {
         for var in [
             "GH_TOKEN",

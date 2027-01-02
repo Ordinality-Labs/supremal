@@ -16,6 +16,7 @@ use serde_json::Value;
 use crate::TransportError;
 use crate::action::{
     ActionTransport, GhCliActionTransport, parse_effect_desired_digest, refs_digest,
+    resolve_mirror_remote_auth,
 };
 use crate::github::GhCliTransport;
 use crate::mergify::{HostPause, read_configured_queue_pause};
@@ -111,12 +112,16 @@ fn read_configured_effect(
             let pause = read_configured_queue_pause(&preview.target.repository)?;
             read_queue_effect(preview.action_kind, &preview.effect, pause)
         }
-        ActionKind::PushMirror => read_mirror_effect(preview, db_path),
+        ActionKind::PushMirror => read_mirror_effect(preview, profile, db_path),
         _ => Err(unknown()),
     }
 }
 
-fn read_mirror_effect(preview: &ActionPreview, db_path: &Path) -> Result<ReadBack, TransportError> {
+fn read_mirror_effect(
+    preview: &ActionPreview,
+    profile: Option<&Profile>,
+    db_path: &Path,
+) -> Result<ReadBack, TransportError> {
     let desired_digest = parse_effect_desired_digest(&preview.effect).ok_or_else(unknown)?;
     let store = SqliteStore::open_stop_report(db_path).map_err(|_| unknown())?;
     let mirror = store
@@ -126,9 +131,30 @@ fn read_mirror_effect(preview: &ActionPreview, db_path: &Path) -> Result<ReadBac
     let MirrorConfig::Outgoing { destination } = &mirror.config else {
         return Err(unknown());
     };
-    let actual =
-        forge_git::mirror::read_outgoing_remote_refs(Path::new(&mirror.local_path), destination)
-            .map_err(|_| unknown())?;
+    let auth = if forge_git::mirror::is_local_remote(destination) {
+        if let Some(bound) = &mirror.account_id {
+            let preview_account = AccountId::parse(&preview.account).ok_or_else(unknown)?;
+            if preview_account != *bound
+                || !store.is_account_active(bound).map_err(|_| unknown())?
+            {
+                return Err(unknown());
+            }
+        }
+        forge_git::RemoteAuth::Anonymous
+    } else {
+        let bound = mirror.account_id.as_ref().ok_or_else(unknown)?;
+        let preview_account = AccountId::parse(&preview.account).ok_or_else(unknown)?;
+        if preview_account != *bound || !store.is_account_active(bound).map_err(|_| unknown())? {
+            return Err(unknown());
+        }
+        resolve_mirror_remote_auth(destination, profile, Some(bound)).map_err(|_| unknown())?
+    };
+    let actual = forge_git::mirror::read_outgoing_remote_refs(
+        Path::new(&mirror.local_path),
+        destination,
+        &auth,
+    )
+    .map_err(|_| unknown())?;
     let actual_digest = refs_digest(&actual);
     if actual_digest == desired_digest {
         Ok(ReadBack::from(true))

@@ -76,8 +76,21 @@ impl From<std::io::Error> for GitError {
     }
 }
 
+/// Ambient credential environment variables scrubbed for non-ambient remote Git modes.
+pub const SCRUBBED_CREDENTIAL_ENV_VARS: &[&str] = &[
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "GH_CONFIG_DIR",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "SSH_AUTH_SOCK",
+    "GIT_SSH_COMMAND",
+];
+
 /// Authentication mode for remote Git operations.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub enum RemoteAuth {
     /// Strip credentials and disable all credential helpers.
     #[default]
@@ -87,6 +100,34 @@ pub enum RemoteAuth {
     /// Authenticate HTTPS fetches via `gh auth git-credential`, optionally scoped
     /// to a specific `GH_CONFIG_DIR` per account (Design §11).
     GhCli { config_dir: Option<PathBuf> },
+    /// Authenticate GitHub HTTPS remotes via `gh auth git-credential` with a
+    /// profile-scoped `GH_CONFIG_DIR`, `GH_HOST`, and `SecretStore` token.
+    GhToken {
+        config_dir: PathBuf,
+        host: String,
+        token: String,
+    },
+}
+
+impl fmt::Debug for RemoteAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Anonymous => f.write_str("Anonymous"),
+            Self::InheritEnv => f.write_str("InheritEnv"),
+            Self::GhCli { config_dir } => f
+                .debug_struct("GhCli")
+                .field("config_dir", config_dir)
+                .finish(),
+            Self::GhToken {
+                config_dir, host, ..
+            } => f
+                .debug_struct("GhToken")
+                .field("config_dir", config_dir)
+                .field("host", host)
+                .field("token", &"<redacted>")
+                .finish(),
+        }
+    }
 }
 
 /// Result of fetching remote pull request heads into `refs/supremal/pull/<n>/head`.
@@ -713,8 +754,17 @@ pub fn safe_git_command_with_auth(
         "-c",
         "credential.helper=",
     ]);
-    if matches!(auth, RemoteAuth::GhCli { .. }) {
-        cmd.args(["-c", "credential.helper=!gh auth git-credential"]);
+    match auth {
+        RemoteAuth::GhCli { .. } => {
+            cmd.args(["-c", "credential.helper=!gh auth git-credential"]);
+        }
+        RemoteAuth::GhToken { host, .. } => {
+            cmd.args([
+                "-c",
+                &format!("credential.https://{host}.helper=!gh auth git-credential"),
+            ]);
+        }
+        RemoteAuth::Anonymous | RemoteAuth::InheritEnv => {}
     }
     cmd.args(args);
 
@@ -726,20 +776,39 @@ pub fn safe_git_command_with_auth(
 
     match auth {
         RemoteAuth::Anonymous => {
-            cmd.env_remove("GH_TOKEN");
-            cmd.env_remove("GITHUB_TOKEN");
-            cmd.env_remove("GH_CONFIG_DIR");
-            cmd.env_remove("GIT_ASKPASS");
-            cmd.env_remove("SSH_ASKPASS");
+            for var in SCRUBBED_CREDENTIAL_ENV_VARS {
+                cmd.env_remove(var);
+            }
         }
         RemoteAuth::InheritEnv => {}
         RemoteAuth::GhCli { config_dir } => {
             cmd.env_remove("GIT_ASKPASS");
             cmd.env_remove("SSH_ASKPASS");
+            cmd.env_remove("SSH_AUTH_SOCK");
+            cmd.env_remove("GIT_SSH_COMMAND");
             if let Some(dir) = config_dir {
+                for var in SCRUBBED_CREDENTIAL_ENV_VARS {
+                    cmd.env_remove(var);
+                }
                 cmd.env("GH_CONFIG_DIR", dir);
-                cmd.env_remove("GH_TOKEN");
-                cmd.env_remove("GITHUB_TOKEN");
+            }
+        }
+        RemoteAuth::GhToken {
+            config_dir,
+            host,
+            token,
+        } => {
+            for var in SCRUBBED_CREDENTIAL_ENV_VARS {
+                cmd.env_remove(var);
+            }
+            cmd.env_remove("GH_REPO");
+            cmd.env_remove("GH_DEBUG");
+            cmd.env("GH_PROMPT_DISABLED", "1");
+            cmd.env("GH_CONFIG_DIR", config_dir);
+            cmd.env("GH_HOST", host);
+            cmd.env("GH_TOKEN", token);
+            if host != "github.com" {
+                cmd.env("GH_ENTERPRISE_TOKEN", token);
             }
         }
     }

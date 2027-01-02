@@ -258,7 +258,7 @@ mod tests {
             source: "https://example.invalid/org/repo.git".into(),
         };
         store
-            .create_mirror("org/repo", &config, "/tmp/mirror.git", 60, 1_000)
+            .create_mirror("org/repo", &config, "/tmp/mirror.git", 60, 1_000, None)
             .unwrap();
         store
             .record_mirror_success("org/repo", 2_000, Some(1_500), &[], None)
@@ -319,13 +319,13 @@ mod tests {
             destination: "https://example.invalid/org/b.git".into(),
         };
         store
-            .create_mirror("org/a", &incoming, "/tmp/a.git", 60, 1_000)
+            .create_mirror("org/a", &incoming, "/tmp/a.git", 60, 1_000, None)
             .unwrap();
         store
             .record_mirror_stop("org/a", 2_000, "remote rejected auth", Some(4))
             .unwrap();
         store
-            .create_mirror("org/b", &outgoing, "/tmp/b.git", 60, 1_000)
+            .create_mirror("org/b", &outgoing, "/tmp/b.git", 60, 1_000, None)
             .unwrap();
 
         // Pending push record (accepted = 0)
