@@ -325,7 +325,7 @@ impl GhCliTransport {
         &self.account
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_test_backend(
         mut self,
         executable: PathBuf,

@@ -904,117 +904,7 @@ fn failed(reason: &str) -> TransportError {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::fs;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-
-    use forge_core::account::AccountId;
-    use forge_core::action::{ActionActors, ActionClass, ActionState, ActorRole, Grant};
-    use forge_core::review::ReviewDraft;
-    use forge_store::SqliteStore;
-    use forge_store::profile::Profile;
-
     use super::*;
-    use crate::action::{ActionConditions, ActionPipeline, ActionRequest, ActionTransport};
-    use crate::credentials::CredentialStore;
-    use crate::review::{ReviewExecution, sync_review_inbox};
-
-    #[derive(Default)]
-    struct MemoryCredentials(Mutex<BTreeMap<String, String>>);
-
-    impl CredentialStore for MemoryCredentials {
-        fn get(&self, key: &str) -> Result<String, TransportError> {
-            self.0
-                .lock()
-                .unwrap()
-                .get(key)
-                .cloned()
-                .ok_or_else(|| TransportError::Failed("no test credential".into()))
-        }
-
-        fn set(&self, key: &str, token: &str) -> Result<(), TransportError> {
-            self.0.lock().unwrap().insert(key.into(), token.into());
-            Ok(())
-        }
-
-        fn delete(&self, key: &str) -> Result<(), TransportError> {
-            self.0.lock().unwrap().remove(key);
-            Ok(())
-        }
-    }
-
-    struct GrantOnlyTransport;
-
-    impl ActionTransport for GrantOnlyTransport {
-        fn read_revision(&self, _: &str, _: &str) -> Result<String, TransportError> {
-            unreachable!()
-        }
-
-        fn read_effect_applied(&self, _: &ActionPreview) -> Result<bool, TransportError> {
-            unreachable!()
-        }
-
-        fn send(&self, _: &ActionPreview, _: Dispatch<'_>) -> Result<String, TransportError> {
-            unreachable!()
-        }
-    }
-
-    #[cfg(unix)]
-    struct Fixture {
-        root: PathBuf,
-        profile: Profile,
-        account: AccountId,
-        gh_bin: PathBuf,
-        credentials: Arc<MemoryCredentials>,
-    }
-
-    #[cfg(unix)]
-    impl Fixture {
-        fn new(script: &str) -> Self {
-            static INDEX: AtomicUsize = AtomicUsize::new(0);
-            let root = std::env::temp_dir().join(format!(
-                "sup-gh-review-{}-{}",
-                std::process::id(),
-                INDEX.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&root).unwrap();
-            let profile = Profile::new(&root, "work").unwrap();
-            let account = AccountId::new("github", "github.com", "42").unwrap();
-            let mut store = SqliteStore::open(profile.database()).unwrap();
-            let key = store.prepare_account_credential(&account).unwrap();
-            store.activate_account(&account).unwrap();
-            store.bind_repository("owner/repo", &account).unwrap();
-            let credentials = Arc::new(MemoryCredentials::default());
-            credentials.set(&key, "fixture-token").unwrap();
-            let gh_bin = root.join("fake-gh");
-            fs::write(&gh_bin, script).unwrap();
-            fs::set_permissions(&gh_bin, fs::Permissions::from_mode(0o755)).unwrap();
-            Self {
-                root,
-                profile,
-                account,
-                gh_bin,
-                credentials,
-            }
-        }
-
-        fn transport(&self) -> GhCliTransport {
-            GhCliTransport::new(self.profile.clone(), self.account.clone())
-                .unwrap()
-                .with_test_backend(self.gh_bin.clone(), self.credentials.clone())
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
-        }
-    }
 
     #[test]
     fn parses_review_requests_open_threads_and_mentions_from_graphql_node() {
@@ -1063,9 +953,118 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn syncs_github_inbox_and_preserves_items_on_partial_fetch() {
-        let script = r#"#!/bin/sh
+    mod unix_tests {
+        use std::collections::BTreeMap;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use forge_core::account::AccountId;
+        use forge_core::action::{ActionActors, ActionClass, ActionState, ActorRole, Grant};
+        use forge_core::review::ReviewDraft;
+        use forge_store::SqliteStore;
+        use forge_store::profile::Profile;
+
+        use super::*;
+        use crate::action::{ActionConditions, ActionPipeline, ActionRequest, ActionTransport};
+        use crate::credentials::CredentialStore;
+        use crate::review::{ReviewExecution, sync_review_inbox};
+
+        #[derive(Default)]
+        struct MemoryCredentials(Mutex<BTreeMap<String, String>>);
+
+        impl CredentialStore for MemoryCredentials {
+            fn get(&self, key: &str) -> Result<String, TransportError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .get(key)
+                    .cloned()
+                    .ok_or_else(|| TransportError::Failed("no test credential".into()))
+            }
+
+            fn set(&self, key: &str, token: &str) -> Result<(), TransportError> {
+                self.0.lock().unwrap().insert(key.into(), token.into());
+                Ok(())
+            }
+
+            fn delete(&self, key: &str) -> Result<(), TransportError> {
+                self.0.lock().unwrap().remove(key);
+                Ok(())
+            }
+        }
+
+        struct GrantOnlyTransport;
+
+        impl ActionTransport for GrantOnlyTransport {
+            fn read_revision(&self, _: &str, _: &str) -> Result<String, TransportError> {
+                unreachable!()
+            }
+
+            fn read_effect_applied(&self, _: &ActionPreview) -> Result<bool, TransportError> {
+                unreachable!()
+            }
+
+            fn send(&self, _: &ActionPreview, _: Dispatch<'_>) -> Result<String, TransportError> {
+                unreachable!()
+            }
+        }
+
+        struct Fixture {
+            root: PathBuf,
+            profile: Profile,
+            account: AccountId,
+            gh_bin: PathBuf,
+            credentials: Arc<MemoryCredentials>,
+        }
+
+        impl Fixture {
+            fn new(script: &str) -> Self {
+                static INDEX: AtomicUsize = AtomicUsize::new(0);
+                let root = std::env::temp_dir().join(format!(
+                    "sup-gh-review-{}-{}",
+                    std::process::id(),
+                    INDEX.fetch_add(1, Ordering::Relaxed)
+                ));
+                fs::create_dir_all(&root).unwrap();
+                let profile = Profile::new(&root, "work").unwrap();
+                let account = AccountId::new("github", "github.com", "42").unwrap();
+                let mut store = SqliteStore::open(profile.database()).unwrap();
+                let key = store.prepare_account_credential(&account).unwrap();
+                store.activate_account(&account).unwrap();
+                store.bind_repository("owner/repo", &account).unwrap();
+                let credentials = Arc::new(MemoryCredentials::default());
+                credentials.set(&key, "fixture-token").unwrap();
+                let gh_bin = root.join("fake-gh");
+                fs::write(&gh_bin, script).unwrap();
+                fs::set_permissions(&gh_bin, fs::Permissions::from_mode(0o755)).unwrap();
+                Self {
+                    root,
+                    profile,
+                    account,
+                    gh_bin,
+                    credentials,
+                }
+            }
+
+            fn transport(&self) -> GhCliTransport {
+                GhCliTransport::new(self.profile.clone(), self.account.clone())
+                    .unwrap()
+                    .with_test_backend(self.gh_bin.clone(), self.credentials.clone())
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+
+        #[test]
+        fn syncs_github_inbox_and_preserves_items_on_partial_fetch() {
+            let script = r#"#!/bin/sh
 if [ "$1" = "api" ] && [ "$2" = "--hostname" ] && [ "$4" = "user" ]; then
   echo '{"id":42,"login":"octocat"}'
   exit 0
@@ -1086,40 +1085,39 @@ case "$body" in
     ;;
 esac
 "#;
-        let fixture = Fixture::new(script);
-        let mut store = SqliteStore::open(fixture.profile.database()).unwrap();
-        let mut source = GhCliReviewInboxSource::new(fixture.transport());
-        let outcome = sync_review_inbox(&mut store, &mut source).unwrap();
-        assert_eq!(outcome.kind(), "complete");
-        let items = store.list_review_items().unwrap();
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[0].kind, ReviewItemKind::ReviewRequest);
-        assert_eq!(items[1].kind, ReviewItemKind::OpenThread);
-        assert_eq!(items[2].kind, ReviewItemKind::Mention);
+            let fixture = Fixture::new(script);
+            let mut store = SqliteStore::open(fixture.profile.database()).unwrap();
+            let mut source = GhCliReviewInboxSource::new(fixture.transport());
+            let outcome = sync_review_inbox(&mut store, &mut source).unwrap();
+            assert_eq!(outcome.kind(), "complete");
+            let items = store.list_review_items().unwrap();
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[0].kind, ReviewItemKind::ReviewRequest);
+            assert_eq!(items[1].kind, ReviewItemKind::OpenThread);
+            assert_eq!(items[2].kind, ReviewItemKind::Mention);
 
-        // Now simulate a failing GraphQL fetch; existing items must NOT be deleted.
-        let failing_script = r#"#!/bin/sh
+            // Now simulate a failing GraphQL fetch; existing items must NOT be deleted.
+            let failing_script = r#"#!/bin/sh
 if [ "$1" = "api" ] && [ "$2" = "--hostname" ] && [ "$4" = "user" ]; then
   echo '{"id":42,"login":"octocat"}'
   exit 0
 fi
 exit 1
 "#;
-        fs::write(&fixture.gh_bin, failing_script).unwrap();
-        let outcome = sync_review_inbox(&mut store, &mut source).unwrap();
-        assert_eq!(outcome.kind(), "partial");
-        assert_eq!(store.list_review_items().unwrap().len(), 3);
-    }
+            fs::write(&fixture.gh_bin, failing_script).unwrap();
+            let outcome = sync_review_inbox(&mut store, &mut source).unwrap();
+            assert_eq!(outcome.kind(), "partial");
+            assert_eq!(store.list_review_items().unwrap().len(), 3);
+        }
 
-    #[cfg(unix)]
-    #[test]
-    fn executes_all_five_review_actions_blocks_stale_draft_and_recovers_unconfirmed() {
-        let state_dir =
-            std::env::temp_dir().join(format!("sup-gh-review-state-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&state_dir);
-        fs::create_dir_all(&state_dir).unwrap();
-        let script = format!(
-            r#"#!/bin/sh
+        #[test]
+        fn executes_all_five_review_actions_blocks_stale_draft_and_recovers_unconfirmed() {
+            let state_dir =
+                std::env::temp_dir().join(format!("sup-gh-review-state-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&state_dir);
+            fs::create_dir_all(&state_dir).unwrap();
+            let script = format!(
+                r#"#!/bin/sh
 STATE="{state}"
 if [ "$1" = "api" ] && [ "$2" = "--hostname" ] && [ "$4" = "user" ]; then
   echo '{{"id":42,"login":"octocat"}}'
@@ -1203,132 +1201,133 @@ if [ "$METHOD" = "GET" ] && [ "$ENDPOINT" = "repos/owner/repo/pulls/42/reviews" 
 fi
 exit 1
 "#,
-            state = state_dir.display()
-        );
-        let fixture = Fixture::new(&script);
-        let transport = GhCliReviewTransport::new(fixture.transport());
-        let target = ReviewTarget {
-            source: transport.account().clone(),
-            repository: "owner/repo".into(),
-            change: "42".into(),
-        };
-        let mut store = SqliteStore::open(fixture.profile.database()).unwrap();
-        let all_actions = [
-            ReviewAction::Comment {
-                body: "hello review".into(),
-            },
-            ReviewAction::Reply {
-                thread: "PRRT_1".into(),
-                body: "reply text".into(),
-            },
-            ReviewAction::ResolveThread {
-                thread: "PRRT_1".into(),
-            },
-            ReviewAction::Approve,
-            ReviewAction::RequestChanges {
-                body: "please fix".into(),
-            },
-        ];
-        let grant_preview = all_actions[0]
-            .preview(&target, "sha-current", "grant-seed")
-            .unwrap();
-        ActionPipeline::new(&mut store, &GrantOnlyTransport)
-            .create_grant(
-                &Grant {
-                    id: "g1".into(),
-                    actor: "human".into(),
-                    repository: grant_preview.target.repository.clone(),
-                    max_class: ActionClass::A1,
-                    kinds: all_actions.iter().map(ReviewAction::kind).collect(),
-                    expires_at_ms: 1000,
-                    rate_limit_count: 20,
-                    rate_limit_window_ms: 1000,
-                    issued_by: "human".into(),
-                    issued_by_role: ActorRole::Human,
+                state = state_dir.display()
+            );
+            let fixture = Fixture::new(&script);
+            let transport = GhCliReviewTransport::new(fixture.transport());
+            let target = ReviewTarget {
+                source: transport.account().clone(),
+                repository: "owner/repo".into(),
+                change: "42".into(),
+            };
+            let mut store = SqliteStore::open(fixture.profile.database()).unwrap();
+            let all_actions = [
+                ReviewAction::Comment {
+                    body: "hello review".into(),
                 },
-                10,
-            )
-            .unwrap();
+                ReviewAction::Reply {
+                    thread: "PRRT_1".into(),
+                    body: "reply text".into(),
+                },
+                ReviewAction::ResolveThread {
+                    thread: "PRRT_1".into(),
+                },
+                ReviewAction::Approve,
+                ReviewAction::RequestChanges {
+                    body: "please fix".into(),
+                },
+            ];
+            let grant_preview = all_actions[0]
+                .preview(&target, "sha-current", "grant-seed")
+                .unwrap();
+            ActionPipeline::new(&mut store, &GrantOnlyTransport)
+                .create_grant(
+                    &Grant {
+                        id: "g1".into(),
+                        actor: "human".into(),
+                        repository: grant_preview.target.repository.clone(),
+                        max_class: ActionClass::A1,
+                        kinds: all_actions.iter().map(ReviewAction::kind).collect(),
+                        expires_at_ms: 1000,
+                        rate_limit_count: 20,
+                        rate_limit_window_ms: 1000,
+                        issued_by: "human".into(),
+                        issued_by_role: ActorRole::Human,
+                    },
+                    10,
+                )
+                .unwrap();
 
-        let conditions = |_: &ActionPreview| {
-            Ok(ActionConditions {
-                now_ms: 10,
-                permission_allowed: true,
-                policy_allowed: true,
-            })
-        };
-        let make_req = |preview: ActionPreview| ActionRequest {
-            id: preview.idempotency_key.clone(),
-            actors: ActionActors {
-                initiator: "human".into(),
-                executor: "test".into(),
-                agent: None,
-                account: preview.account.clone(),
-            },
-            preview,
-            grant_id: Some("g1".into()),
-            approval: None,
-        };
+            let conditions = |_: &ActionPreview| {
+                Ok(ActionConditions {
+                    now_ms: 10,
+                    permission_allowed: true,
+                    policy_allowed: true,
+                })
+            };
+            let make_req = |preview: ActionPreview| ActionRequest {
+                id: preview.idempotency_key.clone(),
+                actors: ActionActors {
+                    initiator: "human".into(),
+                    executor: "test".into(),
+                    agent: None,
+                    account: preview.account.clone(),
+                },
+                preview,
+                grant_id: Some("g1".into()),
+                approval: None,
+            };
 
-        // 1. Interrupted comment send -> Unconfirmed -> read-back confirms without duplicate post.
-        fs::write(state_dir.join("drop_first_comment"), b"1").unwrap();
-        let comment_req = make_req(
-            all_actions[0]
-                .preview(&target, "sha-current", "k-comment")
-                .unwrap(),
-        );
-        let comment_exec = ReviewExecution {
-            target: &target,
-            action: &all_actions[0],
-            draft_id: None,
-        };
-        let record = comment_exec
-            .execute(&mut store, &transport, &comment_req, conditions)
-            .unwrap();
-        assert_eq!(record.state, ActionState::Confirmed.as_str());
-
-        // 2. Execute remaining 4 review actions.
-        for (idx, action) in all_actions.iter().enumerate().skip(1) {
-            let req = make_req(
-                action
-                    .preview(&target, "sha-current", &format!("k-{idx}"))
+            // 1. Interrupted comment send -> Unconfirmed -> read-back confirms without duplicate post.
+            fs::write(state_dir.join("drop_first_comment"), b"1").unwrap();
+            let comment_req = make_req(
+                all_actions[0]
+                    .preview(&target, "sha-current", "k-comment")
                     .unwrap(),
             );
-            let record = ReviewExecution {
+            let comment_exec = ReviewExecution {
                 target: &target,
-                action,
+                action: &all_actions[0],
                 draft_id: None,
-            }
-            .execute(&mut store, &transport, &req, conditions)
-            .unwrap();
+            };
+            let record = comment_exec
+                .execute(&mut store, &transport, &comment_req, conditions)
+                .unwrap();
             assert_eq!(record.state, ActionState::Confirmed.as_str());
-        }
 
-        // 3. Stale draft is rejected before sending.
-        let stale_draft = ReviewDraft {
-            id: "d-stale".into(),
-            target: target.clone(),
-            revision: "sha-old".into(),
-            body: "hello review".into(),
-        };
-        store.save_review_draft(&stale_draft).unwrap();
-        let stale_req = make_req(
-            all_actions[0]
-                .preview_draft(&stale_draft, "k-stale")
-                .unwrap(),
-        );
-        let err = ReviewExecution {
-            target: &target,
-            action: &all_actions[0],
-            draft_id: Some("d-stale"),
-        }
-        .execute(&mut store, &transport, &stale_req, conditions)
-        .unwrap_err();
-        assert!(err.to_string().contains("stale review draft"));
+            // 2. Execute remaining 4 review actions.
+            for (idx, action) in all_actions.iter().enumerate().skip(1) {
+                let req = make_req(
+                    action
+                        .preview(&target, "sha-current", &format!("k-{idx}"))
+                        .unwrap(),
+                );
+                let record = ReviewExecution {
+                    target: &target,
+                    action,
+                    draft_id: None,
+                }
+                .execute(&mut store, &transport, &req, conditions)
+                .unwrap();
+                assert_eq!(record.state, ActionState::Confirmed.as_str());
+            }
 
-        // Verify each of the 5 actions only called POST/mutation once (no duplicates!).
-        let calls = fs::read_to_string(state_dir.join("calls.log")).unwrap();
-        assert_eq!(calls.lines().count(), 5);
-        let _ = fs::remove_dir_all(&state_dir);
+            // 3. Stale draft is rejected before sending.
+            let stale_draft = ReviewDraft {
+                id: "d-stale".into(),
+                target: target.clone(),
+                revision: "sha-old".into(),
+                body: "hello review".into(),
+            };
+            store.save_review_draft(&stale_draft).unwrap();
+            let stale_req = make_req(
+                all_actions[0]
+                    .preview_draft(&stale_draft, "k-stale")
+                    .unwrap(),
+            );
+            let err = ReviewExecution {
+                target: &target,
+                action: &all_actions[0],
+                draft_id: Some("d-stale"),
+            }
+            .execute(&mut store, &transport, &stale_req, conditions)
+            .unwrap_err();
+            assert!(err.to_string().contains("stale review draft"));
+
+            // Verify each of the 5 actions only called POST/mutation once (no duplicates!).
+            let calls = fs::read_to_string(state_dir.join("calls.log")).unwrap();
+            assert_eq!(calls.lines().count(), 5);
+            let _ = fs::remove_dir_all(&state_dir);
+        }
     }
 }
