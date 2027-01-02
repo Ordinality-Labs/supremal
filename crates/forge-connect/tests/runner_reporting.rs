@@ -7,6 +7,7 @@ use forge_connect::runner_report::{
     publish,
 };
 use forge_connect::{ForgejoHttpResponse, RateBudget, TransportError, parse_rfc3339_ms};
+use forge_core::account::AccountId;
 use forge_core::routing::TrustClass;
 use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult};
 use forge_store::SqliteStore;
@@ -1481,4 +1482,511 @@ fn rate_limit_headers_and_429_exhaust_budget_and_fail_fast_until_reset() {
     assert_eq!(budget.last_remaining(), Some(4_949));
     assert_eq!(budget.spent(), 2);
     assert!(transport_ok.0.is_empty());
+}
+
+#[test]
+fn github_session_isolates_different_jwts_and_rejects_invalid_jwt_on_warm_cache() {
+    let db = Db::new();
+    let mut store = db.open();
+    let origin = "https://api.github.com";
+    let dest = Destination::new(Host::GitHub, origin, "Org/RepoA").unwrap();
+    let check_1 = report_check("build", 1, Conclusion::Success, TrustClass::Trusted);
+    let check_2 = report_check("lint", 1, Conclusion::Success, TrustClass::Trusted);
+    let check_3 = report_check("test", 1, Conclusion::Success, TrustClass::Trusted);
+    let jwt_a = format!("fixture.jwt.{}", "app-a");
+    let jwt_b = format!("fixture.jwt.{}", "app-b");
+    let token_a = format!("fixture-install-token-{}", "app-a");
+    let token_b = format!("fixture-install-token-{}", "app-b");
+    let expires_at = "2027-01-01T01:00:00Z";
+    let summary = format!("tree={TREE} trust=trusted attempt=1");
+
+    let mut transport = Script(VecDeque::from([
+        // Caller A warms the cache with jwt_a
+        Exchange::new(
+            "GET",
+            format!("{origin}/app"),
+            format!("Bearer {jwt_a}"),
+            None,
+            200,
+            json!({"id": 42}),
+        ),
+        Exchange::new(
+            "POST",
+            format!("{origin}/app/installations/7/access_tokens"),
+            format!("Bearer {jwt_a}"),
+            Some(json!({"repositories": ["repoa"], "permissions": {"checks": "write"}})),
+            201,
+            json!({"token": token_a, "expires_at": expires_at}),
+        ),
+        Exchange::new(
+            "GET",
+            format!(
+                "{origin}/repos/org/repoa/commits/{SHA}/check-runs?filter=all&check_name=supremal%2Ftrusted%2Fbuild&per_page=100&page=1"
+            ),
+            format!("Bearer {token_a}"),
+            None,
+            200,
+            json!({"check_runs": []}),
+        ),
+        Exchange::new(
+            "POST",
+            format!("{origin}/repos/org/repoa/check-runs"),
+            format!("Bearer {token_a}"),
+            Some(json!({
+                "name": "supremal/trusted/build", "head_sha": SHA, "external_id": dest.stream_id(&check_1),
+                "status": "completed", "conclusion": "success", "details_url": LOGS,
+                "output": {"title": "Supremal runner result", "summary": summary},
+            })),
+            201,
+            json!({"id": 201}),
+        ),
+        // Caller B with a different JWT misses cache and mints its own token
+        Exchange::new(
+            "GET",
+            format!("{origin}/app"),
+            format!("Bearer {jwt_b}"),
+            None,
+            200,
+            json!({"id": 99}),
+        ),
+        Exchange::new(
+            "POST",
+            format!("{origin}/app/installations/7/access_tokens"),
+            format!("Bearer {jwt_b}"),
+            Some(json!({"repositories": ["repoa"], "permissions": {"checks": "write"}})),
+            201,
+            json!({"token": token_b, "expires_at": expires_at}),
+        ),
+        Exchange::new(
+            "GET",
+            format!(
+                "{origin}/repos/org/repoa/commits/{SHA}/check-runs?filter=all&check_name=supremal%2Ftrusted%2Flint&per_page=100&page=1"
+            ),
+            format!("Bearer {token_b}"),
+            None,
+            200,
+            json!({"check_runs": []}),
+        ),
+        Exchange::new(
+            "POST",
+            format!("{origin}/repos/org/repoa/check-runs"),
+            format!("Bearer {token_b}"),
+            Some(json!({
+                "name": "supremal/trusted/lint", "head_sha": SHA, "external_id": dest.stream_id(&check_2),
+                "status": "completed", "conclusion": "success", "details_url": LOGS,
+                "output": {"title": "Supremal runner result", "summary": summary},
+            })),
+            201,
+            json!({"id": 202}),
+        ),
+        // Unauthorized dummy ASCII JWT cannot reuse warm cache; hits /app and fails 401
+        Exchange::new(
+            "GET",
+            format!("{origin}/app"),
+            "Bearer dummy.expired.jwt",
+            None,
+            401,
+            json!({"message": "Bad credentials"}),
+        ),
+    ]));
+
+    let mut session = GitHubAppSession::new();
+    let mut budget = RateBudget::default_at(NOW_MS);
+
+    assert_eq!(
+        publish(
+            &mut store,
+            &mut transport,
+            &dest,
+            Authorization::GitHubApp {
+                installation_id: 7,
+                jwt: &jwt_a,
+            },
+            &check_1,
+            &mut session,
+            &mut budget,
+            NOW_MS
+        )
+        .unwrap(),
+        Outcome::Delivered
+    );
+    assert_eq!(session.len(), 1);
+
+    assert_eq!(
+        publish(
+            &mut store,
+            &mut transport,
+            &dest,
+            Authorization::GitHubApp {
+                installation_id: 7,
+                jwt: &jwt_b,
+            },
+            &check_2,
+            &mut session,
+            &mut budget,
+            NOW_MS + 1_000
+        )
+        .unwrap(),
+        Outcome::Delivered
+    );
+    assert_eq!(session.len(), 2);
+
+    // Invalid ASCII token is rejected without touching the warm cache or transport
+    let bad_ascii_err = publish(
+        &mut store,
+        &mut transport,
+        &dest,
+        Authorization::GitHubApp {
+            installation_id: 7,
+            jwt: "bad jwt with spaces",
+        },
+        &check_3,
+        &mut session,
+        &mut budget,
+        NOW_MS + 2_000,
+    )
+    .unwrap_err();
+    assert!(bad_ascii_err.to_string().contains("invalid credentials"));
+
+    // Dummy ASCII JWT misses cache and triggers a fresh /app request (which returns 401)
+    let unauthorized_err = publish(
+        &mut store,
+        &mut transport,
+        &dest,
+        Authorization::GitHubApp {
+            installation_id: 7,
+            jwt: "dummy.expired.jwt",
+        },
+        &check_3,
+        &mut session,
+        &mut budget,
+        NOW_MS + 3_000,
+    )
+    .unwrap_err();
+    assert!(unauthorized_err.to_string().contains("HTTP 401"));
+    assert!(transport.0.is_empty());
+}
+
+#[test]
+fn github_session_public_eviction_methods_force_fresh_mints() {
+    let db = Db::new();
+    let mut store = db.open();
+    let origin = "https://api.github.com";
+    let account_a = AccountId::new("github", "github.com", "101").unwrap();
+    let account_b = AccountId::new("github", "github.com", "202").unwrap();
+    let dest_a = Destination::new(Host::GitHub, origin, "Org/RepoA")
+        .unwrap()
+        .with_account(account_a.clone());
+    let dest_b = Destination::new(Host::GitHub, origin, "Org/RepoB")
+        .unwrap()
+        .with_account(account_b.clone());
+    let check_1 = report_check("c1", 1, Conclusion::Success, TrustClass::Trusted);
+    let check_2 = report_check("c2", 1, Conclusion::Success, TrustClass::Trusted);
+    let check_3 = report_check("c3", 1, Conclusion::Success, TrustClass::Trusted);
+    let check_4 = report_check("c4", 1, Conclusion::Success, TrustClass::Trusted);
+    let jwt = format!("fixture.jwt.{}", "eviction");
+    let bearer_jwt = format!("Bearer {jwt}");
+    let expires_at = "2027-01-01T01:00:00Z";
+    let summary = format!("tree={TREE} trust=trusted attempt=1");
+
+    let mint_and_deliver = |repo_slug: &str,
+                            repo_name: &str,
+                            check_name: &str,
+                            stream_id: String,
+                            token: &str,
+                            run_id: u64| {
+        let bearer_tok = format!("Bearer {token}");
+        vec![
+            Exchange::new(
+                "GET",
+                format!("{origin}/app"),
+                bearer_jwt.clone(),
+                None,
+                200,
+                json!({"id": 42}),
+            ),
+            Exchange::new(
+                "POST",
+                format!("{origin}/app/installations/7/access_tokens"),
+                bearer_jwt.clone(),
+                Some(json!({"repositories": [repo_name], "permissions": {"checks": "write"}})),
+                201,
+                json!({"token": token, "expires_at": expires_at}),
+            ),
+            Exchange::new(
+                "GET",
+                format!(
+                    "{origin}/repos/{repo_slug}/commits/{SHA}/check-runs?filter=all&check_name=supremal%2Ftrusted%2F{check_name}&per_page=100&page=1"
+                ),
+                bearer_tok.clone(),
+                None,
+                200,
+                json!({"check_runs": []}),
+            ),
+            Exchange::new(
+                "POST",
+                format!("{origin}/repos/{repo_slug}/check-runs"),
+                bearer_tok,
+                Some(json!({
+                    "name": format!("supremal/trusted/{check_name}"),
+                    "head_sha": SHA,
+                    "external_id": stream_id,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "details_url": LOGS,
+                    "output": {"title": "Supremal runner result", "summary": summary},
+                })),
+                201,
+                json!({"id": run_id}),
+            ),
+        ]
+    };
+
+    let deliver_cached = |repo_slug: &str,
+                          check_name: &str,
+                          stream_id: String,
+                          token: &str,
+                          run_id: u64| {
+        let bearer_tok = format!("Bearer {token}");
+        vec![
+            Exchange::new(
+                "GET",
+                format!(
+                    "{origin}/repos/{repo_slug}/commits/{SHA}/check-runs?filter=all&check_name=supremal%2Ftrusted%2F{check_name}&per_page=100&page=1"
+                ),
+                bearer_tok.clone(),
+                None,
+                200,
+                json!({"check_runs": []}),
+            ),
+            Exchange::new(
+                "POST",
+                format!("{origin}/repos/{repo_slug}/check-runs"),
+                bearer_tok,
+                Some(json!({
+                    "name": format!("supremal/trusted/{check_name}"),
+                    "head_sha": SHA,
+                    "external_id": stream_id,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "details_url": LOGS,
+                    "output": {"title": "Supremal runner result", "summary": summary},
+                })),
+                201,
+                json!({"id": run_id}),
+            ),
+        ]
+    };
+
+    let tok_a1 = format!("fixture-install-token-{}", "a1");
+    let tok_b1 = format!("fixture-install-token-{}", "b1");
+    let tok_a2 = format!("fixture-install-token-{}", "a2");
+    let tok_a3 = format!("fixture-install-token-{}", "a3");
+    let tok_b2 = format!("fixture-install-token-{}", "b2");
+
+    let mut exchanges = VecDeque::new();
+    // 1. Warm cache for account_a/repoa and account_b/repob
+    exchanges.extend(mint_and_deliver(
+        "org/repoa",
+        "repoa",
+        "c1",
+        dest_a.stream_id(&check_1),
+        &tok_a1,
+        301,
+    ));
+    exchanges.extend(mint_and_deliver(
+        "org/repob",
+        "repob",
+        "c1",
+        dest_b.stream_id(&check_1),
+        &tok_b1,
+        302,
+    ));
+    // 2. After invalidate_installation_repository(7, "Org/RepoA"), repoa remints while repob stays cached
+    exchanges.extend(mint_and_deliver(
+        "org/repoa",
+        "repoa",
+        "c2",
+        dest_a.stream_id(&check_2),
+        &tok_a2,
+        303,
+    ));
+    exchanges.extend(deliver_cached(
+        "org/repob",
+        "c2",
+        dest_b.stream_id(&check_2),
+        &tok_b1,
+        304,
+    ));
+    // 3. After invalidate_account(&account_a), account_a remints while account_b stays cached
+    exchanges.extend(mint_and_deliver(
+        "org/repoa",
+        "repoa",
+        "c3",
+        dest_a.stream_id(&check_3),
+        &tok_a3,
+        305,
+    ));
+    exchanges.extend(deliver_cached(
+        "org/repob",
+        "c3",
+        dest_b.stream_id(&check_3),
+        &tok_b1,
+        306,
+    ));
+    // 4. After clear(), account_b also remints
+    exchanges.extend(mint_and_deliver(
+        "org/repob",
+        "repob",
+        "c4",
+        dest_b.stream_id(&check_4),
+        &tok_b2,
+        307,
+    ));
+
+    let mut transport = Script(exchanges);
+    let mut session = GitHubAppSession::new();
+    let mut budget = RateBudget::default_at(NOW_MS);
+    let auth = || Authorization::GitHubApp {
+        installation_id: 7,
+        jwt: &jwt,
+    };
+
+    assert_eq!(
+        publish(
+            &mut store,
+            &mut transport,
+            &dest_a,
+            auth(),
+            &check_1,
+            &mut session,
+            &mut budget,
+            NOW_MS
+        )
+        .unwrap(),
+        Outcome::Delivered
+    );
+    assert_eq!(
+        publish(
+            &mut store,
+            &mut transport,
+            &dest_b,
+            auth(),
+            &check_1,
+            &mut session,
+            &mut budget,
+            NOW_MS + 1_000
+        )
+        .unwrap(),
+        Outcome::Delivered
+    );
+    assert_eq!(session.len(), 2);
+
+    session.invalidate_installation_repository(7, "Org/RepoA");
+    assert_eq!(session.len(), 1);
+    assert_eq!(
+        publish(
+            &mut store,
+            &mut transport,
+            &dest_a,
+            auth(),
+            &check_2,
+            &mut session,
+            &mut budget,
+            NOW_MS + 2_000
+        )
+        .unwrap(),
+        Outcome::Delivered
+    );
+    assert_eq!(
+        publish(
+            &mut store,
+            &mut transport,
+            &dest_b,
+            auth(),
+            &check_2,
+            &mut session,
+            &mut budget,
+            NOW_MS + 3_000
+        )
+        .unwrap(),
+        Outcome::Delivered
+    );
+
+    session.invalidate_account(&account_a);
+    assert_eq!(session.len(), 1);
+    assert_eq!(
+        publish(
+            &mut store,
+            &mut transport,
+            &dest_a,
+            auth(),
+            &check_3,
+            &mut session,
+            &mut budget,
+            NOW_MS + 4_000
+        )
+        .unwrap(),
+        Outcome::Delivered
+    );
+    assert_eq!(
+        publish(
+            &mut store,
+            &mut transport,
+            &dest_b,
+            auth(),
+            &check_3,
+            &mut session,
+            &mut budget,
+            NOW_MS + 5_000
+        )
+        .unwrap(),
+        Outcome::Delivered
+    );
+
+    session.clear();
+    assert!(session.is_empty());
+    assert_eq!(
+        publish(
+            &mut store,
+            &mut transport,
+            &dest_b,
+            auth(),
+            &check_4,
+            &mut session,
+            &mut budget,
+            NOW_MS + 6_000
+        )
+        .unwrap(),
+        Outcome::Delivered
+    );
+    assert!(transport.0.is_empty());
+}
+
+#[test]
+fn destination_with_account_scopes_stream_id_without_changing_unscoped_ids() {
+    let report = report_check("build", 1, Conclusion::Success, TrustClass::Trusted);
+    let unscoped = Destination::new(Host::GitHub, "https://api.github.com", "org/repo").unwrap();
+    let account_a = AccountId::new("github", "github.com", "101").unwrap();
+    let account_b = AccountId::new("github", "github.com", "202").unwrap();
+    let dest_a = Destination::new(Host::GitHub, "https://api.github.com", "org/repo")
+        .unwrap()
+        .with_account(account_a.clone());
+    let dest_b = Destination::new(Host::GitHub, "https://api.github.com", "org/repo")
+        .unwrap()
+        .with_account(account_b.clone());
+
+    assert_eq!(unscoped.account(), None);
+    assert_eq!(dest_a.account(), Some(&account_a));
+    assert_eq!(dest_b.account(), Some(&account_b));
+
+    let id_unscoped = unscoped.stream_id(&report);
+    let id_a = dest_a.stream_id(&report);
+    let id_b = dest_b.stream_id(&report);
+
+    assert_ne!(id_a, id_b);
+    assert_ne!(id_a, id_unscoped);
+    assert_ne!(id_b, id_unscoped);
+    // Repeated calls are deterministic
+    assert_eq!(id_a, dest_a.stream_id(&report));
 }

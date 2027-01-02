@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use forge_core::account::AccountId;
 use forge_core::runner_report::{Conclusion, RunnerReport};
 use forge_store::{SqliteStore, StoreError, runner_report::StartDelivery, sha256_hex};
 use serde_json::{Value, json};
@@ -27,6 +28,7 @@ pub struct Destination {
     origin: String,
     repository: String,
     source_ref: Option<String>,
+    account: Option<AccountId>,
 }
 
 /// A short-lived JWT supplied by the operator's GitHub App signer, not a PAT.
@@ -41,12 +43,59 @@ struct GitHubAppSessionKey {
     origin: String,
     installation_id: u64,
     repository: String,
+    jwt_sha256: String,
+    account: Option<AccountId>,
+}
+
+struct SecretString(String);
+
+impl SecretString {
+    fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn zeroize(&mut self) {
+        // SAFETY: Overwriting initialized UTF-8 bytes with ASCII NUL (`0u8`)
+        // preserves UTF-8 validity, and `clear()` resets the length to 0.
+        unsafe { zeroize_bytes(self.0.as_bytes_mut()) };
+        self.0.clear();
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("\"[REDACTED]\"")
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+fn zeroize_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned, mutable reference to an initialized `u8`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 struct CachedGitHubToken {
     app_id: u64,
-    token: String,
+    token: SecretString,
     expires_at_ms: i64,
+}
+
+impl Drop for CachedGitHubToken {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
 }
 
 /// In-memory cache of GitHub App identities and installation access tokens.
@@ -70,16 +119,55 @@ impl GitHubAppSession {
         Self::default()
     }
 
-    fn get(&self, key: &GitHubAppSessionKey, now_ms: i64) -> Option<(u64, &str)> {
-        let entry = self.tokens.get(key)?;
-        if now_ms < entry.expires_at_ms.saturating_sub(TOKEN_REFRESH_LEAD_MS) {
-            Some((entry.app_id, entry.token.as_str()))
-        } else {
-            None
-        }
+    pub fn len(&self) -> usize {
+        self.tokens.len()
     }
 
-    fn insert(&mut self, key: GitHubAppSessionKey, app_id: u64, token: String, expires_at_ms: i64) {
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+
+    /// Evicts cached tokens for the given GitHub App installation and repository.
+    pub fn invalidate_installation_repository(&mut self, installation_id: u64, repository: &str) {
+        let repository = repository.to_ascii_lowercase();
+        self.tokens.retain(|key, _| {
+            !(key.installation_id == installation_id && key.repository == repository)
+        });
+    }
+
+    /// Evicts all cached tokens bound to the given account.
+    pub fn invalidate_account(&mut self, account: &AccountId) {
+        self.tokens
+            .retain(|key, _| key.account.as_ref() != Some(account));
+    }
+
+    /// Evicts all cached tokens in this session.
+    pub fn clear(&mut self) {
+        self.tokens.clear();
+    }
+
+    fn get(&mut self, key: &GitHubAppSessionKey, now_ms: i64) -> Option<(u64, SecretString)> {
+        let expired = self.tokens.get(key).is_some_and(|entry| {
+            now_ms >= entry.expires_at_ms.saturating_sub(TOKEN_REFRESH_LEAD_MS)
+        });
+        if expired {
+            self.tokens.remove(key);
+            return None;
+        }
+        let entry = self.tokens.get(key)?;
+        Some((
+            entry.app_id,
+            SecretString::new(entry.token.as_str().to_owned()),
+        ))
+    }
+
+    fn insert(
+        &mut self,
+        key: GitHubAppSessionKey,
+        app_id: u64,
+        token: SecretString,
+        expires_at_ms: i64,
+    ) {
         self.tokens.insert(
             key,
             CachedGitHubToken {
@@ -186,6 +274,7 @@ impl Destination {
                 repository.into()
             },
             source_ref: None,
+            account: None,
         })
     }
 
@@ -202,6 +291,15 @@ impl Destination {
         Ok(self)
     }
 
+    pub fn with_account(mut self, account: AccountId) -> Self {
+        self.account = Some(account);
+        self
+    }
+
+    pub fn account(&self) -> Option<&AccountId> {
+        self.account.as_ref()
+    }
+
     pub fn stream_id(&self, report: &RunnerReport<'_>) -> String {
         let tested = report.result().tested;
         let host = match self.host {
@@ -209,14 +307,27 @@ impl Destination {
             Host::GitLab => "gitlab",
             Host::Forgejo => "forgejo",
         };
-        fingerprint(&[
-            host,
-            &self.origin,
-            &self.repository,
-            tested.commit,
-            tested.tree,
-            report.name(),
-        ])
+        if let Some(account) = &self.account {
+            let account = account.to_string();
+            fingerprint(&[
+                host,
+                &self.origin,
+                &self.repository,
+                tested.commit,
+                tested.tree,
+                report.name(),
+                &account,
+            ])
+        } else {
+            fingerprint(&[
+                host,
+                &self.origin,
+                &self.repository,
+                tested.commit,
+                tested.tree,
+                report.name(),
+            ])
+        }
     }
 }
 
@@ -324,16 +435,19 @@ fn send<T: Transport>(
                 origin: dest.origin.clone(),
                 installation_id,
                 repository: dest.repository.clone(),
+                jwt_sha256: sha256_hex(jwt.as_bytes()),
+                account: dest.account.clone(),
             };
             let mut used_cache = false;
             let (app_id, token) = if let Some((id, cached_token)) = session.get(&key, ctx.now_ms) {
                 used_cache = true;
-                (id, cached_token.to_owned())
+                (id, cached_token)
             } else {
                 mint_github_token(ctx, dest, installation_id, jwt, session, &key)
                     .map_err(ApiError::into_transport)?
             };
-            match deliver_github_check(ctx, dest, report, stream, &summary, app_id, &token) {
+            match deliver_github_check(ctx, dest, report, stream, &summary, app_id, token.as_str())
+            {
                 Ok(()) => Ok(()),
                 Err(ApiError::Unauthorized(_)) if used_cache => {
                     session.invalidate(&key);
@@ -347,7 +461,7 @@ fn send<T: Transport>(
                         stream,
                         &summary,
                         refreshed_app_id,
-                        &refreshed_token,
+                        refreshed_token.as_str(),
                     )
                     .map_err(ApiError::into_transport)
                 }
@@ -464,7 +578,7 @@ fn mint_github_token<T: Transport>(
     jwt: &str,
     session: &mut GitHubAppSession,
     key: &GitHubAppSessionKey,
-) -> Result<(u64, String), ApiError> {
+) -> Result<(u64, SecretString), ApiError> {
     let bearer = format!("Bearer {jwt}");
     let app = request_api(ctx, "GET", &format!("{}/app", dest.origin), &bearer, None)?;
     let app_id = app["id"]
@@ -496,11 +610,16 @@ fn mint_github_token<T: Transport>(
     if let Some(expires_at_ms) = expires_at_ms
         && ctx.now_ms < expires_at_ms.saturating_sub(TOKEN_REFRESH_LEAD_MS)
     {
-        session.insert(key.clone(), app_id, token.to_owned(), expires_at_ms);
+        session.insert(
+            key.clone(),
+            app_id,
+            SecretString::new(token.to_owned()),
+            expires_at_ms,
+        );
     } else {
         session.invalidate(key);
     }
-    Ok((app_id, token.to_owned()))
+    Ok((app_id, SecretString::new(token.to_owned())))
 }
 
 fn deliver_github_check<T: Transport>(
@@ -722,5 +841,41 @@ mod tests {
             let formatted = format_rfc3339_from_epoch_secs(epoch_secs);
             assert_eq!(parse_rfc3339_ms(&formatted), Some(epoch_secs * 1_000));
         }
+    }
+
+    #[test]
+    fn cached_token_zeroizes_buffer_and_redacts_debug() {
+        let material = format!("fixture-install-token-{}", "zeroize-check");
+        let len = material.len();
+        let mut cached = CachedGitHubToken {
+            app_id: 42,
+            token: SecretString::new(material),
+            expires_at_ms: 1_000_000,
+        };
+        assert_eq!(format!("{:?}", cached.token), "\"[REDACTED]\"");
+        let ptr = cached.token.0.as_ptr();
+        let cap = cached.token.0.capacity();
+        assert!(cap >= len);
+        cached.token.zeroize();
+        assert!(cached.token.0.is_empty());
+        // SAFETY: `cached.token.0` is still alive with the same allocation (`cap >= len`),
+        // and `zeroize()` initialized all `len` bytes to `0u8` via volatile writes.
+        let cleared = unsafe { std::slice::from_raw_parts(ptr, len) };
+        assert!(cleared.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn session_key_hashes_jwt_and_omits_raw_jwt_from_debug() {
+        let raw_jwt = format!("header.{}.signature", "caller-identity-payload");
+        let key = GitHubAppSessionKey {
+            origin: "https://api.github.com".into(),
+            installation_id: 7,
+            repository: "org/repo".into(),
+            jwt_sha256: sha256_hex(raw_jwt.as_bytes()),
+            account: AccountId::new("github", "github.com", "99"),
+        };
+        let rendered = format!("{key:?}");
+        assert!(!rendered.contains(&raw_jwt));
+        assert!(rendered.contains(&sha256_hex(raw_jwt.as_bytes())));
     }
 }
