@@ -848,3 +848,713 @@ fn emergency_stop_pauses_outgoing_mirrors_and_blocks_all_mirror_mutations() {
             .contains("automation is stopped")
     );
 }
+
+#[test]
+fn outgoing_namespace_conflict_splits_into_unblock_and_apply_actions() {
+    let dir = Sandbox::new();
+    dir.git(&["init", "--bare", "destination.git"]);
+    dir.git(&["init", "-b", "main", "work"]);
+    dir.git(&[
+        "-C",
+        "work",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    ]);
+    let head = human(
+        Command::new("git")
+            .current_dir(&dir.0)
+            .args(["-C", "work", "rev-parse", "HEAD"])
+            .output()
+            .unwrap(),
+        true,
+    )
+    .trim()
+    .to_owned();
+    json(
+        dir.sup(&[
+            "add",
+            "--repo",
+            "out",
+            "--direction",
+            "outgoing",
+            "--remote",
+            "destination.git",
+            "--path",
+            "local-out.git",
+            "--json",
+        ]),
+        true,
+    );
+    dir.git(&[
+        "-C",
+        "work",
+        "push",
+        "../local-out.git",
+        "main",
+        "HEAD:refs/heads/topic",
+    ]);
+    let db_path = dir.0.join("mirror.db");
+    save_mirror_grant(
+        &db_path,
+        "grant-ns",
+        "local-operator",
+        "out",
+        "push_mirror",
+        i64::MAX,
+    );
+    json(
+        dir.sup(&[
+            "sync",
+            "--repo",
+            "out",
+            "--grant-id",
+            "grant-ns",
+            "--idempotency-key",
+            "initial-sync",
+            "--json",
+        ]),
+        true,
+    );
+
+    // Replace refs/heads/topic with refs/heads/topic/child (namespace conflict).
+    dir.git(&[
+        "-C",
+        "local-out.git",
+        "update-ref",
+        "-d",
+        "refs/heads/topic",
+    ]);
+    dir.git(&[
+        "-C",
+        "local-out.git",
+        "update-ref",
+        "refs/heads/topic/child",
+        &head,
+    ]);
+
+    let synced = json(
+        dir.sup(&[
+            "sync",
+            "--repo",
+            "out",
+            "--grant-id",
+            "grant-ns",
+            "--idempotency-key",
+            "ns-sync",
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(synced["updated_refs"], 2);
+
+    let store = forge_store::SqliteStore::open_readonly(&db_path).unwrap();
+    let unblock = store
+        .get_action_by_idempotency_key("ns-sync:unblock")
+        .unwrap()
+        .expect("unblock action recorded");
+    let apply = store
+        .get_action_by_idempotency_key("ns-sync:apply")
+        .unwrap()
+        .expect("apply action recorded");
+    assert_eq!(unblock.state, "confirmed");
+    assert_eq!(apply.state, "confirmed");
+    assert!(
+        store
+            .get_action_by_idempotency_key("ns-sync")
+            .unwrap()
+            .is_none()
+    );
+    let remote_refs = store.mirror_remote_refs("out").unwrap();
+    assert!(!remote_refs.contains_key("refs/heads/topic"));
+    assert_eq!(remote_refs.get("refs/heads/topic/child"), Some(&head));
+}
+
+#[cfg(unix)]
+#[test]
+fn outgoing_namespace_conflict_batch2_failure_persists_intermediate_and_recovers_on_replay() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let dir = Sandbox::new();
+    dir.git(&["init", "--bare", "destination.git"]);
+    dir.git(&["init", "-b", "main", "work"]);
+    dir.git(&[
+        "-C",
+        "work",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    ]);
+    let head = human(
+        Command::new("git")
+            .current_dir(&dir.0)
+            .args(["-C", "work", "rev-parse", "HEAD"])
+            .output()
+            .unwrap(),
+        true,
+    )
+    .trim()
+    .to_owned();
+    json(
+        dir.sup(&[
+            "add",
+            "--repo",
+            "out",
+            "--direction",
+            "outgoing",
+            "--remote",
+            "destination.git",
+            "--path",
+            "local-out.git",
+            "--json",
+        ]),
+        true,
+    );
+    dir.git(&[
+        "-C",
+        "work",
+        "push",
+        "../local-out.git",
+        "main",
+        "HEAD:refs/heads/topic",
+    ]);
+    let db_path = dir.0.join("mirror.db");
+    save_mirror_grant(
+        &db_path,
+        "grant-ns-recover",
+        "local-operator",
+        "out",
+        "push_mirror",
+        i64::MAX,
+    );
+    json(
+        dir.sup(&[
+            "sync",
+            "--repo",
+            "out",
+            "--grant-id",
+            "grant-ns-recover",
+            "--json",
+        ]),
+        true,
+    );
+
+    // Replace refs/heads/topic with refs/heads/topic/child (namespace conflict).
+    dir.git(&[
+        "-C",
+        "local-out.git",
+        "update-ref",
+        "-d",
+        "refs/heads/topic",
+    ]);
+    dir.git(&[
+        "-C",
+        "local-out.git",
+        "update-ref",
+        "refs/heads/topic/child",
+        &head,
+    ]);
+
+    // Install a pre-receive hook that allows batch 1 (deleting refs/heads/topic),
+    // and signals + blocks on batch 2 (creating refs/heads/topic/child) so we can kill it mid-flight.
+    let sentinel = dir.0.join("batch2-started");
+    let hook = dir.0.join("destination.git/hooks/pre-receive");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nwhile read old new ref; do\n  if [ \"$ref\" = \"refs/heads/topic/child\" ]; then\n    touch '{}'\n    sleep 30\n    exit 1\n  fi\ndone\nexit 0\n",
+            sentinel.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_DATA_DIR")
+        .args([
+            "mirror",
+            "sync",
+            "--db",
+            "mirror.db",
+            "--repo",
+            "out",
+            "--grant-id",
+            "grant-ns-recover",
+            "--idempotency-key",
+            "ns-recover",
+            "--json",
+        ])
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sentinel.exists() {
+        assert!(Instant::now() < deadline, "batch 2 hook never started");
+        std::thread::park_timeout(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // Batch 1 is Confirmed and intermediate_refs is persisted; batch 2 was killed mid-Sending.
+    let store = forge_store::SqliteStore::open_readonly(&db_path).unwrap();
+    let unblock = store
+        .get_action_by_idempotency_key("ns-recover:unblock")
+        .unwrap()
+        .expect("unblock action recorded");
+    assert_eq!(unblock.state, "confirmed");
+    let apply = store
+        .get_action_by_idempotency_key("ns-recover:apply")
+        .unwrap()
+        .expect("apply action recorded");
+    assert_eq!(apply.state, "sending");
+    let intermediate = store.mirror_remote_refs("out").unwrap();
+    assert!(!intermediate.contains_key("refs/heads/topic"));
+    assert!(!intermediate.contains_key("refs/heads/topic/child"));
+    assert_eq!(intermediate.get("refs/heads/main"), Some(&head));
+    drop(store);
+
+    // Remove the hook and replay with the same --idempotency-key.
+    fs::remove_file(&hook).unwrap();
+    let recovered = json(
+        dir.sup(&[
+            "sync",
+            "--repo",
+            "out",
+            "--grant-id",
+            "grant-ns-recover",
+            "--idempotency-key",
+            "ns-recover",
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(recovered["updated_refs"], 1);
+
+    let store = forge_store::SqliteStore::open_readonly(&db_path).unwrap();
+    assert_eq!(
+        store
+            .get_action_by_idempotency_key("ns-recover:unblock")
+            .unwrap()
+            .unwrap()
+            .state,
+        "confirmed"
+    );
+    assert_eq!(
+        store
+            .get_action_by_idempotency_key("ns-recover:apply")
+            .unwrap()
+            .unwrap()
+            .state,
+        "confirmed"
+    );
+    let final_refs = store.mirror_remote_refs("out").unwrap();
+    assert_eq!(final_refs.get("refs/heads/topic/child"), Some(&head));
+    assert_eq!(final_refs.get("refs/heads/main"), Some(&head));
+}
+
+#[test]
+fn outgoing_replay_after_landed_push_reconciles_remote_refs_without_intent_mismatch() {
+    use forge_connect::action::{MirrorActionTransport, refs_digest};
+    use forge_core::mirror::Refs;
+    use forge_store::{NewAction, NewActionLogEntry, SqliteStore};
+
+    let dir = Sandbox::new();
+    dir.git(&["init", "--bare", "destination.git"]);
+    dir.git(&["init", "-b", "main", "work"]);
+    dir.git(&[
+        "-C",
+        "work",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    ]);
+    let head = human(
+        Command::new("git")
+            .current_dir(&dir.0)
+            .args(["-C", "work", "rev-parse", "HEAD"])
+            .output()
+            .unwrap(),
+        true,
+    )
+    .trim()
+    .to_owned();
+    let add = json(
+        dir.sup(&[
+            "add",
+            "--repo",
+            "out",
+            "--direction",
+            "outgoing",
+            "--remote",
+            "destination.git",
+            "--path",
+            "local-out.git",
+            "--json",
+        ]),
+        true,
+    );
+    let remote = add["remote"].as_str().unwrap().to_owned();
+    dir.git(&["-C", "work", "push", "../local-out.git", "main"]);
+    // Simulate push already landing on destination before local mirror_remote_refs updated.
+    dir.git(&["-C", "work", "push", "../destination.git", "main"]);
+
+    let db_path = dir.0.join("mirror.db");
+    save_mirror_grant(
+        &db_path,
+        "grant-replay",
+        "local-operator",
+        "out",
+        "push_mirror",
+        i64::MAX,
+    );
+
+    let mut desired = Refs::new();
+    desired.insert("refs/heads/main".to_owned(), head.clone());
+    let pre_digest = refs_digest(&Refs::new());
+    let desired_digest = refs_digest(&desired);
+    let key = "explicit-replay-key";
+    let action_id = MirrorActionTransport::action_id_for_key(key);
+    let effect = format!("push 1 refs to {remote} (refs_sha256={desired_digest})");
+    let payload = serde_json::json!({
+        "kind": "push_mirror",
+        "class": "A2",
+        "repository": "out",
+        "subject": format!("mirror:{remote}"),
+        "expected_revision": pre_digest,
+        "effect": effect,
+        "cost": "remote mirror ref update (no monetary cost)",
+        "account": "local:mirror:operator",
+        "actor_account": "local:mirror:operator",
+        "initiator": "local-operator",
+        "agent": Value::Null,
+        "executor": "sup-mirror-cli",
+        "approval": Value::Null,
+    })
+    .to_string();
+
+    let mut store = SqliteStore::open(&db_path).unwrap();
+    store
+        .record_action_with_log(
+            &NewAction {
+                id: action_id.clone(),
+                idempotency_key: key.to_owned(),
+                action_class: "A2".to_owned(),
+                state: "unconfirmed".to_owned(),
+                actor: "local-operator".to_owned(),
+                account: "local:mirror:operator".to_owned(),
+                grant_id: Some("grant-replay".to_owned()),
+                payload,
+                outcome: None,
+                created_at_ms: 100,
+                updated_at_ms: 100,
+            },
+            &NewActionLogEntry {
+                action_id: action_id.clone(),
+                idempotency_key: key.to_owned(),
+                event_kind: "unconfirmed".to_owned(),
+                state: "unconfirmed".to_owned(),
+                initiator: "local-operator".to_owned(),
+                agent: None,
+                executor: "sup-mirror-cli".to_owned(),
+                account: "local:mirror:operator".to_owned(),
+                grant_id: Some("grant-replay".to_owned()),
+                detail: "simulated crash after push landed".to_owned(),
+                created_at_ms: 100,
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    // Replay with the same --idempotency-key must confirm and reconcile mirror_remote_refs.
+    let replayed = json(
+        dir.sup(&[
+            "sync",
+            "--repo",
+            "out",
+            "--grant-id",
+            "grant-replay",
+            "--idempotency-key",
+            key,
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(replayed["action_id"], action_id);
+
+    let store = SqliteStore::open_readonly(&db_path).unwrap();
+    assert_eq!(
+        store
+            .get_action_by_idempotency_key(key)
+            .unwrap()
+            .unwrap()
+            .state,
+        "confirmed"
+    );
+    assert_eq!(store.mirror_remote_refs("out").unwrap(), desired);
+    drop(store);
+
+    // Reusing the same key for a different local commit must still fail with intent mismatch.
+    dir.git(&[
+        "-C",
+        "work",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "second",
+    ]);
+    dir.git(&["-C", "work", "push", "../local-out.git", "main"]);
+    let mismatch = json(
+        dir.sup(&[
+            "sync",
+            "--repo",
+            "out",
+            "--grant-id",
+            "grant-replay",
+            "--idempotency-key",
+            key,
+            "--json",
+        ]),
+        false,
+    );
+    assert!(
+        mismatch["error"]
+            .as_str()
+            .unwrap()
+            .contains("different intent"),
+        "expected intent mismatch error, got: {mismatch}"
+    );
+}
+
+#[test]
+fn outgoing_noop_skips_action_pipeline_and_preserves_grant_rate_limit() {
+    let dir = Sandbox::new();
+    dir.git(&["init", "--bare", "destination.git"]);
+    dir.git(&["init", "-b", "main", "work"]);
+    dir.git(&[
+        "-C",
+        "work",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    ]);
+    json(
+        dir.sup(&[
+            "add",
+            "--repo",
+            "out",
+            "--direction",
+            "outgoing",
+            "--remote",
+            "destination.git",
+            "--path",
+            "local-out.git",
+            "--json",
+        ]),
+        true,
+    );
+    dir.git(&["-C", "work", "push", "../local-out.git", "main"]);
+    let db_path = dir.0.join("mirror.db");
+    save_mirror_grant(
+        &db_path,
+        "grant-noop",
+        "local-operator",
+        "out",
+        "push_mirror",
+        i64::MAX,
+    );
+    let first = json(
+        dir.sup(&[
+            "sync",
+            "--repo",
+            "out",
+            "--grant-id",
+            "grant-noop",
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(first["updated_refs"], 1);
+
+    let store = forge_store::SqliteStore::open_readonly(&db_path).unwrap();
+    assert_eq!(store.list_actions().unwrap().len(), 1);
+    assert_eq!(store.count_grant_actions_since("grant-noop", 0).unwrap(), 1);
+    drop(store);
+
+    // Repeated sync when remote is already up to date must skip ActionPipeline.
+    let second = json(
+        dir.sup(&[
+            "sync",
+            "--repo",
+            "out",
+            "--grant-id",
+            "grant-noop",
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(second["updated_refs"], 0);
+
+    let store = forge_store::SqliteStore::open_readonly(&db_path).unwrap();
+    assert_eq!(store.list_actions().unwrap().len(), 1);
+    assert_eq!(store.count_grant_actions_since("grant-noop", 0).unwrap(), 1);
+}
+
+#[test]
+fn stopped_outgoing_sync_isolates_audit_key_and_allows_retry_after_resume() {
+    let dir = Sandbox::new();
+    dir.git(&["init", "--bare", "destination.git"]);
+    dir.git(&["init", "-b", "main", "work"]);
+    dir.git(&[
+        "-C",
+        "work",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    ]);
+    json(
+        dir.sup(&[
+            "add",
+            "--repo",
+            "out",
+            "--direction",
+            "outgoing",
+            "--remote",
+            "destination.git",
+            "--path",
+            "local-out.git",
+            "--json",
+        ]),
+        true,
+    );
+    dir.git(&["-C", "work", "push", "../local-out.git", "main"]);
+    let db_path = dir.0.join("mirror.db");
+    save_mirror_grant(
+        &db_path,
+        "grant-stop-retry",
+        "local-operator",
+        "out",
+        "push_mirror",
+        i64::MAX,
+    );
+
+    let stop_out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env("SUP_STORE_PATH", &db_path)
+        .args(["stop", "--reason", "drill"])
+        .output()
+        .unwrap();
+    assert!(stop_out.status.success());
+
+    let blocked = json(
+        dir.sup(&[
+            "sync",
+            "--repo",
+            "out",
+            "--grant-id",
+            "grant-stop-retry",
+            "--idempotency-key",
+            "retry-after-resume",
+            "--json",
+        ]),
+        false,
+    );
+    assert!(
+        blocked["error"]
+            .as_str()
+            .unwrap()
+            .contains("automation is stopped")
+    );
+
+    let store = forge_store::SqliteStore::open_readonly(&db_path).unwrap();
+    assert!(
+        store
+            .get_action_by_idempotency_key("retry-after-resume")
+            .unwrap()
+            .is_none(),
+        "caller idempotency key must not be poisoned by stopped-automation refusal"
+    );
+    let stopped_audit = store
+        .list_actions()
+        .unwrap()
+        .into_iter()
+        .find(|action| action.idempotency_key.starts_with("push-mirror-stopped:"))
+        .expect("stopped refusal recorded under separate audit key");
+    assert_eq!(stopped_audit.state, "refused");
+    let audit_log = store.list_action_log(&stopped_audit.id).unwrap();
+    assert!(audit_log.iter().any(|entry| {
+        entry.entry.event_kind == "automation_stopped"
+            && entry.entry.detail.contains("retry-after-resume")
+    }));
+    drop(store);
+
+    // Resume automation, re-issue grant, and retry the exact same --idempotency-key.
+    let mut store = forge_store::SqliteStore::open(&db_path).unwrap();
+    store
+        .resume_automation(forge_core::action::ActorRole::Human)
+        .unwrap();
+    drop(store);
+    save_mirror_grant(
+        &db_path,
+        "grant-stop-retry",
+        "local-operator",
+        "out",
+        "push_mirror",
+        i64::MAX,
+    );
+
+    let retried = json(
+        dir.sup(&[
+            "sync",
+            "--repo",
+            "out",
+            "--grant-id",
+            "grant-stop-retry",
+            "--idempotency-key",
+            "retry-after-resume",
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(retried["updated_refs"], 1);
+
+    let store = forge_store::SqliteStore::open_readonly(&db_path).unwrap();
+    assert_eq!(
+        store
+            .get_action_by_idempotency_key("retry-after-resume")
+            .unwrap()
+            .unwrap()
+            .state,
+        "confirmed"
+    );
+}

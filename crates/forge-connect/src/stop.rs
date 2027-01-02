@@ -130,13 +130,7 @@ fn read_mirror_effect(preview: &ActionPreview, db_path: &Path) -> Result<ReadBac
         forge_git::mirror::read_outgoing_remote_refs(Path::new(&mirror.local_path), destination)
             .map_err(|_| unknown())?;
     let actual_digest = refs_digest(&actual);
-    if actual_digest == desired_digest {
-        Ok(ReadBack::from(true))
-    } else if actual_digest == preview.expected_revision {
-        Ok(ReadBack::from(false))
-    } else {
-        Err(unknown())
-    }
+    observed_effect(actual_digest == desired_digest)
 }
 
 fn read_queue_effect(

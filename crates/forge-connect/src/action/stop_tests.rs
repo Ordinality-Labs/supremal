@@ -204,15 +204,16 @@ fn stop_terminates_in_flight_mirror_push_records_unconfirmed_and_runs_read_back(
     assert!(states.contains(&"unconfirmed"));
     drop(store);
 
-    // Now that the push process exited and writer is closed, stop read-back verifies
-    // the remote still has the pre-push refs and settles the action as not_sent.
+    // Even after the push process exited and writer is closed, observing pre-push refs
+    // cannot rule out a remote git-receive-pack still applying the push, so stop read-back
+    // settles the action as unknown rather than not_sent.
     let second_report = stop_all_automation(&db_path, 300, "emergency halt").unwrap();
     let settled = second_report
         .actions
         .iter()
         .find(|a| a.id == action_id)
         .expect("action present in stop report");
-    assert_eq!(settled.outcome, StopActionOutcome::NotSent);
+    assert_eq!(settled.outcome, StopActionOutcome::Unknown);
 
     // Verify confirmed read-back when remote actually matches desired refs.
     fs::remove_file(&hook).unwrap();

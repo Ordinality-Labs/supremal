@@ -458,6 +458,61 @@ impl OutgoingPlan {
         self.unblock.is_empty() && self.remaining.is_empty()
     }
 
+    /// Split a multi-batch plan into at most two sequential single-batch plans:
+    /// batch 1 deletes namespace-conflicting `unblock` refs (target = `intermediate_refs`),
+    /// batch 2 applies `remaining` refs from `intermediate_refs` to `desired`.
+    pub fn into_single_batch_plans(self) -> Vec<Self> {
+        if !self.conflicts.is_empty() || self.unblock.is_empty() || self.remaining.is_empty() {
+            return vec![self];
+        }
+        let mut intermediate = self.actual.clone();
+        for name in &self.unblock {
+            intermediate.remove(name);
+        }
+        let unblock_len = self.unblock.len();
+        let remaining_len = self.remaining.len();
+        let unblock_plan = Self {
+            remote: self.remote.clone(),
+            actual: self.actual,
+            desired: intermediate.clone(),
+            unblock: self.unblock,
+            remaining: Vec::new(),
+            conflicts: Vec::new(),
+            updated_refs: unblock_len,
+            source_commit_at_ms: self.source_commit_at_ms,
+        };
+        let remaining_plan = Self {
+            remote: self.remote,
+            actual: intermediate,
+            desired: self.desired,
+            unblock: Vec::new(),
+            remaining: self.remaining,
+            conflicts: Vec::new(),
+            updated_refs: remaining_len,
+            source_commit_at_ms: self.source_commit_at_ms,
+        };
+        vec![unblock_plan, remaining_plan]
+    }
+
+    /// Build a read-back-only plan for recovering an already-landed batch.
+    pub fn for_read_back(
+        remote: String,
+        actual: Refs,
+        desired: Refs,
+        source_commit_at_ms: Option<i64>,
+    ) -> Self {
+        Self {
+            remote,
+            actual,
+            desired,
+            unblock: Vec::new(),
+            remaining: Vec::new(),
+            conflicts: Vec::new(),
+            updated_refs: 0,
+            source_commit_at_ms,
+        }
+    }
+
     pub fn into_summary(self) -> SyncSummary {
         SyncSummary {
             updated_refs: self.updated_refs,
