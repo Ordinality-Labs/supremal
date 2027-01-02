@@ -702,7 +702,11 @@ fn hosted_repository_write_policy_and_audit_api() {
             AuditOutcome::Refused,
             WritePath::GitPush,
             "refs/heads/main",
-            "force push blocked with token ghp_123456789012345678901234567890123456",
+            concat!(
+                "force push blocked with token ",
+                "ghp_",
+                "123456789012345678901234567890123456"
+            ),
         ),
         (
             AuditOutcome::Overridden,
@@ -742,7 +746,7 @@ fn hosted_repository_write_policy_and_audit_api() {
     assert_eq!(page1["data"]["items"][0]["outcome"], "allowed");
     assert_eq!(page1["data"]["items"][1]["outcome"], "refused");
     let refused_detail = page1["data"]["items"][1]["detail"].as_str().unwrap();
-    assert!(!refused_detail.contains("ghp_123456789012345678901234567890123456"));
+    assert!(!refused_detail.contains(concat!("ghp_", "123456789012345678901234567890123456")));
     let cursor = page1["data"]["next_cursor"].as_str().unwrap();
 
     let (status, page2) = call(

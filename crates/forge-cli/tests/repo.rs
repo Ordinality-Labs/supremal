@@ -222,7 +222,11 @@ fn repository_policy_and_audit_cli_commands() {
             AuditOutcome::Refused,
             WritePath::GitPush,
             "refs/heads/main",
-            "blocked force push with ghp_123456789012345678901234567890123456",
+            concat!(
+                "blocked force push with ",
+                "ghp_",
+                "123456789012345678901234567890123456"
+            ),
         ),
         (
             AuditOutcome::Overridden,
@@ -278,7 +282,7 @@ fn repository_policy_and_audit_cli_commands() {
         !filtered["items"][0]["detail"]
             .as_str()
             .unwrap()
-            .contains("ghp_123456789012345678901234567890123456")
+            .contains(concat!("ghp_", "123456789012345678901234567890123456"))
     );
 
     let (ok, stdout, _) = run_text(&["audit", "local/Alpha", "--outcome", "overridden"]);

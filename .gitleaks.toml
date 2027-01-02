@@ -17,3 +17,18 @@ regexes = [
   '''^55cc8345863c7cc4c66a329aec7e433d2d1c52a9$''',
   '''^9f7340860df7cdfaba9f643d21e26ff0024a5e77$''',
 ]
+
+[[rules]]
+id = "github-pat"
+
+[[rules.allowlists]]
+description = "Synthetic GitHub PAT test fixture in PR #415 history before switching to concat!"
+condition = "AND"
+commits = ["b449eaec547640f3fd315e0ec3cefe785477d3a1"]
+paths = [
+  '''^crates/forge-cli/tests/repo\.rs$''',
+  '''^crates/forge-server/src/api/tests\.rs$''',
+]
+regexes = [
+  '''^ghp_(?:1234567890){3}123456$''',
+]
