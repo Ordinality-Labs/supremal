@@ -37,6 +37,18 @@ impl SqliteStore {
         Ok(query.query_map([], read)?.collect::<Result<_, _>>()?)
     }
 
+    pub fn active_credential_count(&self) -> Result<usize, StoreError> {
+        if self.schema_version()? < 12 {
+            return Ok(0);
+        }
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM credential_refs WHERE status = 'active'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
     pub fn credential_ref(&self, id: &str) -> Result<Option<CredentialRef>, StoreError> {
         Ok(self
             .conn

@@ -315,13 +315,16 @@ fn reply(
         Next => views::next(page.map(|page| page.limit)),
         Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
         Incidents => views::incidents(),
-        Doctor => views::doctor(
-            SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
-            Ok(&state.storage),
-            forge_store::backup::BackupState::load_optional(&StorageConfig::data_root(Some(
-                &state.db,
-            ))),
-        ),
+        Doctor => {
+            let data_root = StorageConfig::data_root(Some(&state.db));
+            let workspace = views::inspect_workspace(&state.db, &data_root);
+            views::doctor(
+                SqliteStore::open_readonly(&state.db).and_then(|s| s.queue_pause_warnings()),
+                Ok(&state.storage),
+                forge_store::backup::BackupState::load_optional(&data_root),
+                &workspace,
+            )
+        }
         Landing => views::landing_report(),
         OpenApi => openapi_document(),
         Claims => {

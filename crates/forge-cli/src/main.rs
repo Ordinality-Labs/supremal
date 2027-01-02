@@ -12,6 +12,7 @@ mod classify;
 mod diff;
 mod export;
 mod fixture;
+mod init;
 mod mirror;
 mod packet;
 mod profile;
@@ -62,6 +63,7 @@ fn main() -> ExitCode {
         "budget" => return budget::run(&args[1..]),
         "classify" => return classify::run(&args[1..]),
         "fixture" => return fixture::run(&args[1..]),
+        "init" => return init::run(&args[1..]),
         "mirror" => return mirror::run(&args[1..]),
         "profile" => return profile::run(&args[1..]),
         "stop" => return stop::run(&args[1..]),
@@ -224,7 +226,7 @@ fn main() -> ExitCode {
         i += 1;
     }
 
-    if matches!(command, "init" | "trunk" | "next" | "incident")
+    if matches!(command, "trunk" | "next" | "incident")
         || (command == "why" && !positional.is_empty())
         || (command == "suggest" && positional == ["order"])
         || (command == "report" && positional == ["landing"])
@@ -233,7 +235,6 @@ fn main() -> ExitCode {
     }
 
     match command {
-        "init" => cmd_init(json),
         "trunk" => cmd_trunk(json, fail_on_broken),
         "next" => cmd_next(json, limit),
         "why" if events.is_some() || html.is_some() => why::run(json, &positional, events, html),
@@ -282,19 +283,6 @@ fn warn_on_startup_pause() {
 
 fn emit_json(command: &str, ok: bool, data_json: &str) {
     println!(r#"{{"schema":"{SCHEMA}","command":"{command}","ok":{ok},"data":{data_json}}}"#);
-}
-
-fn cmd_init(json: bool) -> ExitCode {
-    if json {
-        emit_json(
-            "init",
-            true,
-            r#"{"status":"ready","store":"sqlite","telemetry":false}"#,
-        );
-    } else {
-        println!("Supremal initialized (local SQLite store, telemetry disabled).");
-    }
-    ExitCode::from(EXIT_OK)
 }
 
 fn cmd_trunk(json: bool, fail_on_broken: bool) -> ExitCode {
@@ -371,10 +359,18 @@ fn cmd_incident(json: bool) -> ExitCode {
 }
 
 fn cmd_doctor(json: bool) -> ExitCode {
-    let data_root = StorageConfig::data_root(SqliteStore::configured_path().as_deref());
+    let configured = SqliteStore::configured_path();
+    let data_root = StorageConfig::data_root(configured.as_deref());
+    let store_path = configured.unwrap_or_else(|| data_root.join("supremal.db"));
     let config = StorageConfig::load(&data_root);
     let backup = forge_store::backup::BackupState::load_optional(&data_root);
-    let response = views::doctor(forge_store::queue_pause_warnings(), config.as_ref(), backup);
+    let workspace = views::inspect_workspace(&store_path, &data_root);
+    let response = views::doctor(
+        forge_store::queue_pause_warnings(),
+        config.as_ref(),
+        backup,
+        &workspace,
+    );
     if json {
         println!("{response}");
     } else {

@@ -3,6 +3,32 @@
 Supremal is a local-first software forge that gets finished changes onto a working trunk quickly.
 The single-machine core is open source under [Apache-2.0](LICENSE). Team and hosted features are paid offerings under Supremal's open-core model.
 
+## First-run setup
+
+Initialize a local workspace store before running commands that record local state:
+
+```sh
+sup init
+sup doctor
+```
+
+`sup init` creates and migrates `.supremal/supremal.db` offline with telemetry disabled,
+and is safe to run again on an already-initialized workspace. Pass `--store PATH`
+(or set `SUP_STORE_PATH`) to initialize a database at a custom path, `--repo OWNER/NAME`
+to register a local repository during setup, or `--json` for machine-readable output.
+
+`sup doctor` inspects the local store, configured repositories, storage roles, backups,
+and any connected accounts offline without making network requests.
+
+When you are ready to connect a remote forge account, choose the flow that matches your setup:
+
+- Use **`sup auth`** for direct OAuth sign-in (GitHub, GitLab, or Forgejo) stored as
+  identity credentials (`credential_refs`) in the local SQLite store with no `gh` CLI dependency.
+- Use **`sup profile`** to import existing `gh` CLI sessions into isolated per-profile
+  databases and repository caches under `SUP_DATA_DIR/profiles/`.
+
+`sup auth` and `sup profile` keep their credentials and caches strictly separate.
+
 ## Rehearse open changes
 
 `sup rehearse --repo .` checks unmerged local branch heads that share history with
@@ -206,7 +232,8 @@ failure can suggest a rerun; a repeatable failure never does.
 
 ## Sign in directly
 
-`sup auth login` uses a public OAuth client you register with the provider.
+Use `sup auth` when you want direct OAuth identity sign-in without relying on `gh` CLI
+profiles. `sup auth login` uses a public OAuth client you register with the provider.
 For GitHub, use a dedicated OAuth App with device flow enabled. For GitLab
 17.9 or later, use a non-confidential app with the device grant enabled and
 allow `read_user`. For Forgejo 15 or later, register a public client with
@@ -232,7 +259,9 @@ on the host to revoke its tokens there.
 
 ## Keep remote accounts in separate profiles
 
-Use a distinct name such as `work` or `personal` for each profile. Profiles
+Use `sup profile` when you want to import existing `gh` CLI sessions and bind
+repositories into isolated per-profile caches (separate from direct `sup auth`
+OAuth credentials). Use a distinct name such as `work` or `personal` for each profile. Profiles
 live under `SUP_DATA_DIR` (default `.supremal`) and do not share account
 bindings or repository caches. The commands that work on a local clone still
 require no account.

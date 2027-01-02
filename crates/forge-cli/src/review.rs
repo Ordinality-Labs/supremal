@@ -103,6 +103,13 @@ impl Options {
         let store = if matches!(self.command, Command::Save | Command::Delete) {
             SqliteStore::open(&self.path)?
         } else {
+            if !self.path.try_exists()? {
+                return Ok(match self.command {
+                    Command::Inbox | Command::List => (EXIT_OK, json!({"items": []})),
+                    Command::Check => (EXIT_FAILED, json!({"error": "unknown review draft"})),
+                    Command::Save | Command::Delete => unreachable!(),
+                });
+            }
             SqliteStore::open_readonly(&self.path)?
         };
         let id = || self.values["id"].as_str().expect("parsed id");

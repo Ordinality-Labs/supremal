@@ -88,6 +88,15 @@ fn execute(
         }
         ("open" | "fetch", [host, repository]) => {
             let host = AccountId::new("github", host, "0").ok_or("invalid GitHub host")?;
+            if !database.try_exists()? {
+                if action == "open" {
+                    return Err("repository is not cached in this profile".into());
+                }
+                return Err(format!(
+                    "profile '{name}' has no connected accounts; run `sup profile {name} connect <account>` first"
+                )
+                .into());
+            }
             let store = SqliteStore::open_readonly(&database)?;
             if action == "open" {
                 return repository_json(
@@ -117,6 +126,9 @@ fn execute(
             repository_json(row)
         }
         ("search" | "suggest", [text]) => {
+            if !database.try_exists()? {
+                return Ok(json!({ "count": 0, "rows": [] }));
+            }
             let rows = SqliteStore::open_readonly(database)?.search_cached_repositories(text)?;
             let count = rows.len();
             let rows = if action == "search" {

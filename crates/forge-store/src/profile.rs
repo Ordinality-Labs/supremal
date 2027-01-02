@@ -173,6 +173,18 @@ impl SqliteStore {
             .unwrap_or(false))
     }
 
+    pub fn active_account_count(&self) -> Result<usize, StoreError> {
+        if self.schema_version()? < 9 {
+            return Ok(0);
+        }
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM profile_accounts WHERE active = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
     pub fn disconnect_account(&mut self, account: &AccountId) -> Result<(), StoreError> {
         let id = account.to_string();
         let tx = self.conn.transaction()?;

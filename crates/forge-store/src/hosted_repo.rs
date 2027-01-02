@@ -184,6 +184,18 @@ impl SqliteStore {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn count_hosted_repos(&self) -> std::result::Result<usize, StoreError> {
+        if self.schema_version()? < crate::migrations::HOSTED_REPOS_SCHEMA_VERSION {
+            return Ok(0);
+        }
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM hosted_repos WHERE state IN ('active', 'archived')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
     pub fn rename_hosted_repo(
         &mut self,
         actor: &str,

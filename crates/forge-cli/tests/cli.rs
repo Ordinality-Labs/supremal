@@ -397,6 +397,18 @@ fn refresh_requires_explicit_landing_and_incident_context() {
 
 #[test]
 fn all_six_commands_emit_valid_envelope_json_and_text() {
+    let root = std::env::temp_dir().join(format!("sup-six-commands-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let run_in_root = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .current_dir(&root)
+            .env_remove("SUP_STORE_PATH")
+            .env_remove("SUP_DATA_DIR")
+            .args(args)
+            .output()
+            .expect("run sup")
+    };
     let cases = [
         (&["init"][..], "init"),
         (&["trunk"][..], "trunk"),
@@ -407,13 +419,13 @@ fn all_six_commands_emit_valid_envelope_json_and_text() {
     ];
 
     for (args, command) in cases {
-        let text = run(args);
+        let text = run_in_root(args);
         assert_eq!(text.status.code(), Some(0), "text failed for {command}");
         assert!(!text.stdout.is_empty());
 
         let mut json_args = args.to_vec();
         json_args.push("--json");
-        let out = run(&json_args);
+        let out = run_in_root(&json_args);
         assert_eq!(out.status.code(), Some(0), "json failed for {command}");
         let body = String::from_utf8(out.stdout).unwrap();
         assert!(body.contains(r#""schema":"ordinality.forge.v1""#));
@@ -421,6 +433,7 @@ fn all_six_commands_emit_valid_envelope_json_and_text() {
         assert!(body.contains(r#""ok":true"#));
         assert!(body.contains(r#""data":{"#));
     }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -1396,4 +1409,306 @@ fn rehearse_rejects_bad_arguments_and_unreadable_input() {
     assert_eq!(out.status.code(), Some(74));
     let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(body["ok"], false);
+}
+
+#[test]
+fn init_creates_sqlite_store_stays_idempotent_and_validates_flags() {
+    let root = std::env::temp_dir().join(format!("sup-init-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let run_in = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .current_dir(&root)
+            .env_remove("SUP_STORE_PATH")
+            .env_remove("SUP_DATA_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // First run creates .supremal/supremal.db and exits 0.
+    let first = run_in(&["init"]);
+    assert_eq!(first.status.code(), Some(0));
+    let default_db = root.join(".supremal").join("supremal.db");
+    assert!(
+        default_db.exists(),
+        "expected .supremal/supremal.db to be created"
+    );
+    let store = forge_store::SqliteStore::open_readonly(&default_db).unwrap();
+    assert_eq!(store.count_hosted_repos().unwrap(), 0);
+    drop(store);
+
+    // Second run is idempotent and preserves JSON envelope.
+    let second = run_in(&["init", "--json"]);
+    assert_eq!(second.status.code(), Some(0));
+    let body: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(body["schema"], "ordinality.forge.v1");
+    assert_eq!(body["command"], "init");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["data"]["status"], "ready");
+    assert_eq!(body["data"]["store"], "sqlite");
+    assert_eq!(body["data"]["telemetry"], false);
+    assert_eq!(body["data"]["created"], false);
+
+    // Custom --store and --repo flags work and stay idempotent.
+    let custom_db = root.join("custom").join("workspace.db");
+    let custom_str = custom_db.to_str().unwrap();
+    for expected_created in [true, false] {
+        let out = run_in(&[
+            "init", "--store", custom_str, "--repo", "acme/app", "--json",
+        ]);
+        assert_eq!(out.status.code(), Some(0));
+        let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["data"]["created"], expected_created);
+        assert_eq!(body["data"]["repository"], "acme/app");
+    }
+    let custom_store = forge_store::SqliteStore::open_readonly(&custom_db).unwrap();
+    assert_eq!(custom_store.count_hosted_repos().unwrap(), 1);
+    drop(custom_store);
+
+    // Invalid flags print sup init usage and exit 64 (not version usage with exit 1).
+    for bad_args in [
+        &["init", "--bad-flag"][..],
+        &["init", "--repo", "."][..],
+        &["init", "--store"][..],
+        &["init", "extra"][..],
+    ] {
+        let out = run_in(bad_args);
+        assert_eq!(out.status.code(), Some(64), "expected 64 for {bad_args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Usage: sup init"),
+            "unexpected stderr: {stderr}"
+        );
+        assert!(
+            !stderr.contains("--version"),
+            "should not print version usage: {stderr}"
+        );
+    }
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn doctor_reflects_live_store_repos_and_accounts_without_init_loop() {
+    use forge_core::account::AccountId;
+    use forge_core::auth::{CredentialRef, CredentialStatus, Provider};
+    use forge_store::SqliteStore;
+    use forge_store::profile::Profile;
+
+    let root = std::env::temp_dir().join(format!("sup-doctor-live-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let run_in = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .current_dir(&root)
+            .env_remove("SUP_STORE_PATH")
+            .env_remove("SUP_DATA_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Before sup init: local_store is not_initialized and suggests sup init.
+    let before = run_in(&["doctor", "--json"]);
+    assert_eq!(before.status.code(), Some(0));
+    let before_json: serde_json::Value = serde_json::from_slice(&before.stdout).unwrap();
+    let before_findings = before_json["data"]["findings"].as_array().unwrap();
+    let local_before = before_findings
+        .iter()
+        .find(|f| f["check"] == "local_store")
+        .unwrap();
+    assert_eq!(local_before["status"], "unknown");
+    assert_eq!(local_before["value"], "not_initialized");
+    assert!(
+        local_before["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("sup init")
+    );
+
+    // After sup init: local_store is ok and NO finding suggests sup init again.
+    assert_eq!(run_in(&["init"]).status.code(), Some(0));
+    let after = run_in(&["doctor", "--json"]);
+    assert_eq!(after.status.code(), Some(0));
+    let after_json: serde_json::Value = serde_json::from_slice(&after.stdout).unwrap();
+    let after_findings = after_json["data"]["findings"].as_array().unwrap();
+    let local_after = after_findings
+        .iter()
+        .find(|f| f["check"] == "local_store")
+        .unwrap();
+    assert_eq!(local_after["status"], "ok");
+    assert!(
+        local_after["value"]
+            .as_str()
+            .unwrap()
+            .contains("0 repositories")
+    );
+    for finding in after_findings {
+        let next = finding["next_step"].as_str().unwrap();
+        assert!(
+            !next.contains("sup init"),
+            "doctor should not loop back to sup init after initialization: {finding}"
+        );
+    }
+
+    // After registering a repo, direct OAuth account, and profile account:
+    assert_eq!(
+        run_in(&["init", "--repo", "acme/app"]).status.code(),
+        Some(0)
+    );
+    let mut store = SqliteStore::open(root.join(".supremal").join("supremal.db")).unwrap();
+    store
+        .save_credential_ref(&CredentialRef {
+            id: "cred-1".into(),
+            provider: Provider::GitHub,
+            instance: "https://github.com".into(),
+            provider_user_id: "42".into(),
+            login: "alice".into(),
+            scopes: "read:user".into(),
+            store_backend: "os".into(),
+            status: CredentialStatus::Active,
+            expires_at_ms: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        })
+        .unwrap();
+    drop(store);
+
+    let profile = Profile::new(&root.join(".supremal"), "work").unwrap();
+    let mut profile_store = SqliteStore::open(profile.database()).unwrap();
+    profile_store
+        .activate_account(&AccountId::new("github", "github.com", "123").unwrap())
+        .unwrap();
+    drop(profile_store);
+
+    let connected = run_in(&["doctor", "--json"]);
+    assert_eq!(connected.status.code(), Some(0));
+    let connected_json: serde_json::Value = serde_json::from_slice(&connected.stdout).unwrap();
+    let connected_findings = connected_json["data"]["findings"].as_array().unwrap();
+    let local_connected = connected_findings
+        .iter()
+        .find(|f| f["check"] == "local_store")
+        .unwrap();
+    assert_eq!(local_connected["status"], "ok");
+    assert_eq!(local_connected["value"], "ready (1 repository configured)");
+    assert_eq!(local_connected["next_step"], "none");
+
+    let api_finding = connected_findings
+        .iter()
+        .find(|f| f["check"] == "api_allowance_left")
+        .unwrap();
+    assert_eq!(api_finding["status"], "ok");
+    let api_val = api_finding["value"].as_str().unwrap();
+    assert!(api_val.contains("1 auth account"), "{api_val}");
+    assert!(api_val.contains("1 profile account"), "{api_val}");
+    assert_eq!(api_finding["next_step"], "none");
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn readonly_review_and_profile_commands_succeed_or_guide_in_uninitialized_dir() {
+    let root = std::env::temp_dir().join(format!("sup-readonly-guards-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let run_in = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .current_dir(&root)
+            .env_remove("SUP_STORE_PATH")
+            .env_remove("SUP_DATA_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // sup reviews (plain & JSON) -> exit 0, empty items.
+    assert_eq!(run_in(&["reviews"]).status.code(), Some(0));
+    let reviews_json = run_in(&["reviews", "--json"]);
+    assert_eq!(reviews_json.status.code(), Some(0));
+    let body: serde_json::Value = serde_json::from_slice(&reviews_json.stdout).unwrap();
+    assert_eq!(body["command"], "reviews");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["data"]["items"], serde_json::json!([]));
+
+    // sup reviews draft list (plain & JSON) -> exit 0, empty items.
+    assert_eq!(run_in(&["reviews", "draft", "list"]).status.code(), Some(0));
+    let drafts_json = run_in(&["reviews", "draft", "list", "--json"]);
+    assert_eq!(drafts_json.status.code(), Some(0));
+    let body: serde_json::Value = serde_json::from_slice(&drafts_json.stdout).unwrap();
+    assert_eq!(body["command"], "reviews draft list");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["data"]["items"], serde_json::json!([]));
+
+    // sup reviews draft check -> exit 1 (unknown review draft), not exit 74.
+    let check_json = run_in(&[
+        "reviews",
+        "draft",
+        "check",
+        "--id",
+        "missing",
+        "--revision",
+        "abc",
+        "--json",
+    ]);
+    assert_eq!(check_json.status.code(), Some(1));
+    let body: serde_json::Value = serde_json::from_slice(&check_json.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["data"]["error"], "unknown review draft");
+
+    // sup profile work search / suggest -> exit 0, count 0, rows [].
+    assert_eq!(
+        run_in(&["profile", "work", "search", "repo"]).status.code(),
+        Some(0)
+    );
+    for action in ["search", "suggest"] {
+        let out = run_in(&["profile", "work", action, "repo", "--json"]);
+        assert_eq!(out.status.code(), Some(0));
+        let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["data"]["count"], 0);
+        assert_eq!(body["data"]["rows"], serde_json::json!([]));
+    }
+
+    // sup profile work open / fetch -> actionable errors instead of raw SQLite open errors.
+    let open = run_in(&[
+        "profile",
+        "work",
+        "open",
+        "github.com",
+        "owner/repo",
+        "--json",
+    ]);
+    assert_eq!(open.status.code(), Some(1));
+    let open_body: serde_json::Value = serde_json::from_slice(&open.stdout).unwrap();
+    assert_eq!(
+        open_body["data"]["error"],
+        "repository is not cached in this profile"
+    );
+
+    let fetch = run_in(&[
+        "profile",
+        "work",
+        "fetch",
+        "github.com",
+        "owner/repo",
+        "--json",
+    ]);
+    assert_eq!(fetch.status.code(), Some(1));
+    let fetch_body: serde_json::Value = serde_json::from_slice(&fetch.stdout).unwrap();
+    assert!(
+        fetch_body["data"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("sup profile work connect")
+    );
+
+    // None of the read-only commands should create .supremal/.
+    assert!(!root.join(".supremal").exists());
+
+    std::fs::remove_dir_all(root).unwrap();
 }

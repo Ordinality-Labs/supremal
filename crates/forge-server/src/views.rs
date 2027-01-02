@@ -1,10 +1,70 @@
 //! JSON responses shared by the CLI and the local API.
 
+use std::fs;
+use std::path::Path;
+
 use forge_store::backup::{BackupState, format_interval, format_utc_timestamp};
-use forge_store::{StorageConfig, StoreError};
+use forge_store::{SqliteStore, StorageConfig, StoreError};
 use serde_json::{Value, json};
 
 use crate::SCHEMA;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreStatus {
+    Missing,
+    Ready {
+        repo_count: usize,
+        auth_account_count: usize,
+    },
+    Unreadable(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorWorkspace {
+    pub store: StoreStatus,
+    pub profile_account_count: usize,
+}
+
+pub fn inspect_workspace(store_path: &Path, data_root: &Path) -> DoctorWorkspace {
+    let store = match store_path.try_exists() {
+        Ok(false) => StoreStatus::Missing,
+        Ok(true) => match SqliteStore::open_readonly(store_path).and_then(|store| {
+            let repo_count = store.count_hosted_repos()?;
+            let auth_account_count = store.active_credential_count()?;
+            Ok((repo_count, auth_account_count))
+        }) {
+            Ok((repo_count, auth_account_count)) => StoreStatus::Ready {
+                repo_count,
+                auth_account_count,
+            },
+            Err(err) => StoreStatus::Unreadable(err.to_string()),
+        },
+        Err(err) => StoreStatus::Unreadable(err.to_string()),
+    };
+
+    let mut profile_account_count = 0;
+    if let Ok(entries) = fs::read_dir(data_root.join("profiles")) {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !name.starts_with("profile-") {
+                continue;
+            }
+            let db = entry.path().join("supremal.db");
+            if db.try_exists().unwrap_or(false)
+                && let Ok(profile_store) = SqliteStore::open_readonly(&db)
+            {
+                profile_account_count += profile_store.active_account_count().unwrap_or(0);
+            }
+        }
+    }
+
+    DoctorWorkspace {
+        store,
+        profile_account_count,
+    }
+}
 
 pub fn envelope(command: &str, ok: bool, data: Value) -> Value {
     json!({"schema": SCHEMA, "command": command, "ok": ok, "data": data})
@@ -59,12 +119,87 @@ pub fn doctor(
     warnings: Result<Vec<String>, StoreError>,
     config: Result<&StorageConfig, &StoreError>,
     backup: Result<Option<BackupState>, StoreError>,
+    workspace: &DoctorWorkspace,
 ) -> Value {
+    let local_store_finding = match &workspace.store {
+        StoreStatus::Missing => json!({
+            "check": "local_store",
+            "status": "unknown",
+            "value": "not_initialized",
+            "next_step": "run sup init to create the local SQLite store",
+        }),
+        StoreStatus::Ready { repo_count, .. } => {
+            let repo_word = if *repo_count == 1 {
+                "repository"
+            } else {
+                "repositories"
+            };
+            let next_step = if *repo_count == 0 {
+                "optional: run sup repo create <owner/name> to register a local repository"
+            } else {
+                "none"
+            };
+            json!({
+                "check": "local_store",
+                "status": "ok",
+                "value": format!("ready ({repo_count} {repo_word} configured)"),
+                "next_step": next_step,
+            })
+        }
+        StoreStatus::Unreadable(err) => json!({
+            "check": "local_store",
+            "status": "warning",
+            "value": format!("local store unreadable: {}", redact_secrets(err)),
+            "next_step": "check access to the Supremal store",
+        }),
+    };
+
+    let auth_count = match &workspace.store {
+        StoreStatus::Ready {
+            auth_account_count, ..
+        } => *auth_account_count,
+        StoreStatus::Missing | StoreStatus::Unreadable(_) => 0,
+    };
+    let profile_count = workspace.profile_account_count;
+    let api_allowance_finding = if auth_count == 0 && profile_count == 0 {
+        json!({
+            "check": "api_allowance_left",
+            "status": "unknown",
+            "value": "not_connected",
+            "next_step": "optional: run sup profile <name> connect <account> or sup auth login to connect a remote account",
+        })
+    } else {
+        let mut parts = Vec::new();
+        if auth_count > 0 {
+            let word = if auth_count == 1 {
+                "account"
+            } else {
+                "accounts"
+            };
+            parts.push(format!("{auth_count} auth {word}"));
+        }
+        if profile_count > 0 {
+            let word = if profile_count == 1 {
+                "account"
+            } else {
+                "accounts"
+            };
+            parts.push(format!("{profile_count} profile {word}"));
+        }
+        json!({
+            "check": "api_allowance_left",
+            "status": "ok",
+            "value": format!("connected ({}; offline check)", parts.join(", ")),
+            "next_step": "none",
+        })
+    };
+
     let mut findings = vec![
         json!({"check":"stalled_reads","status":"ok","value":"0","next_step":"none"}),
         json!({"check":"unevaluated_checks","status":"ok","value":"0","next_step":"none"}),
         json!({"check":"disk_use","status":"ok","value":"0B","next_step":"none"}),
-        json!({"check":"api_allowance_left","status":"unknown","value":"not_connected","next_step":"run sup init to configure a repository"}),
+        local_store_finding,
+        api_allowance_finding,
         json!({"check":"endpoints_contacted","status":"ok","value":"none","next_step":"none"}),
     ];
     let (warnings, next_step) = match warnings {
