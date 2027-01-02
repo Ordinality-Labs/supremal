@@ -244,6 +244,7 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "delegation_id",
             "expires_at_ms",
             "heartbeat_at_ms",
+            "released_at_ms",
         ],
         redacted_columns: &[],
         order_by: "id",

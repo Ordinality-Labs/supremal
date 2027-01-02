@@ -9,8 +9,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = CLAIM_RELEASE_AND_REPO_NORMALIZATION_SCHEMA_VERSION;
 
+pub(crate) const CLAIM_RELEASE_AND_REPO_NORMALIZATION_SCHEMA_VERSION: u32 = 25;
 pub(crate) const CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
@@ -714,6 +715,9 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             tx.commit()
         }
         CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION => migrate_claim_targets(conn),
+        CLAIM_RELEASE_AND_REPO_NORMALIZATION_SCHEMA_VERSION => {
+            migrate_claim_release_and_repositories(conn)
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -796,6 +800,162 @@ fn migrate_claim_targets(conn: &mut Connection) -> rusqlite::Result<()> {
     tx.execute_batch(
         "INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
          PRAGMA user_version = 24;",
+    )?;
+    tx.commit()
+}
+
+fn migrate_claim_release_and_repositories(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+
+    let has_released_at = {
+        let mut stmt = tx.prepare("PRAGMA table_info(claims)")?;
+        let cols = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        cols.iter().any(|col| col == "released_at_ms")
+    };
+    if !has_released_at {
+        tx.execute_batch("ALTER TABLE claims ADD COLUMN released_at_ms INTEGER;")?;
+    }
+
+    let delegations = {
+        let mut stmt = tx.prepare("SELECT id, repository, target FROM delegations")?;
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    for (id, repository, target) in delegations {
+        let norm_repo = repository.trim().to_ascii_lowercase();
+        let norm_target = target.trim().to_ascii_lowercase();
+        if norm_repo != repository || norm_target != target {
+            tx.execute(
+                "UPDATE delegations SET repository = ?1, target = ?2 WHERE id = ?3",
+                params![norm_repo, norm_target, id],
+            )?;
+        }
+    }
+
+    let claims = {
+        let mut stmt = tx.prepare("SELECT id, repository, target FROM claims")?;
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    for (id, repository, target) in claims {
+        let norm_repo = repository.trim().to_ascii_lowercase();
+        let norm_target = target.trim().to_ascii_lowercase();
+        if norm_repo != repository || norm_target != target {
+            tx.execute(
+                "UPDATE claims SET repository = ?1, target = ?2 WHERE id = ?3",
+                params![norm_repo, norm_target, id],
+            )?;
+        }
+    }
+
+    let attempts = {
+        let mut stmt = tx.prepare("SELECT repository, target, attempts FROM incident_attempts")?;
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut merged: BTreeMap<(String, String), i64> = BTreeMap::new();
+    let mut attempts_changed = false;
+    for (repository, target, count) in attempts {
+        let norm_repo = repository.trim().to_ascii_lowercase();
+        let norm_target = target.trim().to_ascii_lowercase();
+        if norm_repo != repository || norm_target != target {
+            attempts_changed = true;
+        }
+        let key = (norm_repo, norm_target);
+        if let Some(existing) = merged.get_mut(&key) {
+            *existing = existing.saturating_add(count);
+            attempts_changed = true;
+        } else {
+            merged.insert(key, count);
+        }
+    }
+    if attempts_changed {
+        tx.execute("DELETE FROM incident_attempts", [])?;
+        for ((repository, target), count) in merged {
+            tx.execute(
+                "INSERT INTO incident_attempts (repository, target, attempts) VALUES (?1, ?2, ?3)",
+                params![repository, target, count],
+            )?;
+        }
+    }
+
+    // Deterministically deduplicate active claims that collapsed onto the same
+    // normalized work key without deleting rows (preserving claim_takeovers FKs).
+    let active_claims = {
+        let mut stmt = tx.prepare(
+            "SELECT id, scope, repository, target, owner, owner_role, expires_at_ms, heartbeat_at_ms
+             FROM claims WHERE released_at_ms IS NULL",
+        )?;
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    type ClaimGroupKey = (String, String, String, Option<String>);
+    type ClaimLeaseRank = (i64, i64, i64);
+    let mut groups: BTreeMap<ClaimGroupKey, Vec<ClaimLeaseRank>> = BTreeMap::new();
+    for (id, scope, repository, target, owner, owner_role, expires_at_ms, heartbeat_at_ms) in
+        active_claims
+    {
+        let owner_key = if scope == "incident" {
+            None
+        } else if owner_role == "agent" {
+            Some(owner)
+        } else {
+            continue;
+        };
+        groups
+            .entry((scope, repository, target, owner_key))
+            .or_default()
+            .push((expires_at_ms, heartbeat_at_ms, id));
+    }
+    for mut rows in groups.into_values() {
+        if rows.len() <= 1 {
+            continue;
+        }
+        // Keep the single freshest claim (highest expires_at_ms, heartbeat_at_ms, id).
+        rows.sort_unstable_by(|a, b| b.cmp(a));
+        for &(_expires_at_ms, heartbeat_at_ms, id) in &rows[1..] {
+            tx.execute(
+                "UPDATE claims SET released_at_ms = ?1, expires_at_ms = MIN(expires_at_ms, ?1)
+                 WHERE id = ?2",
+                params![heartbeat_at_ms, id],
+            )?;
+        }
+    }
+
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO schema_migrations (version) VALUES (25);
+         PRAGMA user_version = 25;",
     )?;
     tx.commit()
 }
@@ -1358,6 +1518,116 @@ mod tests {
             .unwrap();
         assert_eq!(rows, vec![("inc-42".into(), 2), ("inc-99".into(), 1)]);
         drop(stmt);
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_five_normalizes_repositories_merges_attempts_and_deduplicates_claims() {
+        let db = crate::tests::temp_db("migration-claim-release-repo");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO delegations
+                (id, agent, scope, repository, target, issued_by, issued_at_ms, expires_at_ms, max_attempts, attempts_used)
+             VALUES
+                ('d-a', 'agent-a', 'incident', ' Org/Repo ', 'inc-42', 'oncall', 0, 500, 3, 1),
+                ('d-b', 'agent-b', 'incident', 'org/repo', 'inc-42', 'oncall', 0, 500, 3, 1);
+             INSERT INTO claims
+                (id, scope, repository, target, owner, owner_role, delegation_id, expires_at_ms, heartbeat_at_ms)
+             VALUES
+                (1, 'incident', ' Org/Repo ', 'inc-42', 'agent-a', 'agent', 'd-a', 100, 10),
+                (2, 'incident', 'ORG/REPO', 'inc-42', 'agent-b', 'agent', 'd-b', 200, 20);
+             INSERT INTO claim_takeovers
+                (seq, claim_id, previous_owner, previous_role, human, at_ms)
+             VALUES
+                (1, 1, 'agent-a', 'agent', 'oncall', 15);
+             INSERT INTO incident_attempts (repository, target, attempts)
+             VALUES
+                (' Org/Repo ', 'inc-42', 1),
+                ('ORG/REPO', 'inc-42', 1),
+                ('Other/Repo', 'inc-7', 1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db, CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION).exists());
+
+        // Delegations normalized.
+        let mut stmt = store
+            .conn
+            .prepare("SELECT id, repository FROM delegations ORDER BY id")
+            .unwrap();
+        let delegations: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            delegations,
+            vec![
+                ("d-a".into(), "org/repo".into()),
+                ("d-b".into(), "org/repo".into()),
+            ]
+        );
+        drop(stmt);
+
+        // Incident attempts normalized and summed.
+        let mut stmt = store
+            .conn
+            .prepare("SELECT repository, target, attempts FROM incident_attempts ORDER BY repository, target")
+            .unwrap();
+        let attempts: Vec<(String, String, i64)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            attempts,
+            vec![
+                ("org/repo".into(), "inc-42".into(), 2),
+                ("other/repo".into(), "inc-7".into(), 1),
+            ]
+        );
+        drop(stmt);
+
+        // Claims normalized, older duplicate marked released, FK in claim_takeovers preserved.
+        let mut stmt = store
+            .conn
+            .prepare("SELECT id, repository, released_at_ms FROM claims ORDER BY id")
+            .unwrap();
+        let claims: Vec<(i64, String, Option<i64>)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            claims,
+            vec![
+                (1, "org/repo".into(), Some(10)),
+                (2, "org/repo".into(), None),
+            ]
+        );
+        drop(stmt);
+
+        let takeover_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM claim_takeovers WHERE claim_id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(takeover_count, 1);
+        assert!(store.integrity_check().unwrap());
         drop(store);
         crate::tests::cleanup(&db);
     }

@@ -22,7 +22,7 @@ thread_local! {
     static BUSY_STARTED: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
-fn retry_budget_contention(attempt: i32) -> bool {
+pub(crate) fn retry_budget_contention(attempt: i32) -> bool {
     retry_contention_until(attempt, BUSY_BUDGET)
 }
 

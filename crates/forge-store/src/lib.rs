@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use forge_core::packet::redact_secrets;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 pub use automation::{AutomationFence, StopStoreSummary};
 pub use error::StoreError;
@@ -46,7 +46,8 @@ pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
 pub use queue_pauses::{PersistedQueuePause, QueuePauseUpdate, queue_pause_warnings};
 pub use records::{
     ActionLogEntry, ActionRecord, DerivedRecord, GrantRecord, NewAction, NewActionLogEntry,
-    Observation, ObservationInput, RateBudgetRecord, RecordKind, ViewMeta, sha256_hex,
+    Observation, ObservationInput, RateBudgetDelta, RateBudgetRecord, RecordKind, ViewMeta,
+    sha256_hex,
 };
 pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
 pub use sqlite_roles::{SqliteRelationshipStore, SqliteSearchStore};
@@ -735,6 +736,16 @@ impl SqliteStore {
             .collect::<Result<_, _>>()?)
     }
 
+    /// Open a transactional rate-budget handle with the shared 1ms contention
+    /// busy handler so multiple workers can concurrently apply atomic deltas
+    /// and compare-and-swap updates without holding the single-writer lock.
+    pub fn open_rate_budgets(path: impl AsRef<Path>) -> Result<RateBudgetStoreHandle, StoreError> {
+        Self::descriptor().validate()?;
+        let mut conn = Self::open_transactional(path.as_ref())?;
+        conn.busy_handler(Some(crate::budget::retry_budget_contention))?;
+        Ok(RateBudgetStoreHandle(conn))
+    }
+
     /// Load the persisted rate-budget state for a `(provider, instance, account)` key.
     ///
     /// Works on both read-write and read-only (`open_readonly`) handles.
@@ -744,72 +755,34 @@ impl SqliteStore {
         instance: &str,
         account: &str,
     ) -> Result<Option<RateBudgetRecord>, StoreError> {
-        self.conn
-            .query_row(
-                "SELECT provider, instance, account, hourly_limit, window_start_ms,
-                        spent, last_remaining, remote_limit, reset_at_ms, reset_at_raw,
-                        updated_at_ms
-                   FROM rate_budgets
-                  WHERE provider = ?1 AND instance = ?2 AND account = ?3",
-                params![provider, instance, account],
-                |row| {
-                    Ok(RateBudgetRecord {
-                        provider: row.get(0)?,
-                        instance: row.get(1)?,
-                        account: row.get(2)?,
-                        hourly_limit: row.get(3)?,
-                        window_start_ms: row.get(4)?,
-                        spent: row.get(5)?,
-                        last_remaining: row.get(6)?,
-                        remote_limit: row.get(7)?,
-                        reset_at_ms: row.get(8)?,
-                        reset_at_raw: row.get(9)?,
-                        updated_at_ms: row.get(10)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(StoreError::from)
+        load_rate_budget_conn(&self.conn, provider, instance, account)
     }
 
-    /// Insert or update the persisted rate-budget state for a `(provider, instance, account)` key.
-    pub fn upsert_rate_budget(&mut self, record: &RateBudgetRecord) -> Result<(), StoreError> {
-        if record.provider.is_empty() || record.instance.is_empty() || record.account.is_empty() {
-            return Err(StoreError::InvalidInput(
-                "rate budget provider, instance, and account must not be empty".to_owned(),
-            ));
-        }
+    /// Atomically apply a spend delta and optional remote quota snapshot inside
+    /// an `IMMEDIATE` transaction, preserving concurrent spend totals and the
+    /// fresher remote quota state.
+    pub fn apply_rate_budget_delta(
+        &mut self,
+        delta: &RateBudgetDelta,
+    ) -> Result<RateBudgetRecord, StoreError> {
+        apply_rate_budget_delta_conn(&mut self.conn, delta)
+    }
 
-        self.conn.execute(
-            "INSERT INTO rate_budgets
-                (provider, instance, account, hourly_limit, window_start_ms,
-                 spent, last_remaining, remote_limit, reset_at_ms, reset_at_raw,
-                 updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-             ON CONFLICT(provider, instance, account) DO UPDATE SET
-                hourly_limit = excluded.hourly_limit,
-                window_start_ms = excluded.window_start_ms,
-                spent = excluded.spent,
-                last_remaining = excluded.last_remaining,
-                remote_limit = excluded.remote_limit,
-                reset_at_ms = excluded.reset_at_ms,
-                reset_at_raw = excluded.reset_at_raw,
-                updated_at_ms = excluded.updated_at_ms",
-            params![
-                record.provider,
-                record.instance,
-                record.account,
-                record.hourly_limit,
-                record.window_start_ms,
-                record.spent,
-                record.last_remaining,
-                record.remote_limit,
-                record.reset_at_ms,
-                record.reset_at_raw,
-                record.updated_at_ms,
-            ],
-        )?;
-        Ok(())
+    /// Atomically compare-and-swap a rate-budget row inside an `IMMEDIATE`
+    /// transaction. When `expected` is `None`, inserts `next` only if no row
+    /// exists yet. Returns `Ok(true)` if the swap succeeded.
+    pub fn compare_and_swap_rate_budget(
+        &mut self,
+        expected: Option<&RateBudgetRecord>,
+        next: &RateBudgetRecord,
+    ) -> Result<bool, StoreError> {
+        compare_and_swap_rate_budget_conn(&mut self.conn, expected, next)
+    }
+
+    /// Insert or update the persisted rate-budget state for a `(provider, instance, account)` key
+    /// using an `IMMEDIATE` transaction that guards against stale overwrites.
+    pub fn upsert_rate_budget(&mut self, record: &RateBudgetRecord) -> Result<(), StoreError> {
+        upsert_rate_budget_conn(&mut self.conn, record)
     }
 
     /// List all persisted per-account rate-budget records ordered by account identity.
@@ -847,7 +820,372 @@ impl SqliteStore {
             .query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
         Ok(result == "ok")
     }
+}
 
+const RATE_BUDGET_LOCAL_WINDOW_MS: i64 = 3_600_000;
+
+/// Transactional SQLite handle for concurrent atomic `rate_budgets` updates.
+pub struct RateBudgetStoreHandle(Connection);
+
+impl RateBudgetStoreHandle {
+    pub fn load(
+        &self,
+        provider: &str,
+        instance: &str,
+        account: &str,
+    ) -> Result<Option<RateBudgetRecord>, StoreError> {
+        load_rate_budget_conn(&self.0, provider, instance, account)
+    }
+
+    pub fn apply_delta(&mut self, delta: &RateBudgetDelta) -> Result<RateBudgetRecord, StoreError> {
+        apply_rate_budget_delta_conn(&mut self.0, delta)
+    }
+
+    pub fn compare_and_swap(
+        &mut self,
+        expected: Option<&RateBudgetRecord>,
+        next: &RateBudgetRecord,
+    ) -> Result<bool, StoreError> {
+        compare_and_swap_rate_budget_conn(&mut self.0, expected, next)
+    }
+}
+
+fn validate_rate_budget_key(
+    provider: &str,
+    instance: &str,
+    account: &str,
+) -> Result<(), StoreError> {
+    if provider.is_empty() || instance.is_empty() || account.is_empty() {
+        return Err(StoreError::InvalidInput(
+            "rate budget provider, instance, and account must not be empty".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn load_rate_budget_conn(
+    conn: &Connection,
+    provider: &str,
+    instance: &str,
+    account: &str,
+) -> Result<Option<RateBudgetRecord>, StoreError> {
+    conn.query_row(
+        "SELECT provider, instance, account, hourly_limit, window_start_ms,
+                spent, last_remaining, remote_limit, reset_at_ms, reset_at_raw,
+                updated_at_ms
+           FROM rate_budgets
+          WHERE provider = ?1 AND instance = ?2 AND account = ?3",
+        params![provider, instance, account],
+        |row| {
+            Ok(RateBudgetRecord {
+                provider: row.get(0)?,
+                instance: row.get(1)?,
+                account: row.get(2)?,
+                hourly_limit: row.get(3)?,
+                window_start_ms: row.get(4)?,
+                spent: row.get(5)?,
+                last_remaining: row.get(6)?,
+                remote_limit: row.get(7)?,
+                reset_at_ms: row.get(8)?,
+                reset_at_raw: row.get(9)?,
+                updated_at_ms: row.get(10)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn write_rate_budget_row(conn: &Connection, record: &RateBudgetRecord) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO rate_budgets
+            (provider, instance, account, hourly_limit, window_start_ms,
+             spent, last_remaining, remote_limit, reset_at_ms, reset_at_raw,
+             updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(provider, instance, account) DO UPDATE SET
+            hourly_limit = excluded.hourly_limit,
+            window_start_ms = excluded.window_start_ms,
+            spent = excluded.spent,
+            last_remaining = excluded.last_remaining,
+            remote_limit = excluded.remote_limit,
+            reset_at_ms = excluded.reset_at_ms,
+            reset_at_raw = excluded.reset_at_raw,
+            updated_at_ms = excluded.updated_at_ms",
+        params![
+            record.provider,
+            record.instance,
+            record.account,
+            record.hourly_limit,
+            record.window_start_ms,
+            record.spent,
+            record.last_remaining,
+            record.remote_limit,
+            record.reset_at_ms,
+            record.reset_at_raw,
+            record.updated_at_ms,
+        ],
+    )?;
+    Ok(())
+}
+
+fn is_newer_window(
+    existing_window_start: i64,
+    existing_reset_at: Option<i64>,
+    incoming_window_start: i64,
+    incoming_reset_at: Option<i64>,
+) -> bool {
+    match (existing_reset_at, incoming_reset_at) {
+        (Some(old_r), Some(new_r)) => new_r > old_r,
+        (Some(old_r), None) => incoming_window_start >= old_r,
+        (None, None) => {
+            incoming_window_start.saturating_sub(existing_window_start)
+                >= RATE_BUDGET_LOCAL_WINDOW_MS
+        }
+        (None, Some(_)) => false,
+    }
+}
+
+fn is_older_window(
+    existing_window_start: i64,
+    existing_reset_at: Option<i64>,
+    incoming_window_start: i64,
+    incoming_reset_at: Option<i64>,
+) -> bool {
+    match (existing_reset_at, incoming_reset_at) {
+        (Some(old_r), Some(new_r)) => new_r < old_r,
+        (None, None) => {
+            existing_window_start.saturating_sub(incoming_window_start)
+                >= RATE_BUDGET_LOCAL_WINDOW_MS
+        }
+        _ => false,
+    }
+}
+
+fn is_fresher_remote(
+    existing: &RateBudgetRecord,
+    incoming_remaining: Option<u32>,
+    incoming_reset_at: Option<i64>,
+    incoming_updated_at: i64,
+) -> bool {
+    let Some(new_rem) = incoming_remaining else {
+        return false;
+    };
+    match existing.last_remaining {
+        None => true,
+        Some(old_rem) => {
+            (existing.reset_at_ms.is_none() && incoming_reset_at.is_some())
+                || incoming_updated_at > existing.updated_at_ms
+                || (incoming_updated_at == existing.updated_at_ms && new_rem < old_rem)
+        }
+    }
+}
+
+fn merge_rate_budget_delta(
+    existing: Option<RateBudgetRecord>,
+    delta: &RateBudgetDelta,
+) -> RateBudgetRecord {
+    let Some(existing) = existing else {
+        return RateBudgetRecord {
+            provider: delta.provider.clone(),
+            instance: delta.instance.clone(),
+            account: delta.account.clone(),
+            hourly_limit: delta.hourly_limit,
+            window_start_ms: delta.window_start_ms,
+            spent: delta.spent_delta,
+            last_remaining: delta.last_remaining,
+            remote_limit: delta.remote_limit,
+            reset_at_ms: delta.reset_at_ms,
+            reset_at_raw: delta.reset_at_raw.clone(),
+            updated_at_ms: delta.updated_at_ms,
+        };
+    };
+
+    if is_newer_window(
+        existing.window_start_ms,
+        existing.reset_at_ms,
+        delta.window_start_ms,
+        delta.reset_at_ms,
+    ) {
+        return RateBudgetRecord {
+            provider: delta.provider.clone(),
+            instance: delta.instance.clone(),
+            account: delta.account.clone(),
+            hourly_limit: delta.hourly_limit,
+            window_start_ms: delta.window_start_ms,
+            spent: delta.spent_delta,
+            last_remaining: delta.last_remaining,
+            remote_limit: delta.remote_limit.or(existing.remote_limit),
+            reset_at_ms: delta.reset_at_ms,
+            reset_at_raw: delta.reset_at_raw.clone(),
+            updated_at_ms: existing.updated_at_ms.max(delta.updated_at_ms),
+        };
+    }
+
+    if is_older_window(
+        existing.window_start_ms,
+        existing.reset_at_ms,
+        delta.window_start_ms,
+        delta.reset_at_ms,
+    ) {
+        return existing;
+    }
+
+    let adopt_remote = is_fresher_remote(
+        &existing,
+        delta.last_remaining,
+        delta.reset_at_ms,
+        delta.updated_at_ms,
+    );
+    let (last_remaining, remote_limit, reset_at_ms, reset_at_raw, window_start_ms) = if adopt_remote
+    {
+        let window_start = if delta.reset_at_ms.is_some() {
+            delta.window_start_ms
+        } else {
+            existing.window_start_ms
+        };
+        (
+            delta.last_remaining,
+            delta.remote_limit.or(existing.remote_limit),
+            delta.reset_at_ms.or(existing.reset_at_ms),
+            delta.reset_at_raw.clone().or(existing.reset_at_raw),
+            window_start,
+        )
+    } else {
+        (
+            existing.last_remaining,
+            existing.remote_limit.or(delta.remote_limit),
+            existing.reset_at_ms.or(delta.reset_at_ms),
+            existing.reset_at_raw.or_else(|| delta.reset_at_raw.clone()),
+            existing.window_start_ms,
+        )
+    };
+
+    RateBudgetRecord {
+        provider: existing.provider,
+        instance: existing.instance,
+        account: existing.account,
+        hourly_limit: delta.hourly_limit,
+        window_start_ms,
+        spent: existing.spent.saturating_add(delta.spent_delta),
+        last_remaining,
+        remote_limit,
+        reset_at_ms,
+        reset_at_raw,
+        updated_at_ms: existing.updated_at_ms.max(delta.updated_at_ms),
+    }
+}
+
+fn apply_rate_budget_delta_conn(
+    conn: &mut Connection,
+    delta: &RateBudgetDelta,
+) -> Result<RateBudgetRecord, StoreError> {
+    validate_rate_budget_key(&delta.provider, &delta.instance, &delta.account)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing = load_rate_budget_conn(&tx, &delta.provider, &delta.instance, &delta.account)?;
+    let merged = merge_rate_budget_delta(existing, delta);
+    write_rate_budget_row(&tx, &merged)?;
+    tx.commit()?;
+    Ok(merged)
+}
+
+fn compare_and_swap_rate_budget_conn(
+    conn: &mut Connection,
+    expected: Option<&RateBudgetRecord>,
+    next: &RateBudgetRecord,
+) -> Result<bool, StoreError> {
+    validate_rate_budget_key(&next.provider, &next.instance, &next.account)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current = load_rate_budget_conn(&tx, &next.provider, &next.instance, &next.account)?;
+    let matched = match (current.as_ref(), expected) {
+        (None, None) => true,
+        (Some(cur), Some(exp)) => cur == exp,
+        _ => false,
+    };
+    if !matched {
+        tx.commit()?;
+        return Ok(false);
+    }
+    write_rate_budget_row(&tx, next)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+fn upsert_rate_budget_conn(
+    conn: &mut Connection,
+    record: &RateBudgetRecord,
+) -> Result<(), StoreError> {
+    validate_rate_budget_key(&record.provider, &record.instance, &record.account)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let merged =
+        match load_rate_budget_conn(&tx, &record.provider, &record.instance, &record.account)? {
+            None => record.clone(),
+            Some(existing) => {
+                if is_newer_window(
+                    existing.window_start_ms,
+                    existing.reset_at_ms,
+                    record.window_start_ms,
+                    record.reset_at_ms,
+                ) {
+                    record.clone()
+                } else if is_older_window(
+                    existing.window_start_ms,
+                    existing.reset_at_ms,
+                    record.window_start_ms,
+                    record.reset_at_ms,
+                ) {
+                    existing
+                } else {
+                    let adopt_remote = is_fresher_remote(
+                        &existing,
+                        record.last_remaining,
+                        record.reset_at_ms,
+                        record.updated_at_ms,
+                    );
+                    RateBudgetRecord {
+                        provider: existing.provider,
+                        instance: existing.instance,
+                        account: existing.account,
+                        hourly_limit: record.hourly_limit,
+                        window_start_ms: if adopt_remote && record.reset_at_ms.is_some() {
+                            record.window_start_ms
+                        } else {
+                            existing.window_start_ms
+                        },
+                        spent: existing.spent.max(record.spent),
+                        last_remaining: if adopt_remote {
+                            record.last_remaining
+                        } else {
+                            existing.last_remaining
+                        },
+                        remote_limit: if adopt_remote {
+                            record.remote_limit.or(existing.remote_limit)
+                        } else {
+                            existing.remote_limit.or(record.remote_limit)
+                        },
+                        reset_at_ms: if adopt_remote {
+                            record.reset_at_ms.or(existing.reset_at_ms)
+                        } else {
+                            existing.reset_at_ms.or(record.reset_at_ms)
+                        },
+                        reset_at_raw: if adopt_remote {
+                            record.reset_at_raw.clone().or(existing.reset_at_raw)
+                        } else {
+                            existing
+                                .reset_at_raw
+                                .or_else(|| record.reset_at_raw.clone())
+                        },
+                        updated_at_ms: existing.updated_at_ms.max(record.updated_at_ms),
+                    }
+                }
+            }
+        };
+    write_rate_budget_row(&tx, &merged)?;
+    tx.commit()?;
+    Ok(())
+}
+
+impl SqliteStore {
     /// Restrict the SQLite database file to at most `pages` pages (used to
     /// simulate full-disk conditions deterministically in tests).
     #[cfg(test)]
@@ -1447,6 +1785,90 @@ mod tests {
         }
 
         drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn concurrent_rate_budget_deltas_and_cas_preserve_totals_and_fresher_remote_quota() {
+        use std::sync::{Arc, Barrier};
+
+        let db = temp_db("budget-concurrent-delta-cas");
+        let reset_ms = 1_798_689_600_000_i64;
+        let window_start = reset_ms - 3_600_000;
+        let init = SqliteStore::open_for_test(&db).unwrap();
+        drop(init);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let path_a = db.clone();
+        let barrier_a = Arc::clone(&barrier);
+        let thread_a = std::thread::spawn(move || {
+            let mut handle = SqliteStore::open_rate_budgets(&path_a).unwrap();
+            barrier_a.wait();
+            // Worker A: older timestamp, higher remaining (4850), spends 50.
+            handle
+                .apply_delta(&RateBudgetDelta {
+                    provider: "github".into(),
+                    instance: "github.com".into(),
+                    account: "acct-race".into(),
+                    hourly_limit: 1_000,
+                    window_start_ms: window_start,
+                    spent_delta: 50,
+                    last_remaining: Some(4_850),
+                    remote_limit: Some(5_000),
+                    reset_at_ms: Some(reset_ms),
+                    reset_at_raw: Some("2026-12-31T04:00:00Z".into()),
+                    updated_at_ms: window_start + 10_000,
+                })
+                .unwrap()
+        });
+
+        let path_b = db.clone();
+        let barrier_b = Arc::clone(&barrier);
+        let thread_b = std::thread::spawn(move || {
+            let mut handle = SqliteStore::open_rate_budgets(&path_b).unwrap();
+            barrier_b.wait();
+            // Worker B: fresher timestamp, lower remaining (4820), spends 30.
+            handle
+                .apply_delta(&RateBudgetDelta {
+                    provider: "github".into(),
+                    instance: "github.com".into(),
+                    account: "acct-race".into(),
+                    hourly_limit: 1_000,
+                    window_start_ms: window_start,
+                    spent_delta: 30,
+                    last_remaining: Some(4_820),
+                    remote_limit: Some(5_000),
+                    reset_at_ms: Some(reset_ms),
+                    reset_at_raw: Some("2026-12-31T04:00:00Z".into()),
+                    updated_at_ms: window_start + 15_000,
+                })
+                .unwrap()
+        });
+
+        thread_a.join().unwrap();
+        thread_b.join().unwrap();
+
+        let mut handle = SqliteStore::open_rate_budgets(&db).unwrap();
+        let combined = handle
+            .load("github", "github.com", "acct-race")
+            .unwrap()
+            .unwrap();
+        assert_eq!(combined.spent, 80);
+        assert_eq!(combined.last_remaining, Some(4_820));
+        assert_eq!(combined.updated_at_ms, window_start + 15_000);
+
+        // CAS succeeds when expected matches current, and fails on stale snapshot.
+        let mut updated = combined.clone();
+        updated.spent = 95;
+        updated.last_remaining = Some(4_805);
+        updated.updated_at_ms = window_start + 20_000;
+        assert!(handle.compare_and_swap(Some(&combined), &updated).unwrap());
+        assert!(!handle.compare_and_swap(Some(&combined), &updated).unwrap());
+        assert_eq!(
+            handle.load("github", "github.com", "acct-race").unwrap(),
+            Some(updated)
+        );
+        drop(handle);
         cleanup(&db);
     }
 

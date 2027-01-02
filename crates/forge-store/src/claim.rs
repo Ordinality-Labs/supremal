@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 
 use crate::{SqliteStore, StoreError, automation::is_stopped};
 
-pub struct ClaimStore(Connection, PathBuf);
+pub struct ClaimStore(Connection, PathBuf, Option<i64>);
 
 #[derive(Debug)]
 pub enum ClaimError {
@@ -43,17 +43,28 @@ impl SqliteStore {
     pub fn open_claims(path: impl AsRef<Path>) -> Result<ClaimStore, StoreError> {
         Self::descriptor().validate()?;
         let path = path.as_ref();
-        Ok(ClaimStore(Self::open_transactional(path)?, path.to_owned()))
+        let mut conn = Self::open_transactional(path)?;
+        conn.busy_handler(Some(crate::budget::retry_budget_contention))?;
+        Ok(ClaimStore(conn, path.to_owned(), None))
     }
 
     /// Open claims read-only without acquiring the writer lock or creating files.
     pub fn open_claims_readonly(path: impl AsRef<Path>) -> Result<ClaimStore, StoreError> {
         let store = Self::open_readonly(path)?;
-        Ok(ClaimStore(store.conn, store.path))
+        Ok(ClaimStore(store.conn, store.path, None))
     }
 }
 
 impl ClaimStore {
+    fn observe_watermark(&mut self, now: i64, persisted_ms: Option<i64>) -> i64 {
+        let mut watermark = self.2.unwrap_or(now);
+        if let Some(persisted) = persisted_ms {
+            watermark = watermark.max(persisted);
+        }
+        self.2 = Some(watermark.max(now));
+        watermark
+    }
+
     fn write(&mut self) -> Result<Transaction<'_>, ClaimError> {
         let path = &self.1;
         let check = |conn: &Connection| {
@@ -128,8 +139,10 @@ impl ClaimStore {
         let record = record.as_ref().map(|r| (&r.delegation, r.attempts_used));
         let expires_at_ms = expiry.min(authorize_agent(actor, &work, record, now)?);
         let held = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM claims WHERE scope = ?1 AND repository = ?2
-             AND lower(trim(target, char(9, 10, 11, 12, 13, 32))) = ?3 AND expires_at_ms > ?4
+            "SELECT EXISTS(SELECT 1 FROM claims WHERE scope = ?1
+             AND lower(trim(repository, char(9, 10, 11, 12, 13, 32))) = ?2
+             AND lower(trim(target, char(9, 10, 11, 12, 13, 32))) = ?3
+             AND released_at_ms IS NULL AND expires_at_ms > ?4
              AND (scope = 'incident' OR (owner = ?5 AND owner_role = 'agent')))",
             params![
                 work.scope.as_str(),
@@ -142,13 +155,15 @@ impl ClaimStore {
         )?;
         let (active_repairs, attempts) = if work.scope == Scope::Incident {
             let active = tx.query_row(
-                "SELECT count(*) FROM claims WHERE scope = 'incident' AND expires_at_ms > ?1",
+                "SELECT count(*) FROM claims WHERE scope = 'incident'
+                 AND released_at_ms IS NULL AND expires_at_ms > ?1",
                 [now],
                 |row| row.get(0),
             )?;
             let attempts: i64 = tx.query_row(
                 "SELECT COALESCE(SUM(attempts), 0) FROM incident_attempts
-                 WHERE repository = ?1 AND lower(trim(target, char(9, 10, 11, 12, 13, 32))) = ?2",
+                 WHERE lower(trim(repository, char(9, 10, 11, 12, 13, 32))) = ?1
+                 AND lower(trim(target, char(9, 10, 11, 12, 13, 32))) = ?2",
                 params![work.repository, work.target],
                 |row| row.get(0),
             )?;
@@ -183,6 +198,7 @@ impl ClaimStore {
             )?;
         }
         tx.commit()?;
+        self.observe_watermark(now, None);
         Ok(Claim {
             id,
             work,
@@ -201,24 +217,41 @@ impl ClaimStore {
         ttl_ms: i64,
         clock: impl FnOnce() -> i64,
     ) -> Result<Claim, ClaimError> {
-        let tx = self.write()?;
-        let now = clock();
-        let mut claim = active_claim(&tx, id, now)?;
-        claim.require_owner(actor)?;
-        let expiry = lease_expiry(now, ttl_ms)?;
-        let requested_expiry = if let Some(delegation_id) = &claim.delegation_id {
-            let record = read_delegation(&tx, delegation_id)?.ok_or(Refusal::DelegationRequired)?;
-            expiry.min(record.delegation.expires_at_ms)
-        } else {
-            expiry
+        let seen_watermark = self.2;
+        let (claim, now, prev_heartbeat) = {
+            let tx = self.write()?;
+            let now = clock();
+            let mut claim = active_claim(&tx, id, now)?;
+            claim.require_owner(actor)?;
+            let expiry = lease_expiry(now, ttl_ms)?;
+            let delegation_cap = if let Some(delegation_id) = &claim.delegation_id {
+                let record =
+                    read_delegation(&tx, delegation_id)?.ok_or(Refusal::DelegationRequired)?;
+                Some(record.delegation.expires_at_ms)
+            } else {
+                None
+            };
+            let requested_expiry = delegation_cap.map_or(expiry, |cap| expiry.min(cap));
+            let prev_heartbeat = claim.heartbeat_at_ms;
+            let watermark = seen_watermark.unwrap_or(now).max(prev_heartbeat);
+            claim.expires_at_ms = if now < watermark {
+                // Backward clock step (e.g. NTP correction after a forward jump):
+                // cap expiry at requested_expiry instead of latching the stale future expiry.
+                requested_expiry
+            } else {
+                let bounded_existing =
+                    delegation_cap.map_or(claim.expires_at_ms, |cap| claim.expires_at_ms.min(cap));
+                bounded_existing.max(requested_expiry)
+            };
+            claim.heartbeat_at_ms = now;
+            tx.execute(
+                "UPDATE claims SET expires_at_ms = ?1, heartbeat_at_ms = ?2 WHERE id = ?3",
+                params![claim.expires_at_ms, now, id],
+            )?;
+            tx.commit()?;
+            (claim, now, prev_heartbeat)
         };
-        claim.expires_at_ms = claim.expires_at_ms.max(requested_expiry);
-        claim.heartbeat_at_ms = now;
-        tx.execute(
-            "UPDATE claims SET expires_at_ms = ?1, heartbeat_at_ms = ?2 WHERE id = ?3",
-            params![claim.expires_at_ms, now, id],
-        )?;
-        tx.commit()?;
+        self.observe_watermark(now, Some(prev_heartbeat));
         Ok(claim)
     }
 
@@ -228,14 +261,18 @@ impl ClaimStore {
         id: i64,
         clock: impl FnOnce() -> i64,
     ) -> Result<(), ClaimError> {
-        let tx = self.write()?;
-        let now = clock();
-        active_claim(&tx, id, now)?.require_owner(actor)?;
-        tx.execute(
-            "UPDATE claims SET expires_at_ms = ?1 WHERE id = ?2",
-            params![now, id],
-        )?;
-        tx.commit()?;
+        let now = {
+            let tx = self.write()?;
+            let now = clock();
+            active_claim(&tx, id, now)?.require_owner(actor)?;
+            tx.execute(
+                "UPDATE claims SET expires_at_ms = ?1, released_at_ms = ?1 WHERE id = ?2",
+                params![now, id],
+            )?;
+            tx.commit()?;
+            now
+        };
+        self.observe_watermark(now, None);
         Ok(())
     }
 
@@ -280,7 +317,7 @@ impl ClaimStore {
             return Ok(Vec::new());
         }
         let mut stmt = self.0.prepare(&format!(
-            "{CLAIM_SELECT} WHERE expires_at_ms > ?1 ORDER BY id"
+            "{CLAIM_SELECT} WHERE released_at_ms IS NULL AND expires_at_ms > ?1 ORDER BY id"
         ))?;
         Ok(stmt
             .query_map([now_ms], read_claim)?
@@ -293,7 +330,7 @@ const CLAIM_SELECT: &str = "SELECT id, scope, repository, target, owner, owner_r
 
 fn active_claim(conn: &Connection, id: i64, now: i64) -> Result<Claim, ClaimError> {
     conn.query_row(
-        &format!("{CLAIM_SELECT} WHERE id = ?1 AND expires_at_ms > ?2"),
+        &format!("{CLAIM_SELECT} WHERE id = ?1 AND released_at_ms IS NULL AND expires_at_ms > ?2"),
         params![id, now],
         read_claim,
     )
@@ -878,5 +915,114 @@ mod tests {
                 supported: crate::CURRENT_SCHEMA_VERSION,
             }) if found == crate::CURRENT_SCHEMA_VERSION + 1
         ));
+    }
+
+    #[test]
+    fn released_claim_stays_inactive_after_backward_clock_jump() {
+        let temp = TestDb::new("claim-release-backward-jump");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let a = agent("a");
+        let b = agent("b");
+        let target = work(Scope::Incident, "inc-1");
+        let mut da = delegation(a, &target, 2);
+        da.expires_at_ms = 500_000;
+        store.issue_delegation(HUMAN, &da, || 0).unwrap();
+        let mut db = delegation(b, &target, 2);
+        db.expires_at_ms = 500_000;
+        store.issue_delegation(HUMAN, &db, || 0).unwrap();
+
+        let t_release = 100_000;
+        let first = store
+            .claim(a, &target, &da.id, 30_000, || t_release - 1_000)
+            .unwrap();
+        store.release(a, first.id, || t_release).unwrap();
+
+        // Wall clock steps backward by 60 seconds.
+        let t_back = t_release - 60_000;
+        assert!(store.list_claims(t_back).unwrap().is_empty());
+        assert!(matches!(
+            store.heartbeat(a, first.id, 30_000, || t_back),
+            Err(ClaimError::Refused(Refusal::Inactive))
+        ));
+        assert!(matches!(
+            store.release(a, first.id, || t_back),
+            Err(ClaimError::Refused(Refusal::Inactive))
+        ));
+        // Another agent can acquire the work item cleanly at the stepped-back timestamp.
+        let second = store.claim(b, &target, &db.id, 30_000, || t_back).unwrap();
+        assert_ne!(second.id, first.id);
+        assert_eq!(store.list_claims(t_back).unwrap(), [second]);
+    }
+
+    #[test]
+    fn heartbeat_after_forward_clock_jump_caps_expiry_to_requested_ttl_and_delegation() {
+        let temp = TestDb::new("claim-heartbeat-clock-jump");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let owner = agent("a");
+        let target = work(Scope::Incident, "inc-jump");
+        let mut del = delegation(owner, &target, 2);
+        del.expires_at_ms = 2_000_000;
+        store.issue_delegation(HUMAN, &del, || 0).unwrap();
+
+        // Claim acquired during a forward clock jump to T = 1_000_000 with TTL = 30_000.
+        let inflated = store
+            .claim(owner, &target, &del.id, 30_000, || 1_000_000)
+            .unwrap();
+        assert_eq!(inflated.expires_at_ms, 1_030_000);
+
+        // Host clock corrects backward to T = 1_000; heartbeat with TTL = 30_000 must cap at 31_000.
+        let capped = store
+            .heartbeat(owner, inflated.id, 30_000, || 1_000)
+            .unwrap();
+        assert_eq!(capped.expires_at_ms, 31_000);
+        assert_eq!(capped.heartbeat_at_ms, 1_000);
+
+        // Also verify capping across a fresh ClaimStore connection and by delegation expiry.
+        let mut fresh = SqliteStore::open_claims(&temp.0).unwrap();
+        let short_del_work = work(Scope::Change, "chg-jump");
+        let mut short_del = delegation(owner, &short_del_work, 2);
+        short_del.expires_at_ms = 1_050_000;
+        fresh.issue_delegation(HUMAN, &short_del, || 0).unwrap();
+        let inflated2 = fresh
+            .claim(owner, &short_del_work, &short_del.id, 30_000, || 1_000_000)
+            .unwrap();
+        assert_eq!(inflated2.expires_at_ms, 1_030_000);
+        let mut fresh2 = SqliteStore::open_claims(&temp.0).unwrap();
+        let capped2 = fresh2
+            .heartbeat(owner, inflated2.id, 30_000, || 2_000)
+            .unwrap();
+        assert_eq!(capped2.expires_at_ms, 32_000);
+        // Delegation expiry cap still applies.
+        let capped_del = fresh2
+            .heartbeat(owner, inflated2.id, 5_000_000, || 2_000)
+            .unwrap();
+        assert_eq!(capped_del.expires_at_ms, short_del.expires_at_ms);
+    }
+
+    #[test]
+    fn concurrent_claim_writers_succeed_under_contention() {
+        let temp = TestDb::new("claim-contention");
+        let path = temp.0.clone();
+        let mut setup = SqliteStore::open_claims(&path).unwrap();
+        let workers = 20usize;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+        for i in 0..workers {
+            let name = format!("worker-{i}");
+            let item = work(Scope::Change, &format!("pr-{i}"));
+            let del_id = issue(&mut setup, agent(&name), &item, 2);
+            let (path, barrier) = (path.clone(), Arc::clone(&barrier));
+            handles.push(std::thread::spawn(move || {
+                let mut conn = SqliteStore::open_claims(path).unwrap();
+                barrier.wait();
+                let claimed = conn.claim(agent(&name), &item, &del_id, 50, || 1).unwrap();
+                let renewed = conn.heartbeat(agent(&name), claimed.id, 50, || 2).unwrap();
+                conn.release(agent(&name), renewed.id, || 3).unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert!(setup.list_claims(3).unwrap().is_empty());
     }
 }

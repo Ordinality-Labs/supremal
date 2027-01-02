@@ -114,11 +114,25 @@ fn persist_stop(
         params![at_ms, operator, reason],
     )?;
     let revoked_grants = tx.execute("DELETE FROM action_grants", [])?;
+    let claims_has_released = tx
+        .prepare("PRAGMA table_info(claims)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .any(|col| col == "released_at_ms");
     let revoked_claims = tx.execute("DELETE FROM view_claims", [])?
-        + tx.execute(
-            "UPDATE claims SET expires_at_ms = ?1 WHERE expires_at_ms > ?2",
-            params![i64::MIN, at_ms],
-        )?;
+        + if claims_has_released {
+            tx.execute(
+                "UPDATE claims SET expires_at_ms = ?1, released_at_ms = COALESCE(released_at_ms, ?2)
+                 WHERE released_at_ms IS NULL AND expires_at_ms > ?2",
+                params![i64::MIN, at_ms],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE claims SET expires_at_ms = ?1 WHERE expires_at_ms > ?2",
+                params![i64::MIN, at_ms],
+            )?
+        };
     tx.execute(
         "INSERT INTO action_log (action_id, idempotency_key, event_kind, state, initiator,
             agent, executor, account, grant_id, detail, created_at_ms)

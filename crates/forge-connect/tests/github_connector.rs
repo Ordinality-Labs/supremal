@@ -673,6 +673,131 @@ fn rate_budget_store_persists_spend_across_process_restarts() {
 }
 
 #[test]
+fn rate_budget_delta_and_cas_preserve_concurrent_spend_and_fresher_quota() {
+    let reset_raw = "2026-12-31T04:00:00Z";
+    let reset_ms = parse_rfc3339_ms(reset_raw).unwrap();
+    let t1 = reset_ms - 1_200_000;
+    let key = RateBudgetKey::new("github", "github.com", "acct-concurrent");
+    let mut store = MemoryBudgetStore::default();
+
+    // Two concurrent workers load the same initial budget.
+    let mut worker_a = RateBudget::load_or_default(&store, &key, t1).unwrap();
+    let mut worker_b = RateBudget::load_or_default(&store, &key, t1).unwrap();
+
+    worker_a.record(
+        &RateLimitSnapshot {
+            cost: 120,
+            remaining: 4_880,
+            limit: 5_000,
+            reset_at: Some(reset_raw.to_owned()),
+        },
+        t1,
+    );
+    worker_b.record(
+        &RateLimitSnapshot {
+            cost: 80,
+            remaining: 4_800,
+            limit: 5_000,
+            reset_at: Some(reset_raw.to_owned()),
+        },
+        t1 + 1_000,
+    );
+
+    // Worker B persists first, then Worker A persists with a stale higher remaining.
+    worker_b
+        .persist_delta(&mut store, &key, t1 + 1_000)
+        .unwrap();
+    worker_a.persist_delta(&mut store, &key, t1).unwrap();
+
+    // Combined spend is 200 and fresher lower remaining (4800) is retained.
+    assert_eq!(worker_a.spent(), 200);
+    assert_eq!(worker_a.last_remaining(), Some(4_800));
+    let loaded = RateBudget::load_or_default(&store, &key, t1 + 2_000).unwrap();
+    assert_eq!(loaded.spent(), 200);
+    assert_eq!(loaded.last_remaining(), Some(4_800));
+
+    // CAS succeeds against the current snapshot and rejects a stale snapshot.
+    let snapshot = loaded.to_state();
+    let mut next = loaded.clone();
+    next.record(
+        &RateLimitSnapshot {
+            cost: 10,
+            remaining: 4_790,
+            limit: 5_000,
+            reset_at: Some(reset_raw.to_owned()),
+        },
+        t1 + 3_000,
+    );
+    assert!(
+        next.persist_cas(&mut store, &key, Some(&snapshot), t1 + 3_000)
+            .unwrap()
+    );
+    assert!(
+        !next
+            .persist_cas(&mut store, &key, Some(&snapshot), t1 + 4_000)
+            .unwrap()
+    );
+}
+
+#[test]
+fn rate_budget_backward_clock_jump_does_not_freeze_local_window() {
+    let start_ms = 10_000_000_i64;
+    let mut budget = RateBudget::new(10, start_ms);
+    budget.record(
+        &RateLimitSnapshot {
+            cost: 10,
+            remaining: 4_000,
+            limit: 5_000,
+            reset_at: None,
+        },
+        start_ms,
+    );
+    assert!(!budget.can_spend(1, start_ms));
+
+    // Wall clock jumps backward by 2 hours.
+    let jumped_back = start_ms - 7_200_000;
+    assert!(!budget.can_spend(1, jumped_back));
+
+    // 30 minutes later: still within the 1-hour local window.
+    assert!(!budget.can_spend(1, jumped_back + 1_800_000));
+
+    // 60 minutes after the jump: local window expires instead of freezing until start_ms + 1h.
+    assert!(budget.can_spend(1, jumped_back + 3_600_000));
+    assert_eq!(budget.spent(), 0);
+}
+
+#[test]
+fn rate_budget_forward_clock_jump_does_not_clear_active_remote_limit_early() {
+    let reset_raw = "2026-12-31T04:00:00Z";
+    let reset_ms = parse_rfc3339_ms(reset_raw).unwrap();
+    let now_ms = reset_ms - 600_000;
+
+    let mut budget = RateBudget::default_at(now_ms);
+    budget.record(
+        &RateLimitSnapshot {
+            cost: 50,
+            remaining: 100,
+            limit: 5_000,
+            reset_at: Some(reset_raw.to_owned()),
+        },
+        now_ms,
+    );
+    assert!(!budget.can_spend(1, now_ms));
+
+    // Wall clock jumps forward by 2 hours without remote confirmation.
+    let jumped_forward = now_ms + 7_200_000;
+    assert!(!budget.can_spend(1, jumped_forward));
+    assert_eq!(budget.last_remaining(), Some(100));
+    assert_eq!(budget.reset_at_ms(), Some(reset_ms));
+    assert_eq!(budget.spent(), 50);
+
+    // Once the remaining 10 minutes actually elapse monotonically, the window resets.
+    assert!(budget.can_spend(1, jumped_forward + 600_000));
+    assert_eq!(budget.spent(), 0);
+    assert_eq!(budget.last_remaining(), None);
+}
+
+#[test]
 fn connector_propagates_reset_at_on_local_and_remote_rate_limiting() {
     let reset_raw = "2026-12-31T04:00:00Z";
     let reset_ms = parse_rfc3339_ms(reset_raw).unwrap();

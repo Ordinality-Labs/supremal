@@ -145,6 +145,20 @@ pub struct RateBudgetState {
     pub reset_at_raw: Option<String>,
 }
 
+/// Backend-neutral spend delta and optional remote quota snapshot for
+/// concurrent atomic rate-budget updates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateBudgetDelta {
+    pub hourly_limit: u32,
+    pub window_start_ms: i64,
+    pub spent_delta: u32,
+    pub last_remaining: Option<u32>,
+    pub remote_limit: Option<u32>,
+    pub reset_at_ms: Option<i64>,
+    pub reset_at_raw: Option<String>,
+    pub updated_at_ms: i64,
+}
+
 /// Storage contract for persisting [`RateBudgetState`] without coupling
 /// `forge-connect` to SQLite or any specific backend.
 pub trait RateBudgetStore {
@@ -158,6 +172,128 @@ pub trait RateBudgetStore {
         state: &RateBudgetState,
         updated_at_ms: i64,
     ) -> Result<(), Self::Error>;
+
+    /// Atomically apply a spend delta and optional remote quota snapshot,
+    /// returning the merged persisted state.
+    fn apply_budget_delta(
+        &mut self,
+        key: &RateBudgetKey,
+        delta: &RateBudgetDelta,
+    ) -> Result<RateBudgetState, Self::Error> {
+        let existing = self.load_budget(key)?;
+        let merged = merge_budget_delta(existing, delta);
+        self.save_budget(key, &merged, delta.updated_at_ms)?;
+        Ok(merged)
+    }
+
+    /// Atomically compare-and-swap the persisted state for `key`.
+    /// When `expected` is `None`, succeeds only if no record exists yet.
+    fn compare_and_swap_budget(
+        &mut self,
+        key: &RateBudgetKey,
+        expected: Option<&RateBudgetState>,
+        next: &RateBudgetState,
+        updated_at_ms: i64,
+    ) -> Result<bool, Self::Error> {
+        let current = self.load_budget(key)?;
+        if current.as_ref() != expected {
+            return Ok(false);
+        }
+        self.save_budget(key, next, updated_at_ms)?;
+        Ok(true)
+    }
+}
+
+fn merge_budget_delta(
+    existing: Option<RateBudgetState>,
+    delta: &RateBudgetDelta,
+) -> RateBudgetState {
+    let Some(existing) = existing else {
+        return RateBudgetState {
+            hourly_limit: delta.hourly_limit,
+            window_start_ms: delta.window_start_ms,
+            spent: delta.spent_delta,
+            last_remaining: delta.last_remaining,
+            remote_limit: delta.remote_limit,
+            reset_at_ms: delta.reset_at_ms,
+            reset_at_raw: delta.reset_at_raw.clone(),
+        };
+    };
+
+    let newer_window = match (existing.reset_at_ms, delta.reset_at_ms) {
+        (Some(old_r), Some(new_r)) => new_r > old_r,
+        (Some(old_r), None) => delta.window_start_ms >= old_r,
+        (None, None) => {
+            delta
+                .window_start_ms
+                .saturating_sub(existing.window_start_ms)
+                >= LOCAL_WINDOW_MS
+        }
+        (None, Some(_)) => false,
+    };
+    if newer_window {
+        return RateBudgetState {
+            hourly_limit: delta.hourly_limit,
+            window_start_ms: delta.window_start_ms,
+            spent: delta.spent_delta,
+            last_remaining: delta.last_remaining,
+            remote_limit: delta.remote_limit.or(existing.remote_limit),
+            reset_at_ms: delta.reset_at_ms,
+            reset_at_raw: delta.reset_at_raw.clone(),
+        };
+    }
+
+    let older_window = match (existing.reset_at_ms, delta.reset_at_ms) {
+        (Some(old_r), Some(new_r)) => new_r < old_r,
+        (None, None) => {
+            existing
+                .window_start_ms
+                .saturating_sub(delta.window_start_ms)
+                >= LOCAL_WINDOW_MS
+        }
+        _ => false,
+    };
+    if older_window {
+        return existing;
+    }
+
+    let adopt_remote = match (existing.last_remaining, delta.last_remaining) {
+        (None, Some(_)) => true,
+        (Some(old_rem), Some(new_rem)) => {
+            (existing.reset_at_ms.is_none() && delta.reset_at_ms.is_some()) || new_rem < old_rem
+        }
+        _ => false,
+    };
+
+    RateBudgetState {
+        hourly_limit: delta.hourly_limit,
+        window_start_ms: if adopt_remote && delta.reset_at_ms.is_some() {
+            delta.window_start_ms
+        } else {
+            existing.window_start_ms
+        },
+        spent: existing.spent.saturating_add(delta.spent_delta),
+        last_remaining: if adopt_remote {
+            delta.last_remaining
+        } else {
+            existing.last_remaining
+        },
+        remote_limit: if adopt_remote {
+            delta.remote_limit.or(existing.remote_limit)
+        } else {
+            existing.remote_limit.or(delta.remote_limit)
+        },
+        reset_at_ms: if adopt_remote {
+            delta.reset_at_ms.or(existing.reset_at_ms)
+        } else {
+            existing.reset_at_ms.or(delta.reset_at_ms)
+        },
+        reset_at_raw: if adopt_remote {
+            delta.reset_at_raw.clone().or(existing.reset_at_raw)
+        } else {
+            existing.reset_at_raw.or_else(|| delta.reset_at_raw.clone())
+        },
+    }
 }
 
 /// Parse an RFC 3339 timestamp (e.g. `"2026-12-31T04:00:00Z"` or with fractional
@@ -296,12 +432,16 @@ pub struct RateBudget {
     history_floor: u32,
     window_start_ms: i64,
     spent: u32,
+    unflushed_spent: u32,
     last_remaining: Option<u32>,
     remote_limit: Option<u32>,
     reset_at_ms: Option<i64>,
     reset_at_raw: Option<String>,
     background_remote_floor: u32,
     foreground_remote_floor: u32,
+    last_observed_ms: Option<i64>,
+    monotonic_elapsed_ms: i64,
+    remote_reset_remaining_ms: Option<i64>,
 }
 
 const fn pct_of(limit: u32, pct: u32) -> u32 {
@@ -348,12 +488,16 @@ impl RateBudget {
             history_floor,
             window_start_ms,
             spent: 0,
+            unflushed_spent: 0,
             last_remaining: None,
             remote_limit: None,
             reset_at_ms: None,
             reset_at_raw: None,
             background_remote_floor: DEFAULT_BACKGROUND_REMOTE_FLOOR,
             foreground_remote_floor: DEFAULT_FOREGROUND_REMOTE_FLOOR,
+            last_observed_ms: Some(window_start_ms),
+            monotonic_elapsed_ms: 0,
+            remote_reset_remaining_ms: None,
         }
     }
 
@@ -394,12 +538,16 @@ impl RateBudget {
             history_floor: pct_of(state.hourly_limit, DEFAULT_HISTORY_FLOOR_PCT),
             window_start_ms: state.window_start_ms,
             spent: state.spent,
+            unflushed_spent: 0,
             last_remaining: state.last_remaining,
             remote_limit: state.remote_limit,
             reset_at_ms,
             reset_at_raw: state.reset_at_raw,
             background_remote_floor: DEFAULT_BACKGROUND_REMOTE_FLOOR,
             foreground_remote_floor: DEFAULT_FOREGROUND_REMOTE_FLOOR,
+            last_observed_ms: None,
+            monotonic_elapsed_ms: 0,
+            remote_reset_remaining_ms: None,
         }
     }
 
@@ -439,6 +587,53 @@ impl RateBudget {
         updated_at_ms: i64,
     ) -> Result<(), S::Error> {
         store.save_budget(key, &self.to_state(), updated_at_ms)
+    }
+
+    /// Persist unflushed local spend and remote quota state atomically via
+    /// [`RateBudgetStore::apply_budget_delta`], updating `self` with the merged
+    /// persisted state and clearing the pending delta.
+    pub fn persist_delta<S: RateBudgetStore>(
+        &mut self,
+        store: &mut S,
+        key: &RateBudgetKey,
+        updated_at_ms: i64,
+    ) -> Result<(), S::Error> {
+        let delta = RateBudgetDelta {
+            hourly_limit: self.hourly_limit,
+            window_start_ms: self.window_start_ms,
+            spent_delta: self.unflushed_spent,
+            last_remaining: self.last_remaining,
+            remote_limit: self.remote_limit,
+            reset_at_ms: self.reset_at_ms,
+            reset_at_raw: self.reset_at_raw.clone(),
+            updated_at_ms,
+        };
+        let merged = store.apply_budget_delta(key, &delta)?;
+        self.hourly_limit = merged.hourly_limit;
+        self.window_start_ms = merged.window_start_ms;
+        self.spent = merged.spent;
+        self.unflushed_spent = 0;
+        self.last_remaining = merged.last_remaining;
+        self.remote_limit = merged.remote_limit;
+        self.reset_at_ms = merged.reset_at_ms;
+        self.reset_at_raw = merged.reset_at_raw;
+        Ok(())
+    }
+
+    /// Persist the current budget state via [`RateBudgetStore::compare_and_swap_budget`].
+    pub fn persist_cas<S: RateBudgetStore>(
+        &mut self,
+        store: &mut S,
+        key: &RateBudgetKey,
+        expected: Option<&RateBudgetState>,
+        updated_at_ms: i64,
+    ) -> Result<bool, S::Error> {
+        let swapped =
+            store.compare_and_swap_budget(key, expected, &self.to_state(), updated_at_ms)?;
+        if swapped {
+            self.unflushed_spent = 0;
+        }
+        Ok(swapped)
     }
 
     pub fn spent(&self) -> u32 {
@@ -521,16 +716,70 @@ impl RateBudget {
     }
 
     fn maybe_reset_window(&mut self, now_ms: i64) {
-        let expired = match self.reset_at_ms {
-            Some(reset_at_ms) => now_ms >= reset_at_ms,
-            None => now_ms.saturating_sub(self.window_start_ms) >= LOCAL_WINDOW_MS,
+        let expired = match self.last_observed_ms {
+            None => {
+                // Freshly restored from persisted state without an in-process
+                // clock anchor yet.
+                self.last_observed_ms = Some(now_ms);
+                match self.reset_at_ms {
+                    Some(reset_at_ms) => {
+                        if now_ms >= reset_at_ms {
+                            true
+                        } else {
+                            self.remote_reset_remaining_ms =
+                                Some(reset_at_ms.saturating_sub(now_ms));
+                            false
+                        }
+                    }
+                    None => {
+                        if now_ms < self.window_start_ms {
+                            // Backward jump while offline: start monotonic window
+                            // accounting from `now_ms` so the window does not freeze.
+                            self.monotonic_elapsed_ms = 0;
+                            false
+                        } else {
+                            let elapsed = now_ms.saturating_sub(self.window_start_ms);
+                            self.monotonic_elapsed_ms = elapsed;
+                            elapsed >= LOCAL_WINDOW_MS
+                        }
+                    }
+                }
+            }
+            Some(prev_ms) => {
+                let wall_delta = now_ms.saturating_sub(prev_ms);
+                self.last_observed_ms = Some(now_ms);
+                if wall_delta < 0 {
+                    // Backward wall-clock jump: preserve monotonic progress and
+                    // re-anchor so local windows continue advancing and do not freeze.
+                    false
+                } else if wall_delta > LOCAL_WINDOW_MS {
+                    // Anomalous forward wall-clock jump without remote confirmation:
+                    // re-anchor without clearing active remote limits or spend early.
+                    false
+                } else {
+                    self.monotonic_elapsed_ms =
+                        self.monotonic_elapsed_ms.saturating_add(wall_delta);
+                    if let Some(remaining) = self.remote_reset_remaining_ms {
+                        let next_remaining = remaining.saturating_sub(wall_delta);
+                        self.remote_reset_remaining_ms = Some(next_remaining);
+                        next_remaining == 0
+                    } else if let Some(reset_at_ms) = self.reset_at_ms {
+                        now_ms >= reset_at_ms
+                    } else {
+                        self.monotonic_elapsed_ms >= LOCAL_WINDOW_MS
+                    }
+                }
+            }
         };
         if expired {
             self.window_start_ms = now_ms;
             self.spent = 0;
+            self.unflushed_spent = 0;
             self.last_remaining = None;
             self.reset_at_ms = None;
             self.reset_at_raw = None;
+            self.monotonic_elapsed_ms = 0;
+            self.remote_reset_remaining_ms = None;
         }
     }
 
@@ -563,15 +812,20 @@ impl RateBudget {
         if let Some(reset_ms) = parsed_reset_ms {
             if self.reset_at_ms.is_some_and(|prev| reset_ms > prev) {
                 self.spent = 0;
+                self.unflushed_spent = 0;
+                self.monotonic_elapsed_ms = 0;
             }
             self.reset_at_ms = Some(reset_ms);
             self.window_start_ms = reset_ms.saturating_sub(LOCAL_WINDOW_MS);
+            self.remote_reset_remaining_ms = Some(reset_ms.saturating_sub(now_ms).max(0));
         }
         if let Some(ref raw) = snapshot.reset_at {
             self.reset_at_raw = Some(raw.clone());
         }
 
+        self.last_observed_ms = Some(now_ms);
         self.spent = self.spent.saturating_add(snapshot.cost);
+        self.unflushed_spent = self.unflushed_spent.saturating_add(snapshot.cost);
         self.last_remaining = Some(snapshot.remaining);
         self.remote_limit = Some(snapshot.limit);
     }
@@ -586,8 +840,10 @@ impl RateBudget {
             if let Some(reset_ms) = parse_rfc3339_ms(raw) {
                 self.reset_at_ms = Some(reset_ms);
                 self.window_start_ms = reset_ms.saturating_sub(LOCAL_WINDOW_MS);
+                self.remote_reset_remaining_ms = Some(reset_ms.saturating_sub(now_ms).max(0));
             }
         }
+        self.last_observed_ms = Some(now_ms);
         self.last_remaining = Some(remaining);
     }
 

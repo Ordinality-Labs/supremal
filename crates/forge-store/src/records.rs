@@ -182,6 +182,23 @@ pub struct RateBudgetRecord {
     pub updated_at_ms: i64,
 }
 
+/// Atomic spend delta and optional remote quota snapshot for updating a
+/// persisted `rate_budgets` row without blind full-row overwrites.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateBudgetDelta {
+    pub provider: String,
+    pub instance: String,
+    pub account: String,
+    pub hourly_limit: u32,
+    pub window_start_ms: i64,
+    pub spent_delta: u32,
+    pub last_remaining: Option<u32>,
+    pub remote_limit: Option<u32>,
+    pub reset_at_ms: Option<i64>,
+    pub reset_at_raw: Option<String>,
+    pub updated_at_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantRecord {
     pub id: String,
