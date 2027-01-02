@@ -149,7 +149,7 @@ impl QueuePolicy {
             granted
         };
         match input.incident {
-            TrunkIncident::Passing if owned_pause => {
+            TrunkIncident::Passing | TrunkIncident::Suspected if owned_pause => {
                 add(QueueAction::Resume, true);
             }
             TrunkIncident::Confirmed { reason } => {
@@ -251,6 +251,53 @@ mod tests {
                     QueueInput {
                         incident: TrunkIncident::Suspected,
                         ..INPUT
+                    },
+                    Some(GRANT)
+                )
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_owned_pause_is_lifted_when_incident_is_only_suspected() {
+        let input = QueueInput {
+            incident: TrunkIncident::Suspected,
+            pause: Some(PauseOwner::Supremal { deadline_ms: 15 }),
+            ..INPUT
+        };
+        assert_eq!(
+            POLICY.decide(input, Some(GRANT)),
+            vec![QueueDecision::Granted(QueueAction::Resume)]
+        );
+        let pause_only = QueueActionGrant {
+            kinds: &[QueueActionKind::Pause],
+            ..GRANT
+        };
+        for grant in [None, Some(pause_only)] {
+            assert_eq!(
+                POLICY.decide(input, grant),
+                vec![QueueDecision::Recommended(QueueAction::Resume)]
+            );
+        }
+        assert_eq!(
+            POLICY.decide(
+                QueueInput {
+                    now_ms: 15,
+                    ..input
+                },
+                Some(GRANT)
+            ),
+            vec![
+                QueueDecision::AskOperator(OperatorAttention::PauseTimeLimitExceeded),
+                QueueDecision::Granted(QueueAction::Resume),
+            ]
+        );
+        assert!(
+            POLICY
+                .decide(
+                    QueueInput {
+                        pause: Some(PauseOwner::Human),
+                        ..input
                     },
                     Some(GRANT)
                 )
