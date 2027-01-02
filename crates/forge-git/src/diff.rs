@@ -62,33 +62,116 @@ pub fn compare_since_last_review(
     let mut new = patch(repo, &new_base_id, &new_head_id, derived, limits)?;
     let mut unchanged = BTreeSet::new();
     let new_by_path: BTreeMap<_, _> = new.iter().map(|file| (file.path.as_str(), file)).collect();
+    let new_old_paths: BTreeSet<_> = new
+        .iter()
+        .filter_map(|file| file.old_path.as_deref())
+        .collect();
+    let has_new_rename_from = |file: &FileDiff| {
+        new_old_paths.contains(file.path.as_str())
+            || file
+                .old_path
+                .as_deref()
+                .is_some_and(|old_path| new_old_paths.contains(old_path))
+    };
+    let mut paths_by_rev: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for file in &old {
+        if let Some(current) = new_by_path.get(file.path.as_str()) {
+            if current.file_kind != FileKind::Text && file.change_kind == current.change_kind {
+                if !matches!(file.change_kind, FileChangeKind::Added) {
+                    let old_path = file.old_path.as_deref().unwrap_or(&file.path);
+                    paths_by_rev
+                        .entry(old_base_id.as_str())
+                        .or_default()
+                        .insert(old_path);
+                    paths_by_rev
+                        .entry(new_base_id.as_str())
+                        .or_default()
+                        .insert(old_path);
+                }
+                if !matches!(file.change_kind, FileChangeKind::Deleted) {
+                    paths_by_rev
+                        .entry(old_head_id.as_str())
+                        .or_default()
+                        .insert(file.path.as_str());
+                    paths_by_rev
+                        .entry(new_head_id.as_str())
+                        .or_default()
+                        .insert(file.path.as_str());
+                }
+            }
+        } else if !has_new_rename_from(file) {
+            if file.change_kind == FileChangeKind::Deleted {
+                for rev in [
+                    old_base_id.as_str(),
+                    old_head_id.as_str(),
+                    new_base_id.as_str(),
+                    new_head_id.as_str(),
+                ] {
+                    paths_by_rev
+                        .entry(rev)
+                        .or_default()
+                        .insert(file.path.as_str());
+                }
+            } else {
+                for rev in [
+                    old_head_id.as_str(),
+                    new_base_id.as_str(),
+                    new_head_id.as_str(),
+                ] {
+                    paths_by_rev
+                        .entry(rev)
+                        .or_default()
+                        .insert(file.path.as_str());
+                }
+                if let FileChangeKind::Renamed { from, .. } = &file.change_kind {
+                    for rev in [
+                        old_base_id.as_str(),
+                        old_head_id.as_str(),
+                        new_base_id.as_str(),
+                        new_head_id.as_str(),
+                    ] {
+                        paths_by_rev.entry(rev).or_default().insert(from.as_str());
+                    }
+                }
+            }
+        }
+    }
+    let mut trees: BTreeMap<&str, TreeEntries> = BTreeMap::new();
+    for (rev, paths) in &paths_by_rev {
+        if !paths.is_empty() {
+            let path_list: Vec<&str> = paths.iter().copied().collect();
+            trees.insert(*rev, tree_entries(repo, rev, &path_list)?);
+        }
+    }
+    let empty_tree = TreeEntries::new();
+    let old_base_entries = trees.get(old_base_id.as_str()).unwrap_or(&empty_tree);
+    let old_head_entries = trees.get(old_head_id.as_str()).unwrap_or(&empty_tree);
+    let new_base_entries = trees.get(new_base_id.as_str()).unwrap_or(&empty_tree);
+    let new_head_entries = trees.get(new_head_id.as_str()).unwrap_or(&empty_tree);
     for file in &old {
         if let Some(current) = new_by_path.get(file.path.as_str()) {
             if current.file_kind != FileKind::Text
                 && file.change_kind == current.change_kind
                 && (matches!(file.change_kind, FileChangeKind::Added)
                     || same_entry(
-                        repo,
-                        &old_base_id,
-                        &new_base_id,
+                        old_base_entries,
+                        new_base_entries,
                         file.old_path.as_deref().unwrap_or(&file.path),
-                    )?)
+                    ))
                 && (matches!(file.change_kind, FileChangeKind::Deleted)
-                    || same_entry(repo, &old_head_id, &new_head_id, &file.path)?)
+                    || same_entry(old_head_entries, new_head_entries, &file.path))
             {
                 unchanged.insert(file.path.clone());
             }
-        } else if !new.iter().any(|current| {
-            current.old_path.as_deref() == Some(&file.path)
-                || file.old_path.is_some() && current.old_path == file.old_path
-        }) && adopted_by_trunk(
-            repo,
-            &old_base_id,
-            &old_head_id,
-            &new_base_id,
-            &new_head_id,
-            file,
-        )? {
+        } else if !has_new_rename_from(file)
+            && adopted_by_trunk(
+                old_base_entries,
+                old_head_entries,
+                new_base_entries,
+                new_head_entries,
+                file,
+            )
+        {
             unchanged.insert(file.path.clone());
         }
     }
@@ -160,50 +243,80 @@ pub fn compare_since_last_review(
     Ok(review)
 }
 
+type TreeEntries = BTreeMap<Vec<u8>, Vec<u8>>;
+
+const MAX_LS_TREE_ARG_BYTES: usize = 16 * 1024;
+
 fn adopted_by_trunk(
-    repo: &Path,
-    old_base: &str,
-    old_head: &str,
-    new_base: &str,
-    new_head: &str,
+    old_base: &TreeEntries,
+    old_head: &TreeEntries,
+    new_base: &TreeEntries,
+    new_head: &TreeEntries,
     file: &FileDiff,
-) -> Result<bool, DiffError> {
-    let adopted_removal = |path: &str| -> Result<bool, DiffError> {
-        Ok(!tree_entry(repo, old_base, path)?.is_empty()
-            && tree_entry(repo, old_head, path)?.is_empty()
-            && tree_entry(repo, new_base, path)?.is_empty()
-            && tree_entry(repo, new_head, path)?.is_empty())
+) -> bool {
+    let adopted_removal = |path: &str| {
+        let key = path.as_bytes();
+        old_base.contains_key(key)
+            && !old_head.contains_key(key)
+            && !new_base.contains_key(key)
+            && !new_head.contains_key(key)
     };
     if file.change_kind == FileChangeKind::Deleted {
         return adopted_removal(&file.path);
     }
-    if !same_entry(repo, old_head, new_base, &file.path)?
-        || !same_entry(repo, old_head, new_head, &file.path)?
-    {
-        return Ok(false);
+    if !same_entry(old_head, new_base, &file.path) || !same_entry(old_head, new_head, &file.path) {
+        return false;
     }
     match &file.change_kind {
         FileChangeKind::Renamed { from, .. } => adopted_removal(from),
-        _ => Ok(true),
+        _ => true,
     }
 }
 
-fn tree_entry(repo: &Path, rev: &str, path: &str) -> Result<Vec<u8>, DiffError> {
-    let args = [
-        "--literal-pathspecs",
-        "ls-tree",
-        "-z",
-        "--full-tree",
-        rev,
-        "--",
-        path,
-    ];
-    checked(&args, git(repo, &args).output()?)
+fn tree_entries(repo: &Path, rev: &str, paths: &[&str]) -> Result<TreeEntries, DiffError> {
+    let mut entries = TreeEntries::new();
+    if paths.is_empty() {
+        return Ok(entries);
+    }
+    let mut index = 0;
+    while index < paths.len() {
+        let start = index;
+        let mut arg_bytes = 0usize;
+        while index < paths.len() {
+            let next_bytes = paths[index].len().saturating_add(3);
+            if index > start && arg_bytes.saturating_add(next_bytes) > MAX_LS_TREE_ARG_BYTES {
+                break;
+            }
+            arg_bytes = arg_bytes.saturating_add(next_bytes);
+            index += 1;
+        }
+        let mut args = Vec::with_capacity(6 + (index - start));
+        args.extend_from_slice(&[
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            rev,
+            "--",
+        ]);
+        args.extend_from_slice(&paths[start..index]);
+        let output = checked(&args, git(repo, &args).output()?)?;
+        for record in output.split(|&byte| byte == 0) {
+            if record.is_empty() {
+                continue;
+            }
+            if let Some(tab) = record.iter().position(|&byte| byte == b'\t') {
+                entries.insert(record[tab + 1..].to_vec(), record[..tab].to_vec());
+            }
+        }
+    }
+    Ok(entries)
 }
 
-fn same_entry(repo: &Path, left: &str, right: &str, path: &str) -> Result<bool, DiffError> {
-    let left = tree_entry(repo, left, path)?;
-    Ok(!left.is_empty() && left == tree_entry(repo, right, path)?)
+fn same_entry(left: &TreeEntries, right: &TreeEntries, path: &str) -> bool {
+    let key = path.as_bytes();
+    left.get(key)
+        .is_some_and(|entry| right.get(key) == Some(entry))
 }
 
 pub fn read_derived_config(repo: &Path, revision: &str) -> Result<DerivedFileConfig, DiffError> {
@@ -651,7 +764,73 @@ mod tests {
         assert_eq!(result.total_files, 1);
         assert_eq!(result.files[0].path, "reverted");
         assert_eq!(result.files[0].change_kind, FileChangeKind::Deleted);
-        assert!(!same_entry(&repo.0.path, &reviewed, &trunk, "missing").unwrap());
+        let reviewed_entries = tree_entries(&repo.0.path, &reviewed, &["missing"]).unwrap();
+        let trunk_entries = tree_entries(&repo.0.path, &trunk, &["missing"]).unwrap();
+        assert!(!same_entry(&reviewed_entries, &trunk_entries, "missing"));
+    }
+
+    #[test]
+    fn batched_trunk_adoption_handles_multiple_modified_deleted_and_renamed_files() {
+        let repo = Repo::new();
+        repo.put("mod_adopted_1.txt", "before 1\n");
+        repo.put("mod_adopted_2.txt", "before 2\n");
+        repo.put("mod_reverted.txt", "before reverted\n");
+        repo.put("-dash-file.txt", "before dash\n");
+        repo.put("del_adopted_1.txt", "delete me 1\n");
+        repo.put("del_adopted_2.txt", "delete me 2\n");
+        repo.put("del_reverted.txt", "keep me\n");
+        repo.put("ren_from_1.txt", "unique rename payload one\n");
+        repo.put("ren_from_2.txt", "unique rename payload two\n");
+        repo.put("ren_reverted_from.txt", "unique rename payload reverted\n");
+        let base = repo.commit();
+
+        repo.git(&["checkout", "-b", "review"]);
+        repo.put("mod_adopted_1.txt", "after 1\n");
+        repo.put("mod_adopted_2.txt", "after 2\n");
+        repo.put("mod_reverted.txt", "after reverted\n");
+        repo.put("-dash-file.txt", "after dash\n");
+        repo.git(&[
+            "rm",
+            "del_adopted_1.txt",
+            "del_adopted_2.txt",
+            "del_reverted.txt",
+        ]);
+        repo.git(&["mv", "ren_from_1.txt", "ren_to_1.txt"]);
+        repo.git(&["mv", "ren_from_2.txt", "ren_to_2.txt"]);
+        repo.git(&["mv", "ren_reverted_from.txt", "ren_reverted_to.txt"]);
+        let reviewed = repo.commit();
+
+        repo.git(&["checkout", "main"]);
+        repo.put("mod_adopted_1.txt", "after 1\n");
+        repo.put("mod_adopted_2.txt", "after 2\n");
+        repo.put("-dash-file.txt", "after dash\n");
+        repo.git(&["rm", "del_adopted_1.txt", "del_adopted_2.txt"]);
+        repo.git(&["mv", "ren_from_1.txt", "ren_to_1.txt"]);
+        repo.git(&["mv", "ren_from_2.txt", "ren_to_2.txt"]);
+        let trunk = repo.commit();
+
+        let result = repo.since(&base, &reviewed, &trunk, &[]);
+        let summary: BTreeMap<_, _> = result
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.change_kind.clone()))
+            .collect();
+        assert_eq!(result.total_files, 3);
+        assert_eq!(
+            summary.get("mod_reverted.txt"),
+            Some(&FileChangeKind::Modified)
+        );
+        assert_eq!(
+            summary.get("del_reverted.txt"),
+            Some(&FileChangeKind::Added)
+        );
+        assert_eq!(
+            summary.get("ren_reverted_from.txt"),
+            Some(&FileChangeKind::Renamed {
+                from: "ren_reverted_to.txt".into(),
+                similarity: 100,
+            })
+        );
     }
 
     #[test]
