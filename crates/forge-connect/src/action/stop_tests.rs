@@ -114,26 +114,43 @@ fn wait_for_child_wakes_promptly_on_fast_child_exit() {
     let reader = SqliteStore::open_readonly(&path).unwrap();
     let dispatch = Dispatch::new(&reader, reader.automation_generation().unwrap());
 
-    let mut durations = Vec::new();
+    // Prove Condvar wakes immediately rather than waiting for check_interval (500ms).
+    let mut condvar_durations = Vec::new();
     for _ in 0..5 {
-        let start = Instant::now();
         let child = Command::new("/bin/sh")
-            .args(["-c", "printf ok"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .args(["-c", "exit 0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let (status, stdout) = dispatch.wait_for_child(child).unwrap();
+        let start = Instant::now();
+        let status = wait_child_interruptible(
+            child,
+            Duration::from_millis(500),
+            || Ok::<(), TransportError>(()),
+            || TransportError::Failed("wait failed".into()),
+        )
+        .unwrap();
         assert!(status.success());
-        assert_eq!(stdout, b"ok");
-        durations.push(start.elapsed());
+        condvar_durations.push(start.elapsed());
     }
-    durations.sort();
-    let median = durations[durations.len() / 2];
+    condvar_durations.sort();
+    let median = condvar_durations[condvar_durations.len() / 2];
     assert!(
-        median < Duration::from_millis(15),
-        "expected Condvar wakeup well under 20ms sleep interval, got median {median:?}"
+        median < Duration::from_millis(200),
+        "expected Condvar wakeup well under 500ms check interval, got median {median:?}"
     );
+
+    // Also verify Dispatch::wait_for_child returns stdout and success promptly.
+    let child = Command::new("/bin/sh")
+        .args(["-c", "printf ok"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (status, stdout) = dispatch.wait_for_child(child).unwrap();
+    assert!(status.success());
+    assert_eq!(stdout, b"ok");
 
     drop((reader, service_writer));
     std::fs::remove_dir_all(root).unwrap();
