@@ -6,6 +6,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use forge_core::fork_maintenance::{
+    self, ForkRepo, MaintenanceSummary, ObjectMaintenanceCandidate, ObjectNotFound,
+    RepoVisibility as ForkVisibility,
+};
 use forge_core::hosted_repo::{
     HostedRepo, HostedRepoId, RECOVERY_WINDOW_MS, RepoLimits, RepoLookup, RepoRuleError, RepoState,
     RepoVisibility, can_access, canonical_key, check_repo_count_limit, check_repo_size_limit,
@@ -77,6 +81,13 @@ pub struct NewHostedRepo<'a> {
 pub enum RestoreTarget<'a> {
     Name { owner: &'a str, name: &'a str },
     Id(&'a HostedRepoId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkOutcome {
+    pub repo: HostedRepo,
+    pub upstream_id: HostedRepoId,
+    pub shares_object_store: bool,
 }
 
 const COLUMNS: &str = "r.id, r.owner, r.name, r.canonical_name, r.visibility, r.state,
@@ -408,6 +419,94 @@ impl SqliteStore {
         )?;
         check_repo_size_limit(size, limits)?;
         Ok(size)
+    }
+
+    /// Fork an accessible hosted repository, enforcing `fork_maintenance::may_share_object_store`
+    /// so object stores are isolated by default and only shared for opt-in same-owner,
+    /// same-visibility forks.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Fork creation requires actor, upstream, fork metadata, sharing opt-in, limits, and timestamp"
+    )]
+    pub fn fork_hosted_repo(
+        &mut self,
+        actor: &str,
+        upstream_owner: &str,
+        upstream_name: &str,
+        fork_name: &str,
+        fork_visibility: Option<RepoVisibility>,
+        opt_in_share: bool,
+        limits: RepoLimits,
+        now: i64,
+    ) -> Result<ForkOutcome> {
+        self.require_hosted_writer()?;
+        let upstream = self
+            .get_hosted_repo(actor, upstream_owner, upstream_name)?
+            .repo;
+        let visibility = fork_visibility.unwrap_or(upstream.visibility);
+        let fork = self.create_hosted_repo(
+            actor,
+            NewHostedRepo {
+                owner: actor,
+                name: fork_name,
+                visibility,
+                description: &upstream.description,
+            },
+            limits,
+            now,
+        )?;
+        let to_fork_vis = |vis: RepoVisibility| match vis {
+            RepoVisibility::Private => ForkVisibility::Private,
+            RepoVisibility::Public => ForkVisibility::Public,
+        };
+        let upstream_desc = ForkRepo {
+            id: &upstream.id.0,
+            owner: &canonical_key(&upstream.owner),
+            visibility: to_fork_vis(upstream.visibility),
+        };
+        let fork_desc = ForkRepo {
+            id: &fork.id.0,
+            owner: &canonical_key(&fork.owner),
+            visibility: to_fork_vis(fork.visibility),
+        };
+        let shares_object_store =
+            fork_maintenance::may_share_object_store(&upstream_desc, &fork_desc, opt_in_share);
+        Ok(ForkOutcome {
+            repo: fork,
+            upstream_id: upstream.id,
+            shares_object_store,
+        })
+    }
+
+    /// Existence-hiding object lookup backed by `fork_maintenance::lookup_object_if_authorized`.
+    pub fn lookup_hosted_object(
+        &self,
+        actor: &str,
+        owner: &str,
+        name: &str,
+        object_exists: bool,
+    ) -> std::result::Result<(), ObjectNotFound> {
+        let has_access = self.get_hosted_repo(actor, owner, name).is_ok();
+        fork_maintenance::lookup_object_if_authorized(has_access, object_exists)
+    }
+
+    /// Run a non-mutating maintenance dry-run for a hosted repository enforcing active pins
+    /// and the 14-day unreachable retention floor.
+    pub fn dry_run_hosted_maintenance(
+        &self,
+        actor: &str,
+        owner: &str,
+        name: &str,
+        candidates: &[ObjectMaintenanceCandidate<'_>],
+        now_secs: u64,
+        retention_secs: u64,
+    ) -> Result<MaintenanceSummary> {
+        let _ = self.get_hosted_repo(actor, owner, name)?;
+        Ok(fork_maintenance::dry_run_maintenance(
+            candidates,
+            now_secs,
+            retention_secs,
+        ))
     }
 
     fn lookup_hosted_repo(&self, owner: &str, name: &str) -> Result<Option<RepoLookup>> {
@@ -1118,6 +1217,129 @@ mod tests {
                 .size_bytes,
             repo.size_bytes + 5
         );
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn fork_isolation_object_lookup_and_maintenance_enforce_policy() {
+        use forge_core::fork_maintenance::{
+            MIN_UNREACHABLE_RETENTION_SECS, MaintenanceSummary, ObjectMaintenanceCandidate,
+            ObjectNotFound, PinKind,
+        };
+
+        let db = temp_db("hosted-fork-maintenance");
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
+        let limits = RepoLimits::default();
+        let upstream = store
+            .create_hosted_repo(
+                "alice",
+                NewHostedRepo {
+                    owner: "alice",
+                    name: "core",
+                    visibility: RepoVisibility::Private,
+                    description: "upstream",
+                },
+                limits,
+                100,
+            )
+            .unwrap();
+
+        // Separate object store by default even for same owner & visibility.
+        let isolated = store
+            .fork_hosted_repo(
+                "alice",
+                "alice",
+                "core",
+                "core-fork",
+                None,
+                false,
+                limits,
+                200,
+            )
+            .unwrap();
+        assert_eq!(isolated.upstream_id, upstream.id);
+        assert!(!isolated.shares_object_store);
+
+        // Opt-in sharing allowed for same owner & same visibility.
+        let shared = store
+            .fork_hosted_repo(
+                "alice",
+                "alice",
+                "core",
+                "core-shared",
+                None,
+                true,
+                limits,
+                300,
+            )
+            .unwrap();
+        assert!(shared.shares_object_store);
+
+        // Opt-in sharing denied when visibility differs.
+        let cross_vis = store
+            .fork_hosted_repo(
+                "alice",
+                "alice",
+                "core",
+                "core-public",
+                Some(RepoVisibility::Public),
+                true,
+                limits,
+                400,
+            )
+            .unwrap();
+        assert!(!cross_vis.shares_object_store);
+
+        // Existence-hiding lookup hides private objects from unauthorized actors.
+        assert_eq!(
+            store.lookup_hosted_object("bob", "alice", "core", true),
+            Err(ObjectNotFound)
+        );
+        assert_eq!(
+            store.lookup_hosted_object("alice", "alice", "core", false),
+            Err(ObjectNotFound)
+        );
+        assert_eq!(
+            store.lookup_hosted_object("alice", "alice", "core", true),
+            Ok(())
+        );
+
+        // Dry-run maintenance enforces active pins and 14-day grace floor even with 0s retention.
+        let now_secs = MIN_UNREACHABLE_RETENTION_SECS + 100;
+        let candidates = [
+            ObjectMaintenanceCandidate {
+                oid: "pinned-oid",
+                reachable: false,
+                unreachable_since_secs: Some(0),
+                pins: &[PinKind::Review],
+            },
+            ObjectMaintenanceCandidate {
+                oid: "grace-oid",
+                reachable: false,
+                unreachable_since_secs: Some(200),
+                pins: &[],
+            },
+            ObjectMaintenanceCandidate {
+                oid: "expired-oid",
+                reachable: false,
+                unreachable_since_secs: Some(0),
+                pins: &[],
+            },
+        ];
+        let summary = store
+            .dry_run_hosted_maintenance("alice", "alice", "core", &candidates, now_secs, 0)
+            .unwrap();
+        assert_eq!(
+            summary,
+            MaintenanceSummary {
+                keep_reachable: 0,
+                keep_pinned: 1,
+                keep_grace: 1,
+                remove: 1,
+            }
+        );
+
         drop(store);
         cleanup(&db);
     }

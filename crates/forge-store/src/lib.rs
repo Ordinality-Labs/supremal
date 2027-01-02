@@ -22,6 +22,7 @@ pub mod push;
 mod queue_pauses;
 pub mod records;
 mod rehearsal;
+pub mod repo_migration;
 pub mod result_applicability;
 pub mod review;
 pub mod roles;

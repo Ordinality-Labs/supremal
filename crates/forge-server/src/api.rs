@@ -28,6 +28,7 @@ pub use contract::openapi_document;
 
 const POLL: Duration = Duration::from_millis(50);
 const BACKUP_POLL: Duration = Duration::from_secs(5);
+const MIRROR_POLL: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONNECTIONS: usize = 32;
 const MAX_PAGE: usize = 100;
@@ -143,6 +144,12 @@ fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     let backup_running = Arc::new(AtomicBool::new(false));
     let mut last_backup_check: Option<Instant> = None;
+    let mirror_running = Arc::new(AtomicBool::new(false));
+    let mut last_mirror_check: Option<Instant> = None;
+    let mirror_scheduler = Arc::new(std::sync::Mutex::new(crate::mirror::MirrorScheduler::new(
+        u64::try_from(claims::now_ms().max(0)).unwrap_or(0),
+        crate::mirror::DEFAULT_MIRROR_POLL_MS,
+    )));
     let result = loop {
         workers.retain(|worker| !worker.is_finished());
         if state.stop.load(Ordering::Relaxed) {
@@ -175,6 +182,34 @@ fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
                     workers.push(worker);
                 } else {
                     backup_running.store(false, Ordering::Release);
+                }
+            }
+        }
+        if !mirror_running.load(Ordering::Relaxed)
+            && last_mirror_check.is_none_or(|t| t.elapsed() >= MIRROR_POLL)
+        {
+            last_mirror_check = Some(Instant::now());
+            let now = claims::now_ms();
+            let has_due = SqliteStore::open_readonly(&state.db)
+                .and_then(|store| store.list_due_mirrors(now))
+                .is_ok_and(|due| !due.is_empty());
+            if has_due
+                && mirror_running
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let db = state.db.clone();
+                let flag = Arc::clone(&mirror_running);
+                let scheduler = Arc::clone(&mirror_scheduler);
+                if let Ok(worker) = thread::Builder::new().spawn(move || {
+                    if let Ok(mut guard) = scheduler.lock() {
+                        let _ = guard.tick(&db, claims::now_ms());
+                    }
+                    flag.store(false, Ordering::Release);
+                }) {
+                    workers.push(worker);
+                } else {
+                    mirror_running.store(false, Ordering::Release);
                 }
             }
         }
@@ -299,6 +334,11 @@ fn reply(
             request.body(stream, buffered)
         });
     }
+    if let Mirrors(route) = route {
+        return crate::mirror::reply(route, &state.db, request, params, || {
+            request.body(stream, buffered)
+        });
+    }
     let page = match route {
         Next | Incidents | Claims | Actions | Reviews | ReviewDrafts => Some(Page::parse(&params)?),
         DeleteReviewDraft => {
@@ -392,7 +432,7 @@ fn reply(
             views::envelope("actions", true, page.expect("actions page").apply(items))
         }
         SubmitAction => return actions::submit(state, request, stream, buffered),
-        Events | Repos(_) => unreachable!(),
+        Events | Repos(_) | Mirrors(_) => unreachable!(),
     };
     Ok((200, value))
 }

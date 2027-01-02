@@ -41,6 +41,34 @@
     "/v1/repos/id/{id}/restore": {
       "post": { "operationId": "restoreHostedRepositoryById", "description": "Restores the permanent ID; optionally provide JSON new_name.", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{32}$" } }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
     },
+    "/api/v1/repos/{owner}/{name}/import": {
+      "get": { "operationId": "listRepositoryImports", "description": "Lists persisted ImportLossReport runs for the repository.", "parameters": [{ "$ref": "#/components/parameters/RepoOwner" }, { "$ref": "#/components/parameters/RepoName" }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } },
+      "post": { "operationId": "runRepositoryImport", "description": "Validates an ImportLossReport via validate_import_report and persists the run with non-authorizing imported approvals.", "parameters": [{ "$ref": "#/components/parameters/RepoOwner" }, { "$ref": "#/components/parameters/RepoName" }], "responses": { "201": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
+    "/api/v1/repos/{owner}/{name}/authority-switch": {
+      "get": { "operationId": "getRepositoryAuthoritySwitch", "description": "Returns the persisted fenced SwitchState for the repository.", "parameters": [{ "$ref": "#/components/parameters/RepoOwner" }, { "$ref": "#/components/parameters/RepoName" }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } },
+      "post": { "operationId": "transitionRepositoryAuthoritySwitch", "description": "Advances or rolls back the repository SwitchState with monotonic fencing epochs.", "parameters": [{ "$ref": "#/components/parameters/RepoOwner" }, { "$ref": "#/components/parameters/RepoName" }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
+    "/api/v1/mirrors": {
+      "get": { "operationId": "listMirrors", "description": "Lists configured repository mirrors with schedule, backoff, lag, and redacted stopped_reason.", "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } },
+      "post": { "operationId": "createMirror", "description": "Configures an incoming or outgoing mirror with optional sync_interval_secs.", "responses": { "201": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
+    "/api/v1/mirrors/run-due": {
+      "post": { "operationId": "runDueMirrors", "description": "Synchronizes all scheduled mirrors whose next_sync_at_ms has been reached.", "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
+    "/api/v1/mirrors/{repo_id}": {
+      "get": { "operationId": "getMirror", "parameters": [{ "in": "path", "name": "repo_id", "required": true, "schema": { "type": "string", "minLength": 1 } }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } },
+      "delete": { "operationId": "removeMirror", "parameters": [{ "in": "path", "name": "repo_id", "required": true, "schema": { "type": "string", "minLength": 1 } }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
+    "/api/v1/mirrors/{repo_id}/sync": {
+      "post": { "operationId": "syncMirror", "parameters": [{ "in": "path", "name": "repo_id", "required": true, "schema": { "type": "string", "minLength": 1 } }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
+    "/api/v1/mirrors/{repo_id}/schedule": {
+      "post": { "operationId": "scheduleMirror", "parameters": [{ "in": "path", "name": "repo_id", "required": true, "schema": { "type": "string", "minLength": 1 } }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
+    "/api/v1/mirrors/{repo_id}/prune": {
+      "post": { "operationId": "pruneMirrorRetained", "description": "Evaluates or prunes retained mirror commits using fork_maintenance 14-day grace floor and pin checks.", "parameters": [{ "in": "path", "name": "repo_id", "required": true, "schema": { "type": "string", "minLength": 1 } }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
     "/api/v1/trunk": {
       "get": { "operationId": "trunk", "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
     },

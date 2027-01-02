@@ -327,3 +327,136 @@ fn backup_restores_mirror_repositories_retention_and_outgoing_leases() {
     );
     assert_eq!(db.mirror_remote_refs("out").unwrap().len(), 1);
 }
+
+#[test]
+fn schedule_run_due_remove_and_fork_maintenance_prune_guardrails() {
+    let dir = Sandbox::new();
+    dir.git(&["init", "--bare", "-b", "parking", "source.git"]);
+    dir.git(&["init", "-b", "main", "work"]);
+    dir.git(&[
+        "-C",
+        "work",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "one",
+    ]);
+    dir.git(&["-C", "work", "push", "../source.git", "main"]);
+
+    let added = json(
+        dir.sup(&[
+            "add",
+            "--repo",
+            "org/sched",
+            "--direction",
+            "incoming",
+            "--remote",
+            "source.git",
+            "--retention-days",
+            "1",
+            "--interval-secs",
+            "60",
+            "--now-ms",
+            "1000",
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(added["sync_interval_secs"], 60);
+    assert_eq!(added["next_sync_at_ms"], 61_000);
+
+    let before_due = json(dir.sup(&["run-due", "--now-ms", "60999", "--json"]), true);
+    assert_eq!(before_due["due_count"], 0);
+
+    let due = json(dir.sup(&["run-due", "--now-ms", "61000", "--json"]), true);
+    assert_eq!(due["due_count"], 1);
+    assert_eq!(due["synced_count"], 1);
+
+    // Delete branch to retain commit, then run-due again.
+    dir.git(&["-C", "work", "push", "../source.git", ":main"]);
+    let due2 = json(dir.sup(&["run-due", "--now-ms", "121000", "--json"]), true);
+    assert_eq!(due2["synced_count"], 1);
+    assert_eq!(due2["results"][0]["retained"], 1);
+
+    let db = forge_store::SqliteStore::open_readonly(dir.0.join("mirror.db")).unwrap();
+    let retained_oid = db.list_retained_mirror_commits("org/sched").unwrap()[0]
+        .old_oid
+        .clone();
+    drop(db);
+
+    // Even after 2 days (> retention-days 1), 14-day grace floor keeps it.
+    let two_days = (121_000i64 + 2 * 24 * 60 * 60 * 1_000).to_string();
+    let dry_grace = json(
+        dir.sup(&[
+            "prune-retained",
+            "--repo",
+            "org/sched",
+            "--now-ms",
+            &two_days,
+            "--dry-run",
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(dry_grace["maintenance_summary"]["keep_grace"], 1);
+    assert_eq!(dry_grace["pruned"], 0);
+
+    // After 15 days, pinning the OID still preserves it.
+    let fifteen_days = (121_000i64 + 15 * 24 * 60 * 60 * 1_000).to_string();
+    let pinned_prune = json(
+        dir.sup(&[
+            "prune-retained",
+            "--repo",
+            "org/sched",
+            "--now-ms",
+            &fifteen_days,
+            "--pin-oid",
+            &retained_oid,
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(pinned_prune["maintenance_summary"]["keep_pinned"], 1);
+    assert_eq!(pinned_prune["pruned"], 0);
+
+    // Without pin after 15 days, prune removes it.
+    let real_prune = json(
+        dir.sup(&[
+            "prune-retained",
+            "--repo",
+            "org/sched",
+            "--now-ms",
+            &fifteen_days,
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(real_prune["pruned"], 1);
+
+    // Reschedule, disable, and remove.
+    let resched = json(
+        dir.sup(&[
+            "schedule",
+            "--repo",
+            "org/sched",
+            "--interval-secs",
+            "300",
+            "--now-ms",
+            "200000",
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(resched["sync_interval_secs"], 300);
+    let disabled = json(
+        dir.sup(&["schedule", "--repo", "org/sched", "--disable", "--json"]),
+        true,
+    );
+    assert_eq!(disabled["sync_interval_secs"], Value::Null);
+    let removed = json(dir.sup(&["remove", "--repo", "org/sched", "--json"]), true);
+    assert_eq!(removed["removed"], true);
+}

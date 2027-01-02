@@ -5,6 +5,7 @@ pub mod claims;
 pub mod git_http;
 pub mod hosted_repo;
 pub mod mcp;
+pub mod mirror;
 pub mod packet;
 pub mod service;
 pub mod views;

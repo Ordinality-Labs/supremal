@@ -512,6 +512,28 @@ pub fn prune_expired_retained(path: &Path, now_ms: i64) -> Result<usize, MirrorE
     Ok(count)
 }
 
+/// Delete only the specified `refs/supremal/retained/...` refs from the bare mirror.
+pub fn delete_retained_refs(path: &Path, retention_refs: &[&str]) -> Result<usize, MirrorError> {
+    if retention_refs.is_empty() {
+        return Ok(0);
+    }
+    ensure_bare(path)?;
+    let _lock = lock_mirror(path)?;
+    let existing = local_refs(path, &[RETAINED])?;
+    let mut transaction = String::new();
+    let mut count = 0;
+    for &ref_name in retention_refs {
+        if ref_name.starts_with(RETAINED)
+            && let Some(oid) = existing.get(ref_name)
+        {
+            edit_ref(&mut transaction, ref_name, Some(oid), None);
+            count += 1;
+        }
+    }
+    update_refs(path, &transaction)?;
+    Ok(count)
+}
+
 fn ensure_bare(path: &Path) -> Result<(), MirrorError> {
     if is_bare(path)? {
         Ok(())

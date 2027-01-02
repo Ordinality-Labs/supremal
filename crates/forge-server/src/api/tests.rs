@@ -275,6 +275,7 @@ fn openapi_matches_served_spec_and_every_dispatched_operation() {
                 .replace("{change}", "pr-42")
                 .replace("{owner}", "local")
                 .replace("{name}", "missing")
+                .replace("{repo_id}", "missing")
                 .replace("{id}", "00000000000000000000000000000000");
             let path = if path.ends_with("/events") {
                 format!("{path}?once=1")
@@ -291,7 +292,21 @@ fn openapi_matches_served_spec_and_every_dispatched_operation() {
                     ("post", "/api/v1/actions") | ("delete", "/api/v1/reviews/drafts") => 400,
                     ("post", "/api/v1/reviews/drafts") => 415,
                     ("post", "/v1/repos" | "/v1/repos/local/missing/rename") => 415,
-                    (_, path) if path.starts_with("/v1/repos/") => 404,
+                    (
+                        "post",
+                        "/api/v1/mirrors"
+                        | "/api/v1/mirrors/missing/schedule"
+                        | "/api/v1/repos/local/missing/import"
+                        | "/api/v1/repos/local/missing/authority-switch",
+                    ) => 415,
+                    (_, path)
+                        if path.starts_with("/v1/repos/")
+                            || path.starts_with("/api/v1/repos/")
+                            || (path.starts_with("/api/v1/mirrors/")
+                                && path != "/api/v1/mirrors/run-due") =>
+                    {
+                        404
+                    }
                     _ => 200,
                 },
                 "{method} {path}: {body}"
@@ -890,4 +905,277 @@ fn claims_endpoint_reads_readonly_and_writer_locked_databases() {
             }
         }
     }
+}
+
+#[test]
+fn mirror_api_enforces_auth_schedules_due_syncs_and_prunes_with_fork_maintenance() {
+    use std::process::Command;
+
+    let db = Database::new();
+    let root = db.0.parent().unwrap().to_path_buf();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "--bare", "-b", "parking", "source.git"]);
+    git(&["init", "-b", "main", "work"]);
+    git(&[
+        "-C",
+        "work",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "initial",
+    ]);
+    git(&["-C", "work", "push", "../source.git", "main"]);
+
+    let server = db.bind();
+    // Missing bearer token is rejected with 401.
+    let (unauth_status, _, _) = request(
+        &server,
+        &format!(
+            "GET /api/v1/mirrors HTTP/1.1\r\nHost: {}\r\n\r\n",
+            server.local_addr()
+        ),
+    );
+    assert_eq!(unauth_status, 401);
+
+    let post = |path: &str, body: Value| {
+        let payload = body.to_string();
+        let req = format!(
+            "{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+            head(&server, "POST", path),
+            payload.len()
+        );
+        let (status, _, text) = request(&server, &req);
+        (status, serde_json::from_str::<Value>(&text).unwrap())
+    };
+
+    let (status, created) = post(
+        "/api/v1/mirrors",
+        json!({
+            "repo_id": "demo",
+            "direction": "incoming",
+            "remote": root.join("source.git").to_str().unwrap(),
+            "retention_days": 1,
+            "sync_interval_secs": 30,
+            "now_ms": 1_000,
+        }),
+    );
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["data"]["sync_interval_secs"], 30);
+    assert_eq!(created["data"]["next_sync_at_ms"], 31_000);
+
+    // Before due time, run-due does nothing.
+    let (status, not_due) = post("/api/v1/mirrors/run-due", json!({"now_ms": 30_000}));
+    assert_eq!(status, 200);
+    assert_eq!(not_due["data"]["due_count"], 0);
+
+    // At due time, run-due syncs and advances next_sync_at_ms.
+    let (status, ran) = post("/api/v1/mirrors/run-due", json!({"now_ms": 31_000}));
+    assert_eq!(status, 200, "{ran}");
+    assert_eq!(ran["data"]["due_count"], 1);
+    assert_eq!(ran["data"]["synced_count"], 1);
+
+    let shown = get(&server, "/api/v1/mirrors/demo");
+    assert_eq!(shown["data"]["state"], "active");
+    assert_eq!(shown["data"]["last_attempt_at_ms"], 31_000);
+    assert_eq!(shown["data"]["last_success_at_ms"], 31_000);
+    assert_eq!(shown["data"]["next_sync_at_ms"], 61_000);
+
+    // Delete branch to create a retained commit, sync via MirrorScheduler catch-up tick.
+    git(&["-C", "work", "push", "../source.git", ":main"]);
+    let mut scheduler = crate::mirror::MirrorScheduler::new(1_000, 5_000);
+    assert_eq!(
+        scheduler.memory_budget_bytes(),
+        crate::service::IDLE_MEMORY_BUDGET_BYTES
+    );
+    let tick = scheduler.tick(&db.0, 120_000).unwrap();
+    assert!(tick.catch_up.needs_catch_up);
+    assert_eq!(tick.report.synced_count, 1);
+    assert_eq!(tick.report.results[0].retained, 1);
+
+    // Dry-run prune after 2 days respects 14-day grace floor even though retention_days=1.
+    let two_days_ms = 120_000 + 2 * 24 * 60 * 60 * 1_000;
+    let (status, grace_prune) = post(
+        "/api/v1/mirrors/demo/prune",
+        json!({"now_ms": two_days_ms, "dry_run": true}),
+    );
+    assert_eq!(status, 200, "{grace_prune}");
+    assert_eq!(grace_prune["data"]["maintenance_summary"]["keep_grace"], 1);
+    assert_eq!(grace_prune["data"]["maintenance_summary"]["remove"], 0);
+
+    // After 15 days, dry-run reports removable, and real prune removes it.
+    let fifteen_days_ms = 120_000 + 15 * 24 * 60 * 60 * 1_000;
+    let (status, pruned) = post(
+        "/api/v1/mirrors/demo/prune",
+        json!({"now_ms": fifteen_days_ms, "dry_run": false}),
+    );
+    assert_eq!(status, 200, "{pruned}");
+    assert_eq!(pruned["data"]["pruned"], 1);
+
+    // Reschedule and remove.
+    let (status, resched) = post(
+        "/api/v1/mirrors/demo/schedule",
+        json!({"sync_interval_secs": 120, "now_ms": 200_000}),
+    );
+    assert_eq!(status, 200, "{resched}");
+    assert_eq!(resched["data"]["sync_interval_secs"], 120);
+
+    let (del_status, _, _) = request(
+        &server,
+        &format!("{}\r\n", head(&server, "DELETE", "/api/v1/mirrors/demo")),
+    );
+    assert_eq!(del_status, 200);
+    assert_eq!(
+        get(&server, "/api/v1/mirrors")["data"]["mirrors"],
+        json!([])
+    );
+}
+
+#[test]
+fn repo_import_and_authority_switch_api_enforce_validation_and_fencing() {
+    let db = Database::new();
+    let server = db.bind();
+    let post = |path: &str, body: Value| {
+        let payload = body.to_string();
+        let req = format!(
+            "{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+            head(&server, "POST", path),
+            payload.len()
+        );
+        let (status, _, text) = request(&server, &req);
+        (status, serde_json::from_str::<Value>(&text).unwrap())
+    };
+
+    let (status, _) = post("/api/v1/repos", json!({"name": "migrate-me"}));
+    assert_eq!(status, 201);
+
+    // Reject non-read-only import source.
+    let (status, err) = post(
+        "/api/v1/repos/local/migrate-me/import",
+        json!({
+            "source": "github",
+            "read_only_source": false,
+            "estimated_api_requests": 10,
+            "api_budget_remaining": 100,
+            "entries": [],
+        }),
+    );
+    assert_eq!(status, 400, "{err}");
+    assert_eq!(err["error"]["code"], "source_not_read_only");
+
+    // Accept valid import with reconciled entries and historical approvals.
+    let (status, imported) = post(
+        "/api/v1/repos/local/migrate-me/import",
+        json!({
+            "source": "forgejo",
+            "read_only_source": true,
+            "estimated_duration_secs": 30,
+            "estimated_api_requests": 50,
+            "api_budget_remaining": 500,
+            "entries": [
+                {
+                    "kind": "commit",
+                    "source_count": 20,
+                    "exact_count": 20,
+                    "changed_count": 0,
+                    "dropped_count": 0
+                },
+                {
+                    "kind": "review",
+                    "source_count": 3,
+                    "exact_count": 0,
+                    "changed_count": 3,
+                    "dropped_count": 0,
+                    "note": "historical reviews only"
+                }
+            ],
+            "authors": [{"source_name": "former-maintainer", "supremal_account_id": null}],
+            "approvals": [{"source_id": "pr-1", "author": "former-maintainer", "approved_at_ms": 1000, "source_verdict_approved": true}]
+        }),
+    );
+    assert_eq!(status, 201, "{imported}");
+    assert_eq!(imported["data"]["approvals_authorizing"], false);
+    assert_eq!(imported["data"]["unmapped_authors_count"], 1);
+
+    let listed = get(&server, "/api/v1/repos/local/migrate-me/import");
+    assert_eq!(listed["data"]["runs"].as_array().unwrap().len(), 1);
+
+    // Authority switch lifecycle over HTTP API.
+    let initial = get(&server, "/api/v1/repos/local/migrate-me/authority-switch");
+    assert_eq!(initial["data"]["step"], "mirror");
+    assert_eq!(initial["data"]["epoch"], 1);
+
+    let (status, s1) = post(
+        "/api/v1/repos/local/migrate-me/authority-switch",
+        json!({"action": "advance", "step": "freeze_source", "expected_epoch": 1}),
+    );
+    assert_eq!(status, 200, "{s1}");
+    assert_eq!(s1["data"]["authority"], "frozen");
+    assert_eq!(s1["data"]["epoch"], 2);
+
+    // Stale epoch rejected with 409.
+    let (status, stale) = post(
+        "/api/v1/repos/local/migrate-me/authority-switch",
+        json!({"action": "advance", "step": "final_sync_and_compare", "expected_epoch": 1, "refs_matched": true}),
+    );
+    assert_eq!(status, 409, "{stale}");
+    assert_eq!(stale["error"]["code"], "stale_epoch");
+
+    let (status, s2) = post(
+        "/api/v1/repos/local/migrate-me/authority-switch",
+        json!({"action": "advance", "step": "final_sync_and_compare", "expected_epoch": 2, "refs_matched": true}),
+    );
+    assert_eq!(status, 200, "{s2}");
+
+    // Switch without approval rejected with 409.
+    let (status, unapproved) = post(
+        "/api/v1/repos/local/migrate-me/authority-switch",
+        json!({"action": "advance", "step": "switch", "expected_epoch": 2, "refs_matched": true, "human_approved": false}),
+    );
+    assert_eq!(status, 409, "{unapproved}");
+    assert_eq!(unapproved["error"]["code"], "approval_required");
+
+    let (status, s3) = post(
+        "/api/v1/repos/local/migrate-me/authority-switch",
+        json!({"action": "advance", "step": "switch", "expected_epoch": 2, "refs_matched": true, "human_approved": true}),
+    );
+    assert_eq!(status, 200, "{s3}");
+    assert_eq!(s3["data"]["authority"], "supremal");
+    assert_eq!(s3["data"]["epoch"], 3);
+
+    let (status, s4) = post(
+        "/api/v1/repos/local/migrate-me/authority-switch",
+        json!({"action": "advance", "step": "mirror_back", "expected_epoch": 3}),
+    );
+    assert_eq!(status, 200, "{s4}");
+
+    let (status, s5) = post(
+        "/api/v1/repos/local/migrate-me/authority-switch",
+        json!({"action": "advance", "step": "seal", "expected_epoch": 3, "human_approved": true}),
+    );
+    assert_eq!(status, 200, "{s5}");
+    assert_eq!(s5["data"]["sealed"], true);
+    assert_eq!(s5["data"]["epoch"], 4);
+
+    // Rollback after seal is blocked.
+    let (status, blocked) = post(
+        "/api/v1/repos/local/migrate-me/authority-switch",
+        json!({"action": "rollback", "expected_epoch": 4, "writes_carried_back": true, "human_approved": true}),
+    );
+    assert_eq!(status, 409, "{blocked}");
+    assert_eq!(blocked["error"]["code"], "already_sealed");
 }

@@ -9,8 +9,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = MIRROR_SCHEDULER_AND_MIGRATION_SCHEMA_VERSION;
 
+pub const MIRROR_SCHEDULER_AND_MIGRATION_SCHEMA_VERSION: u32 = 25;
 pub(crate) const CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
@@ -714,10 +715,94 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             tx.commit()
         }
         CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION => migrate_claim_targets(conn),
+        MIRROR_SCHEDULER_AND_MIGRATION_SCHEMA_VERSION => {
+            migrate_mirror_scheduler_and_migrations(conn)
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
     }
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn migrate_mirror_scheduler_and_migrations(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    if !table_has_column(&tx, "repository_mirrors", "sync_interval_secs")? {
+        tx.execute_batch(
+            "ALTER TABLE repository_mirrors
+                ADD COLUMN sync_interval_secs INTEGER CHECK (sync_interval_secs IS NULL OR sync_interval_secs > 0);",
+        )?;
+    }
+    if !table_has_column(&tx, "repository_mirrors", "next_sync_at_ms")? {
+        tx.execute_batch("ALTER TABLE repository_mirrors ADD COLUMN next_sync_at_ms INTEGER;")?;
+    }
+    if !table_has_column(&tx, "repository_mirrors", "backoff_secs")? {
+        tx.execute_batch(
+            "ALTER TABLE repository_mirrors
+                ADD COLUMN backoff_secs INTEGER NOT NULL DEFAULT 0 CHECK (backoff_secs >= 0);",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_repository_mirrors_next_sync
+            ON repository_mirrors (next_sync_at_ms) WHERE next_sync_at_ms IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS repo_import_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            repo_owner TEXT NOT NULL,
+            repo_name TEXT NOT NULL,
+            source TEXT NOT NULL CHECK (source IN ('github', 'gitlab', 'forgejo')),
+            read_only_source INTEGER NOT NULL CHECK (read_only_source IN (0, 1)),
+            estimated_duration_secs INTEGER NOT NULL CHECK (estimated_duration_secs >= 0),
+            estimated_api_requests INTEGER NOT NULL CHECK (estimated_api_requests >= 0),
+            api_budget_remaining INTEGER NOT NULL CHECK (api_budget_remaining >= 0),
+            approvals_authorizing INTEGER NOT NULL DEFAULT 0 CHECK (approvals_authorizing = 0),
+            unmapped_authors_count INTEGER NOT NULL DEFAULT 0 CHECK (unmapped_authors_count >= 0),
+            status TEXT NOT NULL CHECK (status IN ('dry_run', 'completed')),
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_repo_import_runs_repo
+            ON repo_import_runs (repo_owner, repo_name, created_at_ms DESC, id DESC);
+
+        CREATE TABLE IF NOT EXISTS repo_import_loss_entries (
+            run_id INTEGER NOT NULL REFERENCES repo_import_runs(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL,
+            source_count INTEGER NOT NULL CHECK (source_count >= 0),
+            exact_count INTEGER NOT NULL CHECK (exact_count >= 0),
+            changed_count INTEGER NOT NULL CHECK (changed_count >= 0),
+            dropped_count INTEGER NOT NULL CHECK (dropped_count >= 0),
+            note TEXT,
+            PRIMARY KEY (run_id, kind)
+        );
+
+        CREATE TABLE IF NOT EXISTS repo_authority_switches (
+            repo_owner TEXT NOT NULL,
+            repo_name TEXT NOT NULL,
+            step TEXT NOT NULL CHECK (step IN (
+                'mirror', 'freeze_source', 'final_sync_and_compare', 'switch', 'mirror_back', 'seal'
+            )),
+            authority TEXT NOT NULL CHECK (authority IN ('remote', 'frozen', 'supremal')),
+            epoch INTEGER NOT NULL CHECK (epoch >= 0),
+            sealed INTEGER NOT NULL CHECK (sealed IN (0, 1)),
+            refs_matched INTEGER NOT NULL CHECK (refs_matched IN (0, 1)),
+            human_approved INTEGER NOT NULL CHECK (human_approved IN (0, 1)),
+            updated_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (repo_owner, repo_name)
+        );
+
+        INSERT OR IGNORE INTO schema_migrations (version) VALUES (25);
+        PRAGMA user_version = 25;",
+    )?;
+    tx.commit()
 }
 
 fn migrate_claim_targets(conn: &mut Connection) -> rusqlite::Result<()> {
