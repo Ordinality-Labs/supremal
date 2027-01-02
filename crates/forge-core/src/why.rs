@@ -106,6 +106,7 @@ pub enum RevisionFact<'a> {
         active: bool,
     },
     NeedsReview(bool),
+    RepairsOpenIncident(bool),
 }
 
 /// Facts without a proven revision must not be used for a current decision.
@@ -125,6 +126,7 @@ pub struct ChangeEvidence<'a> {
     pub landed_ms: Option<u64>,
     pub first_green_ms: Option<u64>,
     pub incident_open: bool,
+    pub incident_id: Option<String>,
     pub stale: bool,
     pub observations: Vec<RevisionObservation<'a>>,
     pub spans: Vec<StateSpan>,
@@ -176,6 +178,7 @@ pub fn explain_change(mut evidence: ChangeEvidence<'_>) -> ChangeExplanation {
     let mut attempts = BTreeMap::new();
     let mut conflicts = false;
     let mut needs_review = false;
+    let mut repairs_open_incident = false;
     for observation in evidence.observations {
         if current_revision.as_deref() != Some(observation.oid)
             || observation.timestamp_ms > evidence.as_of_ms
@@ -197,6 +200,7 @@ pub fn explain_change(mut evidence: ChangeEvidence<'_>) -> ChangeExplanation {
                 attempts.insert(batch, active);
             }
             RevisionFact::NeedsReview(required) => needs_review = required,
+            RevisionFact::RepairsOpenIncident(repairs) => repairs_open_incident = repairs,
         }
     }
     let own_check_failed = checks
@@ -214,7 +218,8 @@ pub fn explain_change(mut evidence: ChangeEvidence<'_>) -> ChangeExplanation {
         own_check_failed_while_trunk_passes: own_check_failed,
         conflicts_with_trunk: conflicts,
         incident_open: evidence.incident_open,
-        repairs_open_incident: false,
+        repairs_open_incident,
+        incident_id: evidence.incident_id.as_deref(),
         needs_decision: needs_review,
         conflicts_with_change_ahead: false,
         queued,
@@ -484,5 +489,188 @@ mod tests {
             unqueued_stale.summary,
             "The current reason is unknown; refresh the evidence before acting."
         );
+    }
+
+    #[test]
+    fn current_revision_repair_promotes_open_incident_to_decide() {
+        let result = explain_change(ChangeEvidence {
+            as_of_ms: 10,
+            incident_open: true,
+            incident_id: Some("inc-2026-042".into()),
+            timeline: vec![entry("current", 5, 1, TimelineKind::Revision)],
+            observations: vec![RevisionObservation {
+                oid: "current",
+                timestamp_ms: 7,
+                sequence: 2,
+                fact: RevisionFact::RepairsOpenIncident(true),
+            }],
+            ..ChangeEvidence::default()
+        });
+        assert_eq!(result.step, NextStep::Decide);
+        assert_eq!(result.reason_code, "repairs_open_incident");
+        assert!(result.do_not_push);
+        assert!(result.summary.contains("ask a maintainer to decide"));
+    }
+
+    #[test]
+    fn replaced_and_out_of_window_repair_observations_are_ignored() {
+        let base = ChangeEvidence {
+            as_of_ms: 10,
+            incident_open: true,
+            incident_id: Some("inc-2026-042".into()),
+            timeline: vec![
+                entry("old", 1, 0, TimelineKind::Revision),
+                entry("current", 5, 2, TimelineKind::Revision),
+            ],
+            ..ChangeEvidence::default()
+        };
+
+        let mut replaced = base.clone();
+        replaced.observations.push(RevisionObservation {
+            oid: "old",
+            timestamp_ms: 7,
+            sequence: 3,
+            fact: RevisionFact::RepairsOpenIncident(true),
+        });
+        let replaced_result = explain_change(replaced);
+        assert_eq!(replaced_result.step, NextStep::Wait);
+        assert_eq!(replaced_result.reason_code, "open_incident");
+
+        let mut before_current = base.clone();
+        before_current.observations.push(RevisionObservation {
+            oid: "current",
+            timestamp_ms: 4,
+            sequence: 1,
+            fact: RevisionFact::RepairsOpenIncident(true),
+        });
+        assert_eq!(explain_change(before_current).reason_code, "open_incident");
+
+        let mut after_as_of = base;
+        after_as_of.observations.push(RevisionObservation {
+            oid: "current",
+            timestamp_ms: 11,
+            sequence: 3,
+            fact: RevisionFact::RepairsOpenIncident(true),
+        });
+        assert_eq!(explain_change(after_as_of).reason_code, "open_incident");
+    }
+
+    #[test]
+    fn repair_revocation_falls_back_to_open_incident() {
+        let result = explain_change(ChangeEvidence {
+            as_of_ms: 10,
+            incident_open: true,
+            incident_id: Some("inc-2026-042".into()),
+            timeline: vec![entry("current", 5, 1, TimelineKind::Revision)],
+            observations: vec![
+                RevisionObservation {
+                    oid: "current",
+                    timestamp_ms: 8,
+                    sequence: 3,
+                    fact: RevisionFact::RepairsOpenIncident(false),
+                },
+                RevisionObservation {
+                    oid: "current",
+                    timestamp_ms: 6,
+                    sequence: 2,
+                    fact: RevisionFact::RepairsOpenIncident(true),
+                },
+            ],
+            ..ChangeEvidence::default()
+        });
+        assert_eq!(result.step, NextStep::Wait);
+        assert_eq!(result.reason_code, "open_incident");
+        assert!(result.do_not_push);
+    }
+
+    #[test]
+    fn own_check_failure_and_trunk_conflict_take_precedence_over_incident_repair() {
+        let base = ChangeEvidence {
+            as_of_ms: 10,
+            incident_open: true,
+            incident_id: Some("inc-2026-042".into()),
+            timeline: vec![entry("current", 5, 1, TimelineKind::Revision)],
+            observations: vec![RevisionObservation {
+                oid: "current",
+                timestamp_ms: 6,
+                sequence: 2,
+                fact: RevisionFact::RepairsOpenIncident(true),
+            }],
+            ..ChangeEvidence::default()
+        };
+
+        let mut check_failed = base.clone();
+        check_failed.observations.push(RevisionObservation {
+            oid: "current",
+            timestamp_ms: 7,
+            sequence: 3,
+            fact: RevisionFact::Check {
+                name: "test",
+                failed: true,
+                trunk_passes: Some(true),
+            },
+        });
+        let check_result = explain_change(check_failed);
+        assert_eq!(check_result.step, NextStep::Repair);
+        assert_eq!(check_result.reason_code, "own_check_failed");
+        assert!(!check_result.do_not_push);
+
+        let mut conflict = base;
+        conflict.observations.push(RevisionObservation {
+            oid: "current",
+            timestamp_ms: 7,
+            sequence: 3,
+            fact: RevisionFact::ConflictsWithTrunk,
+        });
+        let conflict_result = explain_change(conflict);
+        assert_eq!(conflict_result.step, NextStep::Repair);
+        assert_eq!(conflict_result.reason_code, "conflicts_with_trunk");
+        assert!(!conflict_result.do_not_push);
+    }
+
+    #[test]
+    fn repair_fact_without_open_incident_does_not_trigger_rule_4_or_mask_unknown() {
+        let no_other_facts = explain_change(ChangeEvidence {
+            as_of_ms: 10,
+            incident_open: false,
+            timeline: vec![entry("current", 5, 1, TimelineKind::Revision)],
+            observations: vec![RevisionObservation {
+                oid: "current",
+                timestamp_ms: 6,
+                sequence: 2,
+                fact: RevisionFact::RepairsOpenIncident(true),
+            }],
+            ..ChangeEvidence::default()
+        });
+        assert_eq!(no_other_facts.step, NextStep::Unknown);
+        assert_eq!(no_other_facts.reason_code, "data_missing_or_stale");
+        assert!(!no_other_facts.do_not_push);
+
+        let with_queue = explain_change(ChangeEvidence {
+            as_of_ms: 10,
+            incident_open: false,
+            timeline: vec![entry("current", 5, 1, TimelineKind::Revision)],
+            observations: vec![
+                RevisionObservation {
+                    oid: "current",
+                    timestamp_ms: 6,
+                    sequence: 2,
+                    fact: RevisionFact::RepairsOpenIncident(true),
+                },
+                RevisionObservation {
+                    oid: "current",
+                    timestamp_ms: 7,
+                    sequence: 3,
+                    fact: RevisionFact::QueueAttempt {
+                        batch: 51,
+                        active: true,
+                    },
+                },
+            ],
+            ..ChangeEvidence::default()
+        });
+        assert_eq!(with_queue.step, NextStep::Wait);
+        assert_eq!(with_queue.reason_code, "queued_or_running");
+        assert!(with_queue.do_not_push);
     }
 }

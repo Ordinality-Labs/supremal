@@ -45,6 +45,8 @@ struct Event {
     landing_pr: Option<u64>,
     trunk_passes: Option<bool>,
     review_required: Option<bool>,
+    repairs_open_incident: Option<bool>,
+    incident_id: Option<String>,
     url: Option<String>,
 }
 
@@ -78,6 +80,8 @@ impl Event {
             landing_pr: field(&mut record, "landing_pr")?,
             trunk_passes: field(&mut record, "trunk_passes")?,
             review_required: field(&mut record, "review_required")?,
+            repairs_open_incident: field(&mut record, "repairs_open_incident")?,
+            incident_id: field(&mut record, "incident_id")?,
             url: serde_json::from_value(url)?,
         })
     }
@@ -232,6 +236,16 @@ impl WhyReplay {
                     .or_else(|| by_index.get(&event.index?).copied())
             };
             let revision_at_event = active_revision(&revisions, event);
+            if event.kind != "batch_opened"
+                && let (Some(oid), Some(repairs)) = (revision, event.repairs_open_incident)
+            {
+                observe(
+                    event,
+                    oid,
+                    RevisionFact::RepairsOpenIncident(repairs),
+                    &mut evidence,
+                );
+            }
             let mut entry = match event.kind.as_str() {
                 "pr_opened" => {
                     event.entry(TimelineKind::Action, "Change opened".into(), String::new())
@@ -497,12 +511,16 @@ impl WhyReplay {
                 .min()
         });
         let mut broken_since: Option<&Event> = None;
+        let mut open_incident_id: Option<&str> = None;
         for event in self.trunk.iter().map(|&index| &self.events[index]) {
             if event.timestamp_ms > end {
                 break;
             }
             match (event.ratchet_broken, broken_since) {
-                (Some(true), None) => broken_since = Some(event),
+                (Some(true), None) => {
+                    broken_since = Some(event);
+                    open_incident_id = event.incident_id.as_deref();
+                }
                 (Some(false), Some(start)) => {
                     if change_start.is_some_and(|start_ms| event.timestamp_ms >= start_ms) {
                         incident(evidence, start, event.timestamp_ms);
@@ -513,12 +531,19 @@ impl WhyReplay {
                         ));
                     }
                     broken_since = None;
+                    open_incident_id = None;
+                }
+                (_, Some(_)) => {
+                    if let Some(id) = event.incident_id.as_deref() {
+                        open_incident_id = Some(id);
+                    }
                 }
                 _ => {}
             }
         }
         if let Some(start) = broken_since {
             evidence.incident_open = true;
+            evidence.incident_id = open_incident_id.map(str::to_owned);
             incident(evidence, start, end);
         }
     }
