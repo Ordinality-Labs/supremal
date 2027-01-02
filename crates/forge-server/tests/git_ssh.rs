@@ -96,14 +96,23 @@ fn run_git(dir: &Path, args: &[&str]) -> Output {
     out
 }
 
+const KNOWN_HOSTS_NULL: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
 fn ssh_command_env(key_path: &Path, extra_opts: &str) -> String {
-    format!(
-        "ssh -i {} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o BatchMode=yes {extra_opts}",
-        key_path.display()
-    )
+    let key = key_path.to_string_lossy().replace('\\', "/");
+    if extra_opts.is_empty() {
+        format!(
+            "ssh -i '{key}' -o StrictHostKeyChecking=no -o UserKnownHostsFile={KNOWN_HOSTS_NULL} -o IdentitiesOnly=yes -o BatchMode=yes"
+        )
+    } else {
+        format!(
+            "ssh -i '{key}' -o StrictHostKeyChecking=no -o UserKnownHostsFile={KNOWN_HOSTS_NULL} -o IdentitiesOnly=yes -o BatchMode=yes {extra_opts}"
+        )
+    }
 }
 
 fn run_ssh(addr: std::net::SocketAddr, key_path: &Path, extra_args: &[&str]) -> Output {
+    let known_hosts_opt = format!("UserKnownHostsFile={KNOWN_HOSTS_NULL}");
     Command::new("ssh")
         .args([
             "-i",
@@ -113,7 +122,7 @@ fn run_ssh(addr: std::net::SocketAddr, key_path: &Path, extra_args: &[&str]) -> 
             "-o",
             "StrictHostKeyChecking=no",
             "-o",
-            "UserKnownHostsFile=/dev/null",
+            &known_hosts_opt,
             "-o",
             "IdentitiesOnly=yes",
             "-o",
@@ -411,6 +420,8 @@ fn refuses_shell_subsystem_traversal_and_command_injection_and_logs_audit() {
     let shell_out = run_ssh(addr, &priv_key, &["-T"]);
     assert!(!shell_out.status.success());
 
+    let known_hosts_opt = format!("UserKnownHostsFile={KNOWN_HOSTS_NULL}");
+
     // SFTP subsystem request (`ssh ... -s git@host sftp`)
     let sftp_out = Command::new("ssh")
         .args([
@@ -421,7 +432,7 @@ fn refuses_shell_subsystem_traversal_and_command_injection_and_logs_audit() {
             "-o",
             "StrictHostKeyChecking=no",
             "-o",
-            "UserKnownHostsFile=/dev/null",
+            &known_hosts_opt,
             "-o",
             "IdentitiesOnly=yes",
             "-o",
@@ -444,7 +455,7 @@ fn refuses_shell_subsystem_traversal_and_command_injection_and_logs_audit() {
             "-o",
             "StrictHostKeyChecking=no",
             "-o",
-            "UserKnownHostsFile=/dev/null",
+            &known_hosts_opt,
             "-o",
             "IdentitiesOnly=yes",
             "-o",
@@ -470,7 +481,7 @@ fn refuses_shell_subsystem_traversal_and_command_injection_and_logs_audit() {
             "-o",
             "StrictHostKeyChecking=no",
             "-o",
-            "UserKnownHostsFile=/dev/null",
+            &known_hosts_opt,
             "-o",
             "IdentitiesOnly=yes",
             "-o",
@@ -492,7 +503,7 @@ fn refuses_shell_subsystem_traversal_and_command_injection_and_logs_audit() {
             "-o",
             "StrictHostKeyChecking=no",
             "-o",
-            "UserKnownHostsFile=/dev/null",
+            &known_hosts_opt,
             "-o",
             "IdentitiesOnly=yes",
             "-o",
@@ -783,7 +794,38 @@ fn revoked_key_fails_immediately_on_reused_ssh_connection() {
     })
     .unwrap();
     let url = format!("ssh://git@{}/team/app.git", server.local_addr());
-    let ctl = sb.root.join("ctl.sock");
+
+    // Keep ControlPath under /tmp so it stays well below macOS's 104-byte sun_path
+    // limit even with OpenSSH's 17-character temporary socket suffix.
+    struct ControlSocketGuard {
+        path: PathBuf,
+        target: String,
+    }
+    impl Drop for ControlSocketGuard {
+        fn drop(&mut self) {
+            let _ = Command::new("ssh")
+                .args([
+                    "-o",
+                    &format!("ControlPath={}", self.path.display()),
+                    "-O",
+                    "exit",
+                    &self.target,
+                ])
+                .output();
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    static NEXT_CTL: AtomicUsize = AtomicUsize::new(0);
+    let ctl = PathBuf::from(format!(
+        "/tmp/sup-ssh-{}-{}.sock",
+        std::process::id(),
+        NEXT_CTL.fetch_add(1, Ordering::Relaxed)
+    ));
+    let ctl_guard = ControlSocketGuard {
+        path: ctl.clone(),
+        target: format!("git@{}", server.local_addr().ip()),
+    };
     let mux_opts = format!(
         "-o ControlMaster=auto -o ControlPath={} -o ControlPersist=30s",
         ctl.display()
@@ -819,15 +861,7 @@ fn revoked_key_fails_immediately_on_reused_ssh_connection() {
         "expected KeyRevoked on reused connection, got: {stderr}"
     );
 
-    // Clean up control master socket.
-    let _ = Command::new("ssh")
-        .args([
-            "-o",
-            &format!("ControlPath={}", ctl.display()),
-            "-O",
-            "exit",
-            &format!("git@{}", server.local_addr().ip()),
-        ])
-        .output();
+    // Clean up control master socket before shutting down the server.
+    drop(ctl_guard);
     server.shutdown().unwrap();
 }

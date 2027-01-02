@@ -1081,15 +1081,43 @@ impl Handler for SshConnectionHandler {
 }
 
 fn resolve_bare_repository(root: &Path, repo: &str) -> Result<PathBuf, &'static str> {
-    let path = root.join(format!("{repo}.git"));
-    if path.canonicalize().ok().as_deref() != Some(&path)
-        || !path.join("HEAD").is_file()
-        || !path.join("objects").is_dir()
-        || !path.join("refs").is_dir()
+    let mut path = root.to_path_buf();
+    let mut segments = repo.split('/').peekable();
+    while let Some(seg) = segments.next() {
+        if segments.peek().is_none() {
+            path.push(format!("{seg}.git"));
+        } else {
+            path.push(seg);
+        }
+    }
+    let canonical = path.canonicalize().map_err(|_| "repository not found")?;
+    if canonical != path
+        || !canonical.join("HEAD").is_file()
+        || !canonical.join("objects").is_dir()
+        || !canonical.join("refs").is_dir()
     {
         return Err("repository not found");
     }
-    Ok(path)
+    Ok(strip_verbatim_prefix(canonical))
+}
+
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path;
+    };
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
+#[cfg(not(windows))]
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
 }
 
 fn build_git_ssh_command(

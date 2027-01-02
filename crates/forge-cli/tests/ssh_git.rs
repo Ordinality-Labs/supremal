@@ -200,9 +200,10 @@ fn cli_ssh_key_commands_and_serve_git_ssh_clone_push() {
 
     // Run real git clone and git push over SSH against the CLI daemon.
     let clone_dir = sb.root.join("clone");
+    let key = priv1.to_string_lossy().replace('\\', "/");
+    let known_hosts_null = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let ssh_cmd = format!(
-        "ssh -i {} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o BatchMode=yes",
-        priv1.display()
+        "ssh -i '{key}' -o StrictHostKeyChecking=no -o UserKnownHostsFile={known_hosts_null} -o IdentitiesOnly=yes -o BatchMode=yes"
     );
     let out = Command::new("git")
         .env("GIT_SSH_COMMAND", &ssh_cmd)
