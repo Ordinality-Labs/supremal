@@ -146,6 +146,8 @@ fn main() -> ExitCode {
     let mut input = None;
     let mut events = None;
     let mut html = None;
+    let mut doctor_now_ms: Option<i64> = None;
+    let mut stale_after_secs: Option<u64> = None;
     let mut positional: Vec<&str> = Vec::new();
 
     let mut i = 0;
@@ -231,6 +233,44 @@ fn main() -> ExitCode {
                 }
                 i += 1;
             }
+            "--stale-after-secs" if command == "doctor" => {
+                let Some(val) = rest.get(i + 1) else {
+                    eprintln!("Missing value for --stale-after-secs");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                match val.parse::<u64>() {
+                    Ok(secs) => {
+                        if stale_after_secs.replace(secs).is_some() {
+                            eprintln!("Duplicate --stale-after-secs flag");
+                            return ExitCode::from(EXIT_USAGE);
+                        }
+                    }
+                    Err(_) => {
+                        eprintln!("Invalid --stale-after-secs value: {}", redact_secrets(val));
+                        return ExitCode::from(EXIT_USAGE);
+                    }
+                }
+                i += 1;
+            }
+            "--now-ms" if command == "doctor" => {
+                let Some(val) = rest.get(i + 1) else {
+                    eprintln!("Missing value for --now-ms");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                match val.parse::<i64>() {
+                    Ok(ms) if ms >= 0 => {
+                        if doctor_now_ms.replace(ms).is_some() {
+                            eprintln!("Duplicate --now-ms flag");
+                            return ExitCode::from(EXIT_USAGE);
+                        }
+                    }
+                    _ => {
+                        eprintln!("Invalid --now-ms value: {}", redact_secrets(val));
+                        return ExitCode::from(EXIT_USAGE);
+                    }
+                }
+                i += 1;
+            }
             other if other.starts_with('-') && command == "suggest" => return suggest::usage(),
             other if other.starts_with('-') && command == "rehearse" => return rehearse::usage(),
             other if other.starts_with('-') => {
@@ -257,7 +297,7 @@ fn main() -> ExitCode {
         "why" if events.is_some() || html.is_some() => why::run(json, &positional, events, html),
         "why" => cmd_why(json, &positional),
         "incident" => cmd_incident(json),
-        "doctor" => cmd_doctor(json),
+        "doctor" => cmd_doctor(json, doctor_now_ms, stale_after_secs),
         "rehearse" if positional.is_empty() => rehearse::run(json, input),
         "rehearse" => rehearse::usage(),
         "suggest" if positional == ["order"] => suggest::run(json, input),
@@ -416,7 +456,11 @@ fn cmd_incident(json: bool) -> ExitCode {
     ExitCode::from(EXIT_OK)
 }
 
-fn cmd_doctor(json: bool) -> ExitCode {
+fn cmd_doctor(
+    json: bool,
+    now_ms_override: Option<i64>,
+    stale_after_secs_override: Option<u64>,
+) -> ExitCode {
     let data_root = StorageConfig::data_root(SqliteStore::configured_path().as_deref());
     let config = StorageConfig::load(&data_root);
     let backup = forge_store::backup::BackupState::load_optional(&data_root);
@@ -424,7 +468,10 @@ fn cmd_doctor(json: bool) -> ExitCode {
         forge_store::queue_pause_warnings(),
         config.as_ref(),
         backup,
-        forge_store::hosting_health(),
+        forge_store::hosting_health::hosting_health_with_options(
+            now_ms_override,
+            stale_after_secs_override,
+        ),
     );
     if json {
         println!("{response}");

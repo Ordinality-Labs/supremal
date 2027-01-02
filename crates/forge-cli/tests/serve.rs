@@ -325,3 +325,186 @@ fn doctor_cli_and_http_report_identical_hosting_health_while_readonly() {
     drop(child);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn doctor_cli_and_http_warn_on_stale_active_mirrors_and_respect_threshold_env() {
+    let root = std::env::temp_dir().join(format!(
+        "sup-doctor-mirror-freshness-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let path = root.join("sup.db");
+    let mut store = SqliteStore::open(&path).unwrap();
+    let incoming = forge_core::mirror::MirrorConfig::Incoming {
+        source: "https://example.invalid/org/archival.git".into(),
+    };
+    let now_ms = forge_server::claims::now_ms();
+    let three_days_ms = 3 * 86_400 * 1_000;
+    store
+        .create_mirror(
+            "org/archival",
+            &incoming,
+            "/tmp/archival.git",
+            60,
+            now_ms - three_days_ms - 10_000,
+        )
+        .unwrap();
+    store
+        .record_mirror_success(
+            "org/archival",
+            now_ms - three_days_ms,
+            Some(now_ms - three_days_ms - 5_000),
+            &[],
+            None,
+        )
+        .unwrap();
+    drop(store);
+
+    let fetch_doctor = |addr: &str, token: &str| -> Value {
+        let mut conn = TcpStream::connect(addr).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(
+            conn,
+            "GET /api/v1/doctor HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        )
+        .unwrap();
+        let mut raw = String::new();
+        conn.read_to_string(&mut raw).unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        serde_json::from_str(body).unwrap()
+    };
+
+    // 1. Default 24h threshold: active mirror synced 3 days ago produces warning finding.
+    let mut child = Process(
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .env_remove("SUP_MIRROR_STALE_AFTER_SECS")
+            .args(["serve", "--bind", "127.0.0.1:0", "--db"])
+            .arg(&path)
+            .arg("--json")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut output = BufReader::new(child.0.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    let startup: Value = serde_json::from_str(&line).unwrap();
+    let addr = startup["data"]["address"].as_str().unwrap();
+    let token = startup["data"]["session_token"].as_str().unwrap();
+
+    let cli_out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env("SUP_STORE_PATH", &path)
+        .env_remove("SUP_MIRROR_STALE_AFTER_SECS")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(cli_out.status.success());
+    let cli_json: Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+    let http_json = fetch_doctor(addr, token);
+
+    for (label, doc) in [("cli", &cli_json), ("http", &http_json)] {
+        assert_eq!(
+            doc["data"]["hosting"]["mirrors"]["status"], "warning",
+            "{label}"
+        );
+        assert_eq!(
+            doc["data"]["hosting"]["mirrors"]["stale_after_secs"],
+            forge_core::mirror::DEFAULT_STALE_AFTER_SECS,
+            "{label}"
+        );
+        let stale = doc["data"]["hosting"]["mirrors"]["stale"]
+            .as_array()
+            .unwrap();
+        assert_eq!(stale.len(), 1, "{label}");
+        assert_eq!(stale[0]["repo_id"], "org/archival", "{label}");
+        assert!(
+            stale[0]["last_sync_age_secs"].as_u64().unwrap() >= 3 * 86_400,
+            "{label}"
+        );
+        let findings = doc["data"]["findings"].as_array().unwrap();
+        let finding = findings
+            .iter()
+            .find(|f| {
+                f["check"] == "hosting_mirror"
+                    && f["value"].as_str().unwrap().contains("org/archival")
+            })
+            .unwrap_or_else(|| panic!("{label}: missing stale hosting_mirror finding"));
+        assert_eq!(finding["status"], "warning", "{label}");
+        assert!(
+            finding["value"].as_str().unwrap().contains("is stale"),
+            "{label}"
+        );
+        assert!(
+            finding["value"].as_str().unwrap().contains("3d ago"),
+            "{label}"
+        );
+        assert_eq!(
+            finding["next_step"], "run sup mirror sync --repo org/archival",
+            "{label}"
+        );
+    }
+    drop(child);
+
+    // 2. Weekly threshold (7 days) via SUP_MIRROR_STALE_AFTER_SECS: mirror is ok with sync age.
+    let weekly_secs = (7 * 86_400).to_string();
+    let mut child = Process(
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .env("SUP_MIRROR_STALE_AFTER_SECS", &weekly_secs)
+            .args(["serve", "--bind", "127.0.0.1:0", "--db"])
+            .arg(&path)
+            .arg("--json")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut output = BufReader::new(child.0.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    let startup: Value = serde_json::from_str(&line).unwrap();
+    let addr = startup["data"]["address"].as_str().unwrap();
+    let token = startup["data"]["session_token"].as_str().unwrap();
+
+    let cli_out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env("SUP_STORE_PATH", &path)
+        .env("SUP_MIRROR_STALE_AFTER_SECS", &weekly_secs)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(cli_out.status.success());
+    let cli_json: Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+    let http_json = fetch_doctor(addr, token);
+
+    for (label, doc) in [("cli", &cli_json), ("http", &http_json)] {
+        assert_eq!(doc["data"]["hosting"]["mirrors"]["status"], "ok", "{label}");
+        assert_eq!(
+            doc["data"]["hosting"]["mirrors"]["stale_after_secs"],
+            7 * 86_400,
+            "{label}"
+        );
+        assert!(
+            doc["data"]["hosting"]["mirrors"]["stale"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "{label}"
+        );
+        let findings = doc["data"]["findings"].as_array().unwrap();
+        let finding = findings
+            .iter()
+            .find(|f| f["check"] == "hosting_mirrors")
+            .unwrap_or_else(|| panic!("{label}: missing ok hosting_mirrors finding"));
+        assert_eq!(finding["status"], "ok", "{label}");
+        assert!(
+            finding["value"]
+                .as_str()
+                .unwrap()
+                .contains("1 active (oldest sync 3d ago)"),
+            "{label}: {}",
+            finding["value"]
+        );
+    }
+
+    drop(child);
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -848,3 +848,181 @@ fn emergency_stop_pauses_outgoing_mirrors_and_blocks_all_mirror_mutations() {
             .contains("automation is stopped")
     );
 }
+
+#[test]
+fn status_reports_wall_clock_sync_age_staleness_and_readonly_inspection() {
+    let dir = Sandbox::new();
+    dir.git(&["init", "--bare", "-b", "parking", "source.git"]);
+    dir.git(&["init", "-b", "main", "work"]);
+    dir.git(&[
+        "-C",
+        "work",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "one",
+    ]);
+    dir.git(&["-C", "work", "push", "../source.git", "main"]);
+
+    // Register and sync an incoming mirror
+    json(
+        dir.sup(&[
+            "add",
+            "--repo",
+            "org/project",
+            "--direction",
+            "incoming",
+            "--remote",
+            "source.git",
+            "--path",
+            "local.git",
+            "--json",
+        ]),
+        true,
+    );
+    json(dir.sup(&["sync", "--repo", "org/project", "--json"]), true);
+
+    // Fetch last_success_at_ms from status and test deterministic --now-ms and --stale-after-secs
+    let initial = json(
+        dir.sup(&["status", "--repo", "org/project", "--json"]),
+        true,
+    );
+    let last_success = initial["last_success_at_ms"]
+        .as_i64()
+        .expect("recorded last_success_at_ms");
+
+    // 3 days later: active mirror with lag_secs == 0 must still report stale == true and 3d age
+    let three_days_secs: u64 = 3 * 86_400;
+    let three_days_later = (last_success + (three_days_secs as i64) * 1_000).to_string();
+    let stale_json = json(
+        dir.sup(&[
+            "status",
+            "--repo",
+            "org/project",
+            "--now-ms",
+            &three_days_later,
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(stale_json["state"], "active");
+    assert_eq!(stale_json["lag_secs"], 0);
+    assert_eq!(stale_json["refs_behind"], 0);
+    assert_eq!(stale_json["last_sync_age_secs"], three_days_secs);
+    assert_eq!(stale_json["stale"], true);
+    assert_eq!(
+        stale_json["stale_after_secs"],
+        forge_core::mirror::DEFAULT_STALE_AFTER_SECS
+    );
+
+    let stale_text = human(
+        dir.sup(&[
+            "status",
+            "--repo",
+            "org/project",
+            "--now-ms",
+            &three_days_later,
+        ]),
+        true,
+    );
+    assert!(stale_text.contains("[stale]"), "{stale_text}");
+    assert!(stale_text.contains("last sync: 3d ago"), "{stale_text}");
+
+    // Override threshold to 7 days via --stale-after-secs -> no longer stale
+    let weekly_secs = (7 * 86_400).to_string();
+    let weekly_json = json(
+        dir.sup(&[
+            "status",
+            "--repo",
+            "org/project",
+            "--now-ms",
+            &three_days_later,
+            "--stale-after-secs",
+            &weekly_secs,
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(weekly_json["stale"], false);
+    assert_eq!(weekly_json["stale_after_secs"], 7 * 86_400);
+    assert_eq!(weekly_json["last_sync_age_secs"], three_days_secs);
+
+    // Override threshold via SUP_MIRROR_STALE_AFTER_SECS env var
+    let env_out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_DATA_DIR")
+        .env("SUP_MIRROR_STALE_AFTER_SECS", &weekly_secs)
+        .args([
+            "mirror",
+            "status",
+            "--db",
+            "mirror.db",
+            "--repo",
+            "org/project",
+            "--now-ms",
+            &three_days_later,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let env_json = json(env_out, true);
+    assert_eq!(env_json["stale"], false);
+    assert_eq!(env_json["stale_after_secs"], 7 * 86_400);
+
+    // Clock skew (now_ms < last_success_at_ms) saturates at 0
+    let skewed_now = (last_success - 60_000).max(0).to_string();
+    let skewed_json = json(
+        dir.sup(&[
+            "status",
+            "--repo",
+            "org/project",
+            "--now-ms",
+            &skewed_now,
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(skewed_json["last_sync_age_secs"], 0);
+    assert_eq!(skewed_json["stale"], false);
+
+    // Offline failure stops mirror with refs_behind == None, but status still reports last_sync_age_secs
+    fs::rename(dir.0.join("source.git"), dir.0.join("offline")).unwrap();
+    let _ = json(dir.sup(&["sync", "--repo", "org/project", "--json"]), false);
+
+    // Verify status works read-only even while a writer holds the SQLite writer lock
+    let _writer_lock = forge_store::SqliteStore::open(dir.0.join("mirror.db")).unwrap();
+    let stopped_json = json(
+        dir.sup(&[
+            "status",
+            "--repo",
+            "org/project",
+            "--now-ms",
+            &three_days_later,
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(stopped_json["state"], "stopped");
+    assert_eq!(stopped_json["refs_behind"], Value::Null);
+    assert_eq!(stopped_json["lag_secs"], Value::Null);
+    assert_eq!(stopped_json["last_sync_age_secs"], three_days_secs);
+    assert_eq!(stopped_json["stale"], true);
+
+    let stopped_text = human(
+        dir.sup(&[
+            "status",
+            "--repo",
+            "org/project",
+            "--now-ms",
+            &three_days_later,
+        ]),
+        true,
+    );
+    assert!(stopped_text.contains("stopped [stale]"), "{stopped_text}");
+    assert!(stopped_text.contains("last sync: 3d ago"), "{stopped_text}");
+    assert!(stopped_text.contains("lost access"), "{stopped_text}");
+}
