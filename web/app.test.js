@@ -929,6 +929,88 @@ test("Reviews handles unselected, collapsed derived, non-text, row-based, and in
   assert.deepEqual(withClass(rowsFile, "review-comment").map(el => el.textContent), ["new line 5 · Derived: inline on derived"]);
 });
 
+test("Reviews lazily indexes comment anchors without reading hunks of uncommented files", () => {
+  const trackedFile = (path, lines, extra = {}) => {
+    let reads = 0;
+    const hunks = [{ header: "@@ -3 +5 @@", lines }];
+    const file = { path, file_kind: "text", ...extra };
+    Object.defineProperty(file, "hunks", {
+      enumerable: true,
+      get() {
+        reads += 1;
+        return hunks;
+      },
+    });
+    return { file, reads: () => reads };
+  };
+
+  // Pure zero-comment diff: unselected files never read hunks.
+  const emptySelected = trackedFile("selected.rs", movedLines);
+  const emptySkipped = trackedFile("unselected.rs", movedLines);
+  const root = dom.createElement("main");
+  renderReviews(root, comparison([emptySelected.file, emptySkipped.file]));
+  assert.equal(emptySelected.reads(), 1);
+  assert.equal(emptySkipped.reads(), 0);
+
+  // Outdated and incomplete current comments: unselected files still never read hunks.
+  const zeroSelected = trackedFile("selected.rs", movedLines);
+  const zeroSkipped = trackedFile("unselected.rs", movedLines);
+  renderReviews(root, comparison([zeroSelected.file, zeroSkipped.file], {
+    comments: [
+      { author: "Old", body: "stale", placement: { kind: "outdated", original_path: "unselected.rs", original_line: 3, reason: "shifted" } },
+      { author: "Incomplete", body: "missing line", placement: { kind: "current", path: "unselected.rs", side: "new" } },
+      { author: "Bad side", body: "invalid side", placement: { kind: "current", path: "unselected.rs", side: "both", line: 5 } },
+    ],
+  }));
+  assert.equal(zeroSelected.reads(), 1);
+  assert.equal(zeroSkipped.reads(), 0);
+
+  // Sparse comments: only commented paths are indexed once; duplicate paths merge anchors; missing/binary/image paths cache empty sets.
+  const first = trackedFile("first.rs", movedLines);
+  const untouched = trackedFile("untouched.rs", movedLines);
+  const commentedA = trackedFile("dup.rs", [{ kind: "removed", old_line: 10, text: "removed" }]);
+  const commentedB = trackedFile("dup.rs", [{ kind: "added", new_line: 20, text: "added" }]);
+  const binary = trackedFile("blob.bin", movedLines, { file_kind: "binary", byte_size: 8 });
+  const image = trackedFile("shot.png", movedLines, { file_kind: "image", byte_size: 16 });
+  renderReviews(root, comparison([first.file, untouched.file, commentedA.file, commentedB.file, binary.file, image.file], {
+    comments: [
+      { author: "A", body: "on first dup entry", placement: { kind: "current", path: "dup.rs", side: "old", line: 10 } },
+      { author: "B", body: "on second dup entry", placement: { kind: "current", path: "dup.rs", side: "new", line: 20 } },
+      { author: "C", body: "outside dup hunks", placement: { kind: "current", path: "dup.rs", side: "new", line: 99 } },
+      { author: "D", body: "missing once", placement: { kind: "current", path: "absent.rs", side: "new", line: 1 } },
+      { author: "E", body: "missing twice", placement: { kind: "current", path: "absent.rs", side: "new", line: 2 } },
+      { author: "F", body: "binary once", placement: { kind: "current", path: "blob.bin", side: "new", line: 1 } },
+      { author: "G", body: "binary twice", placement: { kind: "current", path: "blob.bin", side: "new", line: 2 } },
+      { author: "H", body: "image once", placement: { kind: "current", path: "shot.png", side: "new", line: 1 } },
+      { author: "I", body: "image twice", placement: { kind: "current", path: "shot.png", side: "new", line: 2 } },
+    ],
+  }));
+  assert.equal(first.reads(), 1);
+  assert.equal(untouched.reads(), 0);
+  assert.equal(commentedA.reads(), 1);
+  assert.equal(commentedB.reads(), 1);
+  assert.equal(binary.reads(), 0);
+  assert.equal(image.reads(), 0);
+
+  const unshownSection = nodes(root, el => el.tagName === "section" && el.attributes.get("aria-labelledby") === "unshownComments-heading")[0];
+  assert.deepEqual(withClass(unshownSection, "review-comment").map(el => el.textContent), [
+    "C: outside dup hunks",
+    "D: missing once",
+    "E: missing twice",
+    "F: binary once",
+    "G: binary twice",
+    "H: image once",
+    "I: image twice",
+  ]);
+
+  selectFile(root, 2);
+  const fileSection = nodes(root, el => el.tagName === "section" && el.attributes.get("aria-labelledby") === "reviewFile-heading")[0];
+  assert.deepEqual(withClass(fileSection, "review-comment").map(el => el.textContent), ["old line 10 · A: on first dup entry"]);
+
+  selectFile(root, 3);
+  assert.deepEqual(withClass(fileSection, "review-comment").map(el => el.textContent), ["new line 20 · B: on second dup entry"]);
+});
+
 test("Reviews renders allowed raster data and plain fallbacks without accepting remote or SVG sources", () => {
   const root = dom.createElement("main");
   const png = { mime: "image/png", data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", byte_size: 68 };
