@@ -2,9 +2,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use forge_connect::runner_report::{Destination, Host};
+use forge_core::account::AccountId;
 use forge_core::routing::TrustClass;
 use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult};
 use forge_store::SqliteStore;
+use forge_store::profile::Profile;
 use serde_json::{Value, json};
 
 #[test]
@@ -448,4 +450,289 @@ fn report_does_not_lazy_fetch_in_partial_clone() {
     );
     assert!(!db.exists());
     assert_eq!(pack_entries(), packs_before);
+}
+
+#[test]
+fn report_against_profile_store_rejects_missing_ambiguous_and_disconnected_accounts() {
+    let temp = TempDir::new("profile-fail-closed");
+    let reference = "refs/heads/proposal";
+    let repo = temp.path().join("repo");
+    let (commit, tree) = init_repo_with_commit(&repo, "profile-fail-closed\n", reference);
+    let profile = Profile::new(temp.path(), "work").unwrap();
+    let db = profile.database();
+    let target = temp.path().join("target.json");
+    let result = temp.path().join("result.json");
+    std::fs::write(
+        &target,
+        json!({
+            "host": "forgejo",
+            "repository": "owner/repo",
+            "origin": "https://forge.example",
+            "git_dir": repo,
+            "current_ref": reference,
+            "store": db,
+            "check": "build",
+            "trust_class": "trusted",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &result,
+        json!({
+            "commit": commit,
+            "tree": tree,
+            "attempt": 1,
+            "conclusion": "success",
+            "log_url": "https://logs.example/build",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let ambient_token = format!("fixture-ambient-{}", "ignored");
+    let invoke = || {
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(["runner", "report"])
+            .arg(&target)
+            .arg(&result)
+            .env("SUP_FORGEJO_REPORT_TOKEN", &ambient_token)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Missing active account in profile store -> fails closed
+    drop(SqliteStore::open(&db).unwrap());
+    let output = invoke();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("no active account"), "{stderr}");
+
+    // 2. Ambiguous accounts (two active accounts, no repository binding) -> fails closed
+    let first = AccountId::new("forgejo", "forge.example", "1").unwrap();
+    let second = AccountId::new("forgejo", "forge.example", "2").unwrap();
+    let mut store = SqliteStore::open(&db).unwrap();
+    store.activate_account(&first).unwrap();
+    store.activate_account(&second).unwrap();
+    drop(store);
+    let output = invoke();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("more than one account"), "{stderr}");
+
+    // 3. Bound account gets disconnected -> fails closed even with ambient env token
+    let mut store = SqliteStore::open(&db).unwrap();
+    store.bind_repository("owner/repo", &first).unwrap();
+    store.disconnect_account(&first).unwrap();
+    drop(store);
+    let output = invoke();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("disconnected"), "{stderr}");
+
+    // Verify no runner delivery was started for either account or unscoped stream
+    let store = SqliteStore::open_readonly(&db).unwrap();
+    let revision = Revision {
+        commit: &commit,
+        tree: &tree,
+    };
+    let report = RunnerReport::new(
+        RunnerResult {
+            tested: revision,
+            check: "build",
+            attempt: 1,
+            conclusion: Conclusion::Success,
+            log_url: "https://logs.example/build",
+        },
+        revision,
+        TrustClass::Trusted,
+    )
+    .unwrap();
+    let dest = Destination::new(Host::Forgejo, "https://forge.example", "owner/repo").unwrap();
+    assert!(
+        store
+            .latest_runner_delivery(&dest.stream_id(&report))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .latest_runner_delivery(&dest.with_account(first).stream_id(&report))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn report_against_profile_store_loads_system_secret_and_scopes_stream_id() {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new("profile-secret-store");
+    let reference = "refs/heads/proposal";
+    let repo = temp.path().join("repo");
+    let (commit, tree) = init_repo_with_commit(&repo, "profile-secret-store\n", reference);
+    let profile = Profile::new(temp.path(), "work").unwrap();
+    let db = profile.database();
+    let account = AccountId::new("forgejo", "forge.example", "42").unwrap();
+    let mut store = SqliteStore::open(&db).unwrap();
+    let credential_key = store.prepare_account_credential(&account).unwrap();
+    store.activate_account(&account).unwrap();
+    store.bind_repository("owner/repo", &account).unwrap();
+    drop(store);
+
+    let bin = temp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let expected_token = format!("fixture-profile-token-{}", "42");
+    let ambient_token = format!("fixture-ambient-token-{}", "ignored");
+    let write_script = |name: &str, body: &str| {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
+    };
+    write_script(
+        "secret-tool",
+        &format!(
+            "test \"$1\" = lookup\ntest \"$2\" = service\ntest \"$3\" = supremal.profile.github\ntest \"$4\" = account\ntest \"$5\" = \"{credential_key}\"\nprintf '%s' \"{expected_token}\""
+        ),
+    );
+    write_script(
+        "curl",
+        &format!(
+            "config=$(cat)\nprintf '%s' \"$config\" | grep -F 'Authorization: token {expected_token}' >/dev/null\ncase \"$*\" in\n  *\"--request GET\"*) printf 'HTTP/1.1 200 OK\\r\\n\\r\\n[]';;\n  *\"--request POST\"*) printf 'HTTP/1.1 201 Created\\r\\n\\r\\n{{\"id\":1}}';;\n  *) exit 1;;\nesac"
+        ),
+    );
+
+    let target = temp.path().join("target.json");
+    let result = temp.path().join("result.json");
+    std::fs::write(
+        &target,
+        json!({
+            "host": "forgejo",
+            "repository": "owner/repo",
+            "origin": "https://forge.example",
+            "git_dir": repo,
+            "current_ref": reference,
+            "store": db,
+            "check": "build",
+            "trust_class": "trusted",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &result,
+        json!({
+            "commit": commit,
+            "tree": tree,
+            "attempt": 1,
+            "conclusion": "success",
+            "log_url": "https://logs.example/build",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let path_env = match std::env::var_os("PATH") {
+        Some(existing) => format!("{}:{}", bin.display(), existing.to_string_lossy()),
+        None => bin.display().to_string(),
+    };
+    let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args(["runner", "report"])
+        .arg(&target)
+        .arg(&result)
+        .env("PATH", path_env)
+        .env("SUP_FORGEJO_REPORT_TOKEN", &ambient_token)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("runner result delivered")
+    );
+
+    // Verify delivery was recorded under the account-scoped stream_id, not the unscoped one
+    let store = SqliteStore::open_readonly(&db).unwrap();
+    let revision = Revision {
+        commit: &commit,
+        tree: &tree,
+    };
+    let report = RunnerReport::new(
+        RunnerResult {
+            tested: revision,
+            check: "build",
+            attempt: 1,
+            conclusion: Conclusion::Success,
+            log_url: "https://logs.example/build",
+        },
+        revision,
+        TrustClass::Trusted,
+    )
+    .unwrap();
+    let unscoped = Destination::new(Host::Forgejo, "https://forge.example", "owner/repo").unwrap();
+    let scoped = Destination::new(Host::Forgejo, "https://forge.example", "owner/repo")
+        .unwrap()
+        .with_account(account);
+    assert!(
+        store
+            .latest_runner_delivery(&unscoped.stream_id(&report))
+            .unwrap()
+            .is_none()
+    );
+    let delivery = store
+        .latest_runner_delivery(&scoped.stream_id(&report))
+        .unwrap()
+        .unwrap();
+    assert!(delivery.delivered);
+    assert_eq!(delivery.attempt, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn report_redacts_secrets_from_plain_stderr_errors() {
+    let temp = TempDir::new("stderr-redaction");
+    let reference = "refs/heads/proposal";
+    let repo = temp.path().join("repo");
+    let (commit, tree) = init_repo_with_commit(&repo, "stderr-redaction\n", reference);
+    let (target, result, db) =
+        write_target_and_result(temp.path(), &repo, reference, &commit, &tree);
+
+    let synthetic_token = format!("{}_{}", "ghp", "1234567890abcdef1234567890abcdef1234");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER trigger_stderr_redaction
+         BEFORE INSERT ON runner_report_deliveries
+         BEGIN
+             SELECT RAISE(ABORT, 'upstream failed with Bearer {synthetic_token}');
+         END;"
+    ))
+    .unwrap();
+    drop(conn);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args(["runner", "report"])
+        .arg(&target)
+        .arg(&result)
+        .env_remove("SUP_FORGEJO_REPORT_TOKEN")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("sup runner report:"), "{stderr}");
+    assert!(
+        stderr.contains("[REDACTED]"),
+        "expected redaction marker on stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains(&synthetic_token),
+        "raw token leaked on stderr: {stderr}"
+    );
 }
