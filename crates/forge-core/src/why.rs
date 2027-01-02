@@ -132,6 +132,16 @@ pub struct ChangeEvidence<'a> {
     pub timeline: Vec<TimelineEntry>,
 }
 
+const fn unknown_summary(do_not_push: bool, queued: bool) -> &'static str {
+    if !do_not_push {
+        "The current reason is unknown; refresh the evidence before acting."
+    } else if queued {
+        "The current reason is unknown; refresh the evidence before acting. Do not push; pushing loses its place in the queue."
+    } else {
+        "The current reason is unknown; refresh the evidence before acting. Do not push until the hold clears."
+    }
+}
+
 pub fn explain_change(mut evidence: ChangeEvidence<'_>) -> ChangeExplanation {
     evidence
         .timeline
@@ -231,11 +241,7 @@ pub fn explain_change(mut evidence: ChangeEvidence<'_>) -> ChangeExplanation {
             false,
         )
     } else if decision.step == NextStep::Unknown {
-        let summary = if decision.do_not_push {
-            "The current reason is unknown; refresh the evidence before acting. Do not push; pushing loses its place in the queue."
-        } else {
-            "The current reason is unknown; refresh the evidence before acting."
-        };
+        let summary = unknown_summary(decision.do_not_push, queued);
         (
             decision.step,
             decision.reason_code,
@@ -484,5 +490,110 @@ mod tests {
             unqueued_stale.summary,
             "The current reason is unknown; refresh the evidence before acting."
         );
+    }
+
+    #[test]
+    fn unknown_summary_distinguishes_queued_and_unqueued_push_holds() {
+        assert_eq!(
+            unknown_summary(false, false),
+            "The current reason is unknown; refresh the evidence before acting."
+        );
+        let queued_hold = unknown_summary(true, true);
+        assert!(queued_hold.contains("Do not push"));
+        assert!(queued_hold.contains("loses its place in the queue"));
+
+        let unqueued_hold = unknown_summary(true, false);
+        assert!(unqueued_hold.contains("Do not push"));
+        assert!(!unqueued_hold.contains("loses its place"));
+        assert!(!unqueued_hold.contains("queue"));
+    }
+
+    #[test]
+    fn explain_change_warnings_match_do_not_push_and_queue_state() {
+        let make_evidence =
+            |queued: bool, extra: Option<RevisionFact<'static>>, incident_open: bool| {
+                let mut observations = Vec::new();
+                if queued {
+                    observations.push(RevisionObservation {
+                        oid: "current",
+                        timestamp_ms: 2,
+                        sequence: 1,
+                        fact: RevisionFact::QueueAttempt {
+                            batch: 51,
+                            active: true,
+                        },
+                    });
+                }
+                if let Some(fact) = extra {
+                    observations.push(RevisionObservation {
+                        oid: "current",
+                        timestamp_ms: 3,
+                        sequence: 2,
+                        fact,
+                    });
+                }
+                ChangeEvidence {
+                    as_of_ms: 10,
+                    incident_open,
+                    timeline: vec![entry("current", 1, 0, TimelineKind::Revision)],
+                    observations,
+                    ..ChangeEvidence::default()
+                }
+            };
+
+        // Rule 5 (open_incident): queued warns of queue loss; unqueued warns without queue loss.
+        let queued_incident = explain_change(make_evidence(true, None, true));
+        assert_eq!(queued_incident.reason_code, "open_incident");
+        assert!(queued_incident.do_not_push);
+        assert!(queued_incident.summary.contains("Do not push"));
+        assert!(queued_incident.summary.contains("loses its place"));
+
+        let unqueued_incident = explain_change(make_evidence(false, None, true));
+        assert_eq!(unqueued_incident.reason_code, "open_incident");
+        assert!(unqueued_incident.do_not_push);
+        assert!(unqueued_incident.summary.contains("Do not push"));
+        assert!(!unqueued_incident.summary.contains("loses its place"));
+        assert!(!unqueued_incident.summary.contains("queue"));
+
+        // Rule 6 (needs_decision): queued includes Do not push; unqueued omits it.
+        let queued_decide = explain_change(make_evidence(
+            true,
+            Some(RevisionFact::NeedsReview(true)),
+            false,
+        ));
+        assert_eq!(queued_decide.reason_code, "needs_decision");
+        assert!(queued_decide.do_not_push);
+        assert!(queued_decide.summary.contains("Do not push"));
+        assert!(queued_decide.summary.contains("loses its place"));
+
+        let unqueued_decide = explain_change(make_evidence(
+            false,
+            Some(RevisionFact::NeedsReview(true)),
+            false,
+        ));
+        assert_eq!(unqueued_decide.reason_code, "needs_decision");
+        assert!(!unqueued_decide.do_not_push);
+        assert!(!unqueued_decide.summary.contains("Do not push"));
+
+        // Rule 2 (own_check_failed): repair never warns Do not push even when queued.
+        let queued_repair = explain_change(make_evidence(
+            true,
+            Some(RevisionFact::Check {
+                name: "test",
+                failed: true,
+                trunk_passes: Some(true),
+            }),
+            false,
+        ));
+        assert_eq!(queued_repair.reason_code, "own_check_failed");
+        assert!(!queued_repair.do_not_push);
+        assert!(!queued_repair.summary.contains("Do not push"));
+
+        // Rule 8 (queued_or_running): queued warns of queue loss.
+        let queued_running = explain_change(make_evidence(true, None, false));
+        assert_eq!(queued_running.reason_code, "queued_or_running");
+        assert!(queued_running.do_not_push);
+        assert!(queued_running.summary.contains("Do not push"));
+        assert!(queued_running.summary.contains("loses its place"));
     }
 }
