@@ -574,3 +574,82 @@ fn canonical_project_casing_does_not_indicate_a_move() {
         assert_eq!(record.transferred_from.as_deref(), transferred);
     }
 }
+
+#[test]
+fn merge_request_extracts_draft_labels_author_source_branch_and_fork_origin() {
+    // 1. Same-repo MR with draft=false, labels, author, and source_branch.
+    let mut script = Script::new(HOSTED);
+    script.project(None);
+    script.ok(
+        "/merge_requests/10",
+        json!({
+            "iid": 10,
+            "title": "Fix trunk",
+            "state": "opened",
+            "draft": false,
+            "labels": ["trunk-fix", "ci"],
+            "author": {"username": "alice"},
+            "source_branch": "fix/trunk",
+            "target_branch": "main",
+            "source_project_id": 42,
+            "target_project_id": 42,
+            "sha": "sha10",
+            "updated_at": "2026-12-30T01:01:00Z",
+            "web_url": format!("{HOSTED}/{REPO}/-/merge_requests/10")
+        }),
+    );
+    script.page("/merge_requests/10/versions", json!([]));
+    script.page("/merge_requests/10/discussions", json!([]));
+    script.ok("/merge_requests/10/approvals", json!({"approvals_left": 0}));
+    script.page("/merge_requests/10/pipelines", json!([]));
+
+    let mr = complete(
+        script
+            .connector()
+            .read_merge_request(&scope(HOSTED), 10, NOW),
+    );
+    assert!(!mr.proposal.is_draft);
+    assert_eq!(mr.proposal.labels, vec!["trunk-fix", "ci"]);
+    assert!(mr.proposal.labels_complete);
+    assert_eq!(mr.proposal.is_cross_repository, Some(false));
+    assert_eq!(mr.proposal.author.as_deref(), Some("alice"));
+    assert_eq!(mr.proposal.head_ref.as_deref(), Some("fix/trunk"));
+
+    // 2. Fork MR using legacy work_in_progress fallback and hold label.
+    let mut script = Script::new(HOSTED);
+    script.project(None);
+    script.ok(
+        "/merge_requests/11",
+        json!({
+            "iid": 11,
+            "title": "WIP: Fork change",
+            "state": "opened",
+            "work_in_progress": true,
+            "labels": ["hold"],
+            "author": {"username": "fork-contributor"},
+            "source_branch": "patch-1",
+            "target_branch": "main",
+            "source_project_id": 99,
+            "target_project_id": 42,
+            "sha": "sha11",
+            "updated_at": "2026-12-30T01:02:00Z",
+            "web_url": format!("{HOSTED}/{REPO}/-/merge_requests/11")
+        }),
+    );
+    script.page("/merge_requests/11/versions", json!([]));
+    script.page("/merge_requests/11/discussions", json!([]));
+    script.ok("/merge_requests/11/approvals", json!({"approvals_left": 0}));
+    script.page("/merge_requests/11/pipelines", json!([]));
+
+    let fork_mr = complete(
+        script
+            .connector()
+            .read_merge_request(&scope(HOSTED), 11, NOW),
+    );
+    assert!(fork_mr.proposal.is_draft);
+    assert_eq!(fork_mr.proposal.labels, vec!["hold"]);
+    assert!(fork_mr.proposal.labels_complete);
+    assert_eq!(fork_mr.proposal.is_cross_repository, Some(true));
+    assert_eq!(fork_mr.proposal.author.as_deref(), Some("fork-contributor"));
+    assert_eq!(fork_mr.proposal.head_ref.as_deref(), Some("patch-1"));
+}

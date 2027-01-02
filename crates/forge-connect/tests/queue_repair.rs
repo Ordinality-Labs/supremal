@@ -385,3 +385,25 @@ fn an_open_queue_read_back_settles_a_lost_resume_without_replay() {
             .is_none()
     );
 }
+
+#[test]
+fn repair_already_carrying_priority_label_lifts_pause_without_duplicate_label_write() {
+    let mut fixture = Fixture::new();
+    fixture.reconcile(INCIDENT, Some(GRANT)).unwrap();
+
+    let repair = forge_core::incident::IncidentRepair::from_labels(
+        6,
+        Some("fix-sha".to_owned()),
+        &["trunk-fix"],
+        10,
+    );
+    assert!(repair.has_priority_label);
+
+    let already_labeled = QueueObservation {
+        repair: Some(repair.to_recognized_repair()),
+        ..INCIDENT
+    };
+    let outcomes = fixture.reconcile(already_labeled, Some(GRANT)).unwrap();
+    assert_eq!(outcomes, [QueueOutcome::Applied(QueueAction::Resume)]);
+    assert_eq!(fixture.host.borrow().writes, ["PUT", "DELETE"]);
+}

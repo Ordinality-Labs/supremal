@@ -359,4 +359,43 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn repair_carrying_trunk_fix_label_skips_duplicate_label_action() {
+        let repair = crate::incident::IncidentRepair::from_labels(
+            7,
+            Some(alloc::string::String::from("fix-sha")),
+            &[TRUNK_FIX_LABEL],
+            10,
+        );
+        assert!(repair.has_priority_label);
+        let recognized = repair.to_recognized_repair();
+        assert!(recognized.has_priority_label);
+
+        // Without an owned pause, no QueueAction::LabelTrunkFix is emitted.
+        assert!(
+            POLICY
+                .decide(
+                    QueueInput {
+                        repair: Some(recognized),
+                        ..INPUT
+                    },
+                    Some(GRANT)
+                )
+                .is_empty()
+        );
+
+        // With an owned pause, only Resume is emitted (no redundant LabelTrunkFix).
+        assert_eq!(
+            POLICY.decide(
+                QueueInput {
+                    pause: Some(PauseOwner::Supremal { deadline_ms: 15 }),
+                    repair: Some(recognized),
+                    ..INPUT
+                },
+                Some(GRANT)
+            ),
+            vec![QueueDecision::Granted(QueueAction::Resume)]
+        );
+    }
 }

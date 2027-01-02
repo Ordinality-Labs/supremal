@@ -1088,3 +1088,109 @@ fn wait_for_fixture_mergeable_checks_open_state_mergeable_and_commit_status() {
     wait_for_fixture_mergeable_with_sleep(&mut http, BASE, 7, "new", 5, || sleeps += 1);
     assert_eq!(sleeps, 3);
 }
+
+#[test]
+fn proposal_extracts_draft_labels_author_head_ref_and_fork_origin() {
+    let mut http = MockTransport::default();
+    let same_repo_by_id = json!({
+        "id": 101,
+        "number": 11,
+        "title": "Same repo fix",
+        "state": "open",
+        "merged": false,
+        "draft": false,
+        "html_url": format!("{BASE}/pulls/11"),
+        "user": {"login": "alice"},
+        "labels": [{"name": "trunk-fix"}, {"name": "ci"}],
+        "head": {"sha": "aaa", "ref": "fix/trunk", "repo": {"id": 42, "full_name": "org/repo"}},
+        "base": {"ref": "main", "repo": {"id": 42, "full_name": "org/repo"}},
+        "updated_at": "2026-01-02T03:04:05Z"
+    });
+    let fork_by_id = json!({
+        "id": 102,
+        "number": 12,
+        "title": "Fork draft PR",
+        "state": "open",
+        "merged": false,
+        "draft": true,
+        "html_url": format!("{BASE}/pulls/12"),
+        "user": {"login": "bob"},
+        "labels": [{"name": "hold"}],
+        "head": {"sha": "bbb", "ref": "patch-1", "repo": {"id": 99, "full_name": "bob/repo"}},
+        "base": {"ref": "main", "repo": {"id": 42, "full_name": "org/repo"}},
+        "updated_at": "2026-01-02T03:05:05Z"
+    });
+    let fork_by_full_name_fallback = json!({
+        "id": 103,
+        "number": 13,
+        "title": "Fallback fork detection",
+        "state": "open",
+        "merged": false,
+        "html_url": format!("{BASE}/pulls/13"),
+        "head": {"sha": "ccc", "ref": "patch-2", "repo": {"full_name": "Carol/Repo"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+        "updated_at": "2026-01-02T03:06:05Z"
+    });
+    let same_repo_by_full_name_fallback = json!({
+        "id": 104,
+        "number": 14,
+        "title": "Fallback same-repo detection",
+        "state": "open",
+        "merged": false,
+        "html_url": format!("{BASE}/pulls/14"),
+        "head": {"sha": "ddd", "ref": "fix/same", "repo": {"full_name": "ORG/REPO"}},
+        "base": {"ref": "main", "repo": {"full_name": "org/repo"}},
+        "updated_at": "2026-01-02T03:07:05Z"
+    });
+    let minimal_unknown_origin = pull_json("eee", "open", false);
+
+    http.get(
+        format!("{REPO}/pulls?state=open&page=1&limit=50"),
+        json!([
+            same_repo_by_id,
+            fork_by_id,
+            fork_by_full_name_fallback,
+            same_repo_by_full_name_fallback,
+            minimal_unknown_origin
+        ]),
+        Some(5),
+    );
+    let mut connector = connect(http, true);
+    let prs = complete(connector.list_pull_requests(OWNER, NAME, "open", 1, 50, NOW));
+    assert_eq!(prs.len(), 5);
+
+    assert_eq!(prs[0].number, 11);
+    assert!(!prs[0].is_draft);
+    assert_eq!(prs[0].labels, vec!["trunk-fix", "ci"]);
+    assert!(prs[0].labels_complete);
+    assert_eq!(prs[0].is_cross_repository, Some(false));
+    assert_eq!(prs[0].author.as_deref(), Some("alice"));
+    assert_eq!(prs[0].head_ref.as_deref(), Some("fix/trunk"));
+
+    assert_eq!(prs[1].number, 12);
+    assert!(prs[1].is_draft);
+    assert_eq!(prs[1].labels, vec!["hold"]);
+    assert!(prs[1].labels_complete);
+    assert_eq!(prs[1].is_cross_repository, Some(true));
+    assert_eq!(prs[1].author.as_deref(), Some("bob"));
+    assert_eq!(prs[1].head_ref.as_deref(), Some("patch-1"));
+
+    assert_eq!(prs[2].number, 13);
+    assert!(!prs[2].is_draft);
+    assert!(prs[2].labels.is_empty());
+    assert!(prs[2].labels_complete);
+    assert_eq!(prs[2].is_cross_repository, Some(true));
+    assert_eq!(prs[2].author, None);
+    assert_eq!(prs[2].head_ref.as_deref(), Some("patch-2"));
+
+    assert_eq!(prs[3].number, 14);
+    assert_eq!(prs[3].is_cross_repository, Some(false));
+
+    assert_eq!(prs[4].number, 7);
+    assert!(!prs[4].is_draft);
+    assert!(prs[4].labels.is_empty());
+    assert!(prs[4].labels_complete);
+    assert_eq!(prs[4].is_cross_repository, None);
+    assert_eq!(prs[4].author, None);
+    assert_eq!(prs[4].head_ref, None);
+}
