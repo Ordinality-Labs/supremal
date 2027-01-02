@@ -17,6 +17,8 @@ pub(super) struct ParsedSnapshot {
     pub(super) changes: Vec<ParsedChange>,
     pub(super) conflicts: Vec<ParsedConflict>,
     pub(super) config: RehearsalConfig,
+    pub(super) live: bool,
+    pub(super) incomplete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +62,12 @@ impl ParsedSnapshot {
                 return Err("rehearsal output contains an error");
             }
             if data.contains_key("trunk") || data.contains_key("pairs") {
-                return parse_live_rehearsal(&Value::Object(data.clone()));
+                let envelope_ok = object.get("ok").and_then(Value::as_bool);
+                let mut snapshot = parse_live_rehearsal(&Value::Object(data.clone()))?;
+                if envelope_ok == Some(false) {
+                    snapshot.incomplete = true;
+                }
+                return Ok(snapshot);
             }
             return Err("expected trunk and pairs in live rehearse envelope");
         }
@@ -88,7 +95,8 @@ impl ParsedSnapshot {
             {
                 return Err("each conflict must name two distinct known changes");
             }
-            if !edge.paths.iter().any(|path| !path.trim().is_empty())
+            if !self.live
+                && !edge.paths.iter().any(|path| !path.trim().is_empty())
                 && edge
                     .check
                     .as_deref()
@@ -243,10 +251,109 @@ fn parse_snapshot_object(value: &Value) -> Result<ParsedSnapshot, &'static str> 
             derived_files,
             small_change_threshold,
         },
+        live: false,
+        incomplete: false,
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LiveCoverage {
+    heads_total: usize,
+    heads_checked: usize,
+    pairs_total: usize,
+    pairs_checked: usize,
+    hit_head_limit: bool,
+    hit_time_limit: bool,
+    complete: bool,
+}
+
+impl LiveCoverage {
+    fn is_incomplete(self) -> bool {
+        !self.complete
+            || self.hit_head_limit
+            || self.hit_time_limit
+            || self.heads_checked < self.heads_total
+            || self.pairs_checked < self.pairs_total
+    }
+}
+
+fn parse_live_coverage(value: &Value) -> Result<Option<LiveCoverage>, &'static str> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    if !value.is_object() {
+        return Err("expected coverage to be an object");
+    }
+    let heads_total = if value["heads_total"].is_null() {
+        0
+    } else {
+        parse_count(&value["heads_total"])?
+    };
+    let heads_checked = if value["heads_checked"].is_null() {
+        0
+    } else {
+        parse_count(&value["heads_checked"])?
+    };
+    let pairs_total = if value["pairs_total"].is_null() {
+        0
+    } else {
+        parse_count(&value["pairs_total"])?
+    };
+    let pairs_checked = if value["pairs_checked"].is_null() {
+        0
+    } else {
+        parse_count(&value["pairs_checked"])?
+    };
+    let hit_head_limit = if value["hit_head_limit"].is_null() {
+        false
+    } else {
+        value["hit_head_limit"]
+            .as_bool()
+            .ok_or("expected boolean hit_head_limit in coverage")?
+    };
+    let hit_time_limit = if value["hit_time_limit"].is_null() {
+        false
+    } else {
+        value["hit_time_limit"]
+            .as_bool()
+            .ok_or("expected boolean hit_time_limit in coverage")?
+    };
+    let complete = if value["complete"].is_null() {
+        !hit_head_limit
+            && !hit_time_limit
+            && heads_checked >= heads_total
+            && pairs_checked >= pairs_total
+    } else {
+        value["complete"]
+            .as_bool()
+            .ok_or("expected boolean complete in coverage")?
+    };
+    Ok(Some(LiveCoverage {
+        heads_total,
+        heads_checked,
+        pairs_total,
+        pairs_checked,
+        hit_head_limit,
+        hit_time_limit,
+        complete,
+    }))
+}
+
+fn canonical_pair(a: &str, b: &str) -> (String, String) {
+    if a <= b {
+        (a.to_owned(), b.to_owned())
+    } else {
+        (b.to_owned(), a.to_owned())
+    }
+}
+
 fn parse_live_rehearsal(data: &Value) -> Result<ParsedSnapshot, &'static str> {
+    let coverage = parse_live_coverage(&data["coverage"])?;
+    let derived_files = if data["derived_files"].is_null() {
+        Vec::new()
+    } else {
+        parse_array(&data["derived_files"], parse_derived_rule)?
+    };
     let trunk_rows = if data["trunk"].is_null() {
         &[][..]
     } else {
@@ -263,8 +370,33 @@ fn parse_live_rehearsal(data: &Value) -> Result<ParsedSnapshot, &'static str> {
             .ok_or("expected pairs to be an array")?
             .as_slice()
     };
+    let unrehearsed_rows = if data["unrehearsed_heads"].is_null() {
+        &[][..]
+    } else {
+        data["unrehearsed_heads"]
+            .as_array()
+            .ok_or("expected unrehearsed_heads to be an array")?
+            .as_slice()
+    };
+    let ord_rows = if data["ord_rehearsal"].is_null() {
+        &[][..]
+    } else {
+        data["ord_rehearsal"]
+            .as_array()
+            .ok_or("expected ord_rehearsal to be an array")?
+            .as_slice()
+    };
+    let disagreement_rows = if data["disagreements"].is_null() {
+        &[][..]
+    } else {
+        data["disagreements"]
+            .as_array()
+            .ok_or("expected disagreements to be an array")?
+            .as_slice()
+    };
+    let ord_incomplete_reason = optional_string(&data["ord_rehearsal_incomplete_reason"])?;
 
-    let mut changes = Vec::with_capacity(trunk_rows.len());
+    let mut changes = Vec::with_capacity(trunk_rows.len() + unrehearsed_rows.len());
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
 
     for row in trunk_rows {
@@ -277,6 +409,14 @@ fn parse_live_rehearsal(data: &Value) -> Result<ParsedSnapshot, &'static str> {
         } else {
             parse_array(&row["conflict_paths"], parse_string)?
         };
+        let agent = optional_string(&row["agent"])?;
+        let diff_size = if !row["diff_size"].is_null() {
+            parse_count(&row["diff_size"])?
+        } else if !row["changed_lines"].is_null() {
+            parse_count(&row["changed_lines"])?
+        } else {
+            0
+        };
         let status = if clean {
             RehearsalStatus::Rehearsed
         } else {
@@ -288,29 +428,95 @@ fn parse_live_rehearsal(data: &Value) -> Result<ParsedSnapshot, &'static str> {
         seen.entry(id.clone()).or_insert(position);
         changes.push(ParsedChange {
             id,
-            agent: None,
-            diff_size: 0,
+            agent,
+            diff_size,
             queue_position: position,
             status,
         });
     }
 
-    let mut conflicts = Vec::new();
-    for row in pair_rows {
-        let left = comparison_label(row, "left", "left_commit")?;
-        let right = comparison_label(row, "right", "right_commit")?;
-        for id in [&left, &right] {
-            if !seen.contains_key(id) {
+    let ensure_change =
+        |id: &str, changes: &mut Vec<ParsedChange>, seen: &mut BTreeMap<String, usize>| -> usize {
+            if let Some(&idx) = seen.get(id) {
+                idx
+            } else {
                 let position = changes.len();
-                seen.insert(id.clone(), position);
+                seen.insert(id.to_owned(), position);
                 changes.push(ParsedChange {
-                    id: id.clone(),
+                    id: id.to_owned(),
                     agent: None,
                     diff_size: 0,
                     queue_position: position,
                     status: RehearsalStatus::Rehearsed,
                 });
+                position
             }
+        };
+
+    let mark_unrehearsed = |id: &str,
+                            reason: UnrehearsedReason,
+                            changes: &mut Vec<ParsedChange>,
+                            seen: &mut BTreeMap<String, usize>| {
+        let idx = ensure_change(id, changes, seen);
+        if matches!(changes[idx].status, RehearsalStatus::Rehearsed) {
+            changes[idx].status = RehearsalStatus::Unrehearsed(reason);
+        }
+    };
+
+    let mut has_explicit_unrehearsed_heads = false;
+    for row in unrehearsed_rows {
+        has_explicit_unrehearsed_heads = true;
+        let id = comparison_label(row, "label", "commit")?;
+        let reason_str = parse_string(&row["reason"])?;
+        let reason = match reason_str.as_str() {
+            "head_limit_reached" => {
+                let limit = if !row["limit"].is_null() {
+                    parse_count(&row["limit"])?
+                } else if let Some(cov) = coverage
+                    && cov.hit_head_limit
+                    && cov.heads_checked > 0
+                {
+                    cov.heads_checked
+                } else {
+                    DEFAULT_HEAD_LIMIT
+                };
+                UnrehearsedReason::HeadLimitReached { limit }
+            }
+            "timeout" => {
+                let limit_secs = if !row["limit_secs"].is_null() {
+                    parse_u64(&row["limit_secs"])?
+                } else {
+                    DEFAULT_TIMEOUT_SECS
+                };
+                UnrehearsedReason::Timeout { limit_secs }
+            }
+            _ => UnrehearsedReason::Other(reason_str),
+        };
+        mark_unrehearsed(&id, reason, &mut changes, &mut seen);
+    }
+
+    let mut conflict_map: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut record_conflict = |left: &str, right: &str, paths: Vec<String>| {
+        if left == right {
+            return;
+        }
+        let key = canonical_pair(left, right);
+        let entry = conflict_map.entry(key).or_default();
+        for path in paths {
+            if !path.trim().is_empty() {
+                entry.insert(path);
+            }
+        }
+    };
+
+    let mut checked_git_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+    for row in pair_rows {
+        let left = comparison_label(row, "left", "left_commit")?;
+        let right = comparison_label(row, "right", "right_commit")?;
+        ensure_change(&left, &mut changes, &mut seen);
+        ensure_change(&right, &mut changes, &mut seen);
+        if left != right {
+            checked_git_pairs.insert(canonical_pair(&left, &right));
         }
         let clean = row["clean"]
             .as_bool()
@@ -321,26 +527,210 @@ fn parse_live_rehearsal(data: &Value) -> Result<ParsedSnapshot, &'static str> {
             } else {
                 parse_array(&row["conflict_paths"], parse_string)?
             };
-            let check = if paths.iter().any(|path| !path.trim().is_empty()) {
-                None
-            } else {
-                Some("merge-conflict".to_owned())
-            };
-            conflicts.push(ParsedConflict {
-                change_a: left,
-                change_b: right,
-                paths,
-                check,
-                derived_rule: None,
-                collision_count: 1,
-            });
+            record_conflict(&left, &right, paths);
         }
     }
+
+    let mut ord_incomplete = ord_incomplete_reason.is_some();
+    for row in ord_rows {
+        let left = comparison_label(row, "left", "left_commit")?;
+        let right = comparison_label(row, "right", "right_commit")?;
+        ensure_change(&left, &mut changes, &mut seen);
+        ensure_change(&right, &mut changes, &mut seen);
+        let outcome = &row["outcome"];
+        match outcome["status"].as_str() {
+            Some("clean") => {}
+            Some("conflict") => {
+                let paths = if outcome["paths"].is_null() {
+                    Vec::new()
+                } else {
+                    parse_array(&outcome["paths"], parse_string)?
+                };
+                record_conflict(&left, &right, paths);
+            }
+            Some("error") => {
+                ord_incomplete = true;
+                let message = optional_string(&outcome["message"])?
+                    .filter(|m| !m.trim().is_empty())
+                    .map_or_else(
+                        || "Ordinality rehearsal error.".to_owned(),
+                        |m| format!("Ordinality rehearsal error: {m}"),
+                    );
+                mark_unrehearsed(
+                    &left,
+                    UnrehearsedReason::Other(message.clone()),
+                    &mut changes,
+                    &mut seen,
+                );
+                mark_unrehearsed(
+                    &right,
+                    UnrehearsedReason::Other(message),
+                    &mut changes,
+                    &mut seen,
+                );
+            }
+            _ => return Err("expected ord_rehearsal outcome status of clean, conflict, or error"),
+        }
+    }
+
+    for row in disagreement_rows {
+        let left = comparison_label(row, "left", "left_commit")?;
+        let right = comparison_label(row, "right", "right_commit")?;
+        ensure_change(&left, &mut changes, &mut seen);
+        ensure_change(&right, &mut changes, &mut seen);
+        let kind = parse_string(&row["kind"])?;
+        match kind.as_str() {
+            "git_clean_vcs_conflict" | "conflict_paths_differ" => {
+                let ord_outcome = &row["ord"];
+                if ord_outcome["status"].as_str() == Some("conflict") {
+                    let paths = if ord_outcome["paths"].is_null() {
+                        Vec::new()
+                    } else {
+                        parse_array(&ord_outcome["paths"], parse_string)?
+                    };
+                    record_conflict(&left, &right, paths);
+                }
+            }
+            "git_conflict_vcs_clean" => {
+                let git_outcome = &row["git"];
+                if git_outcome["status"].as_str() == Some("conflict") {
+                    let paths = if git_outcome["paths"].is_null() {
+                        Vec::new()
+                    } else {
+                        parse_array(&git_outcome["paths"], parse_string)?
+                    };
+                    record_conflict(&left, &right, paths);
+                }
+            }
+            "engine_error" => {
+                ord_incomplete = true;
+                let message = optional_string(&row["ord"]["message"])?
+                    .or(optional_string(&row["git"]["message"])?)
+                    .filter(|m| !m.trim().is_empty())
+                    .map_or_else(
+                        || "Ordinality rehearsal engine error.".to_owned(),
+                        |m| format!("Ordinality rehearsal error: {m}"),
+                    );
+                mark_unrehearsed(
+                    &left,
+                    UnrehearsedReason::Other(message.clone()),
+                    &mut changes,
+                    &mut seen,
+                );
+                mark_unrehearsed(
+                    &right,
+                    UnrehearsedReason::Other(message),
+                    &mut changes,
+                    &mut seen,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(reason) = &ord_incomplete_reason {
+        for change in &mut changes {
+            if matches!(change.status, RehearsalStatus::Rehearsed) {
+                change.status =
+                    RehearsalStatus::Unrehearsed(UnrehearsedReason::Other(reason.clone()));
+            }
+        }
+    }
+
+    let coverage_incomplete = coverage.is_some_and(LiveCoverage::is_incomplete);
+    let status_incomplete = data["status"].as_str() == Some("incomplete");
+    let live_incomplete = coverage_incomplete
+        || has_explicit_unrehearsed_heads
+        || ord_incomplete
+        || status_incomplete;
+
+    if let Some(cov) = coverage {
+        let incomplete_reason = |cov: LiveCoverage| -> UnrehearsedReason {
+            if cov.hit_time_limit {
+                UnrehearsedReason::Timeout {
+                    limit_secs: DEFAULT_TIMEOUT_SECS,
+                }
+            } else if cov.hit_head_limit {
+                let limit = if cov.heads_checked > 0 {
+                    cov.heads_checked
+                } else {
+                    DEFAULT_HEAD_LIMIT
+                };
+                UnrehearsedReason::HeadLimitReached { limit }
+            } else {
+                UnrehearsedReason::Other("Rehearsal coverage was incomplete.".to_owned())
+            }
+        };
+
+        if cov.pairs_checked < cov.pairs_total {
+            let rehearsed_ids: Vec<String> = changes
+                .iter()
+                .filter(|c| matches!(c.status, RehearsalStatus::Rehearsed))
+                .map(|c| c.id.clone())
+                .collect();
+            let mut missing_pair_ids = BTreeSet::new();
+            for (i, left) in rehearsed_ids.iter().enumerate() {
+                for right in &rehearsed_ids[i + 1..] {
+                    if !checked_git_pairs.contains(&canonical_pair(left, right)) {
+                        missing_pair_ids.insert(left.clone());
+                        missing_pair_ids.insert(right.clone());
+                    }
+                }
+            }
+            let reason = incomplete_reason(cov);
+            if missing_pair_ids.is_empty() {
+                for change in &mut changes {
+                    if matches!(change.status, RehearsalStatus::Rehearsed) {
+                        change.status = RehearsalStatus::Unrehearsed(reason.clone());
+                    }
+                }
+            } else {
+                for id in missing_pair_ids {
+                    mark_unrehearsed(&id, reason.clone(), &mut changes, &mut seen);
+                }
+            }
+        }
+
+        if cov.is_incomplete()
+            && !has_explicit_unrehearsed_heads
+            && cov.pairs_checked >= cov.pairs_total
+        {
+            let conflicted_ids: BTreeSet<&str> = conflict_map
+                .keys()
+                .flat_map(|(a, b)| [a.as_str(), b.as_str()])
+                .collect();
+            let reason = incomplete_reason(cov);
+            for change in &mut changes {
+                if matches!(change.status, RehearsalStatus::Rehearsed)
+                    && !conflicted_ids.contains(change.id.as_str())
+                {
+                    change.status = RehearsalStatus::Unrehearsed(reason.clone());
+                }
+            }
+        }
+    }
+
+    let conflicts = conflict_map
+        .into_iter()
+        .map(|((change_a, change_b), paths)| ParsedConflict {
+            change_a,
+            change_b,
+            paths: paths.into_iter().collect(),
+            check: None,
+            derived_rule: None,
+            collision_count: 1,
+        })
+        .collect();
 
     Ok(ParsedSnapshot {
         changes,
         conflicts,
-        config: RehearsalConfig::default(),
+        config: RehearsalConfig {
+            derived_files,
+            small_change_threshold: DEFAULT_SMALL_CHANGE_THRESHOLD,
+        },
+        live: true,
+        incomplete: live_incomplete,
     })
 }
 
@@ -607,5 +997,234 @@ mod tests {
                 reason: "Skipped because rehearsal timeout (30s) was reached.".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn live_rehearsal_honors_unrehearsed_heads_and_incomplete_coverage() {
+        let live = json!({
+            "schema": "ordinality.forge.v1",
+            "command": "rehearse",
+            "ok": false,
+            "data": {
+                "status": "incomplete",
+                "trunk_commit": "0000000000000000000000000000000000000001",
+                "coverage": {
+                    "heads_total": 4,
+                    "heads_checked": 2,
+                    "pairs_total": 1,
+                    "pairs_checked": 1,
+                    "hit_head_limit": true,
+                    "hit_time_limit": false,
+                    "complete": false
+                },
+                "trunk": [
+                    {
+                        "left_commit": "0000000000000000000000000000000000000001",
+                        "right_commit": "0000000000000000000000000000000000000002",
+                        "left": null,
+                        "right": "b1",
+                        "clean": true,
+                        "tree_oid": "0000000000000000000000000000000000000010",
+                        "conflict_paths": [],
+                        "agent": "alice",
+                        "diff_size": 12
+                    },
+                    {
+                        "left_commit": "0000000000000000000000000000000000000001",
+                        "right_commit": "0000000000000000000000000000000000000003",
+                        "left": null,
+                        "right": "b2",
+                        "clean": true,
+                        "tree_oid": "0000000000000000000000000000000000000011",
+                        "conflict_paths": [],
+                        "agent": "alice",
+                        "diff_size": 8
+                    }
+                ],
+                "pairs": [
+                    {
+                        "left_commit": "0000000000000000000000000000000000000002",
+                        "right_commit": "0000000000000000000000000000000000000003",
+                        "left": "b1",
+                        "right": "b2",
+                        "clean": true,
+                        "tree_oid": "0000000000000000000000000000000000000012",
+                        "conflict_paths": []
+                    }
+                ],
+                "unrehearsed_heads": [
+                    {"label": "b3", "commit": "0000000000000000000000000000000000000004", "reason": "head_limit_reached", "limit": 2},
+                    {"label": "b4", "commit": "0000000000000000000000000000000000000005", "reason": "head_limit_reached", "limit": 2}
+                ],
+                "derived_files": [
+                    {"path": "Cargo.lock", "rule": "regenerate"}
+                ]
+            }
+        });
+        let snapshot = ParsedSnapshot::parse(&live).unwrap();
+        snapshot.validate().unwrap();
+        assert!(snapshot.live);
+        assert!(snapshot.incomplete);
+        assert_eq!(snapshot.changes[0].agent.as_deref(), Some("alice"));
+        assert_eq!(snapshot.changes[0].diff_size, 12);
+        assert_eq!(snapshot.changes[1].diff_size, 8);
+        assert_eq!(
+            snapshot.changes[2].status,
+            RehearsalStatus::Unrehearsed(UnrehearsedReason::HeadLimitReached { limit: 2 })
+        );
+        assert_eq!(
+            snapshot.changes[3].status,
+            RehearsalStatus::Unrehearsed(UnrehearsedReason::HeadLimitReached { limit: 2 })
+        );
+        assert_eq!(snapshot.config.derived_files.len(), 1);
+        assert_eq!(snapshot.config.derived_files[0].path, "Cargo.lock");
+        assert_eq!(snapshot.config.derived_files[0].rule, "regenerate");
+    }
+
+    #[test]
+    fn live_rehearsal_marks_missing_pairs_unrehearsed_on_stage2_timeout() {
+        let live = json!({
+            "schema": "ordinality.forge.v1",
+            "command": "rehearse",
+            "ok": false,
+            "data": {
+                "status": "incomplete",
+                "coverage": {
+                    "heads_total": 3,
+                    "heads_checked": 3,
+                    "pairs_total": 3,
+                    "pairs_checked": 1,
+                    "hit_head_limit": false,
+                    "hit_time_limit": true,
+                    "complete": false
+                },
+                "trunk": [
+                    {"right": "a", "clean": true, "conflict_paths": []},
+                    {"right": "b", "clean": true, "conflict_paths": []},
+                    {"right": "c", "clean": true, "conflict_paths": []}
+                ],
+                "pairs": [
+                    {"left": "a", "right": "b", "clean": true, "conflict_paths": []}
+                ]
+            }
+        });
+        let snapshot = ParsedSnapshot::parse(&live).unwrap();
+        snapshot.validate().unwrap();
+        assert!(snapshot.incomplete);
+        for change in &snapshot.changes {
+            assert!(
+                matches!(
+                    change.status,
+                    RehearsalStatus::Unrehearsed(UnrehearsedReason::Timeout { .. })
+                ),
+                "expected {} to be unrehearsed due to timeout",
+                change.id
+            );
+        }
+    }
+
+    #[test]
+    fn live_rehearsal_includes_ordinality_conflicts_and_marks_ordinality_errors_unrehearsed() {
+        let live = json!({
+            "schema": "ordinality.forge.v1",
+            "command": "rehearse",
+            "ok": false,
+            "data": {
+                "status": "incomplete",
+                "coverage": {
+                    "heads_total": 4,
+                    "heads_checked": 4,
+                    "pairs_total": 2,
+                    "pairs_checked": 2,
+                    "hit_head_limit": false,
+                    "hit_time_limit": false,
+                    "complete": true
+                },
+                "trunk": [
+                    {"right": "a", "clean": true, "conflict_paths": []},
+                    {"right": "b", "clean": true, "conflict_paths": []},
+                    {"right": "c", "clean": true, "conflict_paths": []},
+                    {"right": "d", "clean": true, "conflict_paths": []}
+                ],
+                "pairs": [
+                    {"left": "a", "right": "b", "clean": true, "conflict_paths": []},
+                    {"left": "c", "right": "d", "clean": true, "conflict_paths": []}
+                ],
+                "ord_rehearsal": [
+                    {"left": "a", "right": "b", "outcome": {"status": "conflict", "paths": ["semantic.rs"]}},
+                    {"left": "c", "right": "d", "outcome": {"status": "error", "message": "verdict missing"}}
+                ],
+                "disagreements": [
+                    {
+                        "left": "a",
+                        "right": "b",
+                        "engine": "ord",
+                        "kind": "git_clean_vcs_conflict",
+                        "git": {"status": "clean"},
+                        "ord": {"status": "conflict", "paths": ["semantic.rs"]}
+                    },
+                    {
+                        "left": "c",
+                        "right": "d",
+                        "engine": "ord",
+                        "kind": "engine_error",
+                        "git": {"status": "clean"},
+                        "ord": {"status": "error", "message": "verdict missing"}
+                    }
+                ]
+            }
+        });
+        let snapshot = ParsedSnapshot::parse(&live).unwrap();
+        snapshot.validate().unwrap();
+        assert!(snapshot.incomplete);
+        assert_eq!(snapshot.conflicts.len(), 1);
+        assert_eq!(snapshot.conflicts[0].change_a, "a");
+        assert_eq!(snapshot.conflicts[0].change_b, "b");
+        assert_eq!(snapshot.conflicts[0].paths, vec!["semantic.rs"]);
+        assert_eq!(snapshot.conflicts[0].collision_count, 1);
+        assert_eq!(snapshot.changes[0].status, RehearsalStatus::Rehearsed);
+        assert_eq!(snapshot.changes[1].status, RehearsalStatus::Rehearsed);
+        assert!(matches!(
+            snapshot.changes[2].status,
+            RehearsalStatus::Unrehearsed(UnrehearsedReason::Other(_))
+        ));
+        assert!(matches!(
+            snapshot.changes[3].status,
+            RehearsalStatus::Unrehearsed(UnrehearsedReason::Other(_))
+        ));
+    }
+
+    #[test]
+    fn live_rehearsal_keeps_pathless_merge_conflicts_without_fabricating_check() {
+        let live = json!({
+            "schema": "ordinality.forge.v1",
+            "command": "rehearse",
+            "ok": true,
+            "data": {
+                "status": "conflicts",
+                "coverage": {
+                    "heads_total": 2,
+                    "heads_checked": 2,
+                    "pairs_total": 1,
+                    "pairs_checked": 1,
+                    "hit_head_limit": false,
+                    "hit_time_limit": false,
+                    "complete": true
+                },
+                "trunk": [
+                    {"right": "a", "clean": true, "conflict_paths": []},
+                    {"right": "b", "clean": true, "conflict_paths": []}
+                ],
+                "pairs": [
+                    {"left": "a", "right": "b", "clean": false, "conflict_paths": []}
+                ]
+            }
+        });
+        let snapshot = ParsedSnapshot::parse(&live).unwrap();
+        snapshot.validate().unwrap();
+        assert!(!snapshot.incomplete);
+        assert_eq!(snapshot.conflicts.len(), 1);
+        assert!(snapshot.conflicts[0].paths.is_empty());
+        assert_eq!(snapshot.conflicts[0].check, None);
     }
 }

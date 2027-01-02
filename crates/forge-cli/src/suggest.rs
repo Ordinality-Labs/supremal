@@ -4,7 +4,7 @@ use forge_core::landing_order::{ConflictGraph, suggest_landing_order};
 use serde_json::json;
 
 use crate::rehearsal_snapshot;
-use crate::{EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
+use crate::{EXIT_INCOMPLETE, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
 
 pub(super) fn usage() -> ExitCode {
     eprintln!("Usage: sup suggest order [--input FILE] [--json]");
@@ -12,17 +12,19 @@ pub(super) fn usage() -> ExitCode {
 }
 
 pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
-    let (changes, graph) = if let Some(path) = input {
+    let (changes, graph, incomplete) = if let Some(path) = input {
         let snapshot = match rehearsal_snapshot::load(path) {
             Ok(snapshot) => snapshot,
             Err(err) => return error(json, &err.message, err.exit_code),
         };
+        let incomplete = snapshot.incomplete;
         let (changes, conflicts) = snapshot.into_landing_order();
-        (changes, ConflictGraph::new(conflicts))
+        (changes, ConflictGraph::new(conflicts), incomplete)
     } else {
-        (Vec::new(), ConflictGraph::default())
+        (Vec::new(), ConflictGraph::default(), false)
     };
     let advice = suggest_landing_order(&changes, &graph);
+    let exit_code = if incomplete { EXIT_INCOMPLETE } else { EXIT_OK };
     if json {
         let data = json!({
             "advisory": advice.advisory,
@@ -38,7 +40,7 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
                 "id": redact_secrets(&row.id), "reason": redact_secrets(&row.reason),
             })).collect::<Vec<_>>(),
         });
-        emit_json("suggest order", true, &data.to_string());
+        emit_json("suggest order", !incomplete, &data.to_string());
     } else {
         println!("{}", advice.notice);
         if changes.is_empty() {
@@ -73,7 +75,7 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
             );
         }
     }
-    ExitCode::from(EXIT_OK)
+    ExitCode::from(exit_code)
 }
 
 fn display(text: &str) -> String {

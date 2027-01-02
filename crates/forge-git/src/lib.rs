@@ -12,8 +12,9 @@ pub mod mirror;
 mod open_rehearsal;
 pub mod ordinality;
 pub use open_rehearsal::{
-    CacheKey, Comparison, Coverage, LandingComparison, MergeKind, Rehearsal, RehearsalCache,
-    RehearsalError, RehearsalLimits, local_heads, rehearse, resolve_commits, share_history,
+    CacheKey, Comparison, Coverage, HeadMetadata, LandingComparison, MergeKind, Rehearsal,
+    RehearsalCache, RehearsalError, RehearsalLimits, UnrehearsedHead, UnrehearsedHeadReason,
+    collect_head_metadata, local_heads, rehearse, resolve_commits, share_history,
 };
 
 use std::collections::{BTreeMap, BTreeSet};

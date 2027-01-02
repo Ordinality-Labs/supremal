@@ -865,4 +865,26 @@ mod tests {
             DEFAULT_HEAD_LIMIT
         );
     }
+
+    #[test]
+    fn pathless_conflict_edge_orders_changes_without_fabricating_whole_tree_checks() {
+        let changes = vec![rehearsed("alpha", 10), rehearsed("beta", 20)];
+        let graph = ConflictGraph::new([ConflictEdge {
+            change_a: "alpha".into(),
+            change_b: "beta".into(),
+            paths: vec![],
+            derived_rule: None,
+            whole_tree_check: None,
+        }]);
+        let advice = advise_rehearsal(&changes, &graph, &RehearsalConfig::default());
+        assert!(!advice.incomplete);
+        assert!(advice.independent.is_empty());
+        let ids: Vec<&str> = advice.ordered.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["alpha", "beta"]);
+        for item in &advice.ordered {
+            assert!(item.avoided_paths.is_empty());
+            assert!(item.avoided_checks.is_empty());
+            assert_eq!(item.reason.lines().count(), 1);
+        }
+    }
 }

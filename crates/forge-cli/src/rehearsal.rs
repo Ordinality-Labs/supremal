@@ -6,6 +6,9 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use forge_core::next_step::{Actor, ChangeState, NextStep, NextStepEvidence, decide_next_step};
+use forge_core::rehearsal::{
+    DEFAULT_SMALL_CHANGE_THRESHOLD, DerivedFileRuleEntry, RehearsalConfig,
+};
 use forge_core::vcs::{
     DisagreementKind, GitBackendLoss, PairVerdict, RehearsalDisagreement, RehearsalOutcome,
     UnsupportedOperation, compare_rehearsal_outcomes, describe_git_backend_losses, track_changes,
@@ -14,8 +17,8 @@ use forge_git::jujutsu::JujutsuAdapter;
 use forge_git::ordinality::OrdinalityAdapter;
 use forge_git::vcs::{VcsAdapter, VcsError, detect_adapter, pair_verdict};
 use forge_git::{
-    CacheKey, Comparison, MergeKind, Rehearsal, RehearsalCache, RehearsalLimits, TrialMergeResult,
-    safe_git_command,
+    CacheKey, Comparison, HeadMetadata, MergeKind, Rehearsal, RehearsalCache, RehearsalLimits,
+    TrialMergeResult, UnrehearsedHeadReason, collect_head_metadata, safe_git_command,
 };
 use forge_store::{CachedMerge, RehearsalKey, RehearsalKind, SqliteStore};
 use serde_json::{Value, json};
@@ -164,7 +167,7 @@ fn run_local(
         cache.as_mut().map(|cache| cache as &mut dyn RehearsalCache),
         options.landing_order,
     );
-    let report = match result {
+    let mut report = match result {
         Ok(report) => report,
         Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
     };
@@ -196,11 +199,50 @@ fn run_local(
         Ok(ord) => ord,
         Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
     };
+    let mut head_metadata = HashMap::new();
+    let mut derived_files = Vec::new();
+    if options.json && !report.coverage.hit_time_limit && !report.trunk.is_empty() {
+        let budget = remaining();
+        if budget.is_zero() {
+            report.coverage.hit_time_limit = true;
+        } else {
+            let derived_config = match forge_git::diff::read_derived_config(git_repo, &trunk) {
+                Ok(config) => config,
+                Err(error) => {
+                    return failure(command, options.json, EXIT_FAILED, &error.to_string());
+                }
+            };
+            derived_files = RehearsalConfig::from_derived_config(
+                &derived_config,
+                DEFAULT_SMALL_CHANGE_THRESHOLD,
+            )
+            .derived_files;
+            let checked_heads: Vec<String> = report
+                .trunk
+                .iter()
+                .map(|row| row.right_commit.clone())
+                .collect();
+            match collect_head_metadata(git_repo, &trunk, &checked_heads, remaining()) {
+                Ok((collected, timed_out)) => {
+                    head_metadata = collected;
+                    if timed_out {
+                        report.coverage.hit_time_limit = true;
+                    }
+                }
+                Err(error) => {
+                    return failure(command, options.json, EXIT_FAILED, &error.to_string());
+                }
+            }
+        }
+    }
     output_rehearsal(
         options.json,
         &trunk,
         &labels,
         &report,
+        options.limits,
+        &head_metadata,
+        &derived_files,
         ord.as_ref(),
         backend.as_ref(),
     )
@@ -434,11 +476,15 @@ fn failure(command: &str, json: bool, code: u8, error: &str) -> ExitCode {
     ExitCode::from(code)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn output_rehearsal(
     json: bool,
     trunk: &str,
     labels: &Labels,
     report: &Rehearsal,
+    limits: RehearsalLimits,
+    head_metadata: &HashMap<String, HeadMetadata>,
+    derived_files: &[DerivedFileRuleEntry],
     ord: Option<&OrdRehearsal>,
     jj: Option<&JujutsuGitBackend>,
 ) -> ExitCode {
@@ -480,9 +526,51 @@ fn output_rehearsal(
                 "hit_head_limit": coverage.hit_head_limit, "hit_time_limit": coverage.hit_time_limit,
                 "complete": coverage.complete(),
             },
-            "trunk": report.trunk.iter().map(|row| comparison(row, None, Some(&labels[&row.right_commit]))).collect::<Vec<_>>(),
+            "trunk": report.trunk.iter().map(|row| {
+                let mut item = comparison(row, None, Some(&labels[&row.right_commit]));
+                if let Some(meta) = head_metadata.get(&row.right_commit) {
+                    if let Some(agent) = &meta.agent {
+                        item["agent"] = json!(redact_secrets(agent));
+                    }
+                    item["diff_size"] = json!(meta.diff_size);
+                }
+                item
+            }).collect::<Vec<_>>(),
             "pairs": report.pairs.iter().map(|row| comparison(row, Some(&labels[&row.left_commit]), Some(&labels[&row.right_commit]))).collect::<Vec<_>>(),
         });
+        if !report.unrehearsed_heads.is_empty() {
+            data["unrehearsed_heads"] = json!(
+                report
+                    .unrehearsed_heads
+                    .iter()
+                    .map(|head| match head.reason {
+                        UnrehearsedHeadReason::HeadLimitReached => json!({
+                            "label": labels[&head.commit],
+                            "commit": head.commit,
+                            "reason": "head_limit_reached",
+                            "limit": limits.max_heads,
+                        }),
+                        UnrehearsedHeadReason::Timeout => json!({
+                            "label": labels[&head.commit],
+                            "commit": head.commit,
+                            "reason": "timeout",
+                            "limit_secs": limits.max_duration.as_secs(),
+                        }),
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
+        if !derived_files.is_empty() {
+            data["derived_files"] = json!(
+                derived_files
+                    .iter()
+                    .map(|entry| json!({
+                        "path": redact_secrets(&entry.path),
+                        "rule": redact_secrets(&entry.rule),
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        }
         if let Some(landing) = &report.landing_order {
             data["landing_order"] = json!({
                 "direct_conflicts": landing.direct_conflicts,

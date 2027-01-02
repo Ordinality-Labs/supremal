@@ -796,3 +796,322 @@ fn live_rehearse_json_pipes_into_suggest_order_and_rehearse_stdin() {
     assert_eq!(data["unrehearsed"][0]["id"], "stale");
     assert_eq!(data["unrehearsed"][0]["reason_code"], "trunk_conflict");
 }
+
+fn pipe_stdin(args: &[&str], payload: &[u8]) -> Output {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(payload).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn piped_head_limited_live_rehearsal_reports_skipped_branches_and_exits_2() {
+    let repo = Repo::new();
+    for name in ["b1", "b2", "b3", "b4"] {
+        repo.git(&["checkout", "-b", name, "main"]);
+        fs::write(repo.0.join(format!("{name}.txt")), format!("{name}\n")).unwrap();
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", name]);
+    }
+
+    let live = repo.run("rehearse", &["--max-heads", "2", "--json"], 2);
+    let live_data = json(&live, "rehearse", false);
+    let skipped = live_data["unrehearsed_heads"].as_array().unwrap();
+    assert_eq!(skipped.len(), 2);
+    assert_eq!(skipped[0]["label"], "b3");
+    assert_eq!(skipped[0]["reason"], "head_limit_reached");
+    assert_eq!(skipped[1]["label"], "b4");
+    assert_eq!(skipped[1]["reason"], "head_limit_reached");
+
+    let rehearse_out = pipe_stdin(&["rehearse", "--input", "-", "--json"], &live.stdout);
+    assert_eq!(rehearse_out.status.code(), Some(2));
+    let data = json(&rehearse_out, "rehearse", false);
+    assert_eq!(data["incomplete"], true);
+    let unrehearsed = data["unrehearsed"].as_array().unwrap();
+    assert_eq!(unrehearsed.len(), 2);
+    assert_eq!(unrehearsed[0]["id"], "b3");
+    assert_eq!(unrehearsed[0]["reason_code"], "head_limit_reached");
+    assert_eq!(unrehearsed[1]["id"], "b4");
+    assert_eq!(unrehearsed[1]["reason_code"], "head_limit_reached");
+    let indep_ids: Vec<&str> = data["independent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert!(!indep_ids.contains(&"b3"));
+    assert!(!indep_ids.contains(&"b4"));
+
+    let suggest_out = pipe_stdin(
+        &["suggest", "order", "--input", "-", "--json"],
+        &live.stdout,
+    );
+    assert_eq!(suggest_out.status.code(), Some(2));
+    let suggest_data = json(&suggest_out, "suggest order", false);
+    let suggest_unrehearsed: Vec<&str> = suggest_data["unrehearsed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(suggest_unrehearsed, vec!["b3", "b4"]);
+}
+
+#[test]
+fn piped_ordinality_conflict_and_error_propagate_to_rehearse_and_suggest() {
+    let repo = repo_with_clean_git_pair();
+
+    // Ordinality-only conflict (Git clean, Ordinality conflicts on a.txt).
+    let live_conflict = run_with_mock_ord(&repo, "colocated", &["--json"], 0);
+    let rehearse_out = pipe_stdin(
+        &["rehearse", "--input", "-", "--json"],
+        &live_conflict.stdout,
+    );
+    assert_eq!(rehearse_out.status.code(), Some(0));
+    let data = json(&rehearse_out, "rehearse", true);
+    assert!(data["independent"].as_array().unwrap().is_empty());
+    let ordered = data["ordered"].as_array().unwrap();
+    assert_eq!(ordered.len(), 2);
+    assert_eq!(ordered[0]["avoided_paths"], serde_json::json!(["a.txt"]));
+    assert_eq!(ordered[0]["avoided_checks"], serde_json::json!([]));
+
+    let suggest_out = pipe_stdin(
+        &["suggest", "order", "--input", "-", "--json"],
+        &live_conflict.stdout,
+    );
+    assert_eq!(suggest_out.status.code(), Some(0));
+    let suggest_data = json(&suggest_out, "suggest order", true);
+    assert!(
+        suggest_data["ordered"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("a.txt")
+    );
+
+    // Ordinality error (`pair-incomplete`) must fail closed with exit 2 and ok: false.
+    let live_error = run_with_mock_ord(&repo, "pair-incomplete", &["--json"], 2);
+    let rehearse_err = pipe_stdin(&["rehearse", "--input", "-", "--json"], &live_error.stdout);
+    assert_eq!(rehearse_err.status.code(), Some(2));
+    let err_data = json(&rehearse_err, "rehearse", false);
+    assert_eq!(err_data["incomplete"], true);
+    assert!(err_data["independent"].as_array().unwrap().is_empty());
+    assert_eq!(err_data["unrehearsed"].as_array().unwrap().len(), 2);
+
+    let suggest_err = pipe_stdin(
+        &["suggest", "order", "--input", "-", "--json"],
+        &live_error.stdout,
+    );
+    assert_eq!(suggest_err.status.code(), Some(2));
+    let suggest_err_data = json(&suggest_err, "suggest order", false);
+    assert_eq!(suggest_err_data["unrehearsed"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn piped_live_rehearsal_emits_derived_rules_combine_suggestions_and_diff_size_tiebreak() {
+    let repo = Repo::new();
+    // Configure .supremal.json on pinned trunk.
+    fs::write(
+        repo.0.join(".supremal.json"),
+        r#"{"derived_files":[{"path":"baseline.json","rule":"add_differences","check":["{tool}/check"]}]}"#,
+    )
+    .unwrap();
+    fs::write(repo.0.join("baseline.json"), "base\n").unwrap();
+    fs::write(repo.0.join("shared.txt"), "base\n").unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "configure derived file on trunk"]);
+
+    // Two branches conflicting ONLY on the derived file.
+    repo.git(&["checkout", "-b", "der-a", "main"]);
+    repo.git(&["config", "user.name", "bot-1"]);
+    fs::write(repo.0.join("baseline.json"), "der-a\n").unwrap();
+    repo.git(&["commit", "-am", "der-a"]);
+
+    repo.git(&["checkout", "-b", "der-b", "main"]);
+    repo.git(&["config", "user.name", "bot-1"]);
+    fs::write(repo.0.join("baseline.json"), "der-b\n").unwrap();
+    repo.git(&["commit", "-am", "der-b"]);
+
+    // Two same-agent small branches conflicting on shared.txt with different diff sizes:
+    // "a-bigger" sorts alphabetically before "z-smaller", so diff_size tie-breaking must put "z-smaller" first!
+    repo.git(&["checkout", "-b", "a-bigger", "main"]);
+    repo.git(&["config", "user.name", "agent-same"]);
+    fs::write(
+        repo.0.join("shared.txt"),
+        "a1\na2\na3\na4\na5\na6\na7\na8\na9\na10\n",
+    )
+    .unwrap();
+    // Also place an untrusted .supremal.json on a candidate branch; it must be ignored.
+    fs::write(
+        repo.0.join(".supremal.json"),
+        r#"{"derived_files":[{"path":"shared.txt","rule":"regenerate","check":["{tool}/check"]}]}"#,
+    )
+    .unwrap();
+    repo.git(&["commit", "-am", "a-bigger"]);
+
+    repo.git(&["checkout", "-b", "z-smaller", "main"]);
+    repo.git(&["config", "user.name", "agent-same"]);
+    fs::write(repo.0.join("shared.txt"), "z1\n").unwrap();
+    repo.git(&["commit", "-am", "z-smaller"]);
+
+    // Dirty working-tree .supremal.json must also be ignored in favor of pinned trunk.
+    repo.git(&["checkout", "main"]);
+    fs::write(
+        repo.0.join(".supremal.json"),
+        r#"{"derived_files":[{"path":"shared.txt","rule":"regenerate","check":["{tool}/check"]}]}"#,
+    )
+    .unwrap();
+
+    let live = repo.run("rehearse", &["--json"], 0);
+    let live_data = json(&live, "rehearse", true);
+    assert_eq!(
+        live_data["derived_files"],
+        serde_json::json!([{"path": "baseline.json", "rule": "add_differences"}])
+    );
+
+    let piped = pipe_stdin(&["rehearse", "--input", "-", "--json"], &live.stdout);
+    assert_eq!(piped.status.code(), Some(0));
+    let data = json(&piped, "rehearse", true);
+
+    let derived = data["derived_file_suggestions"].as_array().unwrap();
+    assert_eq!(derived.len(), 1);
+    assert_eq!(derived[0]["paths"], serde_json::json!(["baseline.json"]));
+    assert_eq!(derived[0]["rules"], serde_json::json!(["add_differences"]));
+
+    let combine = data["combine_suggestions"].as_array().unwrap();
+    assert_eq!(combine.len(), 1);
+    assert_eq!(combine[0]["change_a"], "a-bigger");
+    assert_eq!(combine[0]["change_b"], "z-smaller");
+    assert_eq!(combine[0]["agent"], "agent-same");
+    assert_eq!(
+        combine[0]["shared_paths"],
+        serde_json::json!(["shared.txt"])
+    );
+
+    // Verify diff_size tie-breaking places z-smaller before a-bigger.
+    let ordered_ids: Vec<&str> = data["ordered"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    let pos_z = ordered_ids
+        .iter()
+        .position(|&id| id == "z-smaller")
+        .unwrap();
+    let pos_a = ordered_ids.iter().position(|&id| id == "a-bigger").unwrap();
+    assert!(
+        pos_z < pos_a,
+        "expected z-smaller before a-bigger via diff_size tie-breaking, got {ordered_ids:?}"
+    );
+}
+
+#[test]
+fn piped_pathless_conflict_and_incomplete_repro_payload_fail_closed() {
+    // 1. Pathless pair conflict must NOT fabricate avoided_checks: ["merge-conflict"].
+    let pathless = serde_json::json!({
+        "schema": "ordinality.forge.v1",
+        "command": "rehearse",
+        "ok": true,
+        "data": {
+            "status": "conflicts",
+            "coverage": {
+                "heads_total": 2,
+                "heads_checked": 2,
+                "pairs_total": 1,
+                "pairs_checked": 1,
+                "hit_head_limit": false,
+                "hit_time_limit": false,
+                "complete": true
+            },
+            "trunk": [
+                {"right": "left-br", "clean": true, "conflict_paths": []},
+                {"right": "right-br", "clean": true, "conflict_paths": []}
+            ],
+            "pairs": [
+                {"left": "left-br", "right": "right-br", "clean": false, "conflict_paths": []}
+            ]
+        }
+    })
+    .to_string();
+
+    let out = pipe_stdin(&["rehearse", "--input", "-", "--json"], pathless.as_bytes());
+    assert_eq!(out.status.code(), Some(0));
+    let data = json(&out, "rehearse", true);
+    assert!(data["independent"].as_array().unwrap().is_empty());
+    let ordered = data["ordered"].as_array().unwrap();
+    assert_eq!(ordered.len(), 2);
+    assert_eq!(ordered[0]["avoided_checks"], serde_json::json!([]));
+    assert_eq!(ordered[1]["avoided_checks"], serde_json::json!([]));
+
+    // 2. Incomplete live payload with Ordinality-only conflict + unverified head + pathless conflict.
+    let repro = serde_json::json!({
+        "schema": "ordinality.forge.v1",
+        "command": "rehearse",
+        "ok": false,
+        "data": {
+            "status": "incomplete",
+            "coverage": {
+                "heads_total": 4,
+                "heads_checked": 3,
+                "pairs_total": 3,
+                "pairs_checked": 1,
+                "hit_head_limit": true,
+                "hit_time_limit": true,
+                "complete": false
+            },
+            "trunk": [
+                {"right": "a", "clean": true, "conflict_paths": []},
+                {"right": "b", "clean": true, "conflict_paths": []},
+                {"right": "unverified", "clean": true, "conflict_paths": []}
+            ],
+            "pairs": [
+                {"left": "a", "right": "b", "clean": true, "conflict_paths": []}
+            ],
+            "ord_rehearsal": [
+                {"left": "a", "right": "b", "outcome": {"status": "conflict", "paths": ["ord.rs"]}}
+            ],
+            "disagreements": [
+                {
+                    "left": "a",
+                    "right": "b",
+                    "engine": "ord",
+                    "kind": "git_clean_vcs_conflict",
+                    "git": {"status": "clean"},
+                    "ord": {"status": "conflict", "paths": ["ord.rs"]}
+                }
+            ]
+        }
+    })
+    .to_string();
+
+    for (cmd, expected_cmd) in [
+        (&["rehearse", "--input", "-", "--json"][..], "rehearse"),
+        (
+            &["suggest", "order", "--input", "-", "--json"][..],
+            "suggest order",
+        ),
+    ] {
+        let out = pipe_stdin(cmd, repro.as_bytes());
+        assert_eq!(out.status.code(), Some(2));
+        let data = json(&out, expected_cmd, false);
+        if expected_cmd == "rehearse" {
+            assert_eq!(data["incomplete"], true);
+            assert!(data["independent"].as_array().unwrap().is_empty());
+        }
+        let unrehearsed_ids: Vec<&str> = data["unrehearsed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        assert!(unrehearsed_ids.contains(&"unverified"));
+    }
+}

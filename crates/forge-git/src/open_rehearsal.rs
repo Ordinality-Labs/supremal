@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -116,11 +116,30 @@ pub struct LandingComparison {
     pub only_in_direct: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnrehearsedHeadReason {
+    HeadLimitReached,
+    Timeout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnrehearsedHead {
+    pub commit: String,
+    pub reason: UnrehearsedHeadReason,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeadMetadata {
+    pub agent: Option<String>,
+    pub diff_size: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct Rehearsal {
     pub coverage: Coverage,
     pub trunk: Vec<Comparison>,
     pub pairs: Vec<Comparison>,
+    pub unrehearsed_heads: Vec<UnrehearsedHead>,
     pub landing_order: Option<LandingComparison>,
 }
 
@@ -253,7 +272,17 @@ pub fn rehearse(
     report.coverage.heads_total = heads.len();
     report.coverage.hit_head_limit = heads.len() > limits.max_heads;
     let selected = &heads[..heads.len().min(limits.max_heads)];
+    let head_limited = &heads[selected.len()..];
+    let record_head_limited = |report: &mut Rehearsal| {
+        report
+            .unrehearsed_heads
+            .extend(head_limited.iter().map(|&commit| UnrehearsedHead {
+                commit: commit.to_owned(),
+                reason: UnrehearsedHeadReason::HeadLimitReached,
+            }));
+    };
     if selected.is_empty() {
+        record_head_limited(&mut report);
         if measure_landing_order && report.coverage.complete() {
             report.landing_order = Some(LandingComparison::default());
         }
@@ -261,6 +290,13 @@ pub fn rehearse(
     }
     if budget.remaining().is_none() {
         report.coverage.hit_time_limit = true;
+        report
+            .unrehearsed_heads
+            .extend(selected.iter().map(|&commit| UnrehearsedHead {
+                commit: commit.to_owned(),
+                reason: UnrehearsedHeadReason::Timeout,
+            }));
+        record_head_limited(&mut report);
         return Ok(report);
     }
     let scratch = Repository::new(repo, trunk.len())?;
@@ -284,6 +320,23 @@ pub fn rehearse(
         .map(|(key, _)| key.right_commit)
         .collect();
     report.trunk = comparisons(results);
+    if timed_out {
+        let checked: HashSet<&str> = report
+            .trunk
+            .iter()
+            .map(|row| row.right_commit.as_str())
+            .collect();
+        report.unrehearsed_heads.extend(
+            selected
+                .iter()
+                .filter(|&&head| !checked.contains(head))
+                .map(|&commit| UnrehearsedHead {
+                    commit: commit.to_owned(),
+                    reason: UnrehearsedHeadReason::Timeout,
+                }),
+        );
+    }
+    record_head_limited(&mut report);
     report.coverage.pairs_total = eligible
         .len()
         .saturating_mul(eligible.len().saturating_sub(1))
@@ -693,4 +746,355 @@ fn landing_order(
         }
     }
     Ok(Some(counts))
+}
+
+/// Collect commit author (`agent`) and changed-line count against `trunk` (`diff_size`)
+/// for each supplied head commit within `max_duration`.
+///
+/// Returns `(metadata_by_commit, timed_out)`. If the time budget expires during collection,
+/// any running Git process is terminated and `timed_out` is returned as `true`.
+pub fn collect_head_metadata(
+    repo: &Path,
+    trunk: &str,
+    heads: &[String],
+    max_duration: Duration,
+) -> Result<(HashMap<String, HeadMetadata>, bool), GitError> {
+    if heads.is_empty() {
+        return Ok((HashMap::new(), false));
+    }
+    if !is_oid(trunk.as_bytes()) || heads.iter().any(|head| !is_oid(head.as_bytes())) {
+        return Err(GitError::InvalidArg(
+            "metadata collection requires full commit IDs".into(),
+        ));
+    }
+    let budget = Budget {
+        start: Instant::now(),
+        duration: max_duration,
+    };
+    if budget.remaining().is_none() {
+        return Ok((HashMap::new(), true));
+    }
+
+    let mut metadata: HashMap<String, HeadMetadata> = HashMap::with_capacity(heads.len());
+    let mut stdin_buf = String::new();
+    for head in heads {
+        stdin_buf.push_str(head);
+        stdin_buf.push('\n');
+    }
+    let log_args = [
+        "log",
+        "--no-walk=unsorted",
+        "--stdin",
+        "-z",
+        "--format=%H%x00%an%x00%ae",
+    ];
+    let Some(log_out) = run_git_with_budget(repo, &log_args, Some(stdin_buf.as_bytes()), &budget)?
+    else {
+        return Ok((metadata, true));
+    };
+    let log_stdout = checked_output(&log_args, log_out)?;
+    let mut fields = log_stdout.split(|&b| b == 0);
+    while let (Some(oid), Some(name), Some(email)) = (fields.next(), fields.next(), fields.next()) {
+        if oid.is_empty() {
+            continue;
+        }
+        let oid = String::from_utf8_lossy(oid).into_owned();
+        let name = String::from_utf8_lossy(name).trim().to_owned();
+        let email = String::from_utf8_lossy(email).trim().to_owned();
+        let agent = if !name.is_empty() {
+            Some(name)
+        } else if !email.is_empty() {
+            Some(email)
+        } else {
+            None
+        };
+        metadata.entry(oid).or_default().agent = agent;
+    }
+
+    for head in heads {
+        if budget.remaining().is_none() {
+            return Ok((metadata, true));
+        }
+        let range = format!("{trunk}...{head}");
+        let diff_args = ["diff", "--numstat", "-z", &range];
+        let Some(diff_out) = run_git_with_budget(repo, &diff_args, None, &budget)? else {
+            return Ok((metadata, true));
+        };
+        let diff_stdout = checked_output(&diff_args, diff_out)?;
+        let diff_size = parse_numstat_z(&diff_stdout);
+        metadata.entry(head.clone()).or_default().diff_size = diff_size;
+    }
+
+    Ok((metadata, false))
+}
+
+fn parse_numstat_z(bytes: &[u8]) -> usize {
+    let mut total = 0usize;
+    let mut iter = bytes.split(|&b| b == 0);
+    while let Some(record) = iter.next() {
+        if record.is_empty() {
+            continue;
+        }
+        let mut parts = record.splitn(3, |&b| b == b'\t');
+        let (Some(added), Some(deleted), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if path.is_empty() {
+            let _ = iter.next();
+            let _ = iter.next();
+        }
+        if let (Some(a), Some(d)) = (
+            std::str::from_utf8(added)
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok()),
+            std::str::from_utf8(deleted)
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok()),
+        ) {
+            total = total.saturating_add(a).saturating_add(d);
+        }
+    }
+    total
+}
+
+fn run_git_with_budget(
+    repo: &Path,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    budget: &Budget,
+) -> Result<Option<Output>, GitError> {
+    if budget.remaining().is_none() {
+        return Ok(None);
+    }
+    let mut cmd = safe_git_command(Some(repo), args, None, false);
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let writer = if let Some(bytes) = stdin_bytes {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let owned = bytes.to_vec();
+        Some(thread::spawn(move || stdin.write_all(&owned)))
+    } else {
+        None
+    };
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let (tx, rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let out_thread = thread::spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let err_thread = thread::spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let out = out_thread.join().expect("Git stdout reader panicked");
+        let err = err_thread.join().expect("Git stderr reader panicked");
+        let _ = tx.send((out, err));
+    });
+
+    let timed_out;
+    let io_results = match budget.remaining().map(|dur| rx.recv_timeout(dur)) {
+        Some(Ok(results)) => {
+            timed_out = false;
+            Some(results)
+        }
+        _ => {
+            timed_out = true;
+            None
+        }
+    };
+    if timed_out {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    if let Some(writer) = writer {
+        let write_res = writer.join().expect("Git stdin writer panicked");
+        if !timed_out {
+            write_res?;
+        }
+    }
+    reader.join().expect("Git output reader panicked");
+    if timed_out {
+        return Ok(None);
+    }
+    let (stdout_res, stderr_res) = io_results.expect("output results");
+    Ok(Some(Output {
+        status,
+        stdout: stdout_res?,
+        stderr: stderr_res?,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = safe_git_command(Some(dir), args, None, false)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn temp_repo() -> ScratchGuard {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "supremal-open-reh-test-{}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).unwrap();
+        let guard = ScratchGuard { path, _lease: None };
+        git(&guard.path, &["init", "-b", "main"]);
+        git(&guard.path, &["config", "user.name", "Trunk Author"]);
+        git(
+            &guard.path,
+            &["config", "user.email", "trunk@example.invalid"],
+        );
+        fs::write(guard.path.join("base.txt"), "line1\nline2\n").unwrap();
+        git(&guard.path, &["add", "base.txt"]);
+        git(&guard.path, &["commit", "-m", "base"]);
+        guard
+    }
+
+    #[test]
+    fn rehearse_records_head_limit_and_timeout_unrehearsed_heads() {
+        let repo = temp_repo();
+        let trunk = git(&repo.path, &["rev-parse", "main"]);
+        let mut heads = Vec::new();
+        for name in ["b1", "b2", "b3", "b4"] {
+            git(&repo.path, &["checkout", "-b", name, "main"]);
+            fs::write(repo.path.join(format!("{name}.txt")), format!("{name}\n")).unwrap();
+            git(&repo.path, &["add", "."]);
+            git(&repo.path, &["commit", "-m", name]);
+            heads.push(git(&repo.path, &["rev-parse", "HEAD"]));
+        }
+
+        let limited = rehearse(
+            &repo.path,
+            &trunk,
+            &heads,
+            RehearsalLimits {
+                max_heads: 2,
+                max_duration: Duration::from_secs(30),
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(limited.coverage.hit_head_limit);
+        assert_eq!(limited.coverage.heads_checked, 2);
+        assert_eq!(
+            limited.unrehearsed_heads,
+            vec![
+                UnrehearsedHead {
+                    commit: heads[2].clone(),
+                    reason: UnrehearsedHeadReason::HeadLimitReached,
+                },
+                UnrehearsedHead {
+                    commit: heads[3].clone(),
+                    reason: UnrehearsedHeadReason::HeadLimitReached,
+                },
+            ]
+        );
+
+        let timed_out = rehearse(
+            &repo.path,
+            &trunk,
+            &heads,
+            RehearsalLimits {
+                max_heads: 2,
+                max_duration: Duration::ZERO,
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(timed_out.coverage.hit_time_limit);
+        assert_eq!(timed_out.coverage.heads_checked, 0);
+        assert_eq!(
+            timed_out.unrehearsed_heads,
+            vec![
+                UnrehearsedHead {
+                    commit: heads[0].clone(),
+                    reason: UnrehearsedHeadReason::Timeout,
+                },
+                UnrehearsedHead {
+                    commit: heads[1].clone(),
+                    reason: UnrehearsedHeadReason::Timeout,
+                },
+                UnrehearsedHead {
+                    commit: heads[2].clone(),
+                    reason: UnrehearsedHeadReason::HeadLimitReached,
+                },
+                UnrehearsedHead {
+                    commit: heads[3].clone(),
+                    reason: UnrehearsedHeadReason::HeadLimitReached,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_head_metadata_reads_author_three_dot_diff_size_and_respects_budget() {
+        let repo = temp_repo();
+        git(&repo.path, &["checkout", "-b", "small", "main"]);
+        git(&repo.path, &["config", "user.name", "agent-alpha"]);
+        fs::write(repo.path.join("small.txt"), "one\ntwo\n").unwrap();
+        git(&repo.path, &["add", "small.txt"]);
+        git(&repo.path, &["commit", "-m", "small"]);
+        let small = git(&repo.path, &["rev-parse", "HEAD"]);
+
+        // Advance trunk after branch creation to confirm three-dot diff excludes trunk churn.
+        git(&repo.path, &["checkout", "main"]);
+        fs::write(repo.path.join("trunk_only.txt"), "a\nb\nc\nd\ne\nf\n").unwrap();
+        git(&repo.path, &["add", "trunk_only.txt"]);
+        git(&repo.path, &["commit", "-m", "advance trunk"]);
+        let trunk = git(&repo.path, &["rev-parse", "main"]);
+
+        let (meta, timed_out) = collect_head_metadata(
+            &repo.path,
+            &trunk,
+            std::slice::from_ref(&small),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert!(!timed_out);
+        assert_eq!(
+            meta.get(&small),
+            Some(&HeadMetadata {
+                agent: Some("agent-alpha".to_owned()),
+                diff_size: 2,
+            })
+        );
+
+        let (empty, timed_out) = collect_head_metadata(
+            &repo.path,
+            &trunk,
+            std::slice::from_ref(&small),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(timed_out);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn parse_numstat_z_handles_text_binary_and_renames() {
+        let sample =
+            b"10\t2\tsrc/lib.rs\x00-\t-\tlogo.png\x003\t1\t\x00old/name.rs\x00new/name.rs\x00";
+        assert_eq!(parse_numstat_z(sample), 16);
+    }
 }
