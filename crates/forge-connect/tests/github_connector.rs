@@ -1664,3 +1664,173 @@ fn contract_list_changed_replays_all_six_recorded_github_edge_case_fixtures() {
         }
     );
 }
+
+#[test]
+fn prs_query_requests_and_parses_proposal_eligibility_metadata_without_dropping_prs() {
+    let response = serde_json::json!({
+        "data": {
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [
+                        {
+                            "id": "PR_1",
+                            "number": 101,
+                            "title": "Fix trunk breakage",
+                            "state": "OPEN",
+                            "url": "https://github.com/o/r/pull/101",
+                            "baseRefName": "main",
+                            "updatedAt": "2026-12-30T00:00:00Z",
+                            "isDraft": false,
+                            "isCrossRepository": false,
+                            "headRefName": "fix/trunk",
+                            "author": {"login": "alice"},
+                            "labels": {
+                                "pageInfo": {"hasNextPage": false},
+                                "nodes": [{"name": "trunk-fix"}, {"name": "ci"}]
+                            },
+                            "commits": {"nodes": [{"commit": {"oid": "sha101", "statusCheckRollup": null}}]}
+                        },
+                        {
+                            "id": "PR_2",
+                            "number": 102,
+                            "title": "mergify batch",
+                            "state": "OPEN",
+                            "url": "https://github.com/o/r/pull/102",
+                            "baseRefName": "main",
+                            "updatedAt": "2026-12-30T00:01:00Z",
+                            "isDraft": true,
+                            "isCrossRepository": true,
+                            "headRefName": "mergify/merge-queue/main/pr-102",
+                            "author": {"login": "mergify[bot]"},
+                            "labels": {
+                                "pageInfo": {"hasNextPage": false},
+                                "nodes": [{"name": "hold"}]
+                            },
+                            "commits": {"nodes": [{"commit": {"oid": "sha102", "statusCheckRollup": null}}]}
+                        },
+                        {
+                            "number": 103,
+                            "commits": {"nodes": [{"commit": {"oid": "sha103", "statusCheckRollup": null}}]}
+                        }
+                    ]
+                }
+            }
+        }
+    });
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(response.to_string())]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Complete { value, .. } = connector.fetch_open_changes("o", "r", 0) else {
+        panic!("expected Complete outcome");
+    };
+
+    // Single GraphQL request; no extra per-PR HTTP round-trips.
+    let queries = connector.into_inner().queries;
+    assert_eq!(queries.len(), 1);
+    let query = &queries[0];
+    assert!(query.contains("isDraft"), "missing isDraft: {query}");
+    assert!(
+        query.contains("isCrossRepository"),
+        "missing isCrossRepository: {query}"
+    );
+    assert!(
+        query.contains("headRefName"),
+        "missing headRefName: {query}"
+    );
+    assert!(
+        query.contains("author{login}"),
+        "missing author{{login}}: {query}"
+    );
+    assert!(
+        query.contains("labels(first:50){pageInfo{hasNextPage} nodes{name}}"),
+        "missing labels selection: {query}"
+    );
+
+    // Raw-first ingestion preserves all 3 PRs including draft/held/fork/batch PRs.
+    assert_eq!(value.len(), 3);
+
+    let first = &value[0];
+    assert_eq!(first.number, 101);
+    assert!(!first.is_draft);
+    assert_eq!(first.labels, vec!["trunk-fix", "ci"]);
+    assert!(first.labels_complete);
+    assert_eq!(first.is_cross_repository, Some(false));
+    assert_eq!(first.author.as_deref(), Some("alice"));
+    assert_eq!(first.head_ref.as_deref(), Some("fix/trunk"));
+
+    let second = &value[1];
+    assert_eq!(second.number, 102);
+    assert!(second.is_draft);
+    assert_eq!(second.labels, vec!["hold"]);
+    assert!(second.labels_complete);
+    assert_eq!(second.is_cross_repository, Some(true));
+    assert_eq!(second.author.as_deref(), Some("mergify[bot]"));
+    assert_eq!(
+        second.head_ref.as_deref(),
+        Some("mergify/merge-queue/main/pr-102")
+    );
+
+    // Minimal payload defaults omitted optional fields cleanly.
+    let minimal = &value[2];
+    assert_eq!(minimal.number, 103);
+    assert!(!minimal.is_draft);
+    assert!(minimal.labels.is_empty());
+    assert!(minimal.labels_complete);
+    assert_eq!(minimal.is_cross_repository, None);
+    assert_eq!(minimal.author, None);
+    assert_eq!(minimal.head_ref, None);
+}
+
+#[test]
+fn truncated_or_malformed_github_labels_mark_labels_incomplete_and_partial_without_extra_requests()
+{
+    let response = serde_json::json!({
+        "data": {
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [
+                        {
+                            "number": 201,
+                            "labels": {
+                                "pageInfo": {"hasNextPage": true},
+                                "nodes": [{"name": "bug"}]
+                            },
+                            "commits": {"nodes": [{"commit": {"oid": "sha201", "statusCheckRollup": null}}]}
+                        },
+                        {
+                            "number": 202,
+                            "labels": {
+                                "pageInfo": {"hasNextPage": false},
+                                "nodes": [{"name": "ci"}, {"bad": true}]
+                            },
+                            "commits": {"nodes": [{"commit": {"oid": "sha202", "statusCheckRollup": null}}]}
+                        }
+                    ]
+                }
+            }
+        }
+    });
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(response.to_string())]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Partial { value, reason, .. } = connector.fetch_open_changes("o", "r", 0)
+    else {
+        panic!("expected Partial outcome for truncated/malformed labels");
+    };
+    assert_eq!(connector.into_inner().queries.len(), 1);
+    assert_eq!(value.len(), 2);
+
+    assert_eq!(value[0].number, 201);
+    assert_eq!(value[0].labels, vec!["bug"]);
+    assert!(!value[0].labels_complete);
+    assert!(reason.contains("PR #201"), "reason: {reason}");
+
+    assert_eq!(value[1].number, 202);
+    assert_eq!(value[1].labels, vec!["ci"]);
+    assert!(!value[1].labels_complete);
+    assert!(reason.contains("PR #202"), "reason: {reason}");
+}

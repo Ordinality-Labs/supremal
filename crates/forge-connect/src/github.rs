@@ -1438,6 +1438,13 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                         if let Some(reason) = parsed.dropped_checks_reason {
                             partial_reasons.push(format!("PR #{}: {reason}", pr.number));
                         }
+                        if let Some(reason) = parsed.dropped_labels_reason {
+                            partial_reasons.push(format!("PR #{}: {reason}", pr.number));
+                        }
+                        if parsed.labels_truncated {
+                            partial_reasons
+                                .push(format!("PR #{}: labels truncated (hasNextPage)", pr.number));
+                        }
                         let page1_checks_complete =
                             !page_has_errors && parsed.dropped_checks_reason.is_none();
                         // Follow remaining check pages when a commit has >100 checks.
@@ -2348,10 +2355,50 @@ fn extend_checks(contexts: &Value, out: &mut Vec<CheckEntry>) -> Option<&'static
     dropped.then_some("dropped malformed check node")
 }
 
+fn parse_labels(
+    labels_val: Option<&Value>,
+    page_has_errors: bool,
+) -> (Vec<String>, bool, bool, Option<&'static str>) {
+    let mut labels = Vec::new();
+    let mut labels_complete = !page_has_errors;
+    let Some(labels_val) = labels_val.filter(|v| !v.is_null()) else {
+        return (labels, labels_complete, false, None);
+    };
+    let mut dropped_reason = None;
+    match labels_val.get("nodes").and_then(Value::as_array) {
+        Some(nodes) => {
+            let mut dropped = false;
+            for node in nodes {
+                match node.get("name").and_then(Value::as_str) {
+                    Some(name) if !name.is_empty() => labels.push(name.to_owned()),
+                    _ => dropped = true,
+                }
+            }
+            if dropped {
+                labels_complete = false;
+                dropped_reason = Some("dropped malformed label node");
+            }
+        }
+        None => {
+            labels_complete = false;
+            dropped_reason = Some("missing label nodes");
+        }
+    }
+    let truncated = labels_val["pageInfo"]["hasNextPage"]
+        .as_bool()
+        .unwrap_or(false);
+    if truncated {
+        labels_complete = false;
+    }
+    (labels, labels_complete, truncated, dropped_reason)
+}
+
 struct ParsedProposal {
     proposal: ProposalRecord,
     has_next_checks: bool,
     dropped_checks_reason: Option<&'static str>,
+    labels_truncated: bool,
+    dropped_labels_reason: Option<&'static str>,
 }
 
 fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ParsedProposal> {
@@ -2386,6 +2433,24 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ParsedProposal>
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let is_draft = node
+        .get("isDraft")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let is_cross_repository = node.get("isCrossRepository").and_then(Value::as_bool);
+    let author = node
+        .get("author")
+        .and_then(|author| author.get("login"))
+        .and_then(Value::as_str)
+        .filter(|login| !login.is_empty())
+        .map(ToOwned::to_owned);
+    let head_ref = node
+        .get("headRefName")
+        .and_then(Value::as_str)
+        .filter(|head| !head.is_empty())
+        .map(ToOwned::to_owned);
+    let (labels, labels_complete, labels_truncated, dropped_labels_reason) =
+        parse_labels(node.get("labels"), page_has_errors);
 
     let commit = &node["commits"]["nodes"][0]["commit"];
     let head_oid = commit
@@ -2438,12 +2503,20 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ParsedProposal>
             head_oid,
             base_ref,
             updated_at,
+            is_draft,
+            labels,
+            labels_complete,
+            is_cross_repository,
+            author,
+            head_ref,
             checks,
             checks_complete,
             revisions,
         },
         has_next_checks,
         dropped_checks_reason,
+        labels_truncated,
+        dropped_labels_reason,
     })
 }
 
@@ -2477,7 +2550,7 @@ fn prs_query(
     cursor: Option<&str>,
 ) -> String {
     format!(
-        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{pullRequests(first:{page_size},states:[{states}],orderBy:{{field:UPDATED_AT,direction:DESC}}{}){{pageInfo{{hasNextPage endCursor}} nodes{{id number title state url baseRefName updatedAt commits(last:1){{nodes{{commit{{oid committedDate statusCheckRollup{{contexts(first:100){{{CONTEXT_FIELDS}}}}}}}}}}}}}}}}}}}",
+        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{pullRequests(first:{page_size},states:[{states}],orderBy:{{field:UPDATED_AT,direction:DESC}}{}){{pageInfo{{hasNextPage endCursor}} nodes{{id number title state url baseRefName updatedAt isDraft isCrossRepository headRefName author{{login}} labels(first:50){{pageInfo{{hasNextPage}} nodes{{name}}}} commits(last:1){{nodes{{commit{{oid committedDate statusCheckRollup{{contexts(first:100){{{CONTEXT_FIELDS}}}}}}}}}}}}}}}}}}}",
         escape_gql(owner),
         escape_gql(repo),
         after_clause(cursor),

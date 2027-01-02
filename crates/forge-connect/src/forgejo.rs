@@ -931,6 +931,39 @@ fn repository(v: &Value) -> Option<RepositoryRecord> {
     })
 }
 
+fn proposal_labels(v: &Value) -> (Vec<String>, bool) {
+    let Some(raw) = v.get("labels").filter(|val| !val.is_null()) else {
+        return (Vec::new(), true);
+    };
+    let Some(items) = raw.as_array() else {
+        return (Vec::new(), false);
+    };
+    let mut labels = Vec::new();
+    let mut complete = true;
+    for item in items {
+        match item["name"].as_str() {
+            Some(name) if !name.is_empty() => labels.push(name.to_owned()),
+            _ => complete = false,
+        }
+    }
+    (labels, complete)
+}
+
+fn proposal_is_cross_repository(v: &Value) -> Option<bool> {
+    let head_repo = &v["head"]["repo"];
+    let base_repo = &v["base"]["repo"];
+    if let (Some(head_id), Some(base_id)) = (head_repo["id"].as_u64(), base_repo["id"].as_u64()) {
+        return Some(head_id != base_id);
+    }
+    if let (Some(head_name), Some(base_name)) = (
+        head_repo["full_name"].as_str().filter(|s| !s.is_empty()),
+        base_repo["full_name"].as_str().filter(|s| !s.is_empty()),
+    ) {
+        return Some(!head_name.eq_ignore_ascii_case(base_name));
+    }
+    None
+}
+
 fn proposal(v: &Value) -> Option<ProposalRecord> {
     let state = field(v, "state")?;
     let state = if state == "closed" && v["merged"].as_bool() == Some(true) {
@@ -938,6 +971,7 @@ fn proposal(v: &Value) -> Option<ProposalRecord> {
     } else {
         state
     };
+    let (labels, labels_complete) = proposal_labels(v);
     Some(ProposalRecord {
         account: None,
         provider_id: v["id"].as_u64()?.to_string(),
@@ -948,6 +982,12 @@ fn proposal(v: &Value) -> Option<ProposalRecord> {
         head_oid: field(&v["head"], "sha").filter(|s| !s.is_empty()),
         base_ref: field(&v["base"], "ref")?,
         updated_at: field(v, "updated_at")?,
+        is_draft: v["draft"].as_bool().unwrap_or(false),
+        labels,
+        labels_complete,
+        is_cross_repository: proposal_is_cross_repository(v),
+        author: field(&v["user"], "login").filter(|s| !s.is_empty()),
+        head_ref: field(&v["head"], "ref").filter(|s| !s.is_empty()),
         checks: Vec::new(),
         checks_complete: false,
         revisions: Vec::new(),

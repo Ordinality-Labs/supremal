@@ -965,8 +965,35 @@ fn connector_record(
     })
 }
 
+fn proposal_labels(raw: &Value) -> (Vec<String>, bool) {
+    let Some(val) = raw.get("labels").filter(|val| !val.is_null()) else {
+        return (Vec::new(), true);
+    };
+    let Some(items) = val.as_array() else {
+        return (Vec::new(), false);
+    };
+    let mut labels = Vec::new();
+    let mut complete = true;
+    for item in items {
+        let name = item.as_str().or_else(|| item["name"].as_str());
+        match name {
+            Some(name) if !name.is_empty() => labels.push(name.to_owned()),
+            _ => complete = false,
+        }
+    }
+    (labels, complete)
+}
+
 fn proposal(raw: &Value) -> Option<ProposalRecord> {
     let number = raw["iid"].as_u64()?;
+    let (labels, labels_complete) = proposal_labels(raw);
+    let is_cross_repository = match (
+        raw["source_project_id"].as_u64(),
+        raw["target_project_id"].as_u64(),
+    ) {
+        (Some(source), Some(target)) => Some(source != target),
+        _ => None,
+    };
     Some(ProposalRecord {
         account: None,
         provider_id: number.to_string(),
@@ -977,6 +1004,15 @@ fn proposal(raw: &Value) -> Option<ProposalRecord> {
         base_ref: field(raw, "target_branch")?.into(),
         updated_at: field(raw, "updated_at")?.into(),
         head_oid: owned_field(raw, "sha").or_else(|| owned_field(&raw["diff_refs"], "head_sha")),
+        is_draft: raw["draft"]
+            .as_bool()
+            .or_else(|| raw["work_in_progress"].as_bool())
+            .unwrap_or(false),
+        labels,
+        labels_complete,
+        is_cross_repository,
+        author: owned_field(&raw["author"], "username"),
+        head_ref: owned_field(raw, "source_branch"),
         checks: Vec::new(),
         checks_complete: false,
         revisions: Vec::new(),

@@ -589,6 +589,20 @@ pub struct IncidentRepair {
 }
 
 impl IncidentRepair {
+    pub fn from_labels<S: AsRef<str>>(
+        pull_request: u64,
+        revision_oid: Option<String>,
+        labels: &[S],
+        recognized_at_ms: i64,
+    ) -> Self {
+        Self {
+            pull_request,
+            revision_oid,
+            has_priority_label: crate::culprit::has_priority_label(labels),
+            recognized_at_ms,
+        }
+    }
+
     pub const fn to_recognized_repair(&self) -> RecognizedRepair {
         RecognizedRepair {
             pull_request: self.pull_request,

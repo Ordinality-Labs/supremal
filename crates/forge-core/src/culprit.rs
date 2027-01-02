@@ -1,5 +1,6 @@
 //! Pure, `#![no_std]` culprit search, repair selection, and exposure rules (Design §4).
 
+use crate::queue_control::TRUNK_FIX_LABEL;
 use crate::trunk::CheckVerdict;
 
 /// Past this many commits between the last pass and current tip, switch from
@@ -8,6 +9,15 @@ pub const BISECT_THRESHOLD: usize = 16;
 
 /// Maximum number of open changes tested when searching for a trunk repair.
 pub const MAX_REPAIR_CANDIDATES: usize = 20;
+
+/// Default label names that exclude a pull request from repair eligibility.
+pub const DEFAULT_HOLD_LABELS: &[&str] = &["hold"];
+
+/// Default merge-queue bot author logins excluded from repair eligibility.
+pub const DEFAULT_BATCH_AUTHOR_LOGINS: &[&str] = &["mergify[bot]", "app/mergify", "mergify"];
+
+/// Default head branch prefixes used by merge-queue batch PRs.
+pub const DEFAULT_BATCH_HEAD_REF_PREFIXES: &[&str] = &["mergify/merge-queue/"];
 
 /// Strategy chosen when searching for the first failing trunk commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +187,196 @@ pub struct BreakageReport {
     pub batch_number: Option<u64>,
     pub check_ran_in_batch: bool,
     pub skipped_check_jobs: usize,
+}
+
+/// Raw proposal metadata inspected by [`RepairEligibilityPolicy`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct RepairCandidateMetadata<'a, S = &'a str> {
+    pub is_draft: bool,
+    pub labels: &'a [S],
+    pub labels_complete: bool,
+    pub is_cross_repository: Option<bool>,
+    pub author: Option<&'a str>,
+    pub head_ref: Option<&'a str>,
+}
+
+impl<S> Clone for RepairCandidateMetadata<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S> Copy for RepairCandidateMetadata<'_, S> {}
+
+/// Policy controlling which open pull requests are eligible to be tested as
+/// trunk repair candidates before [`MAX_REPAIR_CANDIDATES`] is applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RepairEligibilityPolicy<'a> {
+    pub exclude_drafts: bool,
+    pub exclude_cross_repository: bool,
+    /// When `false` (default), `is_cross_repository: None` is rejected
+    /// conservatively so missing fork metadata never misclassifies a fork as
+    /// a same-repository pull request.
+    pub allow_unknown_cross_repository: bool,
+    /// When `true` (default) and `hold_labels` is non-empty, pull requests with
+    /// truncated or incomplete label lists are conservatively excluded.
+    pub require_complete_labels: bool,
+    pub hold_labels: &'a [&'a str],
+    pub batch_author_logins: &'a [&'a str],
+    pub batch_head_ref_prefixes: &'a [&'a str],
+}
+
+impl RepairEligibilityPolicy<'static> {
+    /// Production default policy matching `.mergify.yml` and `trunk_fix_labeler.py`.
+    pub const fn production_default() -> Self {
+        Self {
+            exclude_drafts: true,
+            exclude_cross_repository: true,
+            allow_unknown_cross_repository: false,
+            require_complete_labels: true,
+            hold_labels: DEFAULT_HOLD_LABELS,
+            batch_author_logins: DEFAULT_BATCH_AUTHOR_LOGINS,
+            batch_head_ref_prefixes: DEFAULT_BATCH_HEAD_REF_PREFIXES,
+        }
+    }
+}
+
+impl Default for RepairEligibilityPolicy<'static> {
+    fn default() -> Self {
+        Self::production_default()
+    }
+}
+
+/// Reason a pull request was excluded from trunk repair candidate search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairIneligibilityReason {
+    Draft,
+    HoldLabel,
+    IncompleteLabels,
+    CrossRepositoryFork,
+    UnknownRepositoryOrigin,
+    MergeQueueBatchAuthor,
+    MergeQueueBatchBranch,
+}
+
+/// Returns `true` when any label matches [`TRUNK_FIX_LABEL`] (ASCII
+/// case-insensitive), used to populate `IncidentRepair.has_priority_label`.
+pub fn has_priority_label<S: AsRef<str>>(labels: &[S]) -> bool {
+    labels
+        .iter()
+        .any(|label| label.as_ref().eq_ignore_ascii_case(TRUNK_FIX_LABEL))
+}
+
+/// Evaluate whether a pull request is eligible for trunk repair search under
+/// `policy`.
+pub fn check_repair_eligibility<S: AsRef<str>>(
+    metadata: &RepairCandidateMetadata<'_, S>,
+    policy: &RepairEligibilityPolicy<'_>,
+) -> Result<(), RepairIneligibilityReason> {
+    if policy.exclude_drafts && metadata.is_draft {
+        return Err(RepairIneligibilityReason::Draft);
+    }
+    if !policy.hold_labels.is_empty() {
+        if metadata.labels.iter().any(|label| {
+            policy
+                .hold_labels
+                .iter()
+                .any(|hold| label.as_ref().eq_ignore_ascii_case(hold))
+        }) {
+            return Err(RepairIneligibilityReason::HoldLabel);
+        }
+        if policy.require_complete_labels && !metadata.labels_complete {
+            return Err(RepairIneligibilityReason::IncompleteLabels);
+        }
+    }
+    if policy.exclude_cross_repository {
+        match metadata.is_cross_repository {
+            Some(true) => return Err(RepairIneligibilityReason::CrossRepositoryFork),
+            None if !policy.allow_unknown_cross_repository => {
+                return Err(RepairIneligibilityReason::UnknownRepositoryOrigin);
+            }
+            _ => {}
+        }
+    }
+    if let Some(author) = metadata.author {
+        let trimmed = author.trim();
+        if policy
+            .batch_author_logins
+            .iter()
+            .any(|bot| trimmed.eq_ignore_ascii_case(bot))
+        {
+            return Err(RepairIneligibilityReason::MergeQueueBatchAuthor);
+        }
+    }
+    if let Some(head_ref) = metadata.head_ref {
+        let trimmed = head_ref.trim();
+        if policy
+            .batch_head_ref_prefixes
+            .iter()
+            .any(|prefix| !prefix.is_empty() && trimmed.starts_with(prefix))
+        {
+            return Err(RepairIneligibilityReason::MergeQueueBatchBranch);
+        }
+    }
+    Ok(())
+}
+
+/// Convenience boolean predicate for [`check_repair_eligibility`].
+pub fn is_repair_candidate_eligible<S: AsRef<str>>(
+    metadata: &RepairCandidateMetadata<'_, S>,
+    policy: &RepairEligibilityPolicy<'_>,
+) -> bool {
+    check_repair_eligibility(metadata, policy).is_ok()
+}
+
+/// An open change revision paired with raw proposal metadata for eligibility
+/// filtering before [`MAX_REPAIR_CANDIDATES`] is applied.
+#[derive(Debug, PartialEq, Eq)]
+pub struct QualifiedRepairCandidate<'a, R: Copy, S = &'a str> {
+    pub candidate: RepairCandidate<R>,
+    pub metadata: RepairCandidateMetadata<'a, S>,
+}
+
+impl<R: Copy, S> Clone for QualifiedRepairCandidate<'_, R, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<R: Copy, S> Copy for QualifiedRepairCandidate<'_, R, S> {}
+
+/// Filter candidates with [`check_repair_eligibility`] before applying
+/// [`MAX_REPAIR_CANDIDATES`], then test up to [`MAX_REPAIR_CANDIDATES`]
+/// eligible open changes that touch a failing file, newest-first.
+/// Only an explicit [`CheckVerdict::Pass`] marks a change as the repair.
+pub fn find_eligible_repair<R: Copy, S: AsRef<str>, F>(
+    candidates: &[QualifiedRepairCandidate<'_, R, S>],
+    policy: &RepairEligibilityPolicy<'_>,
+    mut check_merged_tree: F,
+) -> RepairOutcome<R>
+where
+    F: FnMut(&RepairCandidate<R>) -> CheckVerdict,
+{
+    let mut tested = 0_usize;
+    for entry in candidates {
+        if check_repair_eligibility(&entry.metadata, policy).is_err() {
+            continue;
+        }
+        if !entry.candidate.touches_failing_file {
+            continue;
+        }
+        if tested >= MAX_REPAIR_CANDIDATES {
+            break;
+        }
+        tested += 1;
+        if check_merged_tree(&entry.candidate) == CheckVerdict::Pass {
+            return RepairOutcome::Found {
+                pr_number: entry.candidate.pr_number,
+                revision: entry.candidate.revision,
+            };
+        }
+    }
+    RepairOutcome::NoneFound { tested }
 }
 
 /// An open change revision considered as a possible repair for a broken trunk.
@@ -523,5 +723,181 @@ mod tests {
                 .iter()
                 .all(|r| !r.check_ran_in_batch && r.skipped_check_jobs == 2)
         );
+    }
+
+    fn eligible_meta() -> RepairCandidateMetadata<'static> {
+        RepairCandidateMetadata {
+            is_draft: false,
+            labels: &[],
+            labels_complete: true,
+            is_cross_repository: Some(false),
+            author: Some("maintainer"),
+            head_ref: Some("fix/trunk-breakage"),
+        }
+    }
+
+    #[test]
+    fn eligibility_filter_excludes_draft_hold_fork_unknown_origin_and_batch_prs() {
+        let policy = RepairEligibilityPolicy::default();
+        assert_eq!(check_repair_eligibility(&eligible_meta(), &policy), Ok(()));
+        assert!(is_repair_candidate_eligible(&eligible_meta(), &policy));
+
+        assert_eq!(
+            check_repair_eligibility(
+                &RepairCandidateMetadata {
+                    is_draft: true,
+                    ..eligible_meta()
+                },
+                &policy,
+            ),
+            Err(RepairIneligibilityReason::Draft)
+        );
+
+        assert_eq!(
+            check_repair_eligibility(
+                &RepairCandidateMetadata {
+                    labels: &["Hold"],
+                    ..eligible_meta()
+                },
+                &policy,
+            ),
+            Err(RepairIneligibilityReason::HoldLabel)
+        );
+
+        assert_eq!(
+            check_repair_eligibility(
+                &RepairCandidateMetadata {
+                    labels_complete: false,
+                    ..eligible_meta()
+                },
+                &policy,
+            ),
+            Err(RepairIneligibilityReason::IncompleteLabels)
+        );
+
+        assert_eq!(
+            check_repair_eligibility(
+                &RepairCandidateMetadata {
+                    is_cross_repository: Some(true),
+                    ..eligible_meta()
+                },
+                &policy,
+            ),
+            Err(RepairIneligibilityReason::CrossRepositoryFork)
+        );
+
+        // Missing fork origin is rejected conservatively by default, and allowed only if opted in.
+        let unknown_origin = RepairCandidateMetadata {
+            is_cross_repository: None,
+            ..eligible_meta()
+        };
+        assert_eq!(
+            check_repair_eligibility(&unknown_origin, &policy),
+            Err(RepairIneligibilityReason::UnknownRepositoryOrigin)
+        );
+        let permissive_origin = RepairEligibilityPolicy {
+            allow_unknown_cross_repository: true,
+            ..policy
+        };
+        assert_eq!(
+            check_repair_eligibility(&unknown_origin, &permissive_origin),
+            Ok(())
+        );
+
+        for bot in ["mergify[bot]", "app/mergify", "Mergify"] {
+            assert_eq!(
+                check_repair_eligibility(
+                    &RepairCandidateMetadata {
+                        author: Some(bot),
+                        ..eligible_meta()
+                    },
+                    &policy,
+                ),
+                Err(RepairIneligibilityReason::MergeQueueBatchAuthor)
+            );
+        }
+
+        assert_eq!(
+            check_repair_eligibility(
+                &RepairCandidateMetadata {
+                    head_ref: Some("mergify/merge-queue/main/pr-5178"),
+                    ..eligible_meta()
+                },
+                &policy,
+            ),
+            Err(RepairIneligibilityReason::MergeQueueBatchBranch)
+        );
+    }
+
+    #[test]
+    fn twenty_five_ineligible_prs_do_not_exhaust_max_repair_candidates() {
+        let mut candidates = alloc::vec::Vec::new();
+        for i in 0..25_u64 {
+            let metadata = match i % 5 {
+                0 => RepairCandidateMetadata {
+                    is_draft: true,
+                    ..eligible_meta()
+                },
+                1 => RepairCandidateMetadata {
+                    labels: &["hold"],
+                    ..eligible_meta()
+                },
+                2 => RepairCandidateMetadata {
+                    is_cross_repository: Some(true),
+                    ..eligible_meta()
+                },
+                3 => RepairCandidateMetadata {
+                    author: Some("mergify[bot]"),
+                    ..eligible_meta()
+                },
+                _ => RepairCandidateMetadata {
+                    head_ref: Some("mergify/merge-queue/main/batch-1"),
+                    ..eligible_meta()
+                },
+            };
+            candidates.push(QualifiedRepairCandidate {
+                candidate: RepairCandidate {
+                    pr_number: 1000 + i,
+                    revision: "ineligible",
+                    touches_failing_file: true,
+                },
+                metadata,
+            });
+        }
+        candidates.push(QualifiedRepairCandidate {
+            candidate: RepairCandidate {
+                pr_number: 5092,
+                revision: "fix-sha",
+                touches_failing_file: true,
+            },
+            metadata: eligible_meta(),
+        });
+
+        let mut tested_prs = alloc::vec::Vec::new();
+        let outcome = find_eligible_repair(&candidates, &RepairEligibilityPolicy::default(), |c| {
+            tested_prs.push(c.pr_number);
+            if c.pr_number == 5092 {
+                CheckVerdict::Pass
+            } else {
+                CheckVerdict::Fail
+            }
+        });
+        assert_eq!(
+            outcome,
+            RepairOutcome::Found {
+                pr_number: 5092,
+                revision: "fix-sha",
+            }
+        );
+        assert_eq!(tested_prs, alloc::vec![5092]);
+    }
+
+    #[test]
+    fn has_priority_label_matches_trunk_fix_case_insensitively() {
+        assert!(has_priority_label(&["trunk-fix"]));
+        assert!(has_priority_label(&["ci", "Trunk-Fix"]));
+        assert!(!has_priority_label(&["hold", "bug"]));
+        let empty: &[&str] = &[];
+        assert!(!has_priority_label(empty));
     }
 }

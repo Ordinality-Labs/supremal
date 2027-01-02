@@ -658,7 +658,7 @@ pub fn merge_revisions(existing: &mut Vec<RevisionRecord>, incoming: RevisionRec
     existing.push(incoming);
 }
 
-/// Raw-preserving GitHub pull request / change proposal.
+/// Raw-preserving pull request / change proposal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProposalRecord {
     pub account: Option<AccountId>,
@@ -670,6 +670,12 @@ pub struct ProposalRecord {
     pub head_oid: Option<String>,
     pub base_ref: String,
     pub updated_at: String,
+    pub is_draft: bool,
+    pub labels: Vec<String>,
+    pub labels_complete: bool,
+    pub is_cross_repository: Option<bool>,
+    pub author: Option<String>,
+    pub head_ref: Option<String>,
     pub checks: Vec<CheckEntry>,
     pub checks_complete: bool,
     pub revisions: Vec<RevisionRecord>,
