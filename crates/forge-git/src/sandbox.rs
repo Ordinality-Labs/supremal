@@ -242,7 +242,7 @@ fn build_container_args(
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges:true",
         "--user=65534:65534",
-        "--workdir=/tree",
+        "--workdir=/tool",
         "--log-driver=none",
         "--env=HOME=/tmp",
         "--env=TMPDIR=/tmp",
@@ -611,6 +611,7 @@ mod tests {
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges:true",
             "--user=65534:65534",
+            "--workdir=/tool",
             "--pull=never",
             "--memory=123",
             "--memory-swap=123",
@@ -620,6 +621,10 @@ mod tests {
         ] {
             assert!(args.iter().any(|arg| arg == expected), "missing {expected}");
         }
+        assert!(
+            !args.iter().any(|arg| arg == "--workdir=/tree"),
+            "unexpected --workdir=/tree"
+        );
         assert!(args.iter().any(|arg| {
             arg.ends_with("tree directory,target=/tree,readonly,bind-recursive=disabled")
         }));
@@ -636,6 +641,10 @@ mod tests {
             Path::new("tree directory"),
         )
         .unwrap();
+        assert!(
+            podman_args.iter().any(|arg| arg == "--workdir=/tool"),
+            "podman args missing --workdir=/tool"
+        );
         assert!(
             podman_args
                 .iter()

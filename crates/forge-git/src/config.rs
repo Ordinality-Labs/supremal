@@ -14,6 +14,7 @@ use forge_core::config::{
 use forge_core::derived::DerivedRuleKind;
 use serde_json::{Map, Value};
 
+use crate::sandbox::SandboxConfig;
 use crate::{GitError, TrunkCheckCommand, run_git, validate_safe_rev};
 
 /// Canonical repository-relative path of the Supremal configuration file.
@@ -565,15 +566,34 @@ fn parse_string_array_opt(
 /// Convert validated [`TrunkCheckConfig`] entries from `.supremal.json` into
 /// executable [`TrunkCheckCommand`] values for trusted-trunk rehearsal.
 pub fn trunk_check_commands(config: &RepositoryConfig) -> Vec<TrunkCheckCommand> {
+    trunk_check_commands_with_sandbox(config, None)
+}
+
+/// Convert validated [`TrunkCheckConfig`] entries from `.supremal.json` into
+/// executable [`TrunkCheckCommand`] values, attaching an operator-supplied
+/// [`SandboxConfig`] to each command.
+pub fn trunk_check_commands_with_sandbox(
+    config: &RepositoryConfig,
+    sandbox: Option<&SandboxConfig>,
+) -> Vec<TrunkCheckCommand> {
     config
         .trunk_checks
         .iter()
-        .filter_map(to_trunk_check_command)
+        .filter_map(|check| to_trunk_check_command_with_sandbox(check, sandbox))
         .collect()
 }
 
 /// Convert a single [`TrunkCheckConfig`] into a [`TrunkCheckCommand`].
 pub fn to_trunk_check_command(check: &TrunkCheckConfig) -> Option<TrunkCheckCommand> {
+    to_trunk_check_command_with_sandbox(check, None)
+}
+
+/// Convert a single [`TrunkCheckConfig`] into a [`TrunkCheckCommand`] with an
+/// optional operator-supplied [`SandboxConfig`].
+pub fn to_trunk_check_command_with_sandbox(
+    check: &TrunkCheckConfig,
+    sandbox: Option<&SandboxConfig>,
+) -> Option<TrunkCheckCommand> {
     let (program, rest) = check.run.split_first()?;
     let mut args: Vec<String> = rest.to_vec();
 
@@ -610,7 +630,7 @@ pub fn to_trunk_check_command(check: &TrunkCheckConfig) -> Option<TrunkCheckComm
         args,
         checker_paths,
         timeout: Duration::from_secs(check.timeout_secs),
-        sandbox: None,
+        sandbox: sandbox.cloned(),
     })
 }
 
