@@ -1,3 +1,6 @@
+[test-groups]
+windows-heavy = { max-threads = 2 }
+
 [profile.default]
 slow-timeout = { period = "5s", terminate-after = 2, grace-period = "0s" }
 
@@ -44,7 +47,17 @@ slow-timeout = { period = "5s", terminate-after = 6, grace-period = "0s" }
 
 [[profile.default.overrides]]
 platform = 'cfg(windows)'
+filter = 'package(forge-cli) & binary(runner)'
+slow-timeout = { period = "5s", terminate-after = 6, grace-period = "0s" }
+
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
 filter = 'package(forge-git) & binary(batch_rehearsal)'
+slow-timeout = { period = "5s", terminate-after = 6, grace-period = "0s" }
+
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = 'package(forge-git) & binary(mirror)'
 slow-timeout = { period = "5s", terminate-after = 6, grace-period = "0s" }
 
 [[profile.default.overrides]]
@@ -53,4 +66,19 @@ slow-timeout = { period = "15s", terminate-after = 4, grace-period = "0s" }
 
 [profile.ci-windows]
 inherits = "default"
-test-threads = 2
+
+[[profile.ci-windows.overrides]]
+filter = 'package(forge-store) & (binary(push_safety) | test(conformance::tests::) | test(migrations::tests::) | test(=tests::thousand_writes_remain_durable_and_intact))'
+test-group = "windows-heavy"
+
+[[profile.ci-windows.overrides]]
+filter = 'package(forge-git) & (binary(derived_files) | binary(managed_mirror) | binary(batch_rehearsal) | binary(mirror))'
+test-group = "windows-heavy"
+
+[[profile.ci-windows.overrides]]
+filter = 'package(forge-cli) & (binary(mirror) | binary(runner) | binary(rehearse) | binary(reproduce))'
+test-group = "windows-heavy"
+
+[[profile.ci-windows.overrides]]
+filter = 'package(forge-server) & binary(git_http)'
+test-group = "windows-heavy"
