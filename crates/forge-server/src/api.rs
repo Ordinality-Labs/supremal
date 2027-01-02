@@ -300,7 +300,7 @@ fn reply(
         });
     }
     let page = match route {
-        Next | Incidents | Claims | Actions | Reviews | ReviewDrafts => Some(Page::parse(&params)?),
+        Next | Incidents | Claims | Actions | Reviews | ReviewDrafts => Some(parse_page(&params)?),
         DeleteReviewDraft => {
             params.only(&["id"])?;
             None
@@ -312,7 +312,10 @@ fn reply(
     };
     let value = match route {
         Trunk => views::trunk(),
-        Next => views::next(page.map(|page| page.limit)),
+        Next => {
+            let page = page.expect("next page");
+            views::next(page.limit, page.cursor.as_deref())
+        }
         Why => views::why(&decode(path.trim_start_matches("/api/v1/why/"))?),
         Incidents => views::incidents(),
         Doctor => {
@@ -413,59 +416,17 @@ fn reply(
     Ok((200, value))
 }
 
-struct Page {
-    limit: usize,
-    cursor: Option<String>,
-}
-
-impl Page {
-    fn parse(query: &http::Query) -> Result<Self> {
-        query.only(&["limit", "cursor"])?;
-        let limit = query.sequence("limit")?.unwrap_or(MAX_PAGE as i64);
-        if !(1..=MAX_PAGE as i64).contains(&limit) {
-            return Err(Fault::bad_request("limit must be between 1 and 100"));
-        }
-        let cursor = query.get("cursor").map(decode_cursor).transpose()?;
-        Ok(Self {
-            limit: limit as usize,
-            cursor,
-        })
+fn parse_page(query: &http::Query) -> Result<views::Page> {
+    query.only(&["limit", "cursor"])?;
+    let limit = query.sequence("limit")?.unwrap_or(MAX_PAGE as i64);
+    if !(1..=MAX_PAGE as i64).contains(&limit) {
+        return Err(Fault::bad_request("limit must be between 1 and 100"));
     }
-
-    fn apply(self, items: impl Iterator<Item = (String, Value)>) -> Value {
-        let mut items = items
-            .filter(|(key, _)| self.cursor.as_ref().is_none_or(|cursor| key > cursor))
-            .collect::<Vec<_>>();
-        items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let has_more = items.len() > self.limit;
-        items.truncate(self.limit);
-        let next_cursor = has_more.then(|| encode_cursor(&items.last().expect("nonempty page").0));
-        json!({"items": items.into_iter().map(|(_, value)| value).collect::<Vec<_>>(),
-            "next_cursor": next_cursor, "has_more": has_more})
-    }
-}
-
-fn encode_cursor(key: &str) -> String {
-    key.bytes().fold(String::new(), |mut encoded, byte| {
-        write!(encoded, "{byte:02x}").expect("write to String");
-        encoded
-    })
-}
-
-fn decode_cursor(value: &str) -> Result<String> {
-    let invalid = || Fault::bad_request("invalid cursor");
-    if value.is_empty()
-        || !value.len().is_multiple_of(2)
-        || !value.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return Err(invalid());
-    }
-    let bytes = (0..value.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&value[i..i + 2], 16))
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|_| invalid())?;
-    String::from_utf8(bytes).map_err(|_| invalid())
+    let cursor = query
+        .get("cursor")
+        .map(|raw| views::decode_cursor(raw).map_err(Fault::bad_request))
+        .transpose()?;
+    Ok(views::Page::new(Some(limit as usize), cursor))
 }
 
 fn events(

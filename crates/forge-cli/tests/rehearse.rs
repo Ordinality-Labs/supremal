@@ -218,29 +218,44 @@ fn rehearsal_discovers_heads_caches_pairs_and_surfaces_queue_guidance() {
     let data = json(&repo.run("next", &args, 0), "next", true);
     assert_eq!(data["next_cursor"], serde_json::Value::Null);
     assert_eq!(data["has_more"], false);
+    assert_eq!(data["items"][0]["change"], "first");
     assert_eq!(data["items"][0]["step"], "unknown");
     assert_eq!(data["items"][0]["reason_code"], "data_missing_or_stale");
     assert_eq!(data["items"][0]["do_not_push"], false);
     assert_eq!(data["items"][0]["conflict_paths"], serde_json::json!([]));
-    assert_eq!(data["items"][0]["sibling_conflicts"][0]["change"], "first");
+    assert_eq!(data["items"][0]["sibling_conflicts"][0]["change"], "second");
     assert_eq!(
         data["items"][0]["sibling_conflicts"][0]["conflict_paths"],
         serde_json::json!(["path.txt"])
     );
+    assert_eq!(data["items"][1]["change"], "second");
     assert_eq!(data["items"][1]["step"], "unknown");
     assert_eq!(data["items"][1]["reason_code"], "data_missing_or_stale");
     assert_eq!(data["items"][1]["do_not_push"], false);
     assert_eq!(data["items"][1]["conflict_paths"], serde_json::json!([]));
-    assert_eq!(data["items"][1]["sibling_conflicts"][0]["change"], "second");
+    assert_eq!(data["items"][1]["sibling_conflicts"][0]["change"], "first");
     assert_eq!(
         data["items"][1]["sibling_conflicts"][0]["conflict_paths"],
         serde_json::json!(["path.txt"])
     );
     args.extend(["--limit", "1"]);
-    let data = json(&repo.run("next", &args, 2), "next", false);
-    assert_eq!(data["shown"], 1);
-    assert_eq!(data["has_more"], true);
-    assert_eq!(data["next_cursor"], serde_json::Value::Null);
+    let first_page = json(&repo.run("next", &args, 2), "next", false);
+    assert_eq!(first_page["total"], 2);
+    assert_eq!(first_page["shown"], 1);
+    assert_eq!(first_page["has_more"], true);
+    assert_eq!(first_page["items"][0]["change"], "first");
+    let cursor = first_page["next_cursor"]
+        .as_str()
+        .expect("non-null next_cursor on truncated page")
+        .to_owned();
+    args.extend(["--cursor", &cursor]);
+    let second_page = json(&repo.run("next", &args, 0), "next", true);
+    assert_eq!(second_page["total"], 2);
+    assert_eq!(second_page["shown"], 1);
+    assert_eq!(second_page["has_more"], false);
+    assert_eq!(second_page["partial"], false);
+    assert_eq!(second_page["next_cursor"], serde_json::Value::Null);
+    assert_eq!(second_page["items"][0]["change"], "second");
 }
 
 #[test]
@@ -659,6 +674,20 @@ fn next_json_errors_keep_the_queue_envelope() {
     for (args, code) in [
         (&["--head", "missing-ref", "--json"][..], 74),
         (&["--head", "--json"][..], 64),
+        (&["--limit", "0", "--json"][..], 64),
+        (&["--limit", "foo", "--json"][..], 64),
+        (&["--cursor", "zz", "--json"][..], 64),
+        (&["--unknown", "--json"][..], 64),
+        (&["--landing-order", "--json"][..], 64),
+        (
+            &[
+                "--repo",
+                repo.0.to_str().unwrap(),
+                "--landing-order",
+                "--json",
+            ][..],
+            64,
+        ),
     ] {
         let data = json(&repo.run("next", args, code), "next", false);
         assert_eq!(data["items"], serde_json::json!([]));
@@ -667,6 +696,66 @@ fn next_json_errors_keep_the_queue_envelope() {
         assert_eq!(data["partial"], true);
         assert!(data["error"].is_string());
     }
+}
+
+#[test]
+fn next_local_rehearsal_flags_discover_branches_and_paginate_without_head() {
+    let repo = Repo::new();
+    repo.branch("beta", "beta\n");
+    repo.branch("alpha", "alpha\n");
+    let db_path = repo.0.join("cache.db");
+    let db = db_path.to_str().unwrap();
+    let repo_arg = repo.0.to_str().unwrap();
+
+    for (args, expected_exit, expected_ok) in [
+        (&["--repo", repo_arg, "--json"][..], 0, true),
+        (&["--trunk", "main", "--json"][..], 0, true),
+        (&["--db", db, "--json"][..], 0, true),
+        (&["--max-heads", "10", "--json"][..], 0, true),
+        (&["--max-heads", "1", "--json"][..], 2, false),
+        (&["--timeout-secs", "10", "--json"][..], 0, true),
+    ] {
+        let data = json(&repo.run("next", args, expected_exit), "next", expected_ok);
+        assert_eq!(data["total"], 2, "args={args:?}");
+        if expected_ok {
+            assert_eq!(data["shown"], 2);
+            assert_eq!(data["partial"], false);
+            assert_eq!(data["has_more"], false);
+            assert_eq!(data["next_cursor"], serde_json::Value::Null);
+            assert_eq!(data["items"][0]["change"], "alpha");
+            assert_eq!(data["items"][1]["change"], "beta");
+        }
+    }
+
+    let first = json(
+        &repo.run("next", &["--repo", repo_arg, "--limit", "1", "--json"], 2),
+        "next",
+        false,
+    );
+    assert_eq!(first["total"], 2);
+    assert_eq!(first["shown"], 1);
+    assert_eq!(first["partial"], true);
+    assert_eq!(first["has_more"], true);
+    assert_eq!(first["items"][0]["change"], "alpha");
+    let cursor = first["next_cursor"].as_str().expect("next_cursor");
+
+    let second = json(
+        &repo.run(
+            "next",
+            &[
+                "--repo", repo_arg, "--limit", "1", "--cursor", cursor, "--json",
+            ],
+            0,
+        ),
+        "next",
+        true,
+    );
+    assert_eq!(second["total"], 2);
+    assert_eq!(second["shown"], 1);
+    assert_eq!(second["partial"], false);
+    assert_eq!(second["has_more"], false);
+    assert_eq!(second["next_cursor"], serde_json::Value::Null);
+    assert_eq!(second["items"][0]["change"], "beta");
 }
 
 #[test]

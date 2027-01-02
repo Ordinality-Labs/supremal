@@ -134,11 +134,12 @@ fn main() -> ExitCode {
         return web::run(rest);
     }
     if (command == "rehearse" && rest.iter().any(|arg| is_git_rehearsal_arg(arg)))
-        || (command == "next" && rest.iter().any(|arg| arg == "--head"))
+        || (command == "next" && rest.iter().any(|arg| is_next_rehearsal_arg(arg)))
     {
         return rehearsal::run(command, rest);
     }
 
+    let has_json = rest.iter().any(|arg| arg == "--json");
     let mut json = false;
     let mut fail_on_broken = false;
     let mut limit: Option<usize> = None;
@@ -197,6 +198,13 @@ fn main() -> ExitCode {
                 i += 1;
             }
             "--fail-on" => {
+                if command == "next" {
+                    return rehearsal::next_error(
+                        has_json,
+                        EXIT_USAGE,
+                        "--fail-on is only supported by trunk",
+                    );
+                }
                 if command != "trunk" {
                     eprintln!("--fail-on is only supported by trunk");
                     return ExitCode::from(EXIT_USAGE);
@@ -219,20 +227,33 @@ fn main() -> ExitCode {
                     return ExitCode::from(EXIT_USAGE);
                 }
                 let Some(val) = rest.get(i + 1) else {
-                    eprintln!("Missing value for --limit");
-                    return ExitCode::from(EXIT_USAGE);
+                    return rehearsal::next_error(
+                        has_json,
+                        EXIT_USAGE,
+                        "Missing value for --limit",
+                    );
                 };
                 match val.parse::<usize>() {
                     Ok(n) if n > 0 => limit = Some(n),
                     _ => {
-                        eprintln!("Invalid --limit value: {}", redact_secrets(val));
-                        return ExitCode::from(EXIT_USAGE);
+                        return rehearsal::next_error(
+                            has_json,
+                            EXIT_USAGE,
+                            &format!("Invalid --limit value: {}", redact_secrets(val)),
+                        );
                     }
                 }
                 i += 1;
             }
             other if other.starts_with('-') && command == "suggest" => return suggest::usage(),
             other if other.starts_with('-') && command == "rehearse" => return rehearse::usage(),
+            other if other.starts_with('-') && command == "next" => {
+                return rehearsal::next_error(
+                    has_json,
+                    EXIT_USAGE,
+                    &format!("Unsupported option {}", redact_secrets(other)),
+                );
+            }
             other if other.starts_with('-') => {
                 eprintln!("Usage: {NAME} --version [--json]");
                 return ExitCode::from(EXIT_FAILED);
@@ -253,6 +274,11 @@ fn main() -> ExitCode {
     match command {
         "init" => cmd_init(json),
         "trunk" => cmd_trunk(json, fail_on_broken, repo_path),
+        "next" if !positional.is_empty() => rehearsal::next_error(
+            has_json,
+            EXIT_USAGE,
+            &format!("Unsupported option {}", redact_secrets(positional[0])),
+        ),
         "next" => cmd_next(json, limit),
         "why" if events.is_some() || html.is_some() => why::run(json, &positional, events, html),
         "why" => cmd_why(json, &positional),
@@ -284,6 +310,13 @@ fn is_git_rehearsal_arg(arg: &str) -> bool {
             | "--max-heads"
             | "--timeout-secs"
             | "--landing-order"
+    )
+}
+
+fn is_next_rehearsal_arg(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--repo" | "--trunk" | "--head" | "--db" | "--max-heads" | "--timeout-secs" | "--cursor"
     )
 }
 
@@ -360,7 +393,7 @@ fn cmd_trunk(json: bool, fail_on_broken: bool, repo_path: Option<&str>) -> ExitC
 }
 
 fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
-    let response = views::next(limit);
+    let response = views::next(limit, None);
     let data = &response["data"];
     if json {
         println!("{response}");

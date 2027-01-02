@@ -17,6 +17,7 @@ use forge_git::{
     CacheKey, Comparison, MergeKind, Rehearsal, RehearsalCache, RehearsalLimits, TrialMergeResult,
     safe_git_command,
 };
+use forge_server::views::{Page, decode_cursor};
 use forge_store::{CachedMerge, RehearsalKey, RehearsalKind, SqliteStore};
 use serde_json::{Value, json};
 
@@ -34,6 +35,7 @@ struct Options<'a> {
     db: Option<PathBuf>,
     landing_order: bool,
     output_limit: Option<usize>,
+    cursor: Option<String>,
 }
 
 impl<'a> Options<'a> {
@@ -47,6 +49,7 @@ impl<'a> Options<'a> {
             db: None,
             landing_order: false,
             output_limit: None,
+            cursor: None,
         };
         let mut args = args.iter().map(String::as_str);
         while let Some(arg) = args.next() {
@@ -54,7 +57,7 @@ impl<'a> Options<'a> {
                 "--json" => options.json = true,
                 "--landing-order" if command == "rehearse" => options.landing_order = true,
                 "--repo" | "--trunk" | "--head" | "--db" | "--max-heads" | "--timeout-secs"
-                | "--limit" => {
+                | "--limit" | "--cursor" => {
                     let value = args
                         .next()
                         .filter(|value| !value.starts_with('-') && !value.is_empty())
@@ -80,6 +83,9 @@ impl<'a> Options<'a> {
                                     .filter(|n| *n > 0)
                                     .ok_or_else(invalid)?,
                             );
+                        }
+                        "--cursor" if command == "next" => {
+                            options.cursor = Some(decode_cursor(value).map_err(|_| invalid())?);
                         }
                         _ => return Err(format!("Unsupported option {arg}")),
                     }
@@ -417,6 +423,10 @@ fn inputs(
         }
     }
     Ok((trunk, heads, labels))
+}
+
+pub(crate) fn next_error(json: bool, code: u8, error: &str) -> ExitCode {
+    failure("next", json, code, error)
 }
 
 fn failure(command: &str, json: bool, code: u8, error: &str) -> ExitCode {
@@ -854,12 +864,15 @@ fn output_next(
             )
         })
         .collect();
-    let shown = options.output_limit.unwrap_or(heads.len()).min(heads.len());
-    let has_more = shown < heads.len();
-    let partial = has_more || !report.coverage.complete();
-    let items: Vec<_> = heads
-        .iter()
-        .take(shown)
+    let page = Page::new(options.output_limit, options.cursor.clone()).paginate(
+        heads
+            .iter()
+            .map(|head| (next_item_key(&labels[head], head), head)),
+    );
+    let partial = page.has_more || !report.coverage.complete();
+    let items: Vec<_> = page
+        .items
+        .into_iter()
         .map(|head| {
             let trunk_entry = trunk.get(head);
             let conflicts_with_trunk = matches!(trunk_entry, Some((false, _)));
@@ -931,11 +944,11 @@ fn output_next(
     if options.json {
         let mut data = json!({
             "items": items,
-            "total": heads.len(),
-            "shown": shown,
+            "total": page.total,
+            "shown": page.shown,
             "partial": partial,
-            "next_cursor": Value::Null,
-            "has_more": has_more,
+            "next_cursor": page.next_cursor,
+            "has_more": page.has_more,
         });
         if let Some(jj) = jj {
             data["jujutsu_git_backend"] = jj.json();
@@ -943,11 +956,15 @@ fn output_next(
         emit_json("next", !partial, &data.to_string());
     } else {
         println!(
-            "Next steps: {shown} of {} open changes (partial: {partial}).",
-            heads.len()
+            "Next steps: {} of {} open changes (partial: {partial}).",
+            page.shown, page.total
         );
     }
     ExitCode::from(if partial { EXIT_INCOMPLETE } else { EXIT_OK })
+}
+
+fn next_item_key(label: &str, commit: &str) -> String {
+    format!("{label}\0{commit}")
 }
 
 type CacheTimestampKey = (MergeKind, String, String);
@@ -1183,7 +1200,61 @@ mod tests {
             db: None,
             landing_order: false,
             output_limit: None,
+            cursor: None,
         }
+    }
+
+    #[test]
+    fn options_parse_accepts_next_cursor_and_rejects_malformed_or_unsupported_flags() {
+        let encoded = forge_server::views::encode_cursor(&next_item_key("alpha", "1111111"));
+        let args = vec![
+            "--repo".to_owned(),
+            ".".to_owned(),
+            "--limit".to_owned(),
+            "2".to_owned(),
+            "--cursor".to_owned(),
+            encoded,
+            "--json".to_owned(),
+        ];
+        let parsed = Options::parse("next", &args).expect("valid next options");
+        assert!(parsed.json);
+        assert_eq!(parsed.output_limit, Some(2));
+        assert_eq!(parsed.cursor.as_deref(), Some("alpha\x001111111"));
+
+        for bad in [
+            vec!["--cursor".to_owned(), "zz".to_owned()],
+            vec!["--cursor".to_owned(), "0".to_owned()],
+            vec!["--cursor".to_owned()],
+            vec!["--limit".to_owned(), "0".to_owned()],
+            vec!["--landing-order".to_owned()],
+        ] {
+            assert!(
+                Options::parse("next", &bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+
+        assert!(Options::parse("rehearse", &["--cursor".to_owned(), "61".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn next_item_key_orders_by_label_then_commit_oid() {
+        let mut keys = [
+            next_item_key("beta", "0001"),
+            next_item_key("alpha", "0002"),
+            next_item_key("alpha", "0001"),
+            next_item_key("alpha-2", "0000"),
+        ];
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                next_item_key("alpha", "0001"),
+                next_item_key("alpha", "0002"),
+                next_item_key("alpha-2", "0000"),
+                next_item_key("beta", "0001"),
+            ]
+        );
     }
 
     #[test]

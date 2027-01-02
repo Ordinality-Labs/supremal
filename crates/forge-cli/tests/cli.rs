@@ -682,6 +682,23 @@ fn flags_are_only_accepted_by_their_commands() {
         run(&["trunk", "--fail-on", "broken"]).status.code(),
         Some(0)
     );
+    for args in [
+        &["next", "--limit", "0", "--json"][..],
+        &["next", "--limit", "foo", "--json"][..],
+        &["next", "--cursor", "zz", "--json"][..],
+        &["next", "--unknown", "--json"][..],
+        &["next", "--fail-on", "broken", "--json"][..],
+        &["next", "--landing-order", "--json"][..],
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(64), "args={args:?}");
+        assert!(out.stderr.is_empty(), "args={args:?}");
+        let body: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+        assert_eq!(body["schema"], "ordinality.forge.v1");
+        assert_eq!(body["command"], "next");
+        assert_eq!(body["ok"], false);
+        assert!(body["data"]["error"].is_string());
+    }
 }
 
 #[test]
