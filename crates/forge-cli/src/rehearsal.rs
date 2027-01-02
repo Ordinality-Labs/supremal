@@ -5,11 +5,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use forge_core::config::is_safe_branch_name;
 use forge_core::next_step::{Actor, ChangeState, NextStep, NextStepEvidence, decide_next_step};
 use forge_core::vcs::{
     DisagreementKind, GitBackendLoss, PairVerdict, RehearsalDisagreement, RehearsalOutcome,
     UnsupportedOperation, compare_rehearsal_outcomes, describe_git_backend_losses, track_changes,
 };
+use forge_git::config::{parse_config, read_repo_config_at_commit};
 use forge_git::jujutsu::JujutsuAdapter;
 use forge_git::ordinality::OrdinalityAdapter;
 use forge_git::vcs::{VcsAdapter, VcsError, detect_adapter, pair_verdict};
@@ -283,14 +285,103 @@ fn git_worktree_root(repo: &Path) -> io::Result<Option<PathBuf>> {
     path.canonicalize().map(Some)
 }
 
+const CONFIG_PROBE_REFS: &[&str] = &[
+    "refs/remotes/origin/HEAD",
+    "refs/heads/main",
+    "refs/heads/master",
+    "HEAD",
+];
+
+fn resolve_branch_ref(repo: &Path, branches: &[(String, String)], branch: &str) -> Option<String> {
+    if !is_safe_branch_name(branch) {
+        return None;
+    }
+    let local_ref = format!("refs/heads/{branch}");
+    if branches.iter().any(|(name, _)| name == &local_ref) {
+        return Some(local_ref);
+    }
+    let remote_ref = format!("refs/remotes/origin/{branch}");
+    if forge_git::resolve_commits(repo, &[remote_ref.as_str()]).is_ok() {
+        return Some(remote_ref);
+    }
+    None
+}
+
+fn configured_trunk_branch(
+    repo: &Path,
+    branches: &[(String, String)],
+) -> Result<Option<String>, forge_git::GitError> {
+    for probe_ref in CONFIG_PROBE_REFS {
+        match read_repo_config_at_commit(repo, probe_ref) {
+            Ok(Some(bytes)) => {
+                if let Ok(config) = parse_config(&bytes)
+                    && let Some(branch) = config.policy.trunk_branch.as_deref()
+                    && let Some(resolved) = resolve_branch_ref(repo, branches, branch)
+                {
+                    return Ok(Some(resolved));
+                }
+                // Stop at the first committed config so a feature branch at HEAD
+                // cannot override a default-branch .supremal.json.
+                return Ok(None);
+            }
+            Ok(None) | Err(forge_git::GitError::CommandFailed { .. }) => continue,
+            Err(forge_git::GitError::InvalidArg(_)) => return Ok(None),
+            Err(forge_git::GitError::Io(err)) => return Err(forge_git::GitError::Io(err)),
+            Err(forge_git::GitError::MirrorNotFound(_)) => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+fn origin_head_trunk(
+    repo: &Path,
+    branches: &[(String, String)],
+) -> Result<Option<String>, forge_git::GitError> {
+    let out = safe_git_command(
+        Some(repo),
+        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+        None,
+        false,
+    )
+    .output()?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let Ok(symref) = std::str::from_utf8(&out.stdout) else {
+        return Ok(None);
+    };
+    let Some(branch) = symref.trim().strip_prefix("refs/remotes/origin/") else {
+        return Ok(None);
+    };
+    Ok(resolve_branch_ref(repo, branches, branch))
+}
+
+fn detect_default_trunk(
+    repo: &Path,
+    branches: &[(String, String)],
+) -> Result<Option<String>, forge_git::GitError> {
+    if let Some(configured) = configured_trunk_branch(repo, branches)? {
+        return Ok(Some(configured));
+    }
+    if let Some(origin_head) = origin_head_trunk(repo, branches)? {
+        return Ok(Some(origin_head));
+    }
+    for candidate in ["refs/heads/main", "refs/heads/master"] {
+        if branches.iter().any(|(name, _)| name == candidate) {
+            return Ok(Some(candidate.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
 fn jujutsu_default_trunk(
     git: &Path,
     workspace: &Path,
     jj: &JujutsuAdapter,
 ) -> Result<Option<String>, VcsError> {
     let branches = forge_git::local_heads(git, None).map_err(VcsError::Git)?;
-    if branches.iter().any(|(name, _)| name == "refs/heads/main") {
-        Ok(Some("refs/heads/main".to_owned()))
+    if let Some(trunk) = detect_default_trunk(git, &branches).map_err(VcsError::Git)? {
+        Ok(Some(trunk))
     } else {
         jj.trunk_commit(workspace)
     }
@@ -377,15 +468,13 @@ fn inputs(
     options: &Options<'_>,
     default_trunk: Option<&str>,
 ) -> Result<Inputs, forge_git::GitError> {
+    let detected_trunk;
     let trunk_ref = if let Some(trunk) = options.trunk.or(default_trunk) {
         trunk
     } else {
         let branches = forge_git::local_heads(repo, None)?;
-        if branches.iter().any(|(name, _)| name == "refs/heads/main") {
-            "refs/heads/main"
-        } else {
-            "HEAD"
-        }
+        detected_trunk = detect_default_trunk(repo, &branches)?;
+        detected_trunk.as_deref().unwrap_or("HEAD")
     };
     let mut revs = vec![trunk_ref];
     revs.extend(&options.heads);
@@ -1250,6 +1339,57 @@ mod tests {
                 ExitCode::from(EXIT_OK)
             );
         }
+    }
+
+    #[test]
+    fn jujutsu_default_trunk_respects_policy_trunk_branch_and_origin_head() {
+        let repo = Repo::new();
+        Repo::git(&repo.0, &["branch", "-m", "main", "develop"]);
+        fs::write(
+            repo.0.join(".supremal.json"),
+            r#"{"policy":{"trunk_branch":"develop"}}"#,
+        )
+        .unwrap();
+        Repo::git(&repo.0, &["add", ".supremal.json"]);
+        Repo::git(&repo.0, &["commit", "-m", "Configure develop trunk"]);
+        Repo::git(&repo.0, &["checkout", "-b", "feat"]);
+        fs::write(repo.0.join("feat.txt"), "feat\n").unwrap();
+        Repo::git(&repo.0, &["add", "feat.txt"]);
+        Repo::git(&repo.0, &["commit", "-m", "feat"]);
+
+        let adapter = jj("missing-trunk");
+        assert_eq!(
+            jujutsu_default_trunk(&repo.0, &repo.0, &adapter).unwrap(),
+            Some("refs/heads/develop".to_owned())
+        );
+
+        let origin_repo = Repo::new();
+        Repo::git(&origin_repo.0, &["branch", "-m", "main", "trunk"]);
+        let trunk_oid = Repo::git(&origin_repo.0, &["rev-parse", "trunk"]);
+        Repo::git(
+            &origin_repo.0,
+            &["update-ref", "refs/remotes/origin/trunk", &trunk_oid],
+        );
+        Repo::git(
+            &origin_repo.0,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/trunk",
+            ],
+        );
+        Repo::git(&origin_repo.0, &["checkout", "-b", "feat"]);
+        assert_eq!(
+            jujutsu_default_trunk(&origin_repo.0, &origin_repo.0, &adapter).unwrap(),
+            Some("refs/heads/trunk".to_owned())
+        );
+
+        // When local branch is absent, origin/HEAD resolves to refs/remotes/origin/<branch>.
+        Repo::git(&origin_repo.0, &["branch", "-D", "trunk"]);
+        assert_eq!(
+            jujutsu_default_trunk(&origin_repo.0, &origin_repo.0, &adapter).unwrap(),
+            Some("refs/remotes/origin/trunk".to_owned())
+        );
     }
 
     #[test]
