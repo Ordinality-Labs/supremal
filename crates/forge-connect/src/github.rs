@@ -299,7 +299,7 @@ pub struct GhCliTransport {
     executable: PathBuf,
     credentials: Arc<dyn CredentialStore>,
     budget: Mutex<Option<RateBudget>>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
 }
 
@@ -323,7 +323,7 @@ impl GhCliTransport {
             executable: "gh".into(),
             credentials: Arc::new(SystemSecretStore::new().map_err(transport_error)?),
             budget: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             clock: None,
         })
     }
@@ -343,14 +343,14 @@ impl GhCliTransport {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
         self.clock = Some(clock);
         self
     }
 
     fn now_ms(&self) -> i64 {
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         if let Some(ref clock) = self.clock {
             return clock();
         }
