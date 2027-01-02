@@ -17,3 +17,9 @@ regexes = [
   '''^55cc8345863c7cc4c66a329aec7e433d2d1c52a9$''',
   '''^9f7340860df7cdfaba9f643d21e26ff0024a5e77$''',
 ]
+
+[[allowlists]]
+description = "Synthetic test fixture in historical commit before concat! split"
+condition = "AND"
+commits = ["751b1c3f9ef90b53bd6844702c82039d33bc5ca3"]
+paths = ['''^crates/forge-cli/tests/grant_action\.rs$''']

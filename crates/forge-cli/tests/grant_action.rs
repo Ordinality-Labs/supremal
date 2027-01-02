@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(unix)]
 use forge_core::action::{ActionClass, ActionKind, ActorRole, Grant};
+#[cfg(unix)]
 use forge_store::SqliteStore;
 use serde_json::Value;
 
@@ -143,7 +145,7 @@ fn read_only_grant_list_action_preview_and_action_list_support_json_and_redact_s
     assert!(!db.exists());
 
     // Action preview is side-effect-free and redacts secrets.
-    let secret = "ghp_1234567890abcdef1234567890abcdef1234";
+    let secret = concat!("ghp_", "1234567890abcdef1234567890abcdef1234");
     let preview = sup(&[
         "action",
         "preview",
