@@ -255,3 +255,133 @@ fn handles_empty_input_and_reports_usage_read_and_schema_errors() {
     assert_eq!(usage.status.code(), Some(64));
     assert!(String::from_utf8_lossy(&usage.stderr).contains("Usage: sup classify"));
 }
+
+#[test]
+fn accepts_reporter_trusted_alias_rejects_conflicts_and_warns_on_untrusted_scopes() {
+    let classify_text = |input: &str| -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(["classify", "--input", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // 1. Boolean reporter_trusted: true works identically to reporter_trust: "trusted".
+    let trusted_alias = json!({
+        "tree": "t1", "commit": "c1", "base": "b1", "workflow": "w1",
+        "environment": "linux", "reporter": "ci", "reporter_trusted": true,
+    });
+    let payload = json!({"attempts": [
+        {"id": "1", "check": "test", "scope": trusted_alias, "exit_reason": "failed", "diagnostics": ["FAIL [ 0.100s] (1/1) pkg test_alias"]},
+        {"id": "2", "check": "test", "scope": trusted_alias, "exit_reason": "passed", "passed_tests": ["pkg test_alias"]},
+    ]})
+    .to_string();
+    let out = classify(&payload);
+    assert!(out.status.success());
+    let data = &envelope(&out)["data"];
+    assert_eq!(data["failures"][0]["class"], "flaky");
+    assert!(data.get("warnings").is_none());
+
+    // 2. Compatible reporter_trust + reporter_trusted succeeds.
+    let compatible = json!({
+        "tree": "t1", "commit": "c1", "base": "b1", "workflow": "w1",
+        "environment": "linux", "reporter": "ci",
+        "reporter_trust": "trusted", "reporter_trusted": true,
+    });
+    let out = classify(
+        &json!({"attempts": [
+            {"id": "1", "check": "test", "scope": compatible, "exit_reason": "passed"},
+        ]})
+        .to_string(),
+    );
+    assert!(out.status.success());
+    assert!(envelope(&out)["data"].get("warnings").is_none());
+
+    // 3. Conflicting reporter_trust and reporter_trusted values are rejected.
+    for (trust, trusted) in [
+        ("trusted", false),
+        ("untrusted", true),
+        ("unknown", true),
+        ("unknown", false),
+    ] {
+        let bad_scope = json!({
+            "tree": "t1", "commit": "c1", "base": "b1", "workflow": "w1",
+            "environment": "linux", "reporter": "ci",
+            "reporter_trust": trust, "reporter_trusted": trusted,
+        });
+        let bad = classify(
+            &json!({"attempts": [
+                {"id": "1", "check": "test", "scope": bad_scope, "exit_reason": "passed"},
+            ]})
+            .to_string(),
+        );
+        assert_eq!(bad.status.code(), Some(1));
+        assert_eq!(envelope(&bad)["ok"], false);
+        assert!(
+            envelope(&bad)["data"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("conflict")
+        );
+    }
+
+    // 4. Non-boolean reporter_trusted is rejected.
+    let bad_type = classify(
+        &json!({"attempts": [
+            {"id": "1", "check": "test", "scope": {
+                "tree": "t1", "commit": "c1", "base": "b1", "workflow": "w1",
+                "environment": "linux", "reporter": "ci", "reporter_trusted": "yes",
+            }, "exit_reason": "passed"},
+        ]})
+        .to_string(),
+    );
+    assert_eq!(bad_type.status.code(), Some(1));
+    assert_eq!(envelope(&bad_type)["ok"], false);
+
+    // 5. Omitted trust and untrusted reporter_trusted: false emit warnings in JSON and human output
+    //    while failing closed (never marking flaky).
+    let omitted = json!({
+        "tree": "t2", "commit": "c2", "base": "b2", "workflow": "w2",
+        "environment": "linux", "reporter": "ci",
+    });
+    let untrusted_bool = json!({
+        "tree": "t3", "commit": "c3", "base": "b3", "workflow": "w3",
+        "environment": "linux", "reporter": "fork-ci", "reporter_trusted": false,
+    });
+    let warn_payload = json!({"attempts": [
+        {"id": "o1", "check": "test", "scope": omitted, "exit_reason": "failed", "diagnostics": ["FAIL [ 0.100s] (1/1) pkg test_omitted"]},
+        {"id": "o2", "check": "test", "scope": omitted, "exit_reason": "passed", "passed_tests": ["pkg test_omitted"]},
+        {"id": "u1", "check": "test", "scope": untrusted_bool, "exit_reason": "failed", "diagnostics": ["FAIL [ 0.100s] (1/1) pkg test_untrusted"]},
+        {"id": "u2", "check": "test", "scope": untrusted_bool, "exit_reason": "passed", "passed_tests": ["pkg test_untrusted"]},
+    ]})
+    .to_string();
+
+    let json_out = classify(&warn_payload);
+    assert!(json_out.status.success());
+    let data = &envelope(&json_out)["data"];
+    assert_eq!(data["flaky_tests"], json!([]));
+    assert_eq!(data["failures"][0]["class"], "code");
+    assert_eq!(data["failures"][1]["class"], "code");
+    let warnings = data["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 4);
+    assert!(warnings[0].as_str().unwrap().contains("o1"));
+    assert!(warnings[0].as_str().unwrap().contains("unknown"));
+    assert!(warnings[2].as_str().unwrap().contains("u1"));
+    assert!(warnings[2].as_str().unwrap().contains("untrusted"));
+
+    let text_out = classify_text(&warn_payload);
+    assert!(text_out.status.success());
+    let stderr = String::from_utf8(text_out.stderr).unwrap();
+    assert!(stderr.contains("WARNING:"));
+    assert!(stderr.contains("o1"));
+    assert!(stderr.contains("u1"));
+}

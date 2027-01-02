@@ -35,7 +35,14 @@ Pass `--landing-order` to compare direct conflicts against earlier heads with
 conflicts found by merging onto an accumulated tree in the supplied order.
 The measurement counts affected heads and skips conflicted merges. For local
 queue guidance, pass the heads to `sup next --head <first> --head <second>`
-in queue order.
+in queue order, or pipe live rehearsal JSON directly into landing order advice:
+
+```sh
+sup rehearse --repo . --json | sup suggest order --input -
+```
+
+`sup rehearse --input FILE` (or `--input -` for stdin) also reads saved
+rehearsal snapshots and live `sup rehearse --repo . --json` envelopes.
 
 ## Reproduce a failed job
 
@@ -192,12 +199,18 @@ an excerpt may include continuation lines. The report distinguishes a code
 or test failure from a provider failure, quota exhaustion, and an unknown
 failure. A report can list several failures from a single check.
 
-For comparable attempts, supply a `scope` with `tree`, `base`, `workflow`
-(check/workflow digest), `environment`, and `reporter` (trusted reporter
-identity). A flaky label requires the same test to fail and appear in another
-attempt's `passed_tests` under the same scope and check. Use the signature's
-`subject` as the test name. A repeated matching failure takes precedence
-over a pass. Keep missing scope unknown rather than filling in guessed values.
+For comparable attempts, supply a `scope` with `tree`, `commit`, `base`,
+`workflow` (check/workflow digest), `environment`, `reporter` (trusted reporter
+identity), and `reporter_trust` (`"trusted"`, `"untrusted"`, or `"unknown"`).
+Boolean `reporter_trusted` (`true`/`false`, matching `sup result explain`) is
+accepted as a compatible alias; conflicting `reporter_trust` and
+`reporter_trusted` values are rejected. Attempts with a `scope` whose reporter
+trust is not `"trusted"` are excluded from flake detection and emit a non-fatal
+warning (on stderr in text output and in `data.warnings` in JSON output). A
+flaky label requires the same test to fail and appear in another attempt's
+`passed_tests` under the same trusted scope and check. Use the signature's
+`subject` as the test name. A repeated matching failure takes precedence over a
+pass. Keep missing scope unknown rather than filling in guessed values.
 
 For each test observed to be flaky, the report gives observed failed and
 passed executions (the denominator for frequency), and counts distinct
@@ -321,15 +334,26 @@ coordinate work; they do not grant permission for host writes.
 ## Suggest a landing order
 
 `sup suggest order [--input FILE] [--json]` gives read-only advice from a local
-rehearsal snapshot. Without a snapshot it reports that no observations are
-available. It does not run rehearsals or change the queue.
+rehearsal snapshot or stdin (`--input -`). Without a snapshot it reports that no
+observations are available. It does not run rehearsals or change the queue.
 
-The JSON input has `changes` and `conflicts` arrays. Each change has a unique
-`id`, optional `agent`, `changed_lines`, `queue_position`, and a `rehearsal`
-object with `state: "rehearsed"` or `state: "not_rehearsed"` and a `reason`.
-Each conflict has `change_a`, `change_b`, `paths`, an optional `check` and
-`derived_rule`, and a `collision_count`. See the
-[example snapshot](crates/forge-cli/tests/rehearsal.json).
+Pipe live local Git rehearsal output directly into `sup suggest order`:
+
+```sh
+sup rehearse --repo . --json | sup suggest order --input -
+```
+
+Both `sup suggest order --input` and `sup rehearse --input` share the same
+parser and accept either a live `sup rehearse --repo . --json` envelope
+(`ordinality.forge.v1` with `trunk` and `pairs`) or a snapshot object with a
+`changes` array and an optional `conflicts` array (default empty). Each change
+has a unique `id`, optional `agent`, optional `diff_size` or `changed_lines`
+(default `0`), optional `queue_position` (default index order), and a
+`rehearsal` object with `state: "rehearsed"` or `state: "unrehearsed"` /
+`"not_rehearsed"` (with structured `kind` or string `reason`). Each conflict has
+`change_a`, `change_b`, optional `paths`, optional `check` or
+`whole_tree_check`, optional `derived_rule`, and optional `collision_count`
+(default `1`). See the [example snapshot](crates/forge-cli/tests/rehearsal.json).
 
 ## Prepare a branch refresh
 

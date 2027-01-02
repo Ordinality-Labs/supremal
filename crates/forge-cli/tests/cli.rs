@@ -1397,3 +1397,96 @@ fn rehearse_rejects_bad_arguments_and_unreadable_input() {
     let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(body["ok"], false);
 }
+
+#[test]
+fn suggest_order_and_rehearse_share_snapshot_variants_and_stdin() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let run_stdin = |args: &[&str], payload: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // 1. Both commands accept the existing tests/rehearsal.json fixture.
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/rehearsal.json");
+    let rehearse_fixture = run(&["rehearse", "--input", fixture, "--json"]);
+    assert_eq!(rehearse_fixture.status.code(), Some(2));
+    let body: serde_json::Value = serde_json::from_slice(&rehearse_fixture.stdout).unwrap();
+    assert_eq!(body["command"], "rehearse");
+    assert_eq!(body["data"]["unrehearsed"][0]["id"], "pending");
+    assert_eq!(body["data"]["unrehearsed"][0]["reason"], "timed out");
+
+    // 2. Both commands accept "unrehearsed" with structured kind, diff_size,
+    //    whole_tree_check, and omitted queue_position / collision_count.
+    let variant_snapshot = serde_json::json!({
+        "changes": [
+            {"id": "c1", "diff_size": 15, "rehearsal": {"state": "rehearsed"}},
+            {"id": "c2", "rehearsal": {"state": "rehearsed"}},
+            {"id": "c3", "rehearsal": {"state": "unrehearsed", "kind": "timeout", "limit_secs": 45}}
+        ],
+        "conflicts": [
+            {"change_a": "c1", "change_b": "c2", "whole_tree_check": "workspace-tests"}
+        ]
+    })
+    .to_string();
+
+    let suggest_out = run_stdin(
+        &["suggest", "order", "--input", "-", "--json"],
+        &variant_snapshot,
+    );
+    assert_eq!(suggest_out.status.code(), Some(0));
+    let suggest_body: serde_json::Value = serde_json::from_slice(&suggest_out.stdout).unwrap();
+    assert_eq!(suggest_body["ok"], true);
+    assert_eq!(suggest_body["data"]["ordered"].as_array().unwrap().len(), 2);
+    assert_eq!(suggest_body["data"]["unrehearsed"][0]["id"], "c3");
+    assert!(
+        suggest_body["data"]["unrehearsed"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("45s")
+    );
+
+    let rehearse_out = run_stdin(&["rehearse", "--input", "-", "--json"], &variant_snapshot);
+    assert_eq!(rehearse_out.status.code(), Some(2));
+    let rehearse_body: serde_json::Value = serde_json::from_slice(&rehearse_out.stdout).unwrap();
+    assert_eq!(
+        rehearse_body["data"]["ordered"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(rehearse_body["data"]["unrehearsed"][0]["id"], "c3");
+    assert_eq!(
+        rehearse_body["data"]["unrehearsed"][0]["reason_code"],
+        "timeout"
+    );
+
+    // 3. Both commands accept snapshots omitting conflicts, changed_lines, and queue_position.
+    let minimal = serde_json::json!({
+        "changes": [
+            {"id": "solo", "rehearsal": {"state": "rehearsed"}}
+        ]
+    })
+    .to_string();
+    let suggest_min = run_stdin(&["suggest", "order", "--input", "-", "--json"], &minimal);
+    assert_eq!(suggest_min.status.code(), Some(0));
+    let suggest_min_body: serde_json::Value = serde_json::from_slice(&suggest_min.stdout).unwrap();
+    assert_eq!(suggest_min_body["data"]["ordered"][0]["id"], "solo");
+
+    let rehearse_min = run_stdin(&["rehearse", "--input", "-", "--json"], &minimal);
+    assert_eq!(rehearse_min.status.code(), Some(0));
+    let rehearse_min_body: serde_json::Value =
+        serde_json::from_slice(&rehearse_min.stdout).unwrap();
+    assert_eq!(rehearse_min_body["data"]["independent"][0]["id"], "solo");
+}
