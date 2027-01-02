@@ -10,17 +10,46 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
+use forge_core::batch_rehearsal::CandidateCheckSpec;
+use forge_core::check_class::CheckClass;
+use forge_core::config::DEFAULT_CHECK_TIMEOUT_SECS;
 use forge_core::derived::{InvalidBudget, LooserCap, add_differences, check_looseness};
+use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
 
+use crate::sandbox::{
+    SandboxConfig, ScratchMode, run_check_in_sandbox, run_check_in_sandbox_with_bounded_output,
+};
 use crate::{
-    GitError, ManagedMirror, NEXT_TEMP_ID, ScratchGuard, null_device, safe_git_command,
-    validate_safe_rev,
+    GitError, ManagedMirror, NEXT_TEMP_ID, ScratchGuard, TrunkCheckCommand, null_device,
+    remove_dir_force, safe_git_command, validate_safe_rev,
 };
 
 use self::config::{CONFIG_PATH, Config, RuleTools, is_config_path};
 pub use self::format::CapKey;
 use self::format::{Format, Table};
+
+const MAX_DERIVED_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Execution policy for derived-file generator and check tools.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DerivedToolPolicy {
+    /// Execute tools inside a local container sandbox, failing closed with
+    /// [`DerivedMergeError::UnsafeCandidate`] if no sandbox is configured or
+    /// the sandbox is unavailable.
+    SandboxRequired(Option<SandboxConfig>),
+    /// Allow host execution with hardened Git overrides when no sandbox is
+    /// configured. If a [`SandboxConfig`] is provided, tools execute in that
+    /// sandbox and fail closed if it is unavailable.
+    AllowHostFallback(Option<SandboxConfig>),
+}
+
+impl Default for DerivedToolPolicy {
+    fn default() -> Self {
+        Self::AllowHostFallback(None)
+    }
+}
 
 pub(crate) fn parse_diff_rules(bytes: &[u8]) -> Result<forge_core::derived::DerivedFileConfig> {
     Config::parse(bytes)
@@ -132,7 +161,18 @@ impl ManagedMirror {
         trusted_trunk: &str,
         heads: &[&str],
     ) -> Result<Option<DerivedPatch>> {
-        self.resolve_derived_candidate(trusted_trunk, heads, false)
+        self.resolve_derived_files_with_policy(trusted_trunk, heads, &DerivedToolPolicy::default())
+    }
+
+    /// Trial-merge heads in order and resolve affected derived files using an
+    /// explicit tool execution policy (sandbox-required or host fallback).
+    pub fn resolve_derived_files_with_policy(
+        &self,
+        trusted_trunk: &str,
+        heads: &[&str],
+        policy: &DerivedToolPolicy,
+    ) -> Result<Option<DerivedPatch>> {
+        self.resolve_derived_candidate(trusted_trunk, heads, false, policy)
     }
 
     pub(crate) fn resolve_derived_candidate(
@@ -140,6 +180,7 @@ impl ManagedMirror {
         trusted_trunk: &str,
         heads: &[&str],
         keep_empty_patch: bool,
+        policy: &DerivedToolPolicy,
     ) -> Result<Option<DerivedPatch>> {
         if heads.is_empty() {
             return Ok(None);
@@ -150,17 +191,20 @@ impl ManagedMirror {
         let path = self
             .scratch_dir
             .join(format!("derived-{}-{id}", std::process::id()));
-        fs::create_dir(&path)?;
+        let objects = path.join("objects");
+        fs::create_dir_all(&objects)?;
         let scratch = ScratchGuard {
             path,
             _lease: Some(lease),
         };
         let git = CandidateGit {
             mirror: &self.mirror_dir,
-            objects: &scratch.path,
+            scratch: &scratch.path,
+            objects,
             alternate: self.mirror_dir.join("objects"),
         };
         let trunk = git.commit_oid(trusted_trunk)?;
+        let trunk_tree = git.text(&["rev-parse", &format!("{trunk}^{{tree}}")])?;
         let config = match git.blob(&trunk, CONFIG_PATH)? {
             Some(blob) => {
                 Config::parse(&git.read_blob(&blob)?).map_err(DerivedMergeError::InvalidConfig)?
@@ -199,7 +243,7 @@ impl ManagedMirror {
         let mut previous = trunk.clone();
         let mut tree = String::new();
         for (index, (_, head)) in changes.iter().enumerate() {
-            let merge = git.merge(&previous, head, &config)?;
+            let merge = git.merge(&trunk, &previous, head, &config)?;
             affected.extend(merge.conflicts);
             tree = merge.tree;
             if index + 1 < changes.len() {
@@ -222,8 +266,21 @@ impl ManagedMirror {
             }
         }
 
-        let changed_tree = config.tools.values().any(|tools| tools.generator.is_some())
-            && tree != git.text(&["rev-parse", &format!("{trunk}^{{tree}}")])?;
+        let tool_paths = configured_tool_paths(&config);
+        if !tool_paths.is_empty() {
+            for (base, head) in &changes {
+                for changed in git.changed_paths(base, head)? {
+                    if matches_any_tool_path(&changed, &tool_paths) {
+                        return Err(unsafe_candidate(format!(
+                            "candidate {head} modifies configured derived tool path {changed}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        let changed_tree =
+            config.tools.values().any(|tools| tools.generator.is_some()) && tree != trunk_tree;
         let mut files = Vec::new();
         for rule in &config.files.files {
             let path = &rule.path;
@@ -282,8 +339,11 @@ impl ManagedMirror {
         }
         files.sort_by_key(|file| file.path);
 
-        let candidate = self.create_worktree(&trunk)?;
-        let trusted = self.create_worktree(&trunk)?;
+        let candidate_dir = scratch.path.join("candidate");
+        let candidate_work_index = scratch.path.join("candidate.idx");
+        let trusted_dir = scratch.path.join("trusted");
+        let trusted_work_index = scratch.path.join("trusted.idx");
+        git.checkout(&trusted_dir, &trusted_work_index, &trunk_tree)?;
         git.checked_index(&["read-tree", &tree])?;
 
         for file in &files {
@@ -296,7 +356,7 @@ impl ManagedMirror {
         }
         tree = git.proposed_tree()?;
         git.require_data_tree(&tree)?;
-        git.checkout(candidate.path(), &tree)?;
+        git.checkout(&candidate_dir, &candidate_work_index, &tree)?;
 
         for file in &files {
             if let Some(generator) = &file.tools.generator {
@@ -304,39 +364,63 @@ impl ManagedMirror {
                     .run_tool(
                         generator,
                         &trunk,
-                        trusted.path(),
-                        candidate.path(),
+                        &trusted_dir,
+                        &candidate_dir,
                         file.path,
+                        true,
+                        policy,
                     )
-                    .map_err(|detail| DerivedMergeError::GeneratorFailed {
-                        path: file.path.to_owned(),
-                        detail,
+                    .map_err(|err| match err {
+                        ToolRunError::Unsafe(detail) => {
+                            DerivedMergeError::UnsafeCandidate { detail }
+                        }
+                        ToolRunError::Failed(detail) => DerivedMergeError::GeneratorFailed {
+                            path: file.path.to_owned(),
+                            detail,
+                        },
                     })?;
+                git.require_unchanged(&candidate_dir, &candidate_work_index, &tree, "candidate")?;
+                git.require_unchanged(
+                    &trusted_dir,
+                    &trusted_work_index,
+                    &trunk_tree,
+                    "trusted tree",
+                )?;
                 let proposed = parse_table(file.path, file.tools.format, &data)?;
                 file.compare(&proposed)?;
-                git.require_unchanged(candidate.path(), &tree)?;
                 let blob = git.hash_blob(&data)?;
                 git.set_file(file.path, file.mode, Some(&blob))?;
                 tree = git.proposed_tree()?;
-                git.checkout(candidate.path(), &tree)?;
+                git.checkout(&candidate_dir, &candidate_work_index, &tree)?;
             }
         }
         for file in &files {
-            let path = candidate.path().join(file.path);
+            let path = candidate_dir.join(file.path);
             let proposed = parse_table(file.path, file.tools.format, &fs::read(path)?)?;
             file.compare(&proposed)?;
             git.run_tool(
                 &file.tools.check,
                 &trunk,
-                trusted.path(),
-                candidate.path(),
+                &trusted_dir,
+                &candidate_dir,
                 file.path,
+                false,
+                policy,
             )
-            .map_err(|detail| DerivedMergeError::CheckFailed {
-                path: file.path.to_owned(),
-                detail,
+            .map_err(|err| match err {
+                ToolRunError::Unsafe(detail) => DerivedMergeError::UnsafeCandidate { detail },
+                ToolRunError::Failed(detail) => DerivedMergeError::CheckFailed {
+                    path: file.path.to_owned(),
+                    detail,
+                },
             })?;
-            git.require_unchanged(candidate.path(), &tree)?;
+            git.require_unchanged(&candidate_dir, &candidate_work_index, &tree, "candidate")?;
+            git.require_unchanged(
+                &trusted_dir,
+                &trusted_work_index,
+                &trunk_tree,
+                "trusted tree",
+            )?;
         }
 
         let patch = git.checked(
@@ -401,8 +485,14 @@ struct Merge {
 
 struct CandidateGit<'a> {
     mirror: &'a Path,
-    objects: &'a Path,
+    scratch: &'a Path,
+    objects: PathBuf,
     alternate: PathBuf,
+}
+
+enum ToolRunError {
+    Unsafe(String),
+    Failed(String),
 }
 
 impl CandidateGit<'_> {
@@ -410,13 +500,15 @@ impl CandidateGit<'_> {
         let mut command = safe_git_command(
             Some(cwd.unwrap_or(self.mirror)),
             args,
-            Some((self.objects, &self.alternate)),
+            Some((&self.objects, &self.alternate)),
             false,
         );
         command
             .env_remove("GIT_INDEX_FILE")
             .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_LITERAL_PATHSPECS", "1");
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env_remove("GIT_ATTR_SOURCE");
         command
     }
 
@@ -453,7 +545,7 @@ impl CandidateGit<'_> {
         ])
     }
 
-    fn merge(&self, previous: &str, head: &str, config: &Config) -> Result<Merge> {
+    fn merge(&self, trunk: &str, previous: &str, head: &str, config: &Config) -> Result<Merge> {
         let args = [
             "merge-tree",
             "--write-tree",
@@ -462,7 +554,10 @@ impl CandidateGit<'_> {
             previous,
             head,
         ];
-        let output = self.command(None, &args).output()?;
+        let output = self
+            .command(None, &args)
+            .env("GIT_ATTR_SOURCE", trunk)
+            .output()?;
         if !matches!(output.status.code(), Some(0 | 1)) {
             return Err(git_failure(&args, &output));
         }
@@ -619,15 +714,63 @@ impl CandidateGit<'_> {
         Ok(())
     }
 
-    fn checkout(&self, cwd: &Path, tree: &str) -> Result<()> {
-        self.checked(Some(cwd), &["read-tree", "--reset", "-u", tree])?;
+    fn changed_paths(&self, base: &str, head: &str) -> Result<Vec<String>> {
+        let out = self.checked(
+            None,
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                "-r",
+                base,
+                head,
+            ],
+        )?;
+        out.split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| Ok(normalize_repo_path(text(path)?)))
+            .collect()
+    }
+
+    fn checkout(&self, work_tree: &Path, index_file: &Path, tree: &str) -> Result<()> {
+        if work_tree.exists() {
+            remove_dir_force(work_tree)?;
+        }
+        fs::create_dir_all(work_tree)?;
+        let _ = fs::remove_file(index_file);
+        checked_output(
+            self.command(None, &["read-tree", tree])
+                .env("GIT_INDEX_FILE", index_file)
+                .output()?,
+            &["read-tree", tree],
+        )?;
+        self.checked_work_tree(work_tree, index_file, &["checkout-index", "-a", "-f"])?;
+        self.checked_work_tree(work_tree, index_file, &["update-index", "-q", "--refresh"])?;
         Ok(())
+    }
+
+    fn checked_work_tree(
+        &self,
+        work_tree: &Path,
+        index_file: &Path,
+        args: &[&str],
+    ) -> Result<Vec<u8>> {
+        checked_output(
+            self.command(Some(work_tree), args)
+                .env("GIT_DIR", self.mirror)
+                .env("GIT_WORK_TREE", work_tree)
+                .env("GIT_INDEX_FILE", index_file)
+                .output()?,
+            args,
+        )
     }
 
     fn checked_index(&self, args: &[&str]) -> Result<Vec<u8>> {
         checked_output(
             self.command(None, args)
-                .env("GIT_INDEX_FILE", self.objects.join("candidate-index"))
+                .env("GIT_INDEX_FILE", self.scratch.join("candidate-index"))
                 .output()?,
             args,
         )
@@ -649,26 +792,42 @@ impl CandidateGit<'_> {
             .to_owned())
     }
 
-    fn write_tree(&self, cwd: &Path) -> Result<String> {
-        Ok(text(&self.checked(Some(cwd), &["write-tree"])?)?
-            .trim()
-            .to_owned())
+    fn write_tree(&self, work_tree: &Path, index_file: &Path) -> Result<String> {
+        Ok(
+            text(&self.checked_work_tree(work_tree, index_file, &["write-tree"])?)?
+                .trim()
+                .to_owned(),
+        )
     }
 
-    fn require_unchanged(&self, cwd: &Path, tree: &str) -> Result<()> {
-        if self.write_tree(cwd)? != tree
+    fn require_unchanged(
+        &self,
+        work_tree: &Path,
+        index_file: &Path,
+        tree: &str,
+        label: &str,
+    ) -> Result<()> {
+        if fs::symlink_metadata(work_tree.join(".git")).is_ok()
+            || self.write_tree(work_tree, index_file)? != tree
             || !self
-                .checked(Some(cwd), &["diff-files", "--name-only", "-z", "--"])?
+                .checked_work_tree(
+                    work_tree,
+                    index_file,
+                    &["diff-files", "--name-only", "-z", "--"],
+                )?
                 .is_empty()
             || !self
-                .checked(Some(cwd), &["ls-files", "--others", "-z", "--"])?
+                .checked_work_tree(work_tree, index_file, &["ls-files", "--others", "-z", "--"])?
                 .is_empty()
         {
-            return Err(unsafe_candidate("a derived tool modified the candidate"));
+            return Err(unsafe_candidate(format!(
+                "a derived tool modified the {label}"
+            )));
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_tool(
         &self,
         argv: &[String],
@@ -676,24 +835,55 @@ impl CandidateGit<'_> {
         tool: &Path,
         tree: &Path,
         path: &str,
-    ) -> std::result::Result<Vec<u8>, String> {
-        let program = if let Some(relative) = argv[0].strip_prefix("{tool}/") {
+        capture_output: bool,
+        policy: &DerivedToolPolicy,
+    ) -> std::result::Result<Vec<u8>, ToolRunError> {
+        if let Some(relative) = argv[0].strip_prefix("{tool}/") {
             self.blob(trunk, relative)
-                .map_err(|err| err.to_string())?
-                .ok_or_else(|| format!("tool not found in trusted trunk: {relative}"))?;
+                .map_err(|err| ToolRunError::Failed(err.to_string()))?
+                .ok_or_else(|| {
+                    ToolRunError::Failed(format!("tool not found in trusted trunk: {relative}"))
+                })?;
+        }
+        for arg in &argv[1..] {
+            if let Some(relative) = arg.strip_prefix("{tool}/") {
+                if !is_config_path(relative) {
+                    return Err(ToolRunError::Failed(format!(
+                        "invalid tool path: {relative}"
+                    )));
+                }
+                self.blob(trunk, relative)
+                    .map_err(|err| ToolRunError::Failed(err.to_string()))?
+                    .ok_or_else(|| {
+                        ToolRunError::Failed(format!("tool not found in trusted trunk: {relative}"))
+                    })?;
+            }
+        }
+
+        match policy {
+            DerivedToolPolicy::SandboxRequired(None) => {
+                return Err(ToolRunError::Unsafe(
+                    "derived tool execution requires a container sandbox, but none is configured"
+                        .into(),
+                ));
+            }
+            DerivedToolPolicy::SandboxRequired(Some(config))
+            | DerivedToolPolicy::AllowHostFallback(Some(config)) => {
+                return run_tool_in_sandbox(config, argv, trunk, tool, tree, path, capture_output);
+            }
+            DerivedToolPolicy::AllowHostFallback(None) => {}
+        }
+
+        let program = if let Some(relative) = argv[0].strip_prefix("{tool}/") {
             tool.join(relative)
         } else {
-            host_program(&argv[0]).ok_or_else(|| format!("tool not found on PATH: {}", argv[0]))?
+            host_program(&argv[0]).ok_or_else(|| {
+                ToolRunError::Failed(format!("tool not found on PATH: {}", argv[0]))
+            })?
         };
         let mut args = Vec::new();
         for arg in &argv[1..] {
             if let Some(relative) = arg.strip_prefix("{tool}/") {
-                if !is_config_path(relative) {
-                    return Err(format!("invalid tool path: {relative}"));
-                }
-                self.blob(trunk, relative)
-                    .map_err(|err| err.to_string())?
-                    .ok_or_else(|| format!("tool not found in trusted trunk: {relative}"))?;
                 args.push(tool.join(relative).into_os_string());
             } else {
                 let expanded = arg
@@ -724,24 +914,167 @@ impl CandidateGit<'_> {
                 command.env(key, value);
             }
         }
+        let git_config_overrides = [
+            ("core.hooksPath", null_device()),
+            ("core.fsmonitor", "false"),
+            ("core.alternateRefsCommand", ""),
+            ("core.untrackedCache", "false"),
+            ("diff.external", ""),
+            ("diff.tool", ""),
+            ("merge.tool", ""),
+            ("filter.lfs.clean", ""),
+            ("filter.lfs.smudge", ""),
+            ("filter.lfs.process", ""),
+            ("submodule.recurse", "false"),
+            ("credential.helper", ""),
+        ];
+        command.env("GIT_CONFIG_COUNT", git_config_overrides.len().to_string());
+        for (index, (key, value)) in git_config_overrides.iter().enumerate() {
+            command
+                .env(format!("GIT_CONFIG_KEY_{index}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{index}"), value);
+        }
         command
             .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("GIT_OBJECT_DIRECTORY", self.objects)
+            .env("GIT_OBJECT_DIRECTORY", &self.objects)
             .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &self.alternate)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", null_device())
+            .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("GIT_TERMINAL_PROMPT", "0");
-        let output = command.output().map_err(|err| err.to_string())?;
+        let output = command
+            .output()
+            .map_err(|err| ToolRunError::Failed(err.to_string()))?;
         if !output.status.success() {
-            return Err(format!(
+            return Err(ToolRunError::Failed(format!(
                 "{}: {}",
                 output.status,
                 String::from_utf8_lossy(&output.stderr).trim()
-            ));
+            )));
         }
         Ok(output.stdout)
     }
+}
+
+fn run_tool_in_sandbox(
+    config: &SandboxConfig,
+    argv: &[String],
+    trunk: &str,
+    tool: &Path,
+    tree: &Path,
+    path: &str,
+    capture_output: bool,
+) -> std::result::Result<Vec<u8>, ToolRunError> {
+    let args = argv[1..]
+        .iter()
+        .map(|arg| {
+            if arg.starts_with("{tool}/") {
+                arg.clone()
+            } else {
+                arg.replace("{path}", path).replace("{trunk}", trunk)
+            }
+        })
+        .collect();
+    let check = TrunkCheckCommand {
+        spec: CandidateCheckSpec {
+            name: format!("derived:{path}"),
+            class: CheckClass::WholeTree,
+            fast: true,
+            requires_sandbox: true,
+        },
+        program: argv[0].clone(),
+        args,
+        checker_paths: Vec::new(),
+        timeout: Duration::from_secs(DEFAULT_CHECK_TIMEOUT_SECS),
+        sandbox: Some(config.clone()),
+    };
+    if capture_output {
+        let (outcome, _status, stdout) = run_check_in_sandbox_with_bounded_output(
+            config,
+            &check,
+            tool,
+            tree,
+            ScratchMode::DataOnly,
+            MAX_DERIVED_OUTPUT_BYTES,
+        );
+        match outcome.verdict {
+            CheckVerdict::Pass => stdout.ok_or_else(|| {
+                ToolRunError::Unsafe("sandbox generator completed without captured output".into())
+            }),
+            CheckVerdict::Fail => Err(ToolRunError::Failed(
+                outcome
+                    .diagnostic
+                    .unwrap_or_else(|| "sandbox generator failed".into()),
+            )),
+            CheckVerdict::NotEvaluated => {
+                let detail = outcome.diagnostic.unwrap_or_else(|| {
+                    format!("sandbox generator not evaluated: {:?}", outcome.reason)
+                });
+                if outcome.reason == Some(NotEvaluatedReason::SandboxUnavailable)
+                    || !outcome.ran_in_sandbox
+                {
+                    Err(ToolRunError::Unsafe(detail))
+                } else {
+                    Err(ToolRunError::Failed(detail))
+                }
+            }
+        }
+    } else {
+        let outcome = run_check_in_sandbox(config, &check, tool, tree);
+        match outcome.verdict {
+            CheckVerdict::Pass => Ok(Vec::new()),
+            CheckVerdict::Fail => Err(ToolRunError::Failed(
+                outcome
+                    .diagnostic
+                    .unwrap_or_else(|| "sandbox check failed".into()),
+            )),
+            CheckVerdict::NotEvaluated => {
+                let detail = outcome.diagnostic.unwrap_or_else(|| {
+                    format!("sandbox check not evaluated: {:?}", outcome.reason)
+                });
+                if outcome.reason == Some(NotEvaluatedReason::SandboxUnavailable)
+                    || !outcome.ran_in_sandbox
+                {
+                    Err(ToolRunError::Unsafe(detail))
+                } else {
+                    Err(ToolRunError::Failed(detail))
+                }
+            }
+        }
+    }
+}
+
+fn configured_tool_paths(config: &Config) -> Vec<String> {
+    let mut paths = BTreeSet::new();
+    for tools in config.tools.values() {
+        for argv in std::iter::once(&tools.check).chain(tools.generator.as_ref()) {
+            for arg in argv {
+                if let Some(relative) = arg.strip_prefix("{tool}/") {
+                    paths.insert(normalize_repo_path(relative));
+                }
+            }
+        }
+    }
+    paths.into_iter().collect()
+}
+
+fn normalize_repo_path(path: &str) -> String {
+    let normalized = path.trim().replace('\\', "/");
+    normalized
+        .strip_prefix("./")
+        .unwrap_or(&normalized)
+        .to_owned()
+}
+
+fn matches_any_tool_path(changed: &str, tool_paths: &[String]) -> bool {
+    tool_paths.iter().any(|pattern| {
+        if let Some(dir) = pattern.strip_suffix('/') {
+            changed == dir || changed.starts_with(pattern)
+        } else {
+            changed == pattern
+        }
+    })
 }
 
 pub(crate) fn host_program(program: &str) -> Option<PathBuf> {

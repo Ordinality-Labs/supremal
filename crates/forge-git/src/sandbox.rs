@@ -17,6 +17,7 @@ use crate::{NEXT_TEMP_ID, TrunkCheckCommand};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const CREATE_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_STDOUT_LIMIT_BYTES: u64 = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxRuntime {
@@ -318,6 +319,35 @@ pub fn run_check_in_sandbox_with_output(
     scratch: ScratchMode,
 ) -> (CandidateCheckOutcome, Option<u8>, Option<String>) {
     let mut status = None;
+    let mut stdout_bytes = None;
+    let result = run_check(
+        config,
+        check,
+        tool,
+        tree,
+        scratch,
+        &mut status,
+        Some(StdoutCapture {
+            slot: &mut stdout_bytes,
+            max_bytes: DEFAULT_STDOUT_LIMIT_BYTES,
+            require_utf8: true,
+        }),
+    );
+    let stdout = stdout_bytes.and_then(|bytes| String::from_utf8(bytes).ok());
+    (result, status, stdout)
+}
+
+/// Retain the process status and raw stdout bounded by `max_output_bytes`
+/// for derived-file generators whose output may exceed 4096 bytes.
+pub fn run_check_in_sandbox_with_bounded_output(
+    config: &SandboxConfig,
+    check: &TrunkCheckCommand,
+    tool: &Path,
+    tree: &Path,
+    scratch: ScratchMode,
+    max_output_bytes: u64,
+) -> (CandidateCheckOutcome, Option<u8>, Option<Vec<u8>>) {
+    let mut status = None;
     let mut stdout = None;
     let result = run_check(
         config,
@@ -326,9 +356,19 @@ pub fn run_check_in_sandbox_with_output(
         tree,
         scratch,
         &mut status,
-        Some(&mut stdout),
+        Some(StdoutCapture {
+            slot: &mut stdout,
+            max_bytes: max_output_bytes,
+            require_utf8: false,
+        }),
     );
     (result, status, stdout)
+}
+
+struct StdoutCapture<'a> {
+    slot: &'a mut Option<Vec<u8>>,
+    max_bytes: u64,
+    require_utf8: bool,
 }
 
 fn run_check(
@@ -338,7 +378,7 @@ fn run_check(
     tree: &Path,
     scratch: ScratchMode,
     status: &mut Option<u8>,
-    mut stdout: Option<&mut Option<String>>,
+    mut stdout: Option<StdoutCapture<'_>>,
 ) -> CandidateCheckOutcome {
     let unavailable = |diagnostic: &str| {
         outcome(
@@ -387,11 +427,11 @@ fn run_check(
         return unavailable("container creation returned no container ID");
     }
 
-    let result = run_created_container(&engine, id, check, status, stdout.as_deref_mut());
+    let result = run_created_container(&engine, id, check, status, stdout.as_mut());
     if engine.control(&["rm", "-f", id]).is_none() {
         *status = None;
         if let Some(captured) = stdout {
-            *captured = None;
+            *captured.slot = None;
         }
         return outcome(
             check,
@@ -411,7 +451,7 @@ fn run_created_container(
     id: &str,
     check: &TrunkCheckCommand,
     status: &mut Option<u8>,
-    stdout: Option<&mut Option<String>>,
+    stdout: Option<&mut StdoutCapture<'_>>,
 ) -> CandidateCheckOutcome {
     let started = Instant::now();
     let not_evaluated = |reason, ran_in_sandbox| {
@@ -425,16 +465,22 @@ fn run_created_container(
     };
     let mut attached_output = None;
     if let Some(captured) = stdout {
-        match run_cli(
+        match run_cli_bytes(
             engine.command().args(["start", "--attach", id]),
             check.timeout,
+            captured.max_bytes,
         ) {
             Err(CliError::Timeout) => return not_evaluated(NotEvaluatedReason::TimedOut, true),
             Err(CliError::Failed) => {
                 return not_evaluated(NotEvaluatedReason::SandboxUnavailable, false);
             }
             Err(CliError::Exit(_)) => {}
-            Ok(output) => attached_output = Some((captured, output)),
+            Ok(output) => {
+                if captured.require_utf8 && std::str::from_utf8(&output).is_err() {
+                    return not_evaluated(NotEvaluatedReason::SandboxUnavailable, false);
+                }
+                attached_output = Some((captured, output));
+            }
         }
     } else {
         match run_cli(engine.command().args(["start", id]), check.timeout) {
@@ -477,7 +523,7 @@ fn run_created_container(
         ("0", "false") => {
             *status = Some(0);
             if let Some((captured, output)) = attached_output {
-                *captured = Some(output);
+                *captured.slot = Some(output);
             }
             outcome(check, CheckVerdict::Pass, None, true, None)
         }
@@ -521,6 +567,15 @@ enum CliError {
 }
 
 fn run_cli(cmd: &mut Command, timeout: Duration) -> Result<String, CliError> {
+    let bytes = run_cli_bytes(cmd, timeout, DEFAULT_STDOUT_LIMIT_BYTES)?;
+    String::from_utf8(bytes).map_err(|_| CliError::Failed)
+}
+
+fn run_cli_bytes(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_bytes: u64,
+) -> Result<Vec<u8>, CliError> {
     let started = Instant::now();
     if timeout.is_zero() {
         return Err(CliError::Timeout);
@@ -535,7 +590,7 @@ fn run_cli(cmd: &mut Command, timeout: Duration) -> Result<String, CliError> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
-        let read = pipe.by_ref().take(4096).read_to_end(&mut bytes);
+        let read = pipe.by_ref().take(max_bytes).read_to_end(&mut bytes);
         let _ = std::io::copy(&mut pipe, &mut std::io::sink());
         let _ = tx.send(read.map(|_| bytes));
     });
@@ -548,14 +603,13 @@ fn run_cli(cmd: &mut Command, timeout: Duration) -> Result<String, CliError> {
         }
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
-                let bytes = rx
+                return rx
                     .recv_timeout(remaining)
                     .map_err(|err| match err {
                         mpsc::RecvTimeoutError::Timeout => CliError::Timeout,
                         mpsc::RecvTimeoutError::Disconnected => CliError::Failed,
                     })?
-                    .map_err(|_| CliError::Failed)?;
-                return String::from_utf8(bytes).map_err(|_| CliError::Failed);
+                    .map_err(|_| CliError::Failed);
             }
             Ok(Some(status)) => return Err(CliError::Exit(status)),
             Ok(None) => thread::park_timeout(remaining.min(Duration::from_millis(10))),
@@ -768,5 +822,15 @@ mod tests {
         let output = run_cli(&mut cmd, Duration::from_secs(5)).unwrap();
         assert_eq!(output.len(), 4096);
         assert!(output.bytes().all(|b| b == b'a'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cli_bytes_supports_larger_configured_bounds() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "head -c 8192 /dev/zero | tr '\\0' 'b'"]);
+        let output = run_cli_bytes(&mut cmd, Duration::from_secs(5), 6000).unwrap();
+        assert_eq!(output.len(), 6000);
+        assert!(output.iter().all(|b| *b == b'b'));
     }
 }

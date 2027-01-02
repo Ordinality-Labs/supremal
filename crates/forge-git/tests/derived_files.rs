@@ -8,8 +8,9 @@ use forge_core::batch_rehearsal::CandidateCheckSpec;
 use forge_core::check_class::CheckClass;
 use forge_core::derived::LooserCap;
 use forge_core::refresh::{RefreshAvoided, RefreshContext};
-use forge_git::derived::{DerivedMergeError, DerivedPatch};
+use forge_git::derived::{DerivedMergeError, DerivedPatch, DerivedToolPolicy};
 use forge_git::refresh::RefreshPreparation;
+use forge_git::sandbox::{SandboxConfig, SandboxLimits, SandboxRuntime};
 use forge_git::{ManagedMirror, TrunkCheckCommand};
 use serde_json::{Value, json};
 
@@ -346,7 +347,7 @@ fn ratchet_rendering_omits_zero_allowances() {
 }
 
 #[test]
-fn generator_and_check_use_trusted_trunk_not_the_candidate() {
+fn generator_and_check_use_trusted_trunk_config_not_the_candidate() {
     let repo = Repo::new();
     repo.write("counts.json", r#"{"total": 1}"#);
     repo.write("data.txt", "first\n");
@@ -364,7 +365,6 @@ print(json.dumps({"total": len((tree / "data.txt").read_text().splitlines())}))
 import json, pathlib, sys
 tree = pathlib.Path(sys.argv[1])
 assert json.loads((tree / sys.argv[2]).read_text()) == {"total": 2}
-assert "candidate script" in (tree / "generate.py").read_text()
 "#,
     );
     repo.config("counts.json", "regenerate", None, Some("generate.py"));
@@ -372,8 +372,6 @@ assert "candidate script" in (tree / "generate.py").read_text()
     repo.git(&["switch", "-c", "change"]);
     repo.write("data.txt", "first\nsecond\n");
     repo.write("counts.json", r#"{"total": 3}"#);
-    repo.write("generate.py", "raise RuntimeError('candidate script')\n");
-    repo.write("check.py", "raise RuntimeError('candidate check')\n");
     repo.write(CONFIG, r#"{"derived_files": []}"#);
     repo.commit("change");
 
@@ -386,6 +384,270 @@ assert "candidate script" in (tree / "generate.py").read_text()
     let result: Value =
         serde_json::from_slice(&fs::read(repo.source.join("counts.json")).unwrap()).unwrap();
     assert_eq!(result, json!({"total": 2}));
+}
+
+#[test]
+fn candidate_modifying_configured_tool_paths_is_refused() {
+    for edited_tool in ["generate.py", "check.py"] {
+        let repo = Repo::new();
+        let marker = repo.root.join(format!("ran-{edited_tool}"));
+        let write_marker = format!(
+            "import pathlib\npathlib.Path({:?}).write_text('ran')\nprint('{{\"total\": 2}}')\n",
+            marker.to_string_lossy()
+        );
+        repo.write("counts.json", r#"{"total": 1}"#);
+        repo.write("data.txt", "first\n");
+        repo.write("generate.py", &write_marker);
+        repo.write("check.py", &write_marker);
+        repo.config("counts.json", "regenerate", None, Some("generate.py"));
+        repo.commit("trunk");
+        repo.git(&["switch", "-c", "change"]);
+        repo.write("data.txt", "first\nsecond\n");
+        repo.write("counts.json", r#"{"total": 2}"#);
+        repo.write(edited_tool, "raise RuntimeError('candidate tool edit')\n");
+        repo.commit("change");
+
+        let mirror = repo.mirror();
+        let error = mirror
+            .resolve_derived_files("main", &["change"])
+            .unwrap_err();
+        assert!(
+            matches!(error, DerivedMergeError::UnsafeCandidate { detail } if detail.contains(edited_tool)),
+            "expected UnsafeCandidate mentioning {edited_tool}"
+        );
+        assert!(
+            !marker.exists(),
+            "tool must not execute when candidate edits {edited_tool}"
+        );
+    }
+}
+
+#[test]
+fn materialized_trees_have_no_git_metadata_and_host_fallback_disables_git_hooks() {
+    let repo = Repo::new();
+    repo.write("counts.json", r#"{"total": 1}"#);
+    repo.write(
+        "check.py",
+        r#"
+import os, pathlib, sys
+tool = pathlib.Path.cwd()
+tree = pathlib.Path(sys.argv[1])
+assert not (tool / ".git").exists() and not (tool / ".git").is_symlink(), "trusted has .git"
+assert not (tree / ".git").exists() and not (tree / ".git").is_symlink(), "candidate has .git"
+count = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
+overrides = {
+    os.environ[f"GIT_CONFIG_KEY_{i}"]: os.environ[f"GIT_CONFIG_VALUE_{i}"]
+    for i in range(count)
+}
+assert "core.hooksPath" in overrides, overrides
+assert overrides.get("core.fsmonitor") == "false", overrides
+assert overrides.get("filter.lfs.clean") == "", overrides
+assert overrides.get("filter.lfs.smudge") == "", overrides
+assert overrides.get("filter.lfs.process") == "", overrides
+assert os.environ.get("GIT_ATTR_NOSYSTEM") == "1"
+assert "GIT_ATTR_SOURCE" not in os.environ
+"#,
+    );
+    repo.config("counts.json", "add_differences", None, None);
+    repo.commit("trunk");
+    repo.git(&["switch", "-c", "change"]);
+    repo.write("counts.json", r#"{"total": 2}"#);
+    repo.commit("change");
+
+    let mirror = repo.mirror();
+    let patch = mirror
+        .resolve_derived_files("main", &["change"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(patch.paths, ["counts.json"]);
+    assert_eq!(mirror.worktrees_dir().read_dir().unwrap().count(), 0);
+    assert_eq!(mirror.scratch_dir().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn mutation_of_trusted_tree_by_generator_or_check_is_rejected() {
+    // Case 1: check script writes an untracked file into trusted tree (cwd)
+    {
+        let repo = Repo::new();
+        repo.write("counts.json", r#"{"total": 1}"#);
+        repo.write(
+            "check.py",
+            "import pathlib\n(pathlib.Path.cwd() / 'injected.txt').write_text('oops')\n",
+        );
+        repo.config("counts.json", "add_differences", None, None);
+        repo.commit("trunk");
+        repo.git(&["switch", "-c", "change"]);
+        repo.write("counts.json", r#"{"total": 2}"#);
+        repo.commit("change");
+
+        let error = repo
+            .mirror()
+            .resolve_derived_files("main", &["change"])
+            .unwrap_err();
+        assert!(
+            matches!(error, DerivedMergeError::UnsafeCandidate { detail } if detail.contains("modified the trusted tree")),
+            "expected trusted tree mutation error"
+        );
+    }
+
+    // Case 2: generator modifies an existing file in trusted tree
+    {
+        let repo = Repo::new();
+        repo.write("counts.json", r#"{"total": 1}"#);
+        repo.write("data.txt", "first\n");
+        repo.write(
+            "generate.py",
+            "import pathlib\n(pathlib.Path.cwd() / 'data.txt').write_text('tampered')\nprint('{\"total\": 2}')\n",
+        );
+        repo.write("check.py", "pass\n");
+        repo.config("counts.json", "regenerate", None, Some("generate.py"));
+        repo.commit("trunk");
+        repo.git(&["switch", "-c", "change"]);
+        repo.write("data.txt", "first\nsecond\n");
+        repo.write("counts.json", r#"{"total": 2}"#);
+        repo.commit("change");
+
+        let error = repo
+            .mirror()
+            .resolve_derived_files("main", &["change"])
+            .unwrap_err();
+        assert!(
+            matches!(error, DerivedMergeError::UnsafeCandidate { detail } if detail.contains("modified the trusted tree")),
+            "expected trusted tree mutation error"
+        );
+    }
+}
+
+#[test]
+fn sandbox_required_fails_closed_without_executing_on_host() {
+    let repo = Repo::new();
+    let marker = repo.root.join("host-tool-ran");
+    let script = format!(
+        "import pathlib\npathlib.Path({:?}).write_text('ran')\nprint('{{\"total\": 2}}')\n",
+        marker.to_string_lossy()
+    );
+    repo.write("counts.json", r#"{"total": 1}"#);
+    repo.write("data.txt", "first\n");
+    repo.write("generate.py", &script);
+    repo.write("check.py", &script);
+    repo.config("counts.json", "regenerate", None, Some("generate.py"));
+    repo.commit("trunk");
+    repo.git(&["switch", "-c", "change"]);
+    repo.write("data.txt", "first\nsecond\n");
+    repo.write("counts.json", r#"{"total": 2}"#);
+    let head = repo.commit("change");
+    repo.git(&["switch", "main"]);
+    repo.write("counts.json", r#"{"total": 3}"#);
+    let trunk = repo.commit("trunk-advance");
+
+    let mirror = repo.mirror();
+    let disabled_sandbox = SandboxConfig {
+        runtime: SandboxRuntime::Disabled,
+        image: String::from("unused"),
+        limits: SandboxLimits {
+            memory_bytes: 64 * 1024 * 1024,
+            disk_bytes: 1024 * 1024,
+            processes: 16,
+        },
+    };
+
+    for policy in [
+        DerivedToolPolicy::SandboxRequired(None),
+        DerivedToolPolicy::SandboxRequired(Some(disabled_sandbox.clone())),
+        DerivedToolPolicy::AllowHostFallback(Some(disabled_sandbox.clone())),
+    ] {
+        let error = mirror
+            .resolve_derived_files_with_policy("main", &["change"], &policy)
+            .unwrap_err();
+        assert!(
+            matches!(error, DerivedMergeError::UnsafeCandidate { .. }),
+            "expected UnsafeCandidate for {policy:?}, got {error:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "host tool must not run when sandbox is required/configured"
+        );
+    }
+
+    // Verify prepare_refresh propagates sandbox requirement from checks.
+    let mut sandboxed_check = refresh_check(vec![
+        "{tool}/check.py".into(),
+        "{tree}".into(),
+        "counts.json".into(),
+    ]);
+    sandboxed_check.spec.requires_sandbox = true;
+    sandboxed_check.sandbox = Some(disabled_sandbox);
+    let refresh_err = mirror
+        .prepare_refresh(&trunk, &head, NEAR, &[sandboxed_check])
+        .unwrap_err();
+    assert!(
+        matches!(refresh_err, DerivedMergeError::UnsafeCandidate { .. }),
+        "expected prepare_refresh to fail closed with UnsafeCandidate, got {refresh_err:?}"
+    );
+    assert!(!marker.exists());
+}
+
+#[test]
+fn merge_tree_pins_gitattributes_to_trusted_trunk() {
+    // Trunk marks notes.txt as binary; candidate tries to switch it to merge=union.
+    // Because GIT_ATTR_SOURCE is pinned to trunk, merge-tree must still treat notes.txt
+    // as binary and refuse the unconfigured conflict.
+    let repo = Repo::new();
+    repo.write(".gitattributes", "notes.txt binary\n");
+    repo.write("notes.txt", "line1\nline2\nline3\n");
+    repo.write("counts.json", r#"{"total": 1}"#);
+    repo.write("check.py", "pass\n");
+    repo.config("counts.json", "add_differences", None, None);
+    repo.commit("trunk");
+
+    repo.git(&["switch", "-c", "left"]);
+    repo.write(".gitattributes", "notes.txt merge=union\n");
+    repo.write("notes.txt", "left\nline2\nline3\n");
+    repo.write("counts.json", r#"{"total": 2}"#);
+    repo.commit("left");
+
+    repo.git(&["switch", "-c", "right", "main"]);
+    repo.write("notes.txt", "line1\nline2\nright\n");
+    repo.write("counts.json", r#"{"total": 3}"#);
+    repo.commit("right");
+
+    let mirror = repo.mirror();
+    let error = mirror
+        .resolve_derived_files("main", &["left", "right"])
+        .unwrap_err();
+    assert!(
+        matches!(error, DerivedMergeError::UnconfiguredConflict { ref path } if path == "notes.txt"),
+        "expected pinned trunk binary attribute to force UnconfiguredConflict on notes.txt, got {error:?}"
+    );
+
+    // Conversely, when trunk specifies merge=union and a candidate deletes .gitattributes,
+    // pinning GIT_ATTR_SOURCE to trunk preserves union merge on notes.txt.
+    let union_repo = Repo::new();
+    union_repo.write(".gitattributes", "notes.txt merge=union\n");
+    union_repo.write("notes.txt", "base\n");
+    union_repo.write("counts.json", r#"{"total": 1}"#);
+    union_repo.write("check.py", "pass\n");
+    union_repo.config("counts.json", "add_differences", None, None);
+    union_repo.commit("trunk");
+
+    union_repo.git(&["switch", "-c", "left"]);
+    union_repo.write(".gitattributes", "notes.txt binary\n");
+    union_repo.write("notes.txt", "left\n");
+    union_repo.write("counts.json", r#"{"total": 2}"#);
+    union_repo.commit("left");
+
+    union_repo.git(&["switch", "-c", "right", "main"]);
+    union_repo.write("notes.txt", "right\n");
+    union_repo.write("counts.json", r#"{"total": 3}"#);
+    union_repo.commit("right");
+
+    let patch = union_repo
+        .mirror()
+        .resolve_derived_files("main", &["left", "right"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(patch.paths, ["counts.json"]);
+    assert!(String::from_utf8_lossy(&patch.patch).contains("\"total\": 4"));
 }
 
 #[test]
