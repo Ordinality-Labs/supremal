@@ -430,6 +430,32 @@ fn next_reports_cached_evidence_age_and_clamps_future_timestamps() {
             .unwrap();
     }
 
+    let text = String::from_utf8(
+        repo.run(
+            "next",
+            &["--head", "first", "--head", "second", "--db", db_str],
+            0,
+        )
+        .stdout,
+    )
+    .unwrap();
+    let first_line = text
+        .lines()
+        .find(|line| line.starts_with("first: "))
+        .expect("first line in sup next text output");
+    assert!(
+        first_line.contains("evidence age: 5s") || first_line.contains("evidence age: 6s"),
+        "expected cached evidence age on first line, got: {first_line}"
+    );
+    let second_line = text
+        .lines()
+        .find(|line| line.starts_with("second: "))
+        .expect("second line in sup next text output");
+    assert!(
+        second_line.contains("evidence age: 0ms"),
+        "expected clamped 0ms evidence age on second line, got: {second_line}"
+    );
+
     let data = json(
         &repo.run(
             "next",
@@ -442,6 +468,120 @@ fn next_reports_cached_evidence_age_and_clamps_future_timestamps() {
         true,
     );
     assert_eq!(data["items"][1]["evidence_age_ms"], 0);
+}
+
+#[test]
+fn next_skipped_heads_emit_null_json_age_and_unknown_text_age() {
+    let repo = Repo::new();
+    repo.branch("first", "first\n");
+    repo.branch("second", "second\n");
+
+    // Uncached run with --max-heads 1: first is rehearsed (0ms), second is skipped (null/unknown).
+    let uncached_json = json(
+        &repo.run(
+            "next",
+            &[
+                "--head",
+                "first",
+                "--head",
+                "second",
+                "--max-heads",
+                "1",
+                "--json",
+            ],
+            2,
+        ),
+        "next",
+        false,
+    );
+    assert_eq!(uncached_json["items"][0]["change"], "first");
+    assert_eq!(uncached_json["items"][0]["evidence_age_ms"], 0);
+    assert_eq!(uncached_json["items"][1]["change"], "second");
+    assert_eq!(
+        uncached_json["items"][1]["evidence_age_ms"],
+        serde_json::Value::Null
+    );
+
+    let uncached_text = String::from_utf8(
+        repo.run(
+            "next",
+            &["--head", "first", "--head", "second", "--max-heads", "1"],
+            2,
+        )
+        .stdout,
+    )
+    .unwrap();
+    let first_line = uncached_text
+        .lines()
+        .find(|line| line.starts_with("first: "))
+        .expect("first line in uncached text output");
+    assert!(
+        first_line.contains("evidence age: 0ms"),
+        "expected 0ms evidence age for rehearsed head, got: {first_line}"
+    );
+    let second_line = uncached_text
+        .lines()
+        .find(|line| line.starts_with("second: "))
+        .expect("second line in uncached text output");
+    assert!(
+        second_line.contains("evidence age: unknown"),
+        "expected unknown evidence age for skipped head, got: {second_line}"
+    );
+
+    // Cached run with --max-heads 1: first has integer age, second has null/unknown.
+    let db = repo.0.join("skipped-cache.db");
+    let db_str = db.to_str().unwrap();
+    let cached_json = json(
+        &repo.run(
+            "next",
+            &[
+                "--head",
+                "first",
+                "--head",
+                "second",
+                "--max-heads",
+                "1",
+                "--db",
+                db_str,
+                "--json",
+            ],
+            2,
+        ),
+        "next",
+        false,
+    );
+    assert!(cached_json["items"][0]["evidence_age_ms"].is_u64());
+    assert_eq!(
+        cached_json["items"][1]["evidence_age_ms"],
+        serde_json::Value::Null
+    );
+
+    let cached_text = String::from_utf8(
+        repo.run(
+            "next",
+            &[
+                "--head",
+                "first",
+                "--head",
+                "second",
+                "--max-heads",
+                "1",
+                "--db",
+                db_str,
+            ],
+            2,
+        )
+        .stdout,
+    )
+    .unwrap();
+    let cached_second = cached_text
+        .lines()
+        .find(|line| line.starts_with("second: "))
+        .expect("second line in cached text output");
+    assert!(
+        cached_second.contains("evidence age: unknown"),
+        "expected unknown evidence age for skipped cached head, got: {cached_second}"
+    );
 }
 
 fn python_bin() -> &'static str {
