@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use forge_connect::{
     BatchOutcome, CheckEntry, DEFAULT_MERGIFY_API_VERSION, FetchOutcome, MERGIFY_CHECK_NAME,
     MergifyConnector, MergifyHttpTransport, QueueAttemptRecord, TransportError,
-    classify_batch_jobs, parse_attempt_from_check, parse_batch_members_and_stack,
-    parse_live_status_json, summarize_dequeue_reasons,
+    classify_batch_jobs, failing_negative_full_ci_gates, parse_attempt_from_check,
+    parse_batch_members_and_stack, parse_live_status_json, summarize_dequeue_reasons,
 };
 use serde_json::Value;
 
@@ -221,4 +221,57 @@ fn recorded_window_reference_has_941_batches_and_659_failed() {
         serde_json::from_str(&fixture("ordinality-2026-12-28", "expected.json")).unwrap();
     assert_eq!(expected["queue"]["batches"].as_u64(), Some(941));
     assert_eq!(expected["queue"]["failed"].as_u64(), Some(659));
+}
+
+#[test]
+fn live_status_parses_multi_lane_routing_and_batch_size_specs() {
+    let raw = serde_json::json!({
+        "paused": false,
+        "batches": [
+            {
+                "id": "batch-core",
+                "queue_name": "core-solo",
+                "pull_requests": [{"number": 7001}],
+                "status": {"code": "running"}
+            },
+            {
+                "id": "batch-default",
+                "queue_name": "default",
+                "pull_requests": [{"number": 7002}, {"number": 7003}],
+                "status": {"code": "running"}
+            }
+        ]
+    });
+    let status = parse_live_status_json(&raw.to_string(), DEFAULT_MERGIFY_API_VERSION).unwrap();
+    assert_eq!(status.batches.len(), 2);
+    assert_eq!(status.batches[0].lane.as_deref(), Some("core-solo"));
+    assert_eq!(status.batches[1].lane.as_deref(), Some("default"));
+    assert_eq!(status.lanes.len(), 2);
+    let core_solo = status.lanes.iter().find(|l| l.name == "core-solo").unwrap();
+    assert_eq!(core_solo.min_batch_size, Some(1));
+    assert_eq!(core_solo.max_batch_size, Some(1));
+    let default_lane = status.lanes.iter().find(|l| l.name == "default").unwrap();
+    assert_eq!(default_lane.min_batch_size, Some(1));
+    assert_eq!(default_lane.max_batch_size, Some(6));
+}
+
+#[test]
+fn negative_full_ci_gate_failures_disqualify_batch() {
+    let check = |name: &str, conclusion: &str| CheckEntry {
+        name: name.to_owned(),
+        title: None,
+        status: Some("COMPLETED".to_owned()),
+        conclusion: Some(conclusion.to_owned()),
+        started_at: None,
+        completed_at: None,
+    };
+    let checks = vec![
+        check("check (linux)", "SUCCESS"),
+        check("full-ci / check (linux)", "FAILURE"),
+    ];
+    let neg = failing_negative_full_ci_gates(&checks);
+    assert_eq!(neg, vec!["full-ci / check (linux)"]);
+    let (_ran, failed, _skipped, outcome) = classify_batch_jobs(&checks);
+    assert!(failed.contains(&"full-ci / check (linux)".to_owned()));
+    assert_eq!(outcome, BatchOutcome::Failed);
 }

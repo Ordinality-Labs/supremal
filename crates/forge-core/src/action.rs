@@ -31,7 +31,8 @@ named_enum! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ActionKind {
         Read => "read", Compute => "compute", Rehearse => "rehearse",
-        AddLabel => "add_label", Comment => "comment", PauseQueue => "pause_queue",
+        AddLabel => "add_label", RemoveLabel => "remove_label", Comment => "comment",
+        PauseQueue => "pause_queue", RequeuePullRequest => "requeue_pull_request",
         ReplyReview => "reply_review", ResolveThread => "resolve_thread",
         ApproveReview => "approve_review", RequestChanges => "request_changes",
         ResumeQueue => "resume_queue", ChangePriority => "change_priority", RerunJob => "rerun_job",
@@ -47,6 +48,7 @@ impl ActionKind {
         match self {
             Self::Read | Self::Compute | Self::Rehearse => ActionClass::A0,
             Self::AddLabel
+            | Self::RemoveLabel
             | Self::Comment
             | Self::ReplyReview
             | Self::ResolveThread
@@ -54,6 +56,7 @@ impl ActionKind {
             | Self::RequestChanges
             | Self::PauseQueue
             | Self::ResumeQueue
+            | Self::RequeuePullRequest
             | Self::ChangePriority
             | Self::RerunJob
             | Self::DispatchJob

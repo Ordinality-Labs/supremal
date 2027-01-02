@@ -123,6 +123,17 @@
         }
       }
     },
+    "/api/v1/queue/reconcile": {
+      "post": {
+        "operationId": "reconcileQueue",
+        "description": "Runs grant-scoped QueueController reconciliation for trunk-fix labeling/cleanup, pause/resume ownership, and stranded dequeued PR requeueing.",
+        "requestBody": { "required": false, "content": { "application/json": { "schema": { "type": "object" } } } },
+        "responses": {
+          "200": { "$ref": "#/components/responses/Envelope" },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/api/v1/events": {
       "get": {
         "operationId": "events",
@@ -222,13 +233,15 @@
       "ActionRequest": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["kind", "repository", "subject", "expected_revision", "label"],
+        "required": ["kind", "repository", "expected_revision"],
         "properties": {
-          "kind": { "const": "add_label" },
+          "kind": { "type": "string", "enum": ["add_label", "remove_label", "requeue_pull_request", "pause_queue", "resume_queue"] },
           "repository": { "type": "string", "example": "owner/repo" },
-          "subject": { "type": "string", "pattern": "^(issue|pull)/[1-9][0-9]*$" },
-          "expected_revision": { "type": "string", "description": "PR head SHA or issue updated_at value" },
+          "subject": { "type": "string", "pattern": "^((issue|pull)/[1-9][0-9]*|queue)$" },
+          "expected_revision": { "type": "string", "description": "PR head SHA, issue updated_at value, or queue state revision" },
           "label": { "type": "string", "minLength": 1 },
+          "command": { "type": "string", "minLength": 1, "description": "Queue command for requeue_pull_request (defaults to @mergifyio queue)" },
+          "reason": { "type": "string", "minLength": 1, "description": "Incident reason for pause_queue" },
           "grant_id": { "type": ["string", "null"], "description": "Matching locally issued grant; no grant means the action is refused" }
         }
       }

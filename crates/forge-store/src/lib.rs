@@ -43,7 +43,10 @@ pub use error::StoreError;
 pub use filesystem::FilesystemFileStore;
 pub use git_data::BareGitDataStore;
 pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
-pub use queue_pauses::{PersistedQueuePause, QueuePauseUpdate, queue_pause_warnings};
+pub use queue_pauses::{
+    PersistedQueuePause, PersistedRequeueAttempt, PersistedTrunkFixLabel, QueuePauseUpdate,
+    queue_pause_warnings,
+};
 pub use records::{
     ActionLogEntry, ActionRecord, DerivedRecord, GrantRecord, NewAction, NewActionLogEntry,
     Observation, ObservationInput, RateBudgetRecord, RecordKind, ViewMeta, sha256_hex,

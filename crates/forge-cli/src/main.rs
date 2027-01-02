@@ -15,6 +15,7 @@ mod fixture;
 mod mirror;
 mod packet;
 mod profile;
+mod queue;
 mod refresh;
 mod rehearsal;
 mod rehearse;
@@ -64,6 +65,7 @@ fn main() -> ExitCode {
         "fixture" => return fixture::run(&args[1..]),
         "mirror" => return mirror::run(&args[1..]),
         "profile" => return profile::run(&args[1..]),
+        "queue" => return queue::run(&args[1..]),
         "stop" => return stop::run(&args[1..]),
         "resume" => return stop::resume(&args[1..]),
         "result" => return result::run(&args[1..]),

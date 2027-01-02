@@ -615,9 +615,13 @@ fn read_pipe(pipe: Option<impl Read>) -> impl FnOnce() -> Result<Vec<u8>, Transp
     }
 }
 
-/// Write access for the repair label is separate from the read connector.
+/// Write access for queue recovery actions (labels and requeue comments) is separate from the read connector.
 pub trait GitHubPrLabelTransport {
     fn account(&self) -> String;
+
+    fn is_github_actions_bot(&self) -> bool {
+        forge_core::queue_control::is_github_actions_bot_identity(&self.account())
+    }
 
     fn authorize_for_store(
         &self,
@@ -634,6 +638,30 @@ pub trait GitHubPrLabelTransport {
         label: &str,
         dispatch: Dispatch<'_>,
     ) -> Result<(), TransportError>;
+
+    fn remove_label(
+        &mut self,
+        _repository: &str,
+        _pull_request: u64,
+        _label: &str,
+        _dispatch: Dispatch<'_>,
+    ) -> Result<(), TransportError> {
+        Err(TransportError::Failed(
+            "remove_label is not supported by this transport".to_owned(),
+        ))
+    }
+
+    fn requeue_pull_request(
+        &mut self,
+        _repository: &str,
+        _pull_request: u64,
+        _command: &str,
+        _dispatch: Dispatch<'_>,
+    ) -> Result<(), TransportError> {
+        Err(TransportError::Failed(
+            "requeue_pull_request is not supported by this transport".to_owned(),
+        ))
+    }
 }
 
 impl GitHubPrLabelTransport for GhCliTransport {
@@ -683,6 +711,93 @@ impl GitHubPrLabelTransport for GhCliTransport {
         if !status.success() {
             return Err(TransportError::Failed(
                 "GitHub did not confirm the repair label".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn remove_label(
+        &mut self,
+        repository: &str,
+        pull_request: u64,
+        label: &str,
+        dispatch: Dispatch<'_>,
+    ) -> Result<(), TransportError> {
+        self.require_repository(repository)?;
+        self.verify_login()?;
+        let mut command = self.command(&[])?;
+        command
+            .args([
+                "api",
+                "--hostname",
+                self.account.instance(),
+                "--method",
+                "DELETE",
+                &format!("repos/{repository}/issues/{pull_request}/labels/{label}"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = dispatch.start(|| {
+            command.spawn().map_err(|_| {
+                TransportError::Offline("could not invoke gh to remove the repair label".to_owned())
+            })
+        })?;
+        let (status, _) = dispatch.wait_for_child(child)?;
+        if !status.success() {
+            return Err(TransportError::Failed(
+                "GitHub did not confirm removing the repair label".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn requeue_pull_request(
+        &mut self,
+        repository: &str,
+        pull_request: u64,
+        requeue_command: &str,
+        dispatch: Dispatch<'_>,
+    ) -> Result<(), TransportError> {
+        if self.is_github_actions_bot() {
+            return Err(TransportError::Failed(
+                "requeue commands require a non-github-actions[bot] account".to_owned(),
+            ));
+        }
+        self.require_repository(repository)?;
+        let user = self.api("user")?;
+        if user["login"]
+            .as_str()
+            .is_some_and(forge_core::queue_control::is_github_actions_bot_identity)
+        {
+            return Err(TransportError::Failed(
+                "requeue commands require a non-github-actions[bot] account".to_owned(),
+            ));
+        }
+        let mut command = self.command(&[])?;
+        command
+            .args([
+                "api",
+                "--hostname",
+                self.account.instance(),
+                "--method",
+                "POST",
+                &format!("repos/{repository}/issues/{pull_request}/comments"),
+                "--raw-field",
+                &format!("body={requeue_command}"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = dispatch.start(|| {
+            command.spawn().map_err(|_| {
+                TransportError::Offline("could not invoke gh to post requeue command".to_owned())
+            })
+        })?;
+        let (status, _) = dispatch.wait_for_child(child)?;
+        if !status.success() {
+            return Err(TransportError::Failed(
+                "GitHub did not confirm the requeue comment".to_owned(),
             ));
         }
         Ok(())

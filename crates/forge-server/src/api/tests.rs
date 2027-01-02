@@ -740,6 +740,7 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
                 },
                 Box::new(Mock(Arc::clone(&sends))),
             )),
+            None,
         )
         .unwrap()
     };
@@ -890,4 +891,211 @@ fn claims_endpoint_reads_readonly_and_writer_locked_databases() {
             }
         }
     }
+}
+
+#[test]
+fn actions_endpoint_accepts_all_queue_and_label_kinds_with_idempotency_and_bot_guard() {
+    let db = Database::new();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    forge_connect::action::ActionPipeline::new(&mut store, &Mock(Arc::clone(&sends)))
+        .create_grant(
+            &Grant {
+                id: "grant-all".into(),
+                actor: "bot".into(),
+                repository: "org/repo".into(),
+                max_class: ActionClass::A1,
+                kinds: vec![
+                    ActionKind::AddLabel,
+                    ActionKind::RemoveLabel,
+                    ActionKind::RequeuePullRequest,
+                    ActionKind::PauseQueue,
+                    ActionKind::ResumeQueue,
+                ],
+                expires_at_ms: i64::MAX,
+                rate_limit_count: 20,
+                rate_limit_window_ms: 60_000,
+                issued_by: "alice".into(),
+                issued_by_role: ActorRole::Human,
+            },
+            claims::now_ms(),
+        )
+        .unwrap();
+    drop(store);
+
+    let server = Server::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        Some(actions::Actions::new(
+            ActionIdentity {
+                actor: "bot".into(),
+                account: "maintainer".into(),
+            },
+            Box::new(Mock(Arc::clone(&sends))),
+        )),
+        None,
+    )
+    .unwrap();
+
+    let post = |server: &Server, key: &str, body: &Value| {
+        let body = body.to_string();
+        request(
+            server,
+            &format!(
+                "{}Idempotency-Key: {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                head(server, "POST", "/api/v1/actions"),
+                body.len()
+            ),
+        )
+    };
+
+    for (key, body) in [
+        (
+            "k-add",
+            json!({"kind":"add_label","repository":"org/repo","subject":"pull/10","expected_revision":"head","label":"trunk-fix","grant_id":"grant-all"}),
+        ),
+        (
+            "k-rm",
+            json!({"kind":"remove_label","repository":"org/repo","subject":"pull/10","expected_revision":"head","label":"trunk-fix","grant_id":"grant-all"}),
+        ),
+        (
+            "k-requeue",
+            json!({"kind":"requeue_pull_request","repository":"org/repo","subject":"pull/10","expected_revision":"head","grant_id":"grant-all"}),
+        ),
+        (
+            "k-pause",
+            json!({"kind":"pause_queue","repository":"org/repo","expected_revision":"head","reason":"trunk broken","grant_id":"grant-all"}),
+        ),
+        (
+            "k-resume",
+            json!({"kind":"resume_queue","repository":"org/repo","expected_revision":"head","grant_id":"grant-all"}),
+        ),
+    ] {
+        let resp = post(&server, key, &body);
+        assert_eq!(resp.0, 200, "{key}: {}", resp.2);
+    }
+    assert_eq!(sends.load(Ordering::Relaxed), 5);
+    // Reusing key with different kind returns 409 idempotency_conflict.
+    let conflict = post(
+        &server,
+        "k-add",
+        &json!({"kind":"remove_label","repository":"org/repo","subject":"pull/10","expected_revision":"head","label":"trunk-fix","grant_id":"grant-all"}),
+    );
+    assert_eq!(conflict.0, 409);
+    server.shutdown().unwrap();
+
+    // Requeue must refuse github-actions[bot] identity.
+    let bot_server = Server::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        Some(actions::Actions::new(
+            ActionIdentity {
+                actor: "github-actions[bot]".into(),
+                account: "github-actions[bot]".into(),
+            },
+            Box::new(Mock(Arc::clone(&sends))),
+        )),
+        None,
+    )
+    .unwrap();
+    let refused = post(
+        &bot_server,
+        "k-bot-requeue",
+        &json!({"kind":"requeue_pull_request","repository":"org/repo","subject":"pull/10","expected_revision":"sha1","grant_id":"grant-all"}),
+    );
+    assert_eq!(refused.0, 403, "{}", refused.2);
+}
+
+#[test]
+fn queue_reconcile_endpoint_and_schedule_driver_run_queue_controller() {
+    struct MockDriver(Arc<AtomicUsize>);
+    impl QueueReconcileDriver for MockDriver {
+        fn reconcile_http(
+            &self,
+            _store: &mut SqliteStore,
+            observation: forge_connect::queue_control::QueueObservation<'_>,
+            _grant_id: Option<&str>,
+            _policy: forge_core::queue_control::QueuePolicy,
+        ) -> std::result::Result<Vec<Value>, forge_connect::queue_control::QueueControlError>
+        {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![json!({
+                "status": "applied",
+                "kind": "add_label",
+                "repository": observation.repository,
+            })])
+        }
+
+        fn reconcile_scheduled(&self, _db: &Path, _now_ms: i64) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let db = Database::new();
+    // Seed a Supremal-owned trunk-fix label in SQLite so dry-run green-trunk cleanup detects it.
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    store
+        .record_trunk_fix_label("org/repo", 77, "sha77", 1_000)
+        .unwrap();
+    drop(store);
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server = Server::bind_with_queue_schedule(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        None,
+        QueueSchedule::new(
+            Duration::from_millis(50),
+            Box::new(MockDriver(Arc::clone(&hits))),
+        ),
+    )
+    .unwrap();
+
+    // Dry-run POST recommends removing Supremal-owned label on passing trunk.
+    let dry_body = json!({
+        "repository": "org/repo",
+        "actor": "forge",
+        "now_ms": 2_000,
+        "incident": "passing",
+        "dry_run": true,
+        "trunk_fix_candidates": [
+            {
+                "pull_request": 77,
+                "head_sha": "sha77",
+                "has_trunk_fix_label": true
+            }
+        ]
+    })
+    .to_string();
+    let (status, _, body) = request(
+        &server,
+        &format!(
+            "{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{dry_body}",
+            head(&server, "POST", "/api/v1/queue/reconcile"),
+            dry_body.len()
+        ),
+    );
+    assert_eq!(status, 200, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["data"]["outcomes"][0]["status"], "recommended");
+    assert_eq!(parsed["data"]["outcomes"][0]["kind"], "remove_label");
+    assert_eq!(parsed["data"]["outcomes"][0]["pull_request"], 77);
+
+    // Live POST invokes QueueReconcileDriver.
+    let live_body = json!({
+        "repository": "org/repo",
+        "incident": "passing",
+        "dry_run": false
+    })
+    .to_string();
+    let (status, _, body) = request(
+        &server,
+        &format!(
+            "{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{live_body}",
+            head(&server, "POST", "/api/v1/queue/reconcile"),
+            live_body.len()
+        ),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(hits.load(Ordering::Relaxed) >= 1);
 }

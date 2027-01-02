@@ -9,8 +9,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = QUEUE_RECOVERY_SCHEMA_VERSION;
 
+pub(crate) const QUEUE_RECOVERY_SCHEMA_VERSION: u32 = 25;
 pub(crate) const CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
@@ -714,6 +715,30 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             tx.commit()
         }
         CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION => migrate_claim_targets(conn),
+        QUEUE_RECOVERY_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS queue_trunk_fix_labels (
+                    repository TEXT NOT NULL COLLATE NOCASE,
+                    pull_request INTEGER NOT NULL,
+                    head_sha TEXT NOT NULL,
+                    applied_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (repository, pull_request)
+                );
+                CREATE TABLE IF NOT EXISTS queue_requeue_attempts (
+                    repository TEXT NOT NULL COLLATE NOCASE,
+                    pull_request INTEGER NOT NULL,
+                    head_sha TEXT NOT NULL,
+                    attempts INTEGER NOT NULL,
+                    last_attempt_ms INTEGER NOT NULL,
+                    unproven_stacked_batch INTEGER NOT NULL DEFAULT 0 CHECK (unproven_stacked_batch IN (0, 1)),
+                    PRIMARY KEY (repository, pull_request, head_sha)
+                );
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (25);
+                PRAGMA user_version = 25;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -1358,6 +1383,38 @@ mod tests {
             .unwrap();
         assert_eq!(rows, vec![("inc-42".into(), 2), ("inc-99".into(), 1)]);
         drop(stmt);
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_five_creates_queue_recovery_tables_idempotently() {
+        let db = crate::tests::temp_db("migration-queue-recovery");
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        drop(store);
+
+        // Simulate store upgrade test rewinding user_version to 24.
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DELETE FROM schema_migrations WHERE version > 24;
+             PRAGMA user_version = 24;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db, CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION).exists());
+        store
+            .record_trunk_fix_label("Owner/Repo", 42, "abc1234", 1000)
+            .unwrap();
+        assert_eq!(store.list_trunk_fix_labels("owner/repo").unwrap().len(), 1);
+        let attempt = store
+            .record_requeue_attempt("Owner/Repo", 42, "abc1234", 2000, true)
+            .unwrap();
+        assert_eq!(attempt.attempts, 1);
+        assert!(attempt.unproven_stacked_batch);
         drop(store);
         crate::tests::cleanup(&db);
     }

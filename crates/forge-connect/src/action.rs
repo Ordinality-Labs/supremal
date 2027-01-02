@@ -18,7 +18,10 @@ use forge_store::{
 
 use crate::TransportError;
 
-pub use github::{AddLabelAction, GhCliActionTransport, GitHubRefresh, GitHubSubject};
+pub use github::{
+    AddLabelAction, GhCliActionTransport, GitHubRefresh, GitHubSubject, PauseQueueAction,
+    RemoveLabelAction, RequeuePullRequestAction, ResumeQueueAction,
+};
 
 #[cfg(test)]
 mod stop_tests;

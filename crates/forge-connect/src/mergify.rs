@@ -8,6 +8,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use forge_core::action::ActionKind;
+use forge_core::queue_control::{is_negative_full_ci_gate, lane_spec};
 use serde_json::Value;
 
 use crate::action::Dispatch;
@@ -25,7 +26,13 @@ pub const DEFAULT_MERGIFY_API_VERSION: &str = "2026-11-16";
 /// Required check name used by Mergify to record queue attempts on a PR head.
 pub const MERGIFY_CHECK_NAME: &str = "Mergify Merge Queue";
 /// Conclusions treated as batch failures.
-const FAILURE_CONCLUSIONS: &[&str] = &["FAILURE", "TIMED_OUT", "ACTION_REQUIRED"];
+const FAILURE_CONCLUSIONS: &[&str] = &[
+    "FAILURE",
+    "TIMED_OUT",
+    "ACTION_REQUIRED",
+    "STARTUP_FAILURE",
+    "STALE",
+];
 
 /// Resolve a job on Mergify's batch draft or GitHub's test merge of that draft.
 /// The draft SHA and base must come from the batch snapshot for this run.
@@ -73,11 +80,20 @@ impl BatchOutcome {
     }
 }
 
+/// Summary of one configured or observed merge-queue lane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueLaneSummary {
+    pub name: String,
+    pub min_batch_size: Option<usize>,
+    pub max_batch_size: Option<usize>,
+}
+
 /// Summary of one Mergify merge-queue batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueBatchRecord {
     pub number: Option<u64>,
     pub id: Option<String>,
+    pub lane: Option<String>,
     pub members: Vec<u64>,
     pub base_commit: Option<String>,
     pub stacked_on: Vec<u64>,
@@ -88,6 +104,7 @@ pub struct QueueBatchRecord {
     pub jobs_ran: Vec<String>,
     pub jobs_failed: Vec<String>,
     pub jobs_skipped: Vec<String>,
+    pub failing_negative_gates: Vec<String>,
 }
 
 /// One change's attempt through the merge queue.
@@ -106,6 +123,7 @@ pub struct QueueAttemptRecord {
 pub struct LiveQueueStatus {
     pub paused: bool,
     pub api_version: String,
+    pub lanes: Vec<QueueLaneSummary>,
     pub batches: Vec<QueueBatchRecord>,
 }
 
@@ -744,7 +762,29 @@ fn extract_pr_numbers(text: &str) -> Vec<u64> {
     out
 }
 
+/// Return any failing negative `full-ci` checks (`-check-failure=full-ci / check (...)`).
+pub fn failing_negative_full_ci_gates(checks: &[CheckEntry]) -> Vec<String> {
+    let mut failed = Vec::new();
+    for check in checks {
+        if !is_negative_full_ci_gate(&check.name) {
+            continue;
+        }
+        if check.conclusion.as_deref().is_some_and(|conclusion| {
+            FAILURE_CONCLUSIONS
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(conclusion))
+        }) {
+            failed.push(check.name.clone());
+        }
+    }
+    failed
+}
+
 /// Classify a batch's check runs into ran, failed, skipped, and overall outcome.
+///
+/// Negative `full-ci` gates (`-check-failure=full-ci / check (...)`) disqualify the
+/// batch (`BatchOutcome::Failed`) whenever they conclude in a failure state, while
+/// pending or non-failing negative gates do not block passing status.
 pub fn classify_batch_jobs(
     checks: &[CheckEntry],
 ) -> (Vec<String>, Vec<String>, Vec<String>, BatchOutcome) {
@@ -757,14 +797,25 @@ pub fn classify_batch_jobs(
         if check.name.starts_with("Mergify") {
             continue;
         }
+        let negative_gate = is_negative_full_ci_gate(&check.name);
         match check.conclusion.as_deref() {
-            Some("SKIPPED") => skipped.push(check.name.clone()),
-            Some("SUCCESS") | Some("NEUTRAL") => ran.push(check.name.clone()),
-            Some(c) if FAILURE_CONCLUSIONS.contains(&c) => {
+            Some(c) if c.eq_ignore_ascii_case("SKIPPED") => skipped.push(check.name.clone()),
+            Some(c) if c.eq_ignore_ascii_case("SUCCESS") || c.eq_ignore_ascii_case("NEUTRAL") => {
+                ran.push(check.name.clone())
+            }
+            Some(c)
+                if FAILURE_CONCLUSIONS
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case(c)) =>
+            {
                 ran.push(check.name.clone());
                 failed.push(check.name.clone());
             }
-            None => has_pending = true,
+            None => {
+                if !negative_gate {
+                    has_pending = true;
+                }
+            }
             Some(_) => ran.push(check.name.clone()),
         }
     }
@@ -824,6 +875,44 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
         .or_else(|| root.get("paused").and_then(Value::as_bool))
         .unwrap_or(false);
 
+    let mut lane_map: BTreeMap<String, QueueLaneSummary> = BTreeMap::new();
+    let mut record_lane = |name: &str, min_batch: Option<usize>, max_batch: Option<usize>| {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let spec = lane_spec(trimmed);
+        let entry = lane_map
+            .entry(trimmed.to_owned())
+            .or_insert_with(|| QueueLaneSummary {
+                name: trimmed.to_owned(),
+                min_batch_size: spec.map(|s| s.min_batch_size),
+                max_batch_size: spec.map(|s| s.max_batch_size),
+            });
+        if min_batch.is_some() {
+            entry.min_batch_size = min_batch;
+        }
+        if max_batch.is_some() {
+            entry.max_batch_size = max_batch;
+        }
+    };
+
+    for key in ["lanes", "queue_rules", "queues"] {
+        if let Some(items) = root.get(key).and_then(Value::as_array) {
+            for item in items {
+                let Some(name) = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .or_else(|| item.as_str())
+                else {
+                    continue;
+                };
+                let (min_batch, max_batch) = parse_batch_size_bounds(item.get("batch_size"));
+                record_lane(name, min_batch, max_batch);
+            }
+        }
+    }
+
     let mut batches = Vec::new();
     if let Some(items) = root.get("batches").and_then(Value::as_array) {
         for item in items {
@@ -835,6 +924,23 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
                 .get("id")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
+            let lane = item
+                .get("queue_rule")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("queue_name").and_then(Value::as_str))
+                .or_else(|| item.get("lane").and_then(Value::as_str))
+                .or_else(|| item.get("queue").and_then(Value::as_str))
+                .or_else(|| {
+                    item.get("queue_rule")
+                        .and_then(|rule| rule.get("name"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(ToOwned::to_owned);
+            if let Some(lane_name) = lane.as_deref() {
+                record_lane(lane_name, None, None);
+            }
             let parents = item["parent_ids"].as_array().into_iter().flatten();
             let stacked_on = parents.clone().filter_map(Value::as_u64).collect();
             let parent_ids = parents
@@ -859,15 +965,28 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
                 .as_str()
                 .or_else(|| status["code"].as_str())
                 .unwrap_or("pending");
-            let outcome = match status_raw {
+            let mut outcome = match status_raw {
                 "passed" | "merged" | "success" => BatchOutcome::Passed,
                 "failed" | "failure" => BatchOutcome::Failed,
                 "pending" | "queued" | "running" => BatchOutcome::Pending,
                 other => BatchOutcome::Unknown(other.to_owned()),
             };
+            let checks = parse_batch_checks(item.get("checks"));
+            let (jobs_ran, jobs_failed, jobs_skipped, failing_negative_gates) = if checks.is_empty()
+            {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            } else {
+                let gates = failing_negative_full_ci_gates(&checks);
+                let (ran, failed, skipped, check_outcome) = classify_batch_jobs(&checks);
+                if !gates.is_empty() && outcome != BatchOutcome::Failed {
+                    outcome = check_outcome;
+                }
+                (ran, failed, skipped, gates)
+            };
             batches.push(QueueBatchRecord {
                 number,
                 id,
+                lane,
                 members,
                 base_commit,
                 stacked_on,
@@ -881,9 +1000,10 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned),
                 outcome,
-                jobs_ran: Vec::new(),
-                jobs_failed: Vec::new(),
-                jobs_skipped: Vec::new(),
+                jobs_ran,
+                jobs_failed,
+                jobs_skipped,
+                failing_negative_gates,
             });
         }
     }
@@ -891,6 +1011,60 @@ pub fn parse_live_status_json(raw: &str, api_version: &str) -> Result<LiveQueueS
     Ok(LiveQueueStatus {
         paused,
         api_version: api_version.to_owned(),
+        lanes: lane_map.into_values().collect(),
         batches,
     })
+}
+
+fn parse_batch_size_bounds(value: Option<&Value>) -> (Option<usize>, Option<usize>) {
+    match value {
+        Some(Value::Number(num)) => {
+            let size = num.as_u64().and_then(|n| usize::try_from(n).ok());
+            (size, size)
+        }
+        Some(Value::Object(map)) => (
+            map.get("min")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok()),
+            map.get("max")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok()),
+        ),
+        _ => (None, None),
+    }
+}
+
+fn parse_batch_checks(value: Option<&Value>) -> Vec<CheckEntry> {
+    let Some(items) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let name = item.get("name").and_then(Value::as_str)?.to_owned();
+            Some(CheckEntry {
+                name,
+                title: item
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                status: item
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                conclusion: item
+                    .get("conclusion")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                started_at: item
+                    .get("started_at")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                completed_at: item
+                    .get("completed_at")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+            })
+        })
+        .collect()
 }

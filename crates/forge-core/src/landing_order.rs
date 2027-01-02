@@ -7,6 +7,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::queue_control::is_negative_full_ci_gate;
+
 pub const ADVISORY_NOTICE: &str = "Advice only. The queue still decides.";
 pub const SMALL_CHANGE_MAX_LINES: usize = 100;
 
@@ -23,6 +25,8 @@ pub struct ChangeInput {
     pub changed_lines: usize,
     pub queue_position: usize,
     pub rehearsal: RehearsalState,
+    pub lane: Option<String>,
+    pub failing_negative_checks: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +83,7 @@ impl ConflictGraph {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderedChange {
     pub id: String,
+    pub lane: Option<String>,
     pub reason: String,
 }
 
@@ -97,16 +102,24 @@ pub struct UnrehearsedChange {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisqualifiedChange {
+    pub id: String,
+    pub lane: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LandingOrderAdvice {
     pub advisory: bool,
     pub notice: &'static str,
     pub ordered: Vec<OrderedChange>,
     pub combine: Vec<CombineSuggestion>,
     pub unrehearsed: Vec<UnrehearsedChange>,
+    pub disqualified: Vec<DisqualifiedChange>,
 }
 
 /// Suggest an order for a snapshot with one input per change ID.
-/// Only edges between rehearsed changes in the snapshot affect the order.
+/// Only edges between rehearsed, non-disqualified changes in the snapshot affect the order.
 pub fn suggest_landing_order(changes: &[ChangeInput], graph: &ConflictGraph) -> LandingOrderAdvice {
     let mut changes: Vec<_> = changes.iter().collect();
     changes.sort_unstable_by_key(|change| (change.queue_position, change.id.as_str()));
@@ -116,10 +129,28 @@ pub fn suggest_landing_order(changes: &[ChangeInput], graph: &ConflictGraph) -> 
         ordered: Vec::new(),
         combine: Vec::new(),
         unrehearsed: Vec::new(),
+        disqualified: Vec::new(),
     };
     let mut slots = Vec::new();
     let mut rehearsed = BTreeMap::new();
     for change in changes {
+        let failing_gates: BTreeSet<String> = change
+            .failing_negative_checks
+            .iter()
+            .filter(|check| is_negative_full_ci_gate(check))
+            .cloned()
+            .collect();
+        if !failing_gates.is_empty() {
+            advice.disqualified.push(DisqualifiedChange {
+                id: change.id.clone(),
+                lane: change.lane.clone(),
+                reason: format!(
+                    "Disqualified by failing negative full-ci gate(s): {}.",
+                    names(&failing_gates)
+                ),
+            });
+            continue;
+        }
         match &change.rehearsal {
             RehearsalState::Rehearsed => {
                 slots.push(change.id.as_str());
@@ -202,6 +233,7 @@ pub fn suggest_landing_order(changes: &[ChangeInput], graph: &ConflictGraph) -> 
         };
         advice.ordered.push(OrderedChange {
             id: id.into(),
+            lane: rehearsed[id].lane.clone(),
             reason,
         });
     }
@@ -291,6 +323,8 @@ mod tests {
             changed_lines: 42,
             queue_position,
             rehearsal: RehearsalState::Rehearsed,
+            lane: None,
+            failing_negative_checks: Vec::new(),
         }
     }
 
@@ -464,8 +498,40 @@ mod tests {
         assert!(advice.advisory);
         assert_eq!(advice.notice, "Advice only. The queue still decides.");
         assert!(
-            advice.ordered.is_empty() && advice.combine.is_empty() && advice.unrehearsed.is_empty()
+            advice.ordered.is_empty()
+                && advice.combine.is_empty()
+                && advice.unrehearsed.is_empty()
+                && advice.disqualified.is_empty()
         );
         assert_eq!(count_repairs([], &graph), RepairCounts::default());
+    }
+
+    #[test]
+    fn exposes_lanes_and_disqualifies_failing_negative_full_ci_gates() {
+        let mut core_pr = change("pr-core", 0);
+        core_pr.lane = Some("core-solo".into());
+        let mut default_pr = change("pr-default", 1);
+        default_pr.lane = Some("default".into());
+        let mut gated_pr = change("pr-gated", 2);
+        gated_pr.lane = Some("default".into());
+        gated_pr.failing_negative_checks = vec!["full-ci / check (linux)".into()];
+
+        let advice = suggest_landing_order(
+            &[core_pr, default_pr, gated_pr],
+            &ConflictGraph::new([edge("pr-core", "pr-gated", "crates/pqvcs-kernel/lib.rs")]),
+        );
+        assert_eq!(advice.ordered.len(), 2);
+        assert_eq!(advice.ordered[0].id, "pr-core");
+        assert_eq!(advice.ordered[0].lane.as_deref(), Some("core-solo"));
+        assert_eq!(advice.ordered[1].id, "pr-default");
+        assert_eq!(advice.ordered[1].lane.as_deref(), Some("default"));
+        assert_eq!(advice.disqualified.len(), 1);
+        assert_eq!(advice.disqualified[0].id, "pr-gated");
+        assert_eq!(advice.disqualified[0].lane.as_deref(), Some("default"));
+        assert!(
+            advice.disqualified[0]
+                .reason
+                .contains("full-ci / check (linux)")
+        );
     }
 }

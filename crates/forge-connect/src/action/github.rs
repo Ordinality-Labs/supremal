@@ -248,6 +248,123 @@ impl AddLabelAction {
     }
 }
 
+pub struct RemoveLabelAction {
+    pub repository: String,
+    pub subject: GitHubSubject,
+    pub label: String,
+}
+
+impl RemoveLabelAction {
+    pub fn preview(
+        &self,
+        account: &str,
+        expected_revision: &str,
+        idempotency_key: &str,
+    ) -> ActionPreview {
+        let subject = match self.subject {
+            GitHubSubject::PullRequest(number) => format!("pull/{number}"),
+            GitHubSubject::Issue(number) => format!("issue/{number}"),
+        };
+        ActionPreview {
+            account: account.to_owned(),
+            target: ActionTarget {
+                repository: self.repository.clone(),
+                subject,
+            },
+            expected_revision: expected_revision.to_owned(),
+            effect: self.label.clone(),
+            cost: "no monetary cost".to_owned(),
+            action_class: ActionKind::RemoveLabel.class(),
+            action_kind: ActionKind::RemoveLabel,
+            idempotency_key: idempotency_key.to_owned(),
+        }
+    }
+}
+
+pub struct RequeuePullRequestAction {
+    pub repository: String,
+    pub pull_request: u64,
+    pub command: String,
+}
+
+impl RequeuePullRequestAction {
+    pub fn preview(
+        &self,
+        account: &str,
+        expected_revision: &str,
+        idempotency_key: &str,
+    ) -> ActionPreview {
+        ActionPreview {
+            account: account.to_owned(),
+            target: ActionTarget {
+                repository: self.repository.clone(),
+                subject: format!("pull/{}", self.pull_request),
+            },
+            expected_revision: expected_revision.to_owned(),
+            effect: self.command.clone(),
+            cost: "no monetary cost".to_owned(),
+            action_class: ActionKind::RequeuePullRequest.class(),
+            action_kind: ActionKind::RequeuePullRequest,
+            idempotency_key: idempotency_key.to_owned(),
+        }
+    }
+}
+
+pub struct PauseQueueAction {
+    pub repository: String,
+    pub reason: String,
+}
+
+impl PauseQueueAction {
+    pub fn preview(
+        &self,
+        account: &str,
+        expected_revision: &str,
+        idempotency_key: &str,
+    ) -> ActionPreview {
+        ActionPreview {
+            account: account.to_owned(),
+            target: ActionTarget {
+                repository: self.repository.clone(),
+                subject: "queue".to_owned(),
+            },
+            expected_revision: expected_revision.to_owned(),
+            effect: self.reason.clone(),
+            cost: "one queue pause write".to_owned(),
+            action_class: ActionKind::PauseQueue.class(),
+            action_kind: ActionKind::PauseQueue,
+            idempotency_key: idempotency_key.to_owned(),
+        }
+    }
+}
+
+pub struct ResumeQueueAction {
+    pub repository: String,
+}
+
+impl ResumeQueueAction {
+    pub fn preview(
+        &self,
+        account: &str,
+        expected_revision: &str,
+        idempotency_key: &str,
+    ) -> ActionPreview {
+        ActionPreview {
+            account: account.to_owned(),
+            target: ActionTarget {
+                repository: self.repository.clone(),
+                subject: "queue".to_owned(),
+            },
+            expected_revision: expected_revision.to_owned(),
+            effect: "resume queue".to_owned(),
+            cost: "one queue resume write".to_owned(),
+            action_class: ActionKind::ResumeQueue.class(),
+            action_kind: ActionKind::ResumeQueue,
+            idempotency_key: idempotency_key.to_owned(),
+        }
+    }
+}
+
 /// GitHub transport restricted to a profile and permanent account identity.
 pub struct GhCliActionTransport {
     account: String,
@@ -268,8 +385,10 @@ impl GhCliActionTransport {
     }
 
     fn label_endpoint(&self, preview: &ActionPreview) -> Result<String, TransportError> {
-        if preview.action_kind != ActionKind::AddLabel
-            || preview.account != self.account
+        if !matches!(
+            preview.action_kind,
+            ActionKind::AddLabel | ActionKind::RemoveLabel
+        ) || preview.account != self.account
             || !preview.is_complete()
         {
             return Err(failed("unsupported action or account"));
@@ -277,6 +396,26 @@ impl GhCliActionTransport {
         let (_, number) = subject(&preview.target.subject)?;
         let repo = repository(&preview.target.repository)?;
         Ok(format!("repos/{repo}/issues/{number}/labels"))
+    }
+
+    fn comments_endpoint(&self, preview: &ActionPreview) -> Result<String, TransportError> {
+        if preview.action_kind != ActionKind::RequeuePullRequest
+            || preview.account != self.account
+            || !preview.is_complete()
+        {
+            return Err(failed("unsupported action or account"));
+        }
+        if forge_core::queue_control::is_github_actions_bot_identity(&preview.account) {
+            return Err(failed(
+                "requeue commands require a non-github-actions[bot] account",
+            ));
+        }
+        let (is_pull, number) = subject(&preview.target.subject)?;
+        if !is_pull {
+            return Err(failed("requeue requires a pull request subject"));
+        }
+        let repo = repository(&preview.target.repository)?;
+        Ok(format!("repos/{repo}/issues/{number}/comments"))
     }
 
     fn api(&self, endpoint: &str, paginate: bool) -> Result<Value, TransportError> {
@@ -329,7 +468,15 @@ impl ActionTransport for GhCliActionTransport {
         if preview.account != self.account {
             return Ok(false);
         }
-        self.label_endpoint(preview)?;
+        match preview.action_kind {
+            ActionKind::AddLabel | ActionKind::RemoveLabel => {
+                self.label_endpoint(preview)?;
+            }
+            ActionKind::RequeuePullRequest => {
+                self.comments_endpoint(preview)?;
+            }
+            _ => return Err(failed("unsupported action or account")),
+        }
         self.require_account(&preview.target.repository)?;
         let repo = self.api(&format!("repos/{}", preview.target.repository), false)?;
         let permissions = &repo["permissions"];
@@ -339,13 +486,44 @@ impl ActionTransport for GhCliActionTransport {
     }
 
     fn read_effect_applied(&self, preview: &ActionPreview) -> Result<bool, TransportError> {
-        let endpoint = self.label_endpoint(preview)?;
-        self.require_account(&preview.target.repository)?;
-        let response = self.api(&endpoint, true)?;
-        let pages = response
-            .as_array()
-            .ok_or_else(|| failed("invalid GitHub labels response"))?;
-        labels_contain(pages, &preview.effect)
+        match preview.action_kind {
+            ActionKind::AddLabel => {
+                let endpoint = self.label_endpoint(preview)?;
+                self.require_account(&preview.target.repository)?;
+                let response = self.api(&endpoint, true)?;
+                let pages = response
+                    .as_array()
+                    .ok_or_else(|| failed("invalid GitHub labels response"))?;
+                labels_contain(pages, &preview.effect)
+            }
+            ActionKind::RemoveLabel => {
+                let endpoint = self.label_endpoint(preview)?;
+                self.require_account(&preview.target.repository)?;
+                let response = self.api(&endpoint, true)?;
+                let pages = response
+                    .as_array()
+                    .ok_or_else(|| failed("invalid GitHub labels response"))?;
+                Ok(!labels_contain(pages, &preview.effect)?)
+            }
+            ActionKind::RequeuePullRequest => {
+                let endpoint = self.comments_endpoint(preview)?;
+                self.require_account(&preview.target.repository)?;
+                let response = self.api(&endpoint, true)?;
+                let pages = response
+                    .as_array()
+                    .ok_or_else(|| failed("invalid GitHub comments response"))?;
+                Ok(pages.iter().any(|page| {
+                    page.as_array().is_some_and(|comments| {
+                        comments.iter().any(|comment| {
+                            comment["body"]
+                                .as_str()
+                                .is_some_and(|body| body.trim() == preview.effect.trim())
+                        })
+                    })
+                }))
+            }
+            _ => Err(failed("unsupported action or account")),
+        }
     }
 
     fn send(
@@ -353,24 +531,63 @@ impl ActionTransport for GhCliActionTransport {
         preview: &ActionPreview,
         dispatch: Dispatch<'_>,
     ) -> Result<String, TransportError> {
-        let endpoint = self.label_endpoint(preview)?;
-        self.require_account(&preview.target.repository)?;
-        let mut command = self.command("POST", &endpoint)?;
-        command.args(["--raw-field", &format!("labels[]={}", preview.effect)]);
-        let child = dispatch.start(|| spawn(&mut command))?;
-        let (status, stdout) = dispatch.wait_for_child(child)?;
-        let result = parse_response(status, &stdout)?;
-        let labels = result
-            .as_array()
-            .ok_or_else(|| failed("invalid GitHub labels response"))?;
-        if !labels.iter().any(|label| {
-            label["name"]
-                .as_str()
-                .is_some_and(|name| name.eq_ignore_ascii_case(&preview.effect))
-        }) {
-            return Err(failed("GitHub did not confirm the requested label"));
+        match preview.action_kind {
+            ActionKind::AddLabel => {
+                let endpoint = self.label_endpoint(preview)?;
+                self.require_account(&preview.target.repository)?;
+                let mut command = self.command("POST", &endpoint)?;
+                command.args(["--raw-field", &format!("labels[]={}", preview.effect)]);
+                let child = dispatch.start(|| spawn(&mut command))?;
+                let (status, stdout) = dispatch.wait_for_child(child)?;
+                let result = parse_response(status, &stdout)?;
+                let labels = result
+                    .as_array()
+                    .ok_or_else(|| failed("invalid GitHub labels response"))?;
+                if !labels.iter().any(|label| {
+                    label["name"]
+                        .as_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&preview.effect))
+                }) {
+                    return Err(failed("GitHub did not confirm the requested label"));
+                }
+                Ok(format!("label added: {}", preview.effect))
+            }
+            ActionKind::RemoveLabel => {
+                let endpoint = self.label_endpoint(preview)?;
+                self.require_account(&preview.target.repository)?;
+                let delete_endpoint = format!("{endpoint}/{}", preview.effect);
+                let mut command = self.command("DELETE", &delete_endpoint)?;
+                let child = dispatch.start(|| spawn(&mut command))?;
+                let (status, _) = dispatch.wait_for_child(child)?;
+                if !status.success() {
+                    return Err(failed("GitHub did not confirm removing the label"));
+                }
+                Ok(format!("label removed: {}", preview.effect))
+            }
+            ActionKind::RequeuePullRequest => {
+                let endpoint = self.comments_endpoint(preview)?;
+                self.require_account(&preview.target.repository)?;
+                let user = self.api("user", false)?;
+                if user["login"]
+                    .as_str()
+                    .is_some_and(forge_core::queue_control::is_github_actions_bot_identity)
+                {
+                    return Err(failed(
+                        "requeue commands require a non-github-actions[bot] account",
+                    ));
+                }
+                let mut command = self.command("POST", &endpoint)?;
+                command.args(["--raw-field", &format!("body={}", preview.effect)]);
+                let child = dispatch.start(|| spawn(&mut command))?;
+                let (status, stdout) = dispatch.wait_for_child(child)?;
+                let result = parse_response(status, &stdout)?;
+                if result["id"].as_u64().is_none() {
+                    return Err(failed("GitHub did not confirm the requeue comment"));
+                }
+                Ok(format!("requeue posted: {}", preview.effect))
+            }
+            _ => Err(failed("unsupported action or account")),
         }
-        Ok(format!("label added: {}", preview.effect))
     }
 }
 

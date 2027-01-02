@@ -6,7 +6,8 @@ use std::process::ExitCode;
 use forge_core::landing_order::{
     ChangeInput, ConflictEdge, ConflictGraph, RehearsalState, suggest_landing_order,
 };
-use serde_json::{Value, json};
+use forge_core::queue_control::classify_queue_lane;
+use serde_json::{Map, Value, json};
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets};
 
@@ -64,12 +65,29 @@ fn parse_change(row: &Value) -> Result<ChangeInput, &'static str> {
         },
         _ => return Err("expected a rehearsal state of rehearsed or not_rehearsed"),
     };
+    let explicit_lane = optional_string(&row["lane"])?;
+    let lane = if explicit_lane.is_some() {
+        explicit_lane
+    } else if !row["changed_files"].is_null() {
+        let files = parse_array(&row["changed_files"], parse_string)?;
+        let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+        Some(classify_queue_lane(&refs).to_owned())
+    } else {
+        None
+    };
+    let failing_negative_checks = if row["failing_negative_checks"].is_null() {
+        Vec::new()
+    } else {
+        parse_array(&row["failing_negative_checks"], parse_string)?
+    };
     Ok(ChangeInput {
         id: parse_string(&row["id"])?,
         agent: optional_string(&row["agent"])?,
         changed_lines: parse_count(&row["changed_lines"])?,
         queue_position: parse_count(&row["queue_position"])?,
         rehearsal,
+        lane,
+        failing_negative_checks,
     })
 }
 
@@ -130,21 +148,72 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
     };
     let advice = suggest_landing_order(&changes, &graph);
     if json {
-        let data = json!({
-            "advisory": advice.advisory,
-            "notice": advice.notice,
-            "ordered": advice.ordered.iter().map(|row| json!({
-                "id": redact_secrets(&row.id), "reason": redact_secrets(&row.reason),
-            })).collect::<Vec<_>>(),
-            "combine": advice.combine.iter().map(|row| json!({
-                "change_a": redact_secrets(&row.change_a), "change_b": redact_secrets(&row.change_b),
-                "agent": redact_secrets(&row.agent), "reason": redact_secrets(&row.reason),
-            })).collect::<Vec<_>>(),
-            "unrehearsed": advice.unrehearsed.iter().map(|row| json!({
-                "id": redact_secrets(&row.id), "reason": redact_secrets(&row.reason),
-            })).collect::<Vec<_>>(),
-        });
-        emit_json("suggest order", true, &data.to_string());
+        let ordered = advice
+            .ordered
+            .iter()
+            .map(|row| {
+                let mut item = Map::new();
+                item.insert("id".to_owned(), json!(redact_secrets(&row.id)));
+                item.insert("reason".to_owned(), json!(redact_secrets(&row.reason)));
+                if let Some(lane) = &row.lane {
+                    item.insert("lane".to_owned(), json!(redact_secrets(lane)));
+                }
+                Value::Object(item)
+            })
+            .collect::<Vec<_>>();
+        let mut data = Map::new();
+        data.insert("advisory".to_owned(), json!(advice.advisory));
+        data.insert("notice".to_owned(), json!(advice.notice));
+        data.insert("ordered".to_owned(), Value::Array(ordered));
+        data.insert(
+            "combine".to_owned(),
+            json!(
+                advice
+                    .combine
+                    .iter()
+                    .map(|row| json!({
+                        "change_a": redact_secrets(&row.change_a),
+                        "change_b": redact_secrets(&row.change_b),
+                        "agent": redact_secrets(&row.agent),
+                        "reason": redact_secrets(&row.reason),
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        data.insert(
+            "unrehearsed".to_owned(),
+            json!(
+                advice
+                    .unrehearsed
+                    .iter()
+                    .map(|row| json!({
+                        "id": redact_secrets(&row.id),
+                        "reason": redact_secrets(&row.reason),
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        if !advice.disqualified.is_empty() {
+            data.insert(
+                "disqualified".to_owned(),
+                json!(
+                    advice
+                        .disqualified
+                        .iter()
+                        .map(|row| {
+                            let mut item = Map::new();
+                            item.insert("id".to_owned(), json!(redact_secrets(&row.id)));
+                            item.insert("reason".to_owned(), json!(redact_secrets(&row.reason)));
+                            if let Some(lane) = &row.lane {
+                                item.insert("lane".to_owned(), json!(redact_secrets(lane)));
+                            }
+                            Value::Object(item)
+                        })
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
+        emit_json("suggest order", true, &Value::Object(data).to_string());
     } else {
         println!("{}", advice.notice);
         if changes.is_empty() {
@@ -155,12 +224,22 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
             println!("Suggested landing order:");
         }
         for (index, row) in advice.ordered.iter().enumerate() {
-            println!(
-                "  {}. {}: {}",
-                index + 1,
-                display(&row.id),
-                display(&row.reason)
-            );
+            if let Some(lane) = &row.lane {
+                println!(
+                    "  {}. {} [{}]: {}",
+                    index + 1,
+                    display(&row.id),
+                    display(lane),
+                    display(&row.reason)
+                );
+            } else {
+                println!(
+                    "  {}. {}: {}",
+                    index + 1,
+                    display(&row.id),
+                    display(&row.reason)
+                );
+            }
         }
         for row in advice.combine {
             println!(
@@ -174,6 +253,13 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
         for row in advice.unrehearsed {
             println!(
                 "  Not rehearsed {}: {}",
+                display(&row.id),
+                display(&row.reason)
+            );
+        }
+        for row in advice.disqualified {
+            println!(
+                "  Disqualified {}: {}",
                 display(&row.id),
                 display(&row.reason)
             );

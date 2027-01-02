@@ -6,13 +6,16 @@ use forge_connect::TransportError;
 use forge_connect::action::Dispatch;
 use forge_connect::github::GitHubPrLabelTransport;
 use forge_connect::mergify::{MergifyHttpTransport, MergifyQueuePauseTransport};
-use forge_connect::queue_control::{QueueController, QueueObservation, QueueOutcome};
-use forge_connect::stop::{StopActionOutcome, stop_with_read_back};
-use forge_core::queue_control::{
-    OperatorAttention, QueueAction, QueueActionGrant, QueueActionKind, QueuePolicy,
-    QueueRepairStrategy, RecognizedRepair, TrunkIncident,
+use forge_connect::queue_control::{
+    QueueController, QueueObservation, QueueOutcome, resolve_queue_grant,
 };
-use forge_store::SqliteStore;
+use forge_connect::stop::{StopActionOutcome, stop_with_read_back};
+use forge_core::action::ActionKind;
+use forge_core::queue_control::{
+    DequeuedCandidate, OperatorAttention, QueueAction, QueueActionGrant, QueueActionKind,
+    QueuePolicy, QueueRepairStrategy, RecognizedRepair, TrunkFixCandidate, TrunkIncident,
+};
+use forge_store::{GrantRecord, SqliteStore};
 use serde_json::{Value, json};
 
 const REPO: &str = "example/test-repository";
@@ -37,6 +40,9 @@ const INCIDENT: QueueObservation<'static> = QueueObservation {
         reason: "trunk-check incident 321",
     },
     repair: None,
+    trunk_fix_candidates: &[],
+    failing_checks: &[],
+    dequeued_candidates: &[],
 };
 const READY: QueueObservation<'static> = QueueObservation {
     repair: Some(RecognizedRepair {
@@ -55,6 +61,10 @@ struct Host {
     pause: Option<(String, &'static str)>,
     writes: Vec<&'static str>,
     queue: Vec<u64>,
+    added_labels: Vec<u64>,
+    removed_labels: Vec<u64>,
+    requeued: Vec<(u64, String)>,
+    account_override: Option<String>,
     fail_label: bool,
     reject_pause: bool,
     lose_pause_reply: bool,
@@ -133,7 +143,11 @@ impl MergifyQueuePauseTransport for Transport {
 
 impl GitHubPrLabelTransport for Transport {
     fn account(&self) -> String {
-        "github:github.com:1".to_owned()
+        self.0
+            .borrow()
+            .account_override
+            .clone()
+            .unwrap_or_else(|| "github:github.com:1".to_owned())
     }
 
     fn add_label(
@@ -144,22 +158,52 @@ impl GitHubPrLabelTransport for Transport {
         dispatch: Dispatch<'_>,
     ) -> Result<(), TransportError> {
         dispatch.start(|| {
-            assert_eq!((repository, pull_request, label), (REPO, 6, "trunk-fix"));
+            assert_eq!((repository, label), (REPO, "trunk-fix"));
             let mut host = self.0.borrow_mut();
             if host.fail_label {
                 return Err(TransportError::Failed("label rejected".to_owned()));
             }
             host.writes.push("label");
-            let index = host
-                .queue
-                .iter()
-                .position(|&pr| pr == pull_request)
-                .unwrap();
-            host.queue.remove(index);
-            host.queue.insert(0, pull_request);
+            host.added_labels.push(pull_request);
+            if let Some(index) = host.queue.iter().position(|&pr| pr == pull_request) {
+                host.queue.remove(index);
+                host.queue.insert(0, pull_request);
+            }
             if host.replace_pause_after_label {
                 host.pause = Some(("operator maintenance".to_owned(), "2026-12-30T00:00:02Z"));
             }
+            Ok(())
+        })
+    }
+
+    fn remove_label(
+        &mut self,
+        repository: &str,
+        pull_request: u64,
+        label: &str,
+        dispatch: Dispatch<'_>,
+    ) -> Result<(), TransportError> {
+        dispatch.start(|| {
+            assert_eq!((repository, label), (REPO, "trunk-fix"));
+            let mut host = self.0.borrow_mut();
+            host.writes.push("unlabel");
+            host.removed_labels.push(pull_request);
+            Ok(())
+        })
+    }
+
+    fn requeue_pull_request(
+        &mut self,
+        repository: &str,
+        pull_request: u64,
+        command: &str,
+        dispatch: Dispatch<'_>,
+    ) -> Result<(), TransportError> {
+        dispatch.start(|| {
+            assert_eq!(repository, REPO);
+            let mut host = self.0.borrow_mut();
+            host.writes.push("requeue");
+            host.requeued.push((pull_request, command.to_owned()));
             Ok(())
         })
     }
@@ -381,6 +425,259 @@ fn an_open_queue_read_back_settles_a_lost_resume_without_replay() {
         SqliteStore::open_readonly(&fixture.db)
             .unwrap()
             .queue_pause(REPO)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn trunk_fix_ownership_persists_in_sqlite_and_preserves_manual_labels() {
+    let mut fixture = Fixture::new();
+    fixture.controller.policy.strategy = QueueRepairStrategy::PriorityOnly;
+    let grant = QueueActionGrant {
+        automation_generation: 0,
+        repository: REPO,
+        actor: "forge",
+        kinds: &[
+            QueueActionKind::LabelTrunkFix,
+            QueueActionKind::RemoveTrunkFixLabel,
+        ],
+        expires_at_ms: 10_000,
+    };
+    let files_fix: &[&str] = &["crates/pqvcs-kernel/src/lib.rs"];
+    let files_too_large: [&str; 26] = ["crates/pqvcs-kernel/src/big.rs"; 26];
+    let candidates = [
+        TrunkFixCandidate {
+            pull_request: 101,
+            head_sha: "sha101",
+            is_draft: false,
+            has_hold_label: false,
+            has_trunk_fix_label: false,
+            is_same_repo: true,
+            is_mergify_pr: false,
+            required_checks_passing: true,
+            has_failing_full_ci: false,
+            changed_files: files_fix,
+            changed_lines: 40,
+            created_at_ms: 1,
+        },
+        TrunkFixCandidate {
+            pull_request: 102,
+            head_sha: "sha102",
+            is_draft: false,
+            has_hold_label: false,
+            has_trunk_fix_label: true, // manual label (not in SQLite)
+            is_same_repo: true,
+            is_mergify_pr: false,
+            required_checks_passing: true,
+            has_failing_full_ci: false,
+            changed_files: files_fix,
+            changed_lines: 10,
+            created_at_ms: 2,
+        },
+        TrunkFixCandidate {
+            pull_request: 103,
+            head_sha: "sha103",
+            is_draft: false,
+            has_hold_label: false,
+            has_trunk_fix_label: false,
+            is_same_repo: true,
+            is_mergify_pr: false,
+            required_checks_passing: true,
+            has_failing_full_ci: false,
+            changed_files: &files_too_large, // exceeds cap of 25 files
+            changed_lines: 20,
+            created_at_ms: 3,
+        },
+    ];
+    let failing = ["check (linux)"];
+    let mut store = SqliteStore::open(&fixture.db).unwrap();
+    let outcomes = fixture
+        .controller
+        .reconcile(
+            &mut store,
+            QueueObservation {
+                trunk_fix_candidates: &candidates,
+                failing_checks: &failing,
+                ..INCIDENT
+            },
+            Some(grant),
+        )
+        .unwrap();
+    assert_eq!(
+        outcomes,
+        vec![QueueOutcome::Applied(QueueAction::LabelTrunkFix {
+            pull_request: 101
+        })]
+    );
+    assert_eq!(fixture.host.borrow().added_labels, vec![101]);
+    let tracked = store.list_trunk_fix_labels(REPO).unwrap();
+    assert_eq!(tracked.len(), 1);
+    assert_eq!(tracked[0].pull_request, 101);
+    assert_eq!(tracked[0].head_sha, "sha101");
+
+    // Trunk becomes green: only Supremal-applied #101 is removed; manual #102 is preserved.
+    let green_candidates = [
+        TrunkFixCandidate {
+            has_trunk_fix_label: true,
+            ..candidates[0]
+        },
+        candidates[1],
+    ];
+    let cleanup = fixture
+        .controller
+        .reconcile(
+            &mut store,
+            QueueObservation {
+                trunk_fix_candidates: &green_candidates,
+                ..PASSING
+            },
+            Some(grant),
+        )
+        .unwrap();
+    assert_eq!(
+        cleanup,
+        vec![QueueOutcome::Applied(QueueAction::RemoveTrunkFixLabel {
+            pull_request: 101
+        })]
+    );
+    assert_eq!(fixture.host.borrow().removed_labels, vec![101]);
+    assert!(store.list_trunk_fix_labels(REPO).unwrap().is_empty());
+}
+
+#[test]
+fn stranded_dequeued_prs_persist_per_sha_caps_and_reject_github_actions_bot() {
+    let mut fixture = Fixture::new();
+    fixture.controller.policy.strategy = QueueRepairStrategy::PriorityOnly;
+    let grant = QueueActionGrant {
+        automation_generation: 0,
+        repository: REPO,
+        actor: "forge",
+        kinds: &[QueueActionKind::RequeuePullRequest],
+        expires_at_ms: 10_000_000,
+    };
+    let candidate = DequeuedCandidate {
+        pull_request: 201,
+        head_sha: "sha201",
+        is_draft: false,
+        has_hold_label: false,
+        has_dequeued_label: true,
+        is_mergify_pr: false,
+        merge_state_clean: true,
+        required_checks_passing: true,
+        has_failing_full_ci: false,
+        unproven_stacked_batch: false, // cap = 2
+        dequeued_at_ms: 1_000,
+        prior_attempts_for_sha: 0,
+    };
+    let candidates = [candidate];
+    let mut store = SqliteStore::open(&fixture.db).unwrap();
+
+    // First run after 10-minute cooldown (600_000 ms).
+    let first = fixture
+        .controller
+        .reconcile(
+            &mut store,
+            QueueObservation {
+                now_ms: 700_000,
+                dequeued_candidates: &candidates,
+                ..PASSING
+            },
+            Some(grant),
+        )
+        .unwrap();
+    assert_eq!(
+        first,
+        vec![QueueOutcome::Applied(QueueAction::RequeuePullRequest {
+            pull_request: 201,
+            head_sha: "sha201",
+            unproven_stacked_batch: false,
+        })]
+    );
+
+    // Second run still allowed (attempt 2 of 2).
+    let second = fixture
+        .controller
+        .reconcile(
+            &mut store,
+            QueueObservation {
+                now_ms: 800_000,
+                dequeued_candidates: &candidates,
+                ..PASSING
+            },
+            Some(grant),
+        )
+        .unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(
+        store
+            .requeue_attempt(REPO, 201, "sha201")
+            .unwrap()
+            .unwrap()
+            .attempts,
+        2
+    );
+
+    // Third run is blocked by persisted per-SHA cap of 2.
+    let third = fixture
+        .controller
+        .reconcile(
+            &mut store,
+            QueueObservation {
+                now_ms: 900_000,
+                dequeued_candidates: &candidates,
+                ..PASSING
+            },
+            Some(grant),
+        )
+        .unwrap();
+    assert!(third.is_empty());
+
+    // A github-actions[bot] account must be rejected even with a fresh SHA.
+    fixture.host.borrow_mut().account_override = Some("github-actions[bot]".to_owned());
+    let fresh = DequeuedCandidate {
+        head_sha: "sha201-v2",
+        ..candidate
+    };
+    let err = fixture
+        .controller
+        .reconcile(
+            &mut store,
+            QueueObservation {
+                now_ms: 950_000,
+                dequeued_candidates: &[fresh],
+                ..PASSING
+            },
+            Some(grant),
+        )
+        .unwrap_err();
+    assert!(format!("{err:?}").contains("github-actions[bot]"));
+}
+
+#[test]
+fn resolve_queue_grant_reads_active_a1_grants_from_sqlite() {
+    let fixture = Fixture::new();
+    let mut store = SqliteStore::open(&fixture.db).unwrap();
+    store
+        .save_grant(&GrantRecord {
+            id: "g-requeue".to_owned(),
+            actor: "forge".to_owned(),
+            repository: REPO.to_owned(),
+            max_class: "A1".to_owned(),
+            kinds: ActionKind::RequeuePullRequest.as_str().to_owned(),
+            expires_at_ms: 5_000,
+            rate_limit_count: 10,
+            rate_limit_window_ms: 3_600_000,
+            issued_by: "alice".to_owned(),
+            created_at_ms: 1,
+        })
+        .unwrap();
+    let resolved = resolve_queue_grant(&store, "g-requeue", "forge", REPO, 1_000)
+        .unwrap()
+        .expect("active grant should resolve");
+    assert_eq!(resolved.kinds, vec![QueueActionKind::RequeuePullRequest]);
+    assert!(
+        resolve_queue_grant(&store, "g-requeue", "forge", REPO, 6_000)
             .unwrap()
             .is_none()
     );

@@ -3,6 +3,7 @@
 mod actions;
 mod contract;
 pub(crate) mod http;
+pub mod queue;
 #[cfg(test)]
 mod tests;
 
@@ -25,6 +26,7 @@ use http::{Fault, Request, Result, decode};
 
 pub use actions::ActionIdentity;
 pub use contract::openapi_document;
+pub use queue::{QueueReconcileDriver, QueueSchedule};
 
 const POLL: Duration = Duration::from_millis(50);
 const BACKUP_POLL: Duration = Duration::from_secs(5);
@@ -46,11 +48,12 @@ struct State {
     storage: StorageConfig,
     stop: AtomicBool,
     actions: Option<actions::Actions>,
+    queue_schedule: Option<queue::QueueSchedule>,
 }
 
 impl Server {
     pub fn bind(addr: SocketAddr, db: impl AsRef<Path>) -> io::Result<Self> {
-        Self::start(addr, db.as_ref(), None)
+        Self::start(addr, db.as_ref(), None, None)
     }
 
     /// Bind a write-enabled session to a trusted, launch-time actor and account.
@@ -60,10 +63,34 @@ impl Server {
         identity: ActionIdentity,
     ) -> io::Result<Self> {
         let db = db.as_ref();
-        Self::start(addr, db, Some(actions::Actions::github(identity, db)?))
+        Self::start(
+            addr,
+            db,
+            Some(actions::Actions::github(identity, db)?),
+            None,
+        )
     }
 
-    fn start(addr: SocketAddr, db: &Path, actions: Option<actions::Actions>) -> io::Result<Self> {
+    /// Bind a session with a scheduled and HTTP-accessible `QueueController` driver.
+    pub fn bind_with_queue_schedule(
+        addr: SocketAddr,
+        db: impl AsRef<Path>,
+        identity: Option<ActionIdentity>,
+        queue_schedule: queue::QueueSchedule,
+    ) -> io::Result<Self> {
+        let db = db.as_ref();
+        let actions = identity
+            .map(|id| actions::Actions::github(id, db))
+            .transpose()?;
+        Self::start(addr, db, actions, Some(queue_schedule))
+    }
+
+    fn start(
+        addr: SocketAddr,
+        db: &Path,
+        actions: Option<actions::Actions>,
+        queue_schedule: Option<queue::QueueSchedule>,
+    ) -> io::Result<Self> {
         if !addr.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -92,6 +119,7 @@ impl Server {
             storage,
             stop: AtomicBool::new(false),
             actions,
+            queue_schedule,
         });
         let thread = {
             let state = Arc::clone(&state);
@@ -143,6 +171,8 @@ fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     let backup_running = Arc::new(AtomicBool::new(false));
     let mut last_backup_check: Option<Instant> = None;
+    let queue_running = Arc::new(AtomicBool::new(false));
+    let mut last_queue_check: Option<Instant> = None;
     let result = loop {
         workers.retain(|worker| !worker.is_finished());
         if state.stop.load(Ordering::Relaxed) {
@@ -176,6 +206,27 @@ fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
                 } else {
                     backup_running.store(false, Ordering::Release);
                 }
+            }
+        }
+        if let Some(schedule) = state.queue_schedule.as_ref()
+            && !queue_running.load(Ordering::Relaxed)
+            && last_queue_check.is_none_or(|t| t.elapsed() >= schedule.interval)
+            && queue_running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            last_queue_check = Some(Instant::now());
+            let state_clone = Arc::clone(state);
+            let flag = Arc::clone(&queue_running);
+            if let Ok(worker) = thread::Builder::new().spawn(move || {
+                if let Some(schedule) = state_clone.queue_schedule.as_ref() {
+                    schedule.run_scheduled(&state_clone.db, claims::now_ms());
+                }
+                flag.store(false, Ordering::Release);
+            }) {
+                workers.push(worker);
+            } else {
+                queue_running.store(false, Ordering::Release);
             }
         }
         if workers.len() >= MAX_CONNECTIONS {
@@ -392,6 +443,7 @@ fn reply(
             views::envelope("actions", true, page.expect("actions page").apply(items))
         }
         SubmitAction => return actions::submit(state, request, stream, buffered),
+        ReconcileQueue => return queue::reconcile(state, request, stream, buffered),
         Events | Repos(_) => unreachable!(),
     };
     Ok((200, value))

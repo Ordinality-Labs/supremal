@@ -39,6 +39,52 @@ impl PersistedQueuePause {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedTrunkFixLabel {
+    pub repository: String,
+    pub pull_request: u64,
+    pub head_sha: String,
+    pub applied_at_ms: i64,
+}
+
+impl PersistedTrunkFixLabel {
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        let pr: i64 = row.get(1)?;
+        Ok(Self {
+            repository: row.get(0)?,
+            pull_request: u64::try_from(pr).unwrap_or(0),
+            head_sha: row.get(2)?,
+            applied_at_ms: row.get(3)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedRequeueAttempt {
+    pub repository: String,
+    pub pull_request: u64,
+    pub head_sha: String,
+    pub attempts: u32,
+    pub last_attempt_ms: i64,
+    pub unproven_stacked_batch: bool,
+}
+
+impl PersistedRequeueAttempt {
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        let pr: i64 = row.get(1)?;
+        let attempts: i64 = row.get(3)?;
+        let unproven: i64 = row.get(5)?;
+        Ok(Self {
+            repository: row.get(0)?,
+            pull_request: u64::try_from(pr).unwrap_or(0),
+            head_sha: row.get(2)?,
+            attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
+            last_attempt_ms: row.get(4)?,
+            unproven_stacked_batch: unproven != 0,
+        })
+    }
+}
+
 impl SqliteStore {
     pub fn update_action_state_and_queue_pause(
         &mut self,
@@ -170,6 +216,132 @@ impl SqliteStore {
                 format!("{}: {message}", pause.repository.escape_default())
             })
             .collect())
+    }
+
+    fn has_table(&self, name: &str) -> Result<bool, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+                [name],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::from)
+    }
+
+    pub fn record_trunk_fix_label(
+        &mut self,
+        repository: &str,
+        pull_request: u64,
+        head_sha: &str,
+        applied_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let pr = i64::try_from(pull_request)
+            .map_err(|_| StoreError::InvalidInput("pull request number out of range".to_owned()))?;
+        self.conn.execute(
+            "INSERT INTO queue_trunk_fix_labels (repository, pull_request, head_sha, applied_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(repository, pull_request) DO UPDATE SET
+               head_sha = excluded.head_sha,
+               applied_at_ms = excluded.applied_at_ms",
+            params![repository, pr, head_sha, applied_at_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_trunk_fix_label(
+        &mut self,
+        repository: &str,
+        pull_request: u64,
+    ) -> Result<bool, StoreError> {
+        let pr = i64::try_from(pull_request)
+            .map_err(|_| StoreError::InvalidInput("pull request number out of range".to_owned()))?;
+        let changed = self.conn.execute(
+            "DELETE FROM queue_trunk_fix_labels WHERE repository = ?1 AND pull_request = ?2",
+            params![repository, pr],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_trunk_fix_labels(
+        &self,
+        repository: &str,
+    ) -> Result<Vec<PersistedTrunkFixLabel>, StoreError> {
+        if !self.has_table("queue_trunk_fix_labels")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT repository, pull_request, head_sha, applied_at_ms
+               FROM queue_trunk_fix_labels
+              WHERE repository = ?1
+              ORDER BY pull_request ASC",
+        )?;
+        let rows = stmt.query_map([repository], PersistedTrunkFixLabel::read)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn requeue_attempt(
+        &self,
+        repository: &str,
+        pull_request: u64,
+        head_sha: &str,
+    ) -> Result<Option<PersistedRequeueAttempt>, StoreError> {
+        if !self.has_table("queue_requeue_attempts")? {
+            return Ok(None);
+        }
+        let pr = i64::try_from(pull_request)
+            .map_err(|_| StoreError::InvalidInput("pull request number out of range".to_owned()))?;
+        self.conn
+            .query_row(
+                "SELECT repository, pull_request, head_sha, attempts, last_attempt_ms, unproven_stacked_batch
+                   FROM queue_requeue_attempts
+                  WHERE repository = ?1 AND pull_request = ?2 AND head_sha = ?3",
+                params![repository, pr, head_sha],
+                PersistedRequeueAttempt::read,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn record_requeue_attempt(
+        &mut self,
+        repository: &str,
+        pull_request: u64,
+        head_sha: &str,
+        attempted_at_ms: i64,
+        unproven_stacked_batch: bool,
+    ) -> Result<PersistedRequeueAttempt, StoreError> {
+        let pr = i64::try_from(pull_request)
+            .map_err(|_| StoreError::InvalidInput("pull request number out of range".to_owned()))?;
+        let unproven = i64::from(unproven_stacked_batch);
+        self.conn.execute(
+            "INSERT INTO queue_requeue_attempts
+                (repository, pull_request, head_sha, attempts, last_attempt_ms, unproven_stacked_batch)
+             VALUES (?1, ?2, ?3, 1, ?4, ?5)
+             ON CONFLICT(repository, pull_request, head_sha) DO UPDATE SET
+               attempts = queue_requeue_attempts.attempts + 1,
+               last_attempt_ms = excluded.last_attempt_ms,
+               unproven_stacked_batch = excluded.unproven_stacked_batch",
+            params![repository, pr, head_sha, attempted_at_ms, unproven],
+        )?;
+        self.requeue_attempt(repository, pull_request, head_sha)?
+            .ok_or_else(|| StoreError::InvalidInput("recorded requeue attempt missing".to_owned()))
+    }
+
+    pub fn list_requeue_attempts(
+        &self,
+        repository: &str,
+    ) -> Result<Vec<PersistedRequeueAttempt>, StoreError> {
+        if !self.has_table("queue_requeue_attempts")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT repository, pull_request, head_sha, attempts, last_attempt_ms, unproven_stacked_batch
+               FROM queue_requeue_attempts
+              WHERE repository = ?1
+              ORDER BY pull_request ASC, head_sha ASC",
+        )?;
+        let rows = stmt.query_map([repository], PersistedRequeueAttempt::read)?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 }
 

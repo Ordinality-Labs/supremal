@@ -1,12 +1,16 @@
 //! Drive a repository's queue from fresh host state and a trusted incident observation.
 
-use forge_core::action::{ActionKind, ActionState};
+use forge_core::action::{
+    ActionClass, ActionKind, ActionState, ActorRole, Grant, validate_grant_create,
+};
 use forge_core::queue_control::{
-    OperatorAttention, PauseOwner, QueueAction, QueueActionGrant, QueueDecision, QueueInput,
-    QueuePolicy, RecognizedRepair, TRUNK_FIX_LABEL, TrunkIncident,
+    DequeuedCandidate, OperatorAttention, PauseOwner, QueueAction, QueueActionGrant,
+    QueueActionKind, QueueDecision, QueueInput, QueuePolicy, REQUEUE_COMMAND, RecognizedRepair,
+    TRUNK_FIX_LABEL, TrunkFixCandidate, TrunkIncident, is_github_actions_bot_identity,
 };
 use forge_store::{
-    NewAction, NewActionLogEntry, PersistedQueuePause, QueuePauseUpdate, SqliteStore, StoreError,
+    GrantRecord, NewAction, NewActionLogEntry, PersistedQueuePause, QueuePauseUpdate, SqliteStore,
+    StoreError,
 };
 
 use crate::action::Dispatch;
@@ -31,6 +35,9 @@ pub struct QueueObservation<'a> {
     pub now_ms: i64,
     pub incident: TrunkIncident<'a>,
     pub repair: Option<RecognizedRepair>,
+    pub trunk_fix_candidates: &'a [TrunkFixCandidate<'a>],
+    pub failing_checks: &'a [&'a str],
+    pub dequeued_candidates: &'a [DequeuedCandidate<'a>],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +66,99 @@ impl From<TransportError> for QueueControlError {
     }
 }
 
+/// Owned queue grant resolved from SQLite `action_grants` with rate-limit verification.
+#[derive(Debug, Clone)]
+pub struct ResolvedQueueGrant {
+    pub id: String,
+    pub automation_generation: i64,
+    pub repository: String,
+    pub actor: String,
+    pub kinds: Vec<QueueActionKind>,
+    pub expires_at_ms: i64,
+    pub remaining_budget: u64,
+}
+
+impl ResolvedQueueGrant {
+    pub fn as_grant(&self) -> QueueActionGrant<'_> {
+        QueueActionGrant {
+            automation_generation: self.automation_generation,
+            repository: &self.repository,
+            actor: &self.actor,
+            kinds: &self.kinds,
+            expires_at_ms: self.expires_at_ms,
+        }
+    }
+}
+
+/// Resolve and validate a human-issued A1 `Grant` from SQLite for queue reconciliation.
+pub fn resolve_queue_grant(
+    store: &SqliteStore,
+    grant_id: &str,
+    actor: &str,
+    repository: &str,
+    now_ms: i64,
+) -> Result<Option<ResolvedQueueGrant>, StoreError> {
+    let Some(record) = store.get_grant(grant_id)? else {
+        return Ok(None);
+    };
+    let Some(grant) = parse_grant_record(&record) else {
+        return Ok(None);
+    };
+    if validate_grant_create(&grant).is_err()
+        || grant.actor != actor
+        || !grant.repository.eq_ignore_ascii_case(repository)
+        || grant.expires_at_ms <= now_ms
+        || grant.max_class < ActionClass::A1
+    {
+        return Ok(None);
+    }
+    let recent = store
+        .count_grant_actions_since(&grant.id, now_ms.saturating_sub(grant.rate_limit_window_ms))?;
+    let limit = u64::from(grant.rate_limit_count);
+    if recent >= limit {
+        return Ok(None);
+    }
+    let kinds: Vec<QueueActionKind> = grant
+        .kinds
+        .iter()
+        .filter_map(|kind| QueueActionKind::from_action_kind(*kind))
+        .collect();
+    if kinds.is_empty() {
+        return Ok(None);
+    }
+    let generation = store.automation_generation()?;
+    Ok(Some(ResolvedQueueGrant {
+        id: grant.id,
+        automation_generation: generation,
+        repository: grant.repository,
+        actor: grant.actor,
+        kinds,
+        expires_at_ms: grant.expires_at_ms,
+        remaining_budget: limit - recent,
+    }))
+}
+
+fn parse_grant_record(record: &GrantRecord) -> Option<Grant> {
+    let max_class = ActionClass::parse(&record.max_class)?;
+    let kinds = record
+        .kinds
+        .split(',')
+        .map(ActionKind::parse)
+        .collect::<Option<Vec<_>>>()?;
+    Some(Grant {
+        id: record.id.clone(),
+        actor: record.actor.clone(),
+        repository: record.repository.clone(),
+        max_class,
+        kinds,
+        expires_at_ms: record.expires_at_ms,
+        rate_limit_count: record.rate_limit_count,
+        rate_limit_window_ms: record.rate_limit_window_ms,
+        issued_by: record.issued_by.clone(),
+        issued_by_role: ActorRole::Human,
+    })
+}
+
 impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTransport>
     QueueController<R, W, G>
 {
@@ -74,6 +174,9 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
             now_ms,
             incident,
             repair,
+            trunk_fix_candidates,
+            failing_checks,
+            dequeued_candidates,
         } = observation;
         if !valid_repository(repository) || repair.is_some_and(|repair| repair.pull_request == 0) {
             return Err(QueueControlError::InvalidObservation);
@@ -98,6 +201,25 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
             (_, Some(pause)) => Some(pause),
             _ => Some(PauseOwner::Human),
         };
+        let supremal_labels: Vec<u64> = store
+            .list_trunk_fix_labels(repository)?
+            .into_iter()
+            .map(|row| row.pull_request)
+            .collect();
+        let hydrated_dequeued: Vec<DequeuedCandidate<'a>> = dequeued_candidates
+            .iter()
+            .map(|candidate| {
+                let persisted_attempts = store
+                    .requeue_attempt(repository, candidate.pull_request, candidate.head_sha)?
+                    .map_or(0, |row| row.attempts);
+                Ok(DequeuedCandidate {
+                    prior_attempts_for_sha: candidate
+                        .prior_attempts_for_sha
+                        .max(persisted_attempts),
+                    ..*candidate
+                })
+            })
+            .collect::<Result<_, StoreError>>()?;
         let decisions = self.policy.decide(
             QueueInput {
                 repository,
@@ -106,6 +228,10 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
                 incident,
                 repair,
                 pause,
+                supremal_trunk_fix_labels: &supremal_labels,
+                trunk_fix_candidates,
+                failing_checks,
+                dequeued_candidates: &hydrated_dequeued,
             },
             grant,
         );
@@ -235,6 +361,78 @@ impl<R: MergifyHttpTransport, W: MergifyQueuePauseTransport, G: GitHubPrLabelTra
                             );
                             attempt.finish(store, result.is_ok(), None)?;
                             result?;
+                            let head_sha = trunk_fix_candidates
+                                .iter()
+                                .find(|c| c.pull_request == pull_request)
+                                .map_or("", |c| c.head_sha);
+                            store.record_trunk_fix_label(
+                                repository,
+                                pull_request,
+                                head_sha,
+                                now_ms,
+                            )?;
+                        }
+                        QueueAction::RemoveTrunkFixLabel { pull_request } => {
+                            self.github.authorize_for_store(store, repository)?;
+                            let attempt = QueueAttempt::begin(
+                                store,
+                                observation,
+                                ActionKind::RemoveLabel,
+                                &format!("pull/{pull_request}"),
+                                TRUNK_FIX_LABEL,
+                                &self.github.account(),
+                                generation,
+                            )?;
+                            let result = self.github.remove_label(
+                                repository,
+                                pull_request,
+                                TRUNK_FIX_LABEL,
+                                Dispatch::new(store, generation),
+                            );
+                            attempt.finish(store, result.is_ok(), None)?;
+                            result?;
+                            store.remove_trunk_fix_label(repository, pull_request)?;
+                        }
+                        QueueAction::RequeuePullRequest {
+                            pull_request,
+                            head_sha,
+                            unproven_stacked_batch,
+                        } => {
+                            if self.github.is_github_actions_bot()
+                                || is_github_actions_bot_identity(&self.github.account())
+                                || is_github_actions_bot_identity(actor)
+                            {
+                                return Err(TransportError::Failed(
+                                    "requeue commands require a non-github-actions[bot] account"
+                                        .to_owned(),
+                                )
+                                .into());
+                            }
+                            self.github.authorize_for_store(store, repository)?;
+                            let attempt = QueueAttempt::begin(
+                                store,
+                                observation,
+                                ActionKind::RequeuePullRequest,
+                                &format!("pull/{pull_request}"),
+                                REQUEUE_COMMAND,
+                                &self.github.account(),
+                                generation,
+                            )?;
+                            let result = self.github.requeue_pull_request(
+                                repository,
+                                pull_request,
+                                REQUEUE_COMMAND,
+                                Dispatch::new(store, generation),
+                            );
+                            attempt.finish(store, result.is_ok(), None)?;
+                            result?;
+                            store.record_requeue_attempt(
+                                repository,
+                                pull_request,
+                                head_sha,
+                                now_ms,
+                                unproven_stacked_batch,
+                            )?;
                         }
                     }
                     outcomes.push(QueueOutcome::Applied(action));
