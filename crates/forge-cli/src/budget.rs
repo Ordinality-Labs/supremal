@@ -10,10 +10,10 @@ use forge_store::{
 };
 use serde_json::{Value, json};
 
-use crate::{
-    DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json,
-    redact_secrets,
+use crate::output::{
+    OutputMode, emit_error, emit_ok, emit_usage_error, format_usd_micros_value, format_utc_day,
 };
+use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, redact_secrets};
 
 const USAGE: &str = "Usage: sup budget <command> [--store PATH] [--json]
   set [--day daily|YYYY-MM-DD] [--repository REPO] [--provider PROVIDER] [--agent AGENT]
@@ -44,38 +44,188 @@ pub fn run(args: &[String]) -> ExitCode {
         println!("{USAGE}");
         return ExitCode::from(EXIT_OK);
     }
+    let mode = OutputMode::from_args(args);
     let Some((command, flags)) = args.split_first() else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(EXIT_USAGE);
+        return emit_usage_error("budget", mode, USAGE);
     };
-    let json = flags.iter().any(|flag| flag == "--json");
-    let (exit, value) = match parse(command, flags) {
-        Some((request, path)) => match execute(request, path) {
-            Ok(value) => (EXIT_OK, value),
-            Err(error) => (
-                if matches!(error, StoreError::InvalidInput(_)) {
-                    EXIT_FAILED
-                } else {
-                    EXIT_UNREADABLE
-                },
-                json!({ "error": redact_secrets(&error.to_string()) }),
-            ),
-        },
-        None => (EXIT_USAGE, json!({ "error": USAGE })),
+    let Some((request, path)) = parse(command, flags) else {
+        return emit_usage_error("budget", mode, USAGE);
     };
-    if json {
-        let label = if exit == EXIT_USAGE {
-            "budget".into()
-        } else {
-            format!("budget {command}")
-        };
-        emit_json(&label, exit == EXIT_OK, &value.to_string());
-    } else if exit == EXIT_OK {
-        println!("{value:#}");
-    } else {
-        eprintln!("{}", value["error"].as_str().unwrap_or_default());
+    let label = format!("budget {command}");
+    match execute(request, path) {
+        Ok(value) => {
+            emit_ok(&label, mode, &value, || format_human(command, &value));
+            ExitCode::from(EXIT_OK)
+        }
+        Err(error) => {
+            let exit = if matches!(error, StoreError::InvalidInput(_)) {
+                EXIT_FAILED
+            } else {
+                EXIT_UNREADABLE
+            };
+            emit_error(&label, mode, &error.to_string(), exit)
+        }
     }
-    ExitCode::from(exit)
+}
+
+fn format_human(command: &str, value: &Value) {
+    match command {
+        "set" => println!("Budget {} saved.", value["id"]),
+        "list" => {
+            let Some(budgets) = value["budgets"].as_array() else {
+                println!("No budgets configured.");
+                return;
+            };
+            if budgets.is_empty() {
+                println!("No budgets configured.");
+                return;
+            }
+            for budget in budgets {
+                let id = &budget["id"];
+                let period = match (
+                    budget["period"].as_str(),
+                    budget["utc_day_since_epoch"].as_i64(),
+                ) {
+                    (Some("daily"), Some(day)) => format!("daily ({})", format_utc_day(day)),
+                    (Some("day"), Some(day)) => format_utc_day(day),
+                    (Some(p), _) => p.to_owned(),
+                    _ => "unknown".to_owned(),
+                };
+                let mut scopes = Vec::new();
+                if let Some(repo) = budget["repository"].as_str() {
+                    scopes.push(format!("repo={repo}"));
+                }
+                if let Some(provider) = budget["provider"].as_str() {
+                    scopes.push(format!("provider={provider}"));
+                }
+                if let Some(agent) = budget["agent"].as_str() {
+                    scopes.push(format!("agent={agent}"));
+                }
+                let scope_str = if scopes.is_empty() {
+                    "global".to_owned()
+                } else {
+                    scopes.join(" ")
+                };
+                let lim_money = format_limit_money(&budget["limits"]["usd_micros"]);
+                let lim_mins = format_limit_minutes(&budget["limits"]["minutes"]);
+                let spent_money = format_usd_micros_value(&budget["spent"]["usd_micros"]);
+                let spent_mins = budget["spent"]["minutes"].as_str().unwrap_or("0");
+                let res_money = format_usd_micros_value(&budget["reserved"]["usd_micros"]);
+                let res_mins = budget["reserved"]["minutes"].as_str().unwrap_or("0");
+                println!(
+                    "Budget #{id} [{period}] ({scope_str}): limit {lim_money} / {lim_mins}, spent {spent_money} / {spent_mins}m, reserved {res_money} / {res_mins}m"
+                );
+            }
+        }
+        "credit" => {
+            let Some(credit) = value["credit"].as_object() else {
+                println!("No credit configured.");
+                return;
+            };
+            let balance = credit
+                .get("balance_usd_micros")
+                .map_or_else(|| "-".to_owned(), format_usd_micros_value);
+            let expires = credit
+                .get("expires_at_ms")
+                .and_then(Value::as_i64)
+                .map_or_else(|| "-".to_owned(), |ms| format_utc_day(ms / DAY_MS));
+            let expired = credit
+                .get("expired")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            println!(
+                "Credit balance: {balance} (expires: {expires}, expired: {})",
+                if expired { "yes" } else { "no" }
+            );
+        }
+        _ => format_job_human(value),
+    }
+}
+
+fn format_limit_money(value: &Value) -> String {
+    if value.is_null() {
+        "unlimited".to_owned()
+    } else {
+        format_usd_micros_value(value)
+    }
+}
+
+fn format_limit_minutes(value: &Value) -> String {
+    value
+        .as_u64()
+        .map_or_else(|| "unlimited".to_owned(), |m| format!("{m}m"))
+}
+
+fn format_job_human(job: &Value) {
+    let id = job["id"].as_str().unwrap_or_default();
+    let state = job["state"].as_str().unwrap_or("unknown");
+    let day = job["utc_day_since_epoch"]
+        .as_i64()
+        .map_or_else(|| "-".to_owned(), format_utc_day);
+    println!("Job {id}: {state} (date: {day})");
+    println!(
+        "  Scope: repo={} provider={} account={} agent={}",
+        job["repository"].as_str().unwrap_or("-"),
+        job["provider"].as_str().unwrap_or("-"),
+        job["account"].as_str().unwrap_or("-"),
+        job["agent"].as_str().unwrap_or("-"),
+    );
+    if let Some(reason) = job["reason"].as_str() {
+        println!("  Reason: {reason}");
+    }
+    if let Some(est) = job["estimate"].as_object() {
+        let list = est
+            .get("list_usd_micros")
+            .filter(|v| !v.is_null())
+            .map_or_else(|| "unknown".to_owned(), format_usd_micros_value);
+        let net = est
+            .get("net_usd_micros")
+            .filter(|v| !v.is_null())
+            .map_or_else(|| "unknown".to_owned(), format_usd_micros_value);
+        let mins = est
+            .get("minutes")
+            .and_then(Value::as_u64)
+            .map_or_else(|| "unknown".to_owned(), |m| format!("{m}m"));
+        println!("  Estimate: list={list} net={net} minutes={mins}");
+    }
+    if let Some(auth) = job["authorization"].as_object() {
+        let list = auth
+            .get("list_usd_micros")
+            .map_or_else(|| "-".to_owned(), format_usd_micros_value);
+        let mins = auth
+            .get("minutes")
+            .and_then(Value::as_u64)
+            .map_or_else(|| "-".to_owned(), |m| format!("{m}m"));
+        println!("  Authorization: list={list} minutes={mins}");
+    }
+    if let Some(actual) = job["actual"].as_object() {
+        let list = actual
+            .get("list_usd_micros")
+            .map_or_else(|| "-".to_owned(), format_usd_micros_value);
+        let net = actual
+            .get("net_usd_micros")
+            .filter(|v| !v.is_null())
+            .map_or_else(|| "-".to_owned(), format_usd_micros_value);
+        let mins = actual
+            .get("minutes")
+            .and_then(Value::as_u64)
+            .map_or_else(|| "-".to_owned(), |m| format!("{m}m"));
+        println!("  Actual: list={list} net={net} minutes={mins}");
+    }
+    if let Some(diff) = job["actual_minus_estimate"].as_object() {
+        let list = diff
+            .get("list_usd_micros")
+            .map_or_else(|| "-".to_owned(), format_usd_micros_value);
+        let net = diff
+            .get("net_usd_micros")
+            .filter(|v| !v.is_null())
+            .map_or_else(|| "-".to_owned(), format_usd_micros_value);
+        let mins = diff
+            .get("minutes")
+            .and_then(Value::as_i64)
+            .map_or_else(|| "-".to_owned(), |m| format!("{m}m"));
+        println!("  Actual minus estimate: list={list} net={net} minutes={mins}");
+    }
 }
 
 fn parse<'a>(command: &str, flags: &'a [String]) -> Option<(Request<'a>, &'a str)> {

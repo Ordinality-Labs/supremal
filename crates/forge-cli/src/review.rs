@@ -6,6 +6,7 @@ use forge_store::review::{parse_review_draft, review_draft_json, review_item_jso
 use forge_store::{SqliteStore, StoreError};
 use serde_json::{Map, Value, json};
 
+use crate::output::{OutputMode, emit_ok};
 use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 #[derive(Clone, Copy)]
@@ -171,12 +172,80 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
             args.iter().any(|arg| arg == "--json"),
         ),
     };
-    if json {
-        emit_json(command, exit == EXIT_OK, &data.to_string());
-    } else if exit == EXIT_OK {
-        println!("{data:#}");
+    let mode = OutputMode::from_json_flag(json);
+    if exit == EXIT_OK {
+        emit_ok(command, mode, &data, || format_human(command, &data));
+    } else if mode.is_json() {
+        emit_json(command, false, &data.to_string());
     } else if let Some(error) = data["error"].as_str().or_else(|| data["warning"].as_str()) {
         eprintln!("{command}: {error}");
     }
     ExitCode::from(exit)
+}
+
+fn format_human(command: &str, data: &Value) {
+    match command {
+        "reviews" => {
+            let items = data["items"].as_array();
+            if items.is_none_or(Vec::is_empty) {
+                println!("No review items.");
+                return;
+            }
+            if let Some(items) = items {
+                for item in items {
+                    let id = item["id"].as_str().unwrap_or_default();
+                    let kind = item["kind"].as_str().unwrap_or("review");
+                    let repo = item["repository"].as_str().unwrap_or_default();
+                    let change = item["change"].as_str().unwrap_or_default();
+                    let title = item["title"].as_str().unwrap_or_default();
+                    let next = item["next_action"].as_str().unwrap_or("-");
+                    let approval = item["host_says"]["approval_state"].as_str().unwrap_or("-");
+                    let proof = item["proof_verifies"].as_str().unwrap_or("-");
+                    println!(
+                        "{id} [{kind}] {repo}#{change}: {title} (next: {next}, approval: {approval}, proof: {proof})"
+                    );
+                }
+            }
+        }
+        "reviews draft list" => {
+            let items = data["items"].as_array();
+            if items.is_none_or(Vec::is_empty) {
+                println!("No review drafts.");
+                return;
+            }
+            if let Some(items) = items {
+                for draft in items {
+                    let id = draft["id"].as_str().unwrap_or_default();
+                    let repo = draft["repository"].as_str().unwrap_or_default();
+                    let change = draft["change"].as_str().unwrap_or_default();
+                    let rev = draft["revision"].as_str().unwrap_or_default();
+                    let body = draft["body"].as_str().unwrap_or_default();
+                    println!("{id} {repo}#{change} @ {rev}: {body}");
+                }
+            }
+        }
+        "reviews draft save" => {
+            println!(
+                "Saved review draft {} for {}#{} @ {}.",
+                data["id"].as_str().unwrap_or_default(),
+                data["repository"].as_str().unwrap_or_default(),
+                data["change"].as_str().unwrap_or_default(),
+                data["revision"].as_str().unwrap_or_default(),
+            );
+        }
+        "reviews draft check" => {
+            println!(
+                "Review draft {}: {}.",
+                data["id"].as_str().unwrap_or_default(),
+                data["status"].as_str().unwrap_or("unknown"),
+            );
+        }
+        "reviews draft delete" => {
+            println!(
+                "Deleted review draft {}.",
+                data["id"].as_str().unwrap_or_default(),
+            );
+        }
+        _ => println!("{data:#}"),
+    }
 }

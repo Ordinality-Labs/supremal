@@ -10,6 +10,7 @@ use forge_store::runner::{LeaseClaim, RunnerStoreError, wire};
 use forge_store::{SqliteStore, sha256_hex};
 use serde_json::{Value, json};
 
+use crate::output::{OutputMode, emit_ok};
 use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 const USAGE: &str = "Usage: sup runner <command> [--store PATH] [--json]
@@ -66,14 +67,122 @@ pub fn run(args: &[String]) -> ExitCode {
             )
         }
     };
-    if json {
-        emit_json("runner", exit == EXIT_OK, &data.to_string());
-    } else if exit == EXIT_OK {
-        println!("{data:#}");
+    let subcommand = args.first().map(String::as_str).unwrap_or_default();
+    let mode = OutputMode::from_json_flag(json);
+    if exit == EXIT_OK {
+        emit_ok("runner", mode, &data, || format_human(subcommand, &data));
+    } else if mode.is_json() {
+        emit_json("runner", false, &data.to_string());
     } else {
         eprintln!("{}", data["error"].as_str().unwrap_or_default());
     }
     ExitCode::from(exit)
+}
+
+fn format_human(subcommand: &str, data: &Value) {
+    match subcommand {
+        "register" | "approve" | "drain" | "revoke" => print_runner_line(data),
+        "list" => {
+            let runners = data.as_array();
+            if runners.is_none_or(Vec::is_empty) {
+                println!("No runners registered.");
+                return;
+            }
+            if let Some(runners) = runners {
+                for runner in runners {
+                    print_runner_line(runner);
+                }
+            }
+        }
+        "renew" => {
+            println!(
+                "Renewed lease for job {} on runner {} (fence {}, expires_at_ms {}).",
+                data["job_id"].as_str().unwrap_or_default(),
+                data["runner_id"].as_str().unwrap_or_default(),
+                data["fence"],
+                data["expires_at_ms"],
+            );
+        }
+        "log" => println!("Logged runner output."),
+        "lease" => {
+            if data.is_null() {
+                println!("No job available to lease.");
+            } else {
+                print_job_line(data);
+            }
+        }
+        "enqueue" | "result" => print_job_line(data),
+        "status" => {
+            if data.is_null() {
+                println!("No matching runner job.");
+            } else if let Some(jobs) = data.as_array() {
+                if jobs.is_empty() {
+                    println!("No runner jobs.");
+                } else {
+                    for job in jobs {
+                        print_job_line(job);
+                    }
+                }
+            } else {
+                print_job_line(data);
+            }
+        }
+        _ => println!("{data:#}"),
+    }
+}
+
+fn print_runner_line(runner: &Value) {
+    let id = runner["id"].as_str().unwrap_or_default();
+    let status = runner["status"].as_str().unwrap_or("unknown");
+    let trust = runner["trust_class"].as_str().unwrap_or("unknown");
+    let platform = runner["capabilities"]["platform"].as_str().unwrap_or("-");
+    let arch = runner["capabilities"]["arch"].as_str().unwrap_or("-");
+    let tools = runner["capabilities"]["tools"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    if tools.is_empty() {
+        println!("Runner {id}: {status} (trust: {trust}, {platform}/{arch})");
+    } else {
+        println!("Runner {id}: {status} (trust: {trust}, {platform}/{arch}, tools: {tools})");
+    }
+}
+
+fn print_job_line(job: &Value) {
+    let id = job["id"].as_str().unwrap_or_default();
+    let status = job["status"].as_str().unwrap_or("unknown");
+    let repo = job["repository"].as_str().unwrap_or("-");
+    let fence = &job["current_fence"];
+    let isolation = job["isolation"]["kind"].as_str().unwrap_or("-");
+    println!("Job {id} [{status}] repo={repo} fence={fence} isolation={isolation}");
+    if let Some(lease) = job["lease"].as_object() {
+        println!(
+            "  Lease: runner={} fence={} expires_at_ms={}",
+            lease
+                .get("runner_id")
+                .and_then(Value::as_str)
+                .unwrap_or("-"),
+            lease.get("fence").unwrap_or(&Value::Null),
+            lease.get("expires_at_ms").unwrap_or(&Value::Null),
+        );
+    }
+    if let Some(result) = job["result"].as_object() {
+        let outcome = result
+            .get("outcome")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let artifacts = result
+            .get("artifacts")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        println!("  Result: {outcome} ({artifacts} artifact(s))");
+    }
 }
 
 pub(crate) struct Options<'a> {

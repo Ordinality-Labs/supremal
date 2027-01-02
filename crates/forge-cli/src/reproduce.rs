@@ -15,6 +15,7 @@ use forge_git::sandbox::{
 use forge_git::{ManagedMirror, TrunkCheckCommand, safe_git_command};
 use serde_json::{Value, json};
 
+use crate::output::{OutputMode, emit_usage_error};
 use crate::{EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
 
 #[cfg(test)]
@@ -461,9 +462,9 @@ fn execute(options: &Options<'_>) -> Result<(u8, Value), &'static str> {
 }
 
 pub(super) fn run(args: &[String]) -> ExitCode {
+    let mode = OutputMode::from_args(args);
     let Some(options) = options(args) else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(EXIT_USAGE);
+        return emit_usage_error("reproduce", mode, USAGE);
     };
     let (exit, data) = match execute(&options) {
         Ok(result) => result,
@@ -475,7 +476,69 @@ pub(super) fn run(args: &[String]) -> ExitCode {
     if options.json {
         emit_json("reproduce", exit == EXIT_OK, &data.to_string());
     } else {
-        println!("{data:#}");
+        format_human(&data);
     }
     ExitCode::from(exit)
+}
+
+fn format_human(data: &Value) {
+    let status = data["status"].as_str().unwrap_or("unknown");
+    if let Some(job) = data["job"].as_str() {
+        println!("Reproduce {job}: {status}");
+    } else {
+        println!("Reproduce: {status}");
+    }
+    if let Some(reason) = data["reason"].as_str() {
+        println!("  Reason: {reason}");
+    }
+    if let Some(commit) = data["commit"].as_str() {
+        println!("  Commit: {commit}");
+    }
+    if let Some(tree) = data["tree"].as_str() {
+        println!("  Tree: {tree}");
+    }
+    if let Some(cmd) = data["command"].as_array().filter(|a| !a.is_empty()) {
+        let joined = cmd
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
+        println!("  Command: {joined}");
+    }
+    if let Some(diffs) = data["differences"].as_array().filter(|a| !a.is_empty()) {
+        println!("  Environment:");
+        for diff in diffs {
+            let field = diff["field"].as_str().unwrap_or("unknown");
+            let recorded = diff["recorded"].as_str().unwrap_or("-");
+            let local = diff["local"].as_str().unwrap_or("unprobed");
+            let matches = match diff["matches"].as_bool() {
+                Some(true) => "matches",
+                Some(false) => "differs",
+                None => "unknown",
+            };
+            println!("    {field}: recorded={recorded} local={local} ({matches})");
+        }
+    }
+    if let Some(tools) = data["tools"].as_array().filter(|a| !a.is_empty()) {
+        println!("  Tools:");
+        for tool in tools {
+            let program = tool["program"].as_str().unwrap_or("-");
+            let ver = tool["recorded_version"].as_str().unwrap_or("-");
+            let st = tool["status"].as_str().unwrap_or("unknown");
+            println!("    {program} ({ver}): {st}");
+        }
+    }
+    if let Some(missing) = data["missing_services"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+    {
+        let joined = missing
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("  Missing services: {joined}");
+    }
+    let verified = data["fix_verified"].as_bool().unwrap_or(false);
+    println!("  Fix verified: {}", if verified { "yes" } else { "no" });
 }

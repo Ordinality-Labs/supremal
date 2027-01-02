@@ -7,16 +7,27 @@ use forge_store::profile::{CachedRepository, Profile};
 use forge_store::{CURRENT_SCHEMA_VERSION, SqliteStore};
 use serde_json::{Value, json};
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
+use crate::output::{OutputMode, emit_error, emit_ok, emit_usage_error};
+use crate::{EXIT_FAILED, EXIT_OK};
 
 const USAGE: &str = "Usage: sup profile <name> <gh-config|disconnect> <account> [--json]\n       sup profile <name> connect <account> [--gh-user <login>] [--json]\n       sup profile <name> bind <repository> <account> [--json]\n       sup profile <name> <fetch|open> <host> <repository> [--json]\n       sup profile <name> <search|suggest> <text> [--json]";
 
 pub fn run(args: &[String]) -> ExitCode {
-    let json = args.last().is_some_and(|arg| arg == "--json");
-    let args = &args[..args.len() - usize::from(json)];
-    let [name, action, params @ ..] = args else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(EXIT_USAGE);
+    let mode = OutputMode::from_args(args);
+    let mut json_count = 0usize;
+    let mut filtered = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg == "--json" {
+            json_count += 1;
+        } else {
+            filtered.push(arg.clone());
+        }
+    }
+    if json_count > 1 {
+        return emit_usage_error("profile", mode, USAGE);
+    }
+    let [name, action, params @ ..] = filtered.as_slice() else {
+        return emit_usage_error("profile", mode, USAGE);
     };
     let expected = match action.as_str() {
         "gh-config" | "connect" | "disconnect" | "search" | "suggest" => 1,
@@ -26,30 +37,67 @@ pub fn run(args: &[String]) -> ExitCode {
     let connect_login = action == "connect"
         && matches!(params, [_, flag, login] if flag == "--gh-user" && !login.is_empty() && !login.starts_with('-'));
     if expected == 0 || (params.len() != expected && !connect_login) {
-        eprintln!("{USAGE}");
-        return ExitCode::from(EXIT_USAGE);
+        return emit_usage_error("profile", mode, USAGE);
     }
     let command = format!("profile {action}");
     match execute(name, action, params) {
         Ok(value) => {
-            if json {
-                emit_json(&command, true, &value.to_string());
-            } else if action == "gh-config" {
-                println!("{}", value["path"].as_str().unwrap_or_default());
-            } else {
-                println!("{value}");
-            }
+            emit_ok(&command, mode, &value, || format_human(action, &value));
             ExitCode::from(EXIT_OK)
         }
-        Err(err) => {
-            let error = redact_secrets(&err.to_string());
-            if json {
-                emit_json(&command, false, &json!({ "error": error }).to_string());
-            } else {
-                eprintln!("{error}");
+        Err(err) => emit_error(&command, mode, &err.to_string(), EXIT_FAILED),
+    }
+}
+
+fn format_human(action: &str, value: &Value) {
+    match action {
+        "gh-config" => println!("{}", value["path"].as_str().unwrap_or_default()),
+        "connect" => println!(
+            "Connected account {} (active).",
+            value["account"].as_str().unwrap_or_default()
+        ),
+        "disconnect" => println!(
+            "Disconnected account {}.",
+            value["account"].as_str().unwrap_or_default()
+        ),
+        "bind" => println!(
+            "Bound repository {} to {}.",
+            value["repository"].as_str().unwrap_or_default(),
+            value["account"].as_str().unwrap_or_default()
+        ),
+        "open" | "fetch" => {
+            println!(
+                "Repository: {} (account: {})",
+                value["repository"].as_str().unwrap_or_default(),
+                value["account"].as_str().unwrap_or_default()
+            );
+            if let Some(obj) = value["payload"].as_object() {
+                for (k, v) in obj {
+                    let rendered = match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    println!("  {k}: {rendered}");
+                }
             }
-            ExitCode::from(EXIT_FAILED)
         }
+        "search" | "suggest" => {
+            let count = value["count"].as_u64().unwrap_or(0);
+            if count == 0 {
+                println!("No cached repositories found.");
+                return;
+            }
+            if let Some(rows) = value["rows"].as_array() {
+                for row in rows {
+                    println!(
+                        "{} ({})",
+                        row["repository"].as_str().unwrap_or_default(),
+                        row["account"].as_str().unwrap_or_default()
+                    );
+                }
+            }
+        }
+        _ => println!("{value}"),
     }
 }
 

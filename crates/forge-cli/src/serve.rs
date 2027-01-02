@@ -13,19 +13,24 @@ use forge_server::git_http::{
 use forge_store::SqliteStore;
 use serde_json::json;
 
-use crate::{DEFAULT_STORE_PATH, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::output::{OutputMode, emit_usage_error};
+use crate::{DEFAULT_STORE_PATH, EXIT_OK, EXIT_UNREADABLE, emit_json};
+
+const SERVE_USAGE: &str = "Usage: sup serve [--bind 127.0.0.1:0] [--db PATH] [--actor NAME --account PROVIDER:HOST:USER-ID] [--json]";
+const GIT_USAGE: &str = "Usage: sup serve --git --repos-dir PATH [--bind ADDR] [--tls-cert PATH --tls-key PATH] [--access-log PATH] [--token-file PATH] [--max-concurrent-per-user N] [--transfer-timeout-secs N] [--max-memory-mb N] [--json]";
 
 pub fn run(args: &[String]) -> ExitCode {
     if args.iter().any(|arg| arg == "--git") {
         return run_git(args);
     }
+    let mode = OutputMode::from_args(args);
     let mut bind = None;
     let mut db = None;
     let mut actor = None;
     let mut account = None;
     let mut json = false;
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
         if arg == "--json" && !json {
             json = true;
             continue;
@@ -35,16 +40,16 @@ pub fn run(args: &[String]) -> ExitCode {
             "--db" => &mut db,
             "--actor" => &mut actor,
             "--account" => &mut account,
-            _ => return usage(),
+            _ => return emit_usage_error("serve", mode, SERVE_USAGE),
         };
         if slot.is_some() {
-            return usage();
+            return emit_usage_error("serve", mode, SERVE_USAGE);
         }
-        let Some(value) = args
+        let Some(value) = iter
             .next()
             .filter(|arg| !arg.trim().is_empty() && !arg.starts_with("--"))
         else {
-            return usage();
+            return emit_usage_error("serve", mode, SERVE_USAGE);
         };
         *slot = Some(value);
     }
@@ -52,7 +57,7 @@ pub fn run(args: &[String]) -> ExitCode {
         .map_or("127.0.0.1:0", String::as_str)
         .parse::<SocketAddr>()
     else {
-        return usage();
+        return emit_usage_error("serve", mode, SERVE_USAGE);
     };
     let db = db
         .map(PathBuf::from)
@@ -68,7 +73,7 @@ pub fn run(args: &[String]) -> ExitCode {
                 account: account.clone(),
             },
         ),
-        _ => return usage(),
+        _ => return emit_usage_error("serve", mode, SERVE_USAGE),
     };
     let server = match server {
         Ok(server) => server,
@@ -104,11 +109,9 @@ pub fn run(args: &[String]) -> ExitCode {
 }
 
 fn run_git(args: &[String]) -> ExitCode {
+    let mode = OutputMode::from_args(args);
     let Some(options) = git_options(args) else {
-        eprintln!(
-            "Usage: sup serve --git --repos-dir PATH [--bind ADDR] [--tls-cert PATH --tls-key PATH] [--access-log PATH] [--token-file PATH] [--max-concurrent-per-user N] [--transfer-timeout-secs N] [--max-memory-mb N] [--json]"
-        );
-        return ExitCode::from(EXIT_USAGE);
+        return emit_usage_error("serve", mode, GIT_USAGE);
     };
     let json = options.json;
     let https = options.tls.is_some();
@@ -236,11 +239,4 @@ fn scaled(value: &str, factor: u64) -> Option<u64> {
         .ok()
         .filter(|&value| value > 0)?
         .checked_mul(factor)
-}
-
-fn usage() -> ExitCode {
-    eprintln!(
-        "Usage: sup serve [--bind 127.0.0.1:0] [--db PATH] [--actor NAME --account PROVIDER:HOST:USER-ID] [--json]"
-    );
-    ExitCode::from(EXIT_USAGE)
 }

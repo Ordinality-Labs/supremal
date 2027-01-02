@@ -12,7 +12,8 @@ use forge_core::routing::{
 };
 use serde_json::{Value, json};
 
-use crate::{EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::output::{OutputMode, emit_usage_error};
+use crate::{EXIT_OK, EXIT_UNREADABLE, emit_json};
 
 const DEFAULT_EVENTS: &str = "fixtures/ordinality-2026-12-28/events.jsonl.gz";
 const LINUX: &str = "github-linux-x64";
@@ -26,27 +27,24 @@ const REQUIRED_CHECKS: [&str; 5] = [
 ];
 const PLATFORM_GATES: usize = REQUIRED_CHECKS.len() - DIRECT_CHECKS.len();
 const LIMITS: &str = "PR runner placement and policy are inferred from check names; commit time substitutes for an unrecorded submission. Platform gates are used as readiness constraints, not priced as runner jobs. Missing PR starts use matching successful batch-check median run time (or elapsed time if unavailable). Prices are GitHub list rates, not invoices; capacity, startup, transfer, reliability and speed are assumptions. Landing changes model required-check readiness, not merge-queue, review or trunk delays.";
-
-fn usage() -> ExitCode {
-    eprintln!("Usage: sup route-sim [--events <path>] [--json]");
-    ExitCode::from(EXIT_USAGE)
-}
+const USAGE: &str = "Usage: sup route-sim [--events <path>] [--json]";
 
 pub fn run(args: &[String]) -> ExitCode {
+    let mode = OutputMode::from_args(args);
     let mut events = None;
     let mut json = false;
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--json" if !json => json = true,
             "--events" if events.is_none() => {
-                let Some(path) = args.next().filter(|p| !p.is_empty() && !p.starts_with('-'))
+                let Some(path) = iter.next().filter(|p| !p.is_empty() && !p.starts_with('-'))
                 else {
-                    return usage();
+                    return emit_usage_error("route-sim", mode, USAGE);
                 };
                 events = Some(path.as_str());
             }
-            _ => return usage(),
+            _ => return emit_usage_error("route-sim", mode, USAGE),
         }
     }
     let path = Path::new(events.unwrap_or(DEFAULT_EVENTS));

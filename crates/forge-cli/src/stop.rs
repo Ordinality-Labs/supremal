@@ -8,28 +8,33 @@ use forge_core::action::ActorRole;
 use forge_store::SqliteStore;
 use serde_json::json;
 
-use super::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, SCHEMA, redact_secrets};
+use super::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, SCHEMA, redact_secrets};
+use crate::output::{OutputMode, emit_error, emit_ok, emit_usage_error};
+
+const STOP_USAGE: &str = "Usage: sup stop [--json] [--reason <text>]";
+const RESUME_USAGE: &str = "Usage: sup resume [--json] (requires interactive confirmation)";
 
 fn automation_store_path() -> PathBuf {
     SqliteStore::configured_path().unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH))
 }
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
+    let mode = OutputMode::from_args(args);
     let mut json = false;
     let mut reason = None;
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--json" if !json => json = true,
             "--reason" if reason.is_none() => {
-                reason = args
+                reason = iter
                     .next()
                     .filter(|reason| !reason.trim().is_empty() && !reason.starts_with("--"));
                 if reason.is_none() {
-                    return usage();
+                    return emit_usage_error("stop", mode, STOP_USAGE);
                 }
             }
-            _ => return usage(),
+            _ => return emit_usage_error("stop", mode, STOP_USAGE),
         }
     }
     let path = automation_store_path();
@@ -55,11 +60,6 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
             ExitCode::from(EXIT_FAILED)
         }
     }
-}
-
-fn usage() -> ExitCode {
-    eprintln!("Usage: sup stop [--json] [--reason <text>]");
-    ExitCode::from(EXIT_USAGE)
 }
 
 fn print_report(report: &StopReport, as_json: bool) {
@@ -130,32 +130,47 @@ fn print_report(report: &StopReport, as_json: bool) {
 }
 
 pub(crate) fn resume(args: &[String]) -> ExitCode {
-    if !args.is_empty() || !io::stdin().is_terminal() {
-        eprintln!("Usage: sup resume (requires interactive confirmation)");
-        return ExitCode::from(EXIT_USAGE);
+    let mode = OutputMode::from_args(args);
+    let valid_args = args.is_empty() || matches!(args, [flag] if flag == "--json");
+    if !valid_args {
+        return emit_usage_error("resume", mode, RESUME_USAGE);
+    }
+    if !io::stdin().is_terminal() {
+        return emit_usage_error("resume", mode, RESUME_USAGE);
     }
     let path = automation_store_path();
-    print!("Turn automation back on? Type 'resume' to confirm: ");
+    if mode.is_json() {
+        eprint!("Turn automation back on? Type 'resume' to confirm: ");
+        let _ = io::stderr().flush();
+    } else {
+        print!("Turn automation back on? Type 'resume' to confirm: ");
+        if io::stdout().flush().is_err() {
+            eprintln!("Automation was not resumed.");
+            return ExitCode::from(EXIT_FAILED);
+        }
+    }
     let mut answer = String::new();
-    if io::stdout().flush().is_err()
-        || io::stdin().read_line(&mut answer).is_err()
-        || answer.trim() != "resume"
-    {
-        eprintln!("Automation was not resumed.");
-        return ExitCode::from(EXIT_FAILED);
+    if io::stdin().read_line(&mut answer).is_err() || answer.trim() != "resume" {
+        return emit_error("resume", mode, "Automation was not resumed.", EXIT_FAILED);
     }
     match SqliteStore::resume_at_path(&path, ActorRole::Human) {
         Ok(()) => {
-            println!("Automation enabled. Revoked grants and claims were not restored.");
+            let data = json!({
+                "resumed": true,
+                "revoked_grants_restored": false,
+                "revoked_claims_restored": false,
+            });
+            emit_ok("resume", mode, &data, || {
+                println!("Automation enabled. Revoked grants and claims were not restored.");
+            });
             ExitCode::from(EXIT_OK)
         }
-        Err(error) => {
-            eprintln!(
-                "Could not resume automation: {}",
-                redact_secrets(&error.to_string())
-            );
-            ExitCode::from(EXIT_FAILED)
-        }
+        Err(error) => emit_error(
+            "resume",
+            mode,
+            &format!("Could not resume automation: {error}"),
+            EXIT_FAILED,
+        ),
     }
 }
 

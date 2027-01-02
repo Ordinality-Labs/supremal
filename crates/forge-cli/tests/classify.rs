@@ -253,5 +253,16 @@ fn handles_empty_input_and_reports_usage_read_and_schema_errors() {
     );
     let usage = sup(&["classify", "--json"]);
     assert_eq!(usage.status.code(), Some(64));
-    assert!(String::from_utf8_lossy(&usage.stderr).contains("Usage: sup classify"));
+    assert!(usage.stderr.is_empty());
+    let usage_json = envelope(&usage);
+    assert_eq!(usage_json["ok"], false);
+    assert!(
+        usage_json["data"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Usage: sup classify")
+    );
+    let human_usage = sup(&["classify"]);
+    assert_eq!(human_usage.status.code(), Some(64));
+    assert!(String::from_utf8_lossy(&human_usage.stderr).contains("Usage: sup classify"));
 }

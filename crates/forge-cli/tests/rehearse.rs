@@ -163,7 +163,7 @@ fn refresh_resolves_head_from_current_checkout_when_reopening_mirror() {
             .arg("refresh")
             .arg(&repo.0)
             .arg(&data_dir)
-            .args(["main", "HEAD", "near", "no-incident"])
+            .args(["main", "HEAD", "near", "no-incident", "--json"])
             .output()
             .unwrap();
         assert!(
@@ -174,6 +174,17 @@ fn refresh_resolves_head_from_current_checkout_when_reopening_mirror() {
         json(&out, "refresh", true)
     };
     assert_eq!(refresh()["reason"], "clean_text_merge");
+    let human_avoided = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .arg("refresh")
+        .arg(&repo.0)
+        .arg(&data_dir)
+        .args(["main", "HEAD", "near", "no-incident"])
+        .output()
+        .unwrap();
+    assert!(human_avoided.status.success());
+    let human_text = String::from_utf8(human_avoided.stdout).unwrap();
+    assert!(human_text.contains("Refresh avoided: clean_text_merge"));
+    assert!(!human_text.trim_start().starts_with('{'));
     repo.git(&["switch", "conflicting"]);
     let packet = refresh();
     assert_eq!(packet["status"], "agent_packet");

@@ -13,6 +13,7 @@ mod diff;
 mod export;
 mod fixture;
 mod mirror;
+mod output;
 mod packet;
 mod profile;
 mod refresh;

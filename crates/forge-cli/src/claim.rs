@@ -12,10 +12,14 @@ use forge_server::{
 use forge_store::SqliteStore;
 use serde_json::{Map, Value};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+use crate::output::{OutputMode, emit_ok};
+use crate::{
+    DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json,
+    redact_secrets,
+};
 
 pub fn run(command: &str, args: &[String]) -> ExitCode {
-    let json = args.iter().any(|arg| arg == "--json");
+    let mode = OutputMode::from_args(args);
     let result = parse_and_run(command, args);
     let (exit, data) = match result {
         Ok(Some(data)) => (EXIT_OK, data),
@@ -29,14 +33,77 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
             (exit, error.data())
         }
     };
-    if json {
-        emit_json(command, exit == EXIT_OK, &data.to_string());
-    } else if exit == EXIT_OK {
-        println!("{data:#}");
+    if exit == EXIT_OK {
+        emit_ok(command, mode, &data, || format_human(command, &data));
+    } else if mode.is_json() {
+        emit_json(command, false, &data.to_string());
     } else {
-        eprintln!("{command}: {data}");
+        format_human_error(command, &data);
     }
     ExitCode::from(exit)
+}
+
+fn format_human(command: &str, data: &Value) {
+    match command {
+        "claims" => {
+            let claims = data["claims"].as_array();
+            if claims.is_none_or(Vec::is_empty) {
+                println!("No active claims.");
+                return;
+            }
+            if let Some(claims) = claims {
+                for claim in claims {
+                    print_claim_line(claim);
+                }
+            }
+        }
+        "delegate" => {
+            println!(
+                "Delegation {} for {}: {} {} {} (attempts: {}/{}, expires_at_ms: {})",
+                redact_secrets(data["delegation_id"].as_str().unwrap_or_default()),
+                redact_secrets(data["agent"].as_str().unwrap_or_default()),
+                data["scope"].as_str().unwrap_or_default(),
+                redact_secrets(data["repository"].as_str().unwrap_or_default()),
+                redact_secrets(data["target"].as_str().unwrap_or_default()),
+                data["attempts_used"],
+                data["max_attempts"],
+                data["expires_at_ms"],
+            );
+        }
+        "release" => {
+            println!("Released claim #{}.", data["claim_id"]);
+        }
+        _ => print_claim_line(data),
+    }
+}
+
+fn print_claim_line(claim: &Value) {
+    println!(
+        "Claim #{} [{}] {} {} owner={} ({}) delegation={} expires_at_ms={}",
+        claim["claim_id"],
+        claim["scope"].as_str().unwrap_or_default(),
+        redact_secrets(claim["repository"].as_str().unwrap_or_default()),
+        redact_secrets(claim["target"].as_str().unwrap_or_default()),
+        redact_secrets(claim["owner"].as_str().unwrap_or_default()),
+        claim["owner_role"].as_str().unwrap_or_default(),
+        redact_secrets(claim["delegation_id"].as_str().unwrap_or_default()),
+        claim["expires_at_ms"],
+    );
+}
+
+fn format_human_error(command: &str, data: &Value) {
+    let reason = data["reason_code"].as_str().unwrap_or("claim_error");
+    let decision = if data["decision_required"].as_bool() == Some(true) {
+        " (decision required)"
+    } else {
+        ""
+    };
+    let readable = match reason {
+        "invalid_arguments" => "invalid arguments",
+        "store_error" => "could not access claim store",
+        other => other,
+    };
+    eprintln!("sup {command}: {}{decision}", redact_secrets(readable));
 }
 
 fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims::RequestError> {

@@ -7,29 +7,33 @@ use forge_core::ci_evidence::ReporterTrust;
 use forge_core::failure_class::{Attempt, ExitReason, Report, Scope, classify};
 use serde_json::{Value, json};
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets};
+use crate::output::{OutputMode, emit_usage_error};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, emit_json, redact_secrets};
+
+const USAGE: &str = "Usage: sup classify --input FILE [--json]";
 
 pub(super) fn run(args: &[String]) -> ExitCode {
+    let mode = OutputMode::from_args(args);
     let mut path = None;
     let mut json = false;
-    let mut args = args.iter().map(String::as_str);
+    let mut iter = args.iter().map(String::as_str);
     loop {
-        match args.next() {
+        match iter.next() {
             Some("--input") if path.is_none() => {
-                path = args
+                path = iter
                     .next()
                     .filter(|arg| *arg == "-" || !arg.starts_with('-'));
                 if path.is_none() {
-                    return usage();
+                    return emit_usage_error("classify", mode, USAGE);
                 }
             }
             Some("--json") if !json => json = true,
             None => break,
-            _ => return usage(),
+            _ => return emit_usage_error("classify", mode, USAGE),
         }
     }
     let Some(path) = path else {
-        return usage();
+        return emit_usage_error("classify", mode, USAGE);
     };
     if path == "-" {
         return read_and_report(io::stdin().lock(), json);
@@ -38,11 +42,6 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         Ok(file) => read_and_report(BufReader::new(file), json),
         Err(_) => error(json, "cannot read check attempts", EXIT_UNREADABLE),
     }
-}
-
-fn usage() -> ExitCode {
-    eprintln!("Usage: sup classify --input FILE [--json]");
-    ExitCode::from(EXIT_USAGE)
 }
 
 fn read_and_report(input: impl Read, json: bool) -> ExitCode {

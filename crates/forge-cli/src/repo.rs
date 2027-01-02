@@ -7,11 +7,15 @@ use forge_store::SqliteStore;
 use forge_store::hosted_repo::{HostedRepoError, NewHostedRepo, RestoreTarget};
 use serde_json::{Value, json};
 
-use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json};
+use crate::output::{OutputMode, emit_usage_error};
+use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, emit_json};
+
+const USAGE: &str = "Usage: sup repo <create|list|show|rename|archive|unarchive|delete|restore> [--actor NAME] [--store PATH] [--json]";
 
 pub(super) fn run(args: &[String]) -> ExitCode {
+    let mode = OutputMode::from_args(args);
     let Some((command, args)) = args.split_first() else {
-        return usage();
+        return emit_usage_error("repo", mode, USAGE);
     };
     let command = command.as_str();
     let mut args = args.iter();
@@ -33,13 +37,13 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             "--max-repos" if command == "create" && max_repos.is_none() => {
                 max_repos = args.next().and_then(|value| value.parse().ok());
                 if max_repos.is_none() {
-                    return usage();
+                    return emit_usage_error("repo", mode, USAGE);
                 }
             }
             "--max-size-bytes" if command == "create" && max_bytes.is_none() => {
                 max_bytes = args.next().and_then(|value| value.parse().ok());
                 if max_bytes.is_none() {
-                    return usage();
+                    return emit_usage_error("repo", mode, USAGE);
                 }
             }
             "--actor" | "--store" | "--description" | "--as" => {
@@ -48,36 +52,36 @@ pub(super) fn run(args: &[String]) -> ExitCode {
                     "--store" => &mut store,
                     "--description" if command == "create" => &mut description,
                     "--as" if command == "restore" => &mut new_name,
-                    _ => return usage(),
+                    _ => return emit_usage_error("repo", mode, USAGE),
                 };
                 if slot.is_some() {
-                    return usage();
+                    return emit_usage_error("repo", mode, USAGE);
                 }
                 *slot = args
                     .next()
                     .filter(|value| arg == "--description" || !value.starts_with("--"))
                     .map(String::as_str);
                 if slot.is_none() {
-                    return usage();
+                    return emit_usage_error("repo", mode, USAGE);
                 }
             }
             value if !value.starts_with('-') => positionals.push(value),
-            _ => return usage(),
+            _ => return emit_usage_error("repo", mode, USAGE),
         }
     }
     let target = match (command, positionals.as_slice()) {
         ("list", []) => None,
         ("create" | "show" | "archive" | "unarchive" | "delete" | "restore", [target])
         | ("rename", [target, _]) => Some(*target),
-        _ => return usage(),
+        _ => return emit_usage_error("repo", mode, USAGE),
     };
     let actor = actor.unwrap_or("local");
     if validate_owner(actor).is_err() {
-        return usage();
+        return emit_usage_error("repo", mode, USAGE);
     }
     let pair = target.and_then(|target| target.split_once('/'));
     if !matches!(command, "restore" | "list") && pair.is_none() {
-        return usage();
+        return emit_usage_error("repo", mode, USAGE);
     }
     let db = store
         .map(PathBuf::from)
@@ -188,11 +192,4 @@ fn print_repo(repo: &Value) {
         text("state"),
         text("id")
     );
-}
-
-fn usage() -> ExitCode {
-    eprintln!(
-        "Usage: sup repo <create|list|show|rename|archive|unarchive|delete|restore> [--actor NAME] [--store PATH] [--json]"
-    );
-    ExitCode::from(EXIT_USAGE)
 }
