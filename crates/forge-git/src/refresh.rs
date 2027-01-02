@@ -5,7 +5,7 @@ use std::process::{Output, Stdio};
 use forge_core::batch_rehearsal::CandidateStatus;
 use forge_core::refresh::{RefreshAvoided, RefreshContext, refresh_eligibility};
 
-use crate::derived::DerivedMergeError;
+use crate::derived::{DerivedMergeError, DerivedToolPolicy};
 use crate::{
     GitError, ManagedMirror, QueuedHead, TrunkCheckCommand, resolve_commits, safe_git_command,
 };
@@ -102,7 +102,14 @@ impl ManagedMirror {
             return Ok(RefreshPreparation::Avoided(reason));
         }
 
-        let patch = match self.resolve_derived_candidate(&trunk, &[&head], true) {
+        let sandbox = checks.iter().find_map(|check| check.sandbox.clone());
+        let policy = if checks.iter().any(|check| check.spec.requires_sandbox) {
+            DerivedToolPolicy::SandboxRequired(sandbox)
+        } else {
+            DerivedToolPolicy::AllowHostFallback(sandbox)
+        };
+
+        let patch = match self.resolve_derived_candidate(&trunk, &[&head], true, &policy) {
             Ok(Some(patch)) => patch,
             Ok(None) => return Ok(RefreshPreparation::RehearsalDidNotPass),
             Err(
