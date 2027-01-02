@@ -1634,7 +1634,7 @@ mod tests {
 
     #[test]
     fn format_next_text_line_redacts_secrets_in_labels_and_paths() {
-        let secret = "ghp_1234567890abcdefghijklmnopqrstuv1234";
+        let secret = concat!("ghp_", "1234567890abcdefghijklmnopqrstuv1234");
         let paths = [secret];
         let decision = decide_next_step(&ChangeState {
             conflicts_with_trunk: true,
