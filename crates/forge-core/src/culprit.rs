@@ -1,5 +1,7 @@
 //! Pure, `#![no_std]` culprit search, repair selection, and exposure rules (Design §4).
 
+use alloc::collections::BTreeSet;
+
 use crate::trunk::CheckVerdict;
 
 /// Past this many commits between the last pass and current tip, switch from
@@ -197,7 +199,8 @@ pub enum RepairOutcome<R: Copy> {
 }
 
 /// Test up to [`MAX_REPAIR_CANDIDATES`] open changes that touch a failing file.
-/// Candidates must be supplied newest-first by the caller.
+/// Candidates must be supplied newest-first by the caller; only the newest
+/// revision per `pr_number` is considered.
 /// Only an explicit [`CheckVerdict::Pass`] marks a change as the repair.
 pub fn find_repair<R: Copy, F>(
     candidates: &[RepairCandidate<R>],
@@ -207,7 +210,11 @@ where
     F: FnMut(&RepairCandidate<R>) -> CheckVerdict,
 {
     let mut tested = 0_usize;
+    let mut seen_prs = BTreeSet::new();
     for candidate in candidates {
+        if !seen_prs.insert(candidate.pr_number) {
+            continue;
+        }
         if !candidate.touches_failing_file {
             continue;
         }
@@ -455,12 +462,143 @@ mod tests {
     }
 
     #[test]
+    fn skips_older_passing_revision_when_newest_revision_fails() {
+        let candidates = [
+            RepairCandidate {
+                pr_number: 5092,
+                revision: "17:41",
+                touches_failing_file: true,
+            },
+            RepairCandidate {
+                pr_number: 5092,
+                revision: "17:38",
+                touches_failing_file: true,
+            },
+        ];
+
+        let outcome = find_repair(&candidates, |c| match c.revision {
+            "17:41" => CheckVerdict::Fail,
+            "17:38" => panic!("older superseded revision should not be evaluated"),
+            other => panic!("unexpected revision {other}"),
+        });
+        assert_eq!(outcome, RepairOutcome::NoneFound { tested: 1 });
+    }
+
+    #[test]
+    fn skips_older_passing_revision_when_newest_revision_not_evaluated() {
+        let candidates = [
+            RepairCandidate {
+                pr_number: 5092,
+                revision: "17:41",
+                touches_failing_file: true,
+            },
+            RepairCandidate {
+                pr_number: 5092,
+                revision: "17:38",
+                touches_failing_file: true,
+            },
+        ];
+
+        let outcome = find_repair(&candidates, |c| match c.revision {
+            "17:41" => CheckVerdict::NotEvaluated,
+            "17:38" => panic!("older superseded revision should not be evaluated"),
+            other => panic!("unexpected revision {other}"),
+        });
+        assert_eq!(outcome, RepairOutcome::NoneFound { tested: 1 });
+    }
+
+    #[test]
+    fn skips_older_passing_revision_when_newest_does_not_touch_failing_file() {
+        let candidates = [
+            RepairCandidate {
+                pr_number: 5092,
+                revision: "17:41",
+                touches_failing_file: false,
+            },
+            RepairCandidate {
+                pr_number: 5092,
+                revision: "17:38",
+                touches_failing_file: true,
+            },
+        ];
+
+        let outcome = find_repair(&candidates, |_| {
+            panic!("neither non-matching newest nor older superseded revision should be evaluated")
+        });
+        assert_eq!(outcome, RepairOutcome::NoneFound { tested: 0 });
+    }
+
+    #[test]
+    fn duplicate_pr_revisions_do_not_consume_candidate_budget() {
+        let mut candidates = alloc::vec::Vec::new();
+        for pr in 1..=(MAX_REPAIR_CANDIDATES as u64) {
+            candidates.push(RepairCandidate {
+                pr_number: pr,
+                revision: "newest",
+                touches_failing_file: true,
+            });
+            // Older duplicate revisions of earlier PRs must not spend the budget.
+            if pr < MAX_REPAIR_CANDIDATES as u64 {
+                candidates.push(RepairCandidate {
+                    pr_number: pr,
+                    revision: "older-1",
+                    touches_failing_file: true,
+                });
+                candidates.push(RepairCandidate {
+                    pr_number: pr,
+                    revision: "older-2",
+                    touches_failing_file: true,
+                });
+            }
+        }
+        // A 21st distinct PR past the cap.
+        candidates.push(RepairCandidate {
+            pr_number: (MAX_REPAIR_CANDIDATES + 1) as u64,
+            revision: "newest",
+            touches_failing_file: true,
+        });
+
+        // The 20th distinct PR is still evaluated and found despite earlier duplicates.
+        let found = find_repair(&candidates, |c| {
+            assert_eq!(c.revision, "newest", "older revision should be skipped");
+            if c.pr_number == MAX_REPAIR_CANDIDATES as u64 {
+                CheckVerdict::Pass
+            } else {
+                CheckVerdict::Fail
+            }
+        });
+        assert_eq!(
+            found,
+            RepairOutcome::Found {
+                pr_number: MAX_REPAIR_CANDIDATES as u64,
+                revision: "newest",
+            }
+        );
+
+        // If all 20 distinct PRs fail, the 21st distinct PR is not evaluated.
+        let none_found = find_repair(&candidates, |c| {
+            assert_eq!(c.revision, "newest", "older revision should be skipped");
+            assert!(
+                c.pr_number <= MAX_REPAIR_CANDIDATES as u64,
+                "candidate past MAX_REPAIR_CANDIDATES should not be evaluated"
+            );
+            CheckVerdict::Fail
+        });
+        assert_eq!(
+            none_found,
+            RepairOutcome::NoneFound {
+                tested: MAX_REPAIR_CANDIDATES,
+            }
+        );
+    }
+
+    #[test]
     fn caps_repair_search_at_20_and_never_guesses_on_not_evaluated() {
-        let candidates = [RepairCandidate {
-            pr_number: 1,
+        let candidates: [RepairCandidate<&str>; 30] = core::array::from_fn(|i| RepairCandidate {
+            pr_number: (i + 1) as u64,
             revision: "r1",
             touches_failing_file: true,
-        }; 30];
+        });
 
         let outcome = find_repair(&candidates, |_| CheckVerdict::NotEvaluated);
         assert_eq!(
