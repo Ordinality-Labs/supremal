@@ -17,6 +17,7 @@ mod git_data;
 pub mod hosted_repo;
 pub mod migrations;
 pub mod mirror;
+mod process;
 pub mod profile;
 pub mod push;
 mod queue_pauses;
