@@ -3,6 +3,7 @@ use alloc::string::String;
 
 pub const DEFAULT_MAX_CONCURRENT_REPAIRS: u32 = 3;
 pub const DEFAULT_MAX_ATTEMPTS_PER_INCIDENT: u32 = 2;
+pub const DEFAULT_MAX_CLAIM_LEASE_MS: i64 = 30 * 60 * 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -155,6 +156,9 @@ impl Refusal {
 }
 
 pub fn lease_expiry(now_ms: i64, ttl_ms: i64) -> Result<i64, Refusal> {
+    if ttl_ms <= 0 || ttl_ms > DEFAULT_MAX_CLAIM_LEASE_MS {
+        return Err(Refusal::InvalidInput);
+    }
     now_ms
         .checked_add(ttl_ms)
         .filter(|expiry| *expiry > now_ms)
@@ -229,7 +233,16 @@ mod tests {
     #[test]
     fn lease_must_have_positive_representable_lifetime() {
         assert_eq!(lease_expiry(10, 2), Ok(12));
+        assert_eq!(
+            lease_expiry(10, DEFAULT_MAX_CLAIM_LEASE_MS),
+            Ok(10 + DEFAULT_MAX_CLAIM_LEASE_MS)
+        );
+        assert_eq!(
+            lease_expiry(10, DEFAULT_MAX_CLAIM_LEASE_MS + 1),
+            Err(Refusal::InvalidInput)
+        );
         assert_eq!(lease_expiry(10, 0), Err(Refusal::InvalidInput));
+        assert_eq!(lease_expiry(10, -1), Err(Refusal::InvalidInput));
         assert_eq!(lease_expiry(i64::MAX, 1), Err(Refusal::InvalidInput));
     }
 
