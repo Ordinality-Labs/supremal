@@ -27,6 +27,7 @@ use crate::accept::{AcceptBackoff, is_transient_accept_error};
 const MAX_CONNECTIONS: usize = 64;
 const MAX_PRE_AUTH_CONNECTIONS: usize = 16;
 const POLL: Duration = Duration::from_millis(5);
+#[cfg(unix)]
 const CANCEL_GRACE_PERIOD: Duration = Duration::from_millis(500);
 
 #[cfg(unix)]
@@ -453,6 +454,7 @@ impl Drop for UserTransfer<'_> {
 struct Transfer {
     child: Mutex<Option<Child>>,
     cancelled: AtomicBool,
+    #[cfg(unix)]
     grace_period: Duration,
     receive_repo: Mutex<Option<(PathBuf, Arc<Mutex<ReceiveTracker>>)>>,
 }
@@ -462,6 +464,7 @@ impl Default for Transfer {
         Self {
             child: Mutex::new(None),
             cancelled: AtomicBool::new(false),
+            #[cfg(unix)]
             grace_period: CANCEL_GRACE_PERIOD,
             receive_repo: Mutex::new(None),
         }
