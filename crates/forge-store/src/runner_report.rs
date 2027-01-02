@@ -105,7 +105,7 @@ mod tests {
     #[test]
     fn upgrades_v18_preserving_runners_budget_evidence_and_reuse_data() {
         let db = temp_db("runner-report");
-        let old = SqliteStore::open(&db).unwrap();
+        let old = SqliteStore::open_for_test(&db).unwrap();
         old.conn
             .execute_batch(
                 "DROP TABLE IF EXISTS hosted_repo_redirects;
@@ -137,7 +137,7 @@ mod tests {
         assert_eq!(reader.schema_version().unwrap(), RUNNER_SCHEMA_VERSION);
         assert_eq!(reader.latest_runner_delivery("stream").unwrap(), None);
         drop(reader);
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         let backup = Connection::open(crate::backup_path_for(&db, RUNNER_SCHEMA_VERSION)).unwrap();
         assert_eq!(read_user_version(&backup).unwrap(), RUNNER_SCHEMA_VERSION);
@@ -180,7 +180,7 @@ mod tests {
             .finish_runner_delivery("stream", 1, Some("offline"))
             .unwrap();
         drop(store);
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
         assert_eq!(
             store
                 .latest_runner_delivery("stream")

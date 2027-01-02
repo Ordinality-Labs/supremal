@@ -115,7 +115,7 @@ mod tests {
     #[test]
     fn cache_persists_exact_commit_keys_and_conflict_paths() {
         let db = crate::tests::temp_db("rehearsal");
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
         let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
         let key = RehearsalKey {
             kind: RehearsalKind::Pair,

@@ -115,7 +115,7 @@ mod tests {
     #[test]
     fn migration_preserves_reviews_and_append_preserves_all_attempts() {
         let db = temp_db("ci-evidence");
-        let old = SqliteStore::open(&db).unwrap();
+        let old = SqliteStore::open_for_test(&db).unwrap();
         old.conn
             .execute_batch(
                 "DROP TABLE IF EXISTS mirror_remote_refs;
@@ -148,7 +148,7 @@ mod tests {
         assert_eq!(reader.schema_version().unwrap(), REVIEW_SCHEMA_VERSION);
         drop(reader);
 
-        let store = SqliteStore::open(&db).unwrap();
+        let store = SqliteStore::open_for_test(&db).unwrap();
         let backup = Connection::open(crate::backup_path_for(&db, REVIEW_SCHEMA_VERSION)).unwrap();
         assert_eq!(read_user_version(&backup).unwrap(), REVIEW_SCHEMA_VERSION);
         let drafts: i64 = store
