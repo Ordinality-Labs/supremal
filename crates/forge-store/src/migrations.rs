@@ -9,8 +9,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = DELEGATION_REVOCATION_SCHEMA_VERSION;
 
+pub(crate) const DELEGATION_REVOCATION_SCHEMA_VERSION: u32 = 25;
 pub(crate) const CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
@@ -714,6 +715,27 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             tx.commit()
         }
         CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION => migrate_claim_targets(conn),
+        DELEGATION_REVOCATION_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            let has_column = |name: &str| -> rusqlite::Result<bool> {
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('delegations') WHERE name = ?1)",
+                    [name],
+                    |row| row.get(0),
+                )
+            };
+            if !has_column("revoked_at_ms")? {
+                tx.execute_batch("ALTER TABLE delegations ADD COLUMN revoked_at_ms INTEGER;")?;
+            }
+            if !has_column("revoked_reason")? {
+                tx.execute_batch("ALTER TABLE delegations ADD COLUMN revoked_reason TEXT;")?;
+            }
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (25);
+                 PRAGMA user_version = 25;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -1359,6 +1381,60 @@ mod tests {
         assert_eq!(rows, vec![("inc-42".into(), 2), ("inc-99".into(), 1)]);
         drop(stmt);
         drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_five_adds_delegation_revocation_columns_and_backs_up_v24() {
+        let db = crate::tests::temp_db("migration-delegation-revocation");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO delegations
+                (id, agent, scope, repository, target, issued_by, issued_at_ms, expires_at_ms, max_attempts, attempts_used)
+             VALUES
+                ('d-v24', 'agent-a', 'incident', 'org/repo', 'inc-1', 'oncall', 10, 500, 2, 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let backup = Connection::open(backup_path_for(
+            &db,
+            CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION,
+        ))
+        .unwrap();
+        assert_eq!(
+            read_user_version(&backup).unwrap(),
+            CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION
+        );
+        let (revoked_at_ms, revoked_reason, expires_at_ms, attempts_used): (
+            Option<i64>,
+            Option<String>,
+            i64,
+            u32,
+        ) = store
+            .conn
+            .query_row(
+                "SELECT revoked_at_ms, revoked_reason, expires_at_ms, attempts_used
+                 FROM delegations WHERE id = 'd-v24'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(revoked_at_ms, None);
+        assert_eq!(revoked_reason, None);
+        assert_eq!(expires_at_ms, 500);
+        assert_eq!(attempts_used, 1);
+        drop((store, backup));
         crate::tests::cleanup(&db);
     }
 }

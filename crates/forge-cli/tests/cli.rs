@@ -243,6 +243,7 @@ fn stop_reports_persisted_state_and_offers_only_owned_queue_pauses() {
     assert!(text.status.success());
     let text = String::from_utf8(text.stdout).unwrap();
     assert!(text.contains("Automation stopped."));
+    assert!(text.contains("Revoked 0 grants, 0 claims, and 0 delegations."));
     assert!(text.contains("Resume it on the host"));
     assert!(text.contains("pause attempt is unconfirmed"));
     let json = run(&["stop", "--json"]);
@@ -252,6 +253,7 @@ fn stop_reports_persisted_state_and_offers_only_owned_queue_pauses() {
     assert_eq!(json["data"]["stopped"], true);
     assert_eq!(json["data"]["revoked_grants"], 0);
     assert_eq!(json["data"]["revoked_claims"], 0);
+    assert_eq!(json["data"]["revoked_delegations"], 0);
     assert_eq!(json["data"]["paused_queues"][0]["offer_resume"], true);
     assert_eq!(json["data"]["paused_queues"][1]["offer_resume"], false);
     assert_eq!(run(&["resume"]).status.code(), Some(64));

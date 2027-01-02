@@ -133,6 +133,7 @@ fn stop_without_store_override_revokes_active_default_database_claims() {
     let stop = run(&["stop"], 0);
     assert_eq!(stop["stopped"], true);
     assert_eq!(stop["revoked_claims"], 1);
+    assert_eq!(stop["revoked_delegations"], 1);
     assert_eq!(run(&["claims"], 0)["claims"], json!([]));
     let id = claim["claim_id"].to_string();
     run(
@@ -147,6 +148,89 @@ fn stop_without_store_override_revokes_active_default_database_claims() {
         ],
         1,
     );
+
+    let db_path = store.0.join(".supremal/supremal.db");
+    forge_store::SqliteStore::resume_at_path(&db_path, forge_core::action::ActorRole::Human)
+        .unwrap();
+    assert_eq!(
+        run(&[&["claim"][..], CLAIM].concat(), 1)["reason_code"],
+        "delegation_revoked"
+    );
+
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&store.0)
+        .env_remove("SUP_STORE_PATH")
+        .args(["mcp", "--actor", "bot"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = proc.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc":"2.0",
+            "id":1,
+            "method":"tools/call",
+            "params":{
+                "name":"forge_claim",
+                "arguments":{
+                    "scope":"incident",
+                    "repository":"org/repo",
+                    "target":"1",
+                    "delegation_id":"d1",
+                    "ttl_ms":300000
+                }
+            }
+        })
+    )
+    .unwrap();
+    drop(stdin);
+    let out = proc.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let response: Value =
+        serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
+    let envelope: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope["data"]["reason_code"], "delegation_revoked");
+
+    let fresh_issue = [
+        "delegate",
+        "--human",
+        "oncall",
+        "--agent",
+        "bot",
+        "--scope",
+        "incident",
+        "--repository",
+        "org/repo",
+        "--target",
+        "1",
+        "--delegation-id",
+        "d2",
+        "--ttl-ms",
+        "3600000",
+        "--max-attempts",
+        "3",
+    ];
+    let fresh_claim = [
+        "claim",
+        "--actor",
+        "bot",
+        "--scope",
+        "incident",
+        "--repository",
+        "org/repo",
+        "--target",
+        "1",
+        "--delegation-id",
+        "d2",
+        "--ttl-ms",
+        "300000",
+    ];
+    assert_eq!(run(&fresh_issue, 0)["delegation_id"], "d2");
+    assert_eq!(run(&fresh_claim, 0)["delegation_id"], "d2");
 }
 
 #[test]

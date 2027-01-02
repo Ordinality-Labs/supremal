@@ -21,6 +21,7 @@ impl Drop for AutomationFence {
 pub struct StopStoreSummary {
     pub revoked_grants: usize,
     pub revoked_claims: usize,
+    pub revoked_delegations: usize,
 }
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
@@ -106,6 +107,7 @@ fn persist_stop(
     reason: &str,
 ) -> Result<StopStoreSummary, StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let schema_version = crate::migrations::read_user_version(&tx)?;
     tx.execute(
         "UPDATE automation_state SET generation = generation + (stopped = 0),
             stopped = 1, stopped_at_ms = ?1, stopped_by = ?2, reason = ?3,
@@ -119,6 +121,19 @@ fn persist_stop(
             "UPDATE claims SET expires_at_ms = ?1 WHERE expires_at_ms > ?2",
             params![i64::MIN, at_ms],
         )?;
+    let revoked_delegations =
+        if schema_version >= crate::migrations::DELEGATION_REVOCATION_SCHEMA_VERSION {
+            tx.execute(
+                "UPDATE delegations SET revoked_at_ms = ?1, revoked_reason = ?2
+                 WHERE revoked_at_ms IS NULL AND expires_at_ms > ?1",
+                params![at_ms, reason],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE delegations SET expires_at_ms = ?1 WHERE expires_at_ms > ?2",
+                params![i64::MIN, at_ms],
+            )?
+        };
     tx.execute(
         "INSERT INTO action_log (action_id, idempotency_key, event_kind, state, initiator,
             agent, executor, account, grant_id, detail, created_at_ms)
@@ -144,6 +159,7 @@ fn persist_stop(
     Ok(StopStoreSummary {
         revoked_grants,
         revoked_claims,
+        revoked_delegations,
     })
 }
 
@@ -507,6 +523,117 @@ mod tests {
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].id, "new");
         drop(store);
+        let _ = fs::remove_file(sidecar(&db, ".dispatch.lock"));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn stop_is_idempotent_and_preserves_first_delegation_revocation_timestamp() {
+        let db = crate::tests::temp_db("stop-idempotent-delegations");
+        let mut claims = SqliteStore::open_claims(&db).unwrap();
+        let human = forge_core::claim::Actor {
+            name: "oncall",
+            role: ActorRole::Human,
+        };
+        let active = forge_core::claim::Delegation {
+            id: "d-active".into(),
+            agent: "bot".into(),
+            work: forge_core::claim::Work {
+                scope: forge_core::claim::Scope::Incident,
+                repository: "org/repo".into(),
+                target: "1".into(),
+            },
+            expires_at_ms: 500,
+            max_attempts: 2,
+        };
+        let already_expired = forge_core::claim::Delegation {
+            id: "d-expired".into(),
+            expires_at_ms: 50,
+            ..active.clone()
+        };
+        claims.issue_delegation(human, &active, || 1).unwrap();
+        claims
+            .issue_delegation(human, &already_expired, || 1)
+            .unwrap();
+
+        let first = SqliteStore::stop_at_path(&db, 100, "oncall", "first stop")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.revoked_delegations, 1);
+
+        let second = SqliteStore::stop_at_path(&db, 200, "oncall", "second stop")
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.revoked_delegations, 0);
+
+        let record = claims.delegation("d-active").unwrap().unwrap();
+        assert_eq!(record.revoked_at_ms, Some(100));
+        assert_eq!(record.revoked_reason.as_deref(), Some("first stop"));
+        assert_eq!(record.delegation.expires_at_ms, 500);
+
+        let expired_record = claims.delegation("d-expired").unwrap().unwrap();
+        assert_eq!(expired_record.revoked_at_ms, None);
+        assert_eq!(expired_record.revoked_reason, None);
+        assert_eq!(expired_record.delegation.expires_at_ms, 50);
+
+        drop(claims);
+        let _ = fs::remove_file(sidecar(&db, ".dispatch.lock"));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn stop_on_v24_database_invalidates_active_delegations_without_missing_column_error() {
+        let db = crate::tests::temp_db("stop-v24-delegations");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            crate::migrations::apply_migration(&mut conn, version).unwrap();
+        }
+        // Apply v10 manually without needing canonicalize helper visibility
+        conn.execute_batch(
+            "ALTER TABLE profile_accounts ADD COLUMN credential_key TEXT;
+             ALTER TABLE profile_accounts DROP COLUMN credential_owned;
+             INSERT INTO schema_migrations (version) VALUES (10);
+             PRAGMA user_version = 10;",
+        )
+        .unwrap();
+        for version in 11..=crate::migrations::CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION {
+            crate::migrations::apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO delegations
+                (id, agent, scope, repository, target, issued_by, issued_at_ms, expires_at_ms, max_attempts, attempts_used)
+             VALUES
+                ('d-v24', 'bot', 'incident', 'org/repo', '1', 'oncall', 1, 500, 2, 0)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let summary = SqliteStore::stop_at_path(&db, 100, "oncall", "incident")
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.revoked_delegations, 1);
+
+        SqliteStore::resume_at_path(&db, ActorRole::Human).unwrap();
+        let mut claims = SqliteStore::open_claims(&db).unwrap();
+        let record = claims.delegation("d-v24").unwrap().unwrap();
+        assert_eq!(record.delegation.expires_at_ms, i64::MIN);
+        assert!(matches!(
+            claims.claim(
+                forge_core::claim::Actor {
+                    name: "bot",
+                    role: ActorRole::Agent,
+                },
+                &record.delegation.work,
+                "d-v24",
+                50,
+                || 101,
+            ),
+            Err(crate::claim::ClaimError::Refused(
+                forge_core::claim::Refusal::DelegationExpired
+            ))
+        ));
+        drop(claims);
         let _ = fs::remove_file(sidecar(&db, ".dispatch.lock"));
         crate::tests::cleanup(&db);
     }

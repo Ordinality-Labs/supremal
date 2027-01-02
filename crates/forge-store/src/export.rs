@@ -18,7 +18,10 @@ use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde_json::{Map, Value, json};
 
-use crate::migrations::{CURRENT_SCHEMA_VERSION, MIRROR_SCHEMA_VERSION, read_user_version};
+use crate::migrations::{
+    CURRENT_SCHEMA_VERSION, DELEGATION_REVOCATION_SCHEMA_VERSION, MIRROR_SCHEMA_VERSION,
+    read_user_version,
+};
 use crate::mirror::mirror_repository_name;
 use crate::roles::{FileDigest, FileStore};
 use crate::{
@@ -227,8 +230,10 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "expires_at_ms",
             "max_attempts",
             "attempts_used",
+            "revoked_at_ms",
+            "revoked_reason",
         ],
-        redacted_columns: &[],
+        redacted_columns: &["revoked_reason"],
         order_by: "id",
         autoincrement_col: None,
     },
@@ -1464,7 +1469,13 @@ pub fn restore_bundle(
             continue;
         }
         let rel = format!("records/{}.jsonl", spec.name);
-        import_table_jsonl(&tx, &bundle_dir.join(&rel), &rel, spec)?;
+        import_table_jsonl(
+            &tx,
+            &bundle_dir.join(&rel),
+            &rel,
+            spec,
+            manifest.schema_version,
+        )?;
     }
 
     // Replace trigger-generated api_events with the exact exported api_events rows.
@@ -1475,6 +1486,7 @@ pub fn restore_bundle(
             &bundle_dir.join("records/api_events.jsonl"),
             "records/api_events.jsonl",
             api_spec,
+            manifest.schema_version,
         )?;
     }
 
@@ -1838,7 +1850,18 @@ fn export_table_jsonl(
     spec: &TableSpec,
     dest: &Path,
 ) -> Result<usize, StoreError> {
-    let cols = spec.columns.join(", ");
+    let columns: Vec<&str> = if spec.name == "delegations"
+        && read_user_version(conn)? < DELEGATION_REVOCATION_SCHEMA_VERSION
+    {
+        spec.columns
+            .iter()
+            .copied()
+            .filter(|col| !matches!(*col, "revoked_at_ms" | "revoked_reason"))
+            .collect()
+    } else {
+        spec.columns.to_vec()
+    };
+    let cols = columns.join(", ");
     let sql = format!(
         "SELECT {cols} FROM {} ORDER BY {}",
         spec.name, spec.order_by
@@ -1849,8 +1872,8 @@ fn export_table_jsonl(
     let mut file = create_private_file(dest)?;
     let mut count = 0usize;
     while let Some(row) = rows.next()? {
-        let mut obj = Map::with_capacity(spec.columns.len());
-        for (idx, col) in spec.columns.iter().enumerate() {
+        let mut obj = Map::with_capacity(columns.len());
+        for (idx, col) in columns.iter().enumerate() {
             let val = if spec.name == "repository_mirrors" && *col == "local_path" {
                 json!(mirror_repository_name(&row.get::<_, String>(0)?))
             } else {
@@ -1910,6 +1933,7 @@ fn import_table_jsonl(
     abs: &Path,
     rel: &str,
     spec: &TableSpec,
+    schema_version: u32,
 ) -> Result<usize, StoreError> {
     let cols = spec.columns.join(", ");
     let placeholders = (1..=spec.columns.len())
@@ -1950,9 +1974,21 @@ fn import_table_jsonl(
 
         let mut params = Vec::with_capacity(spec.columns.len());
         for col in spec.columns {
-            let v = obj.get(*col).ok_or_else(|| {
-                damaged(rel, &format!("line {}: missing column '{col}'", idx + 1))
-            })?;
+            let v = match obj.get(*col) {
+                Some(v) => v,
+                None if spec.name == "delegations"
+                    && schema_version < DELEGATION_REVOCATION_SCHEMA_VERSION
+                    && matches!(*col, "revoked_at_ms" | "revoked_reason") =>
+                {
+                    &Value::Null
+                }
+                None => {
+                    return Err(damaged(
+                        rel,
+                        &format!("line {}: missing column '{col}'", idx + 1),
+                    ));
+                }
+            };
             params.push(json_to_sql_value(v, rel, idx + 1)?);
         }
         stmt.execute(rusqlite::params_from_iter(params))
