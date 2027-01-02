@@ -1,8 +1,10 @@
 //! Read-only review diffs from local Git objects.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::thread;
 
 use forge_core::derived::DerivedFileConfig;
 use forge_core::diff::{
@@ -27,9 +29,7 @@ pub fn compare_revisions(
     let head = commit(repo, head_rev)?;
     let mut files = patch(repo, &base, &head, derived, limits)?;
     detect_moved_code(&mut files, DEFAULT_MIN_MOVE_LINES);
-    for file in &mut files {
-        load_images(repo, &base, &head, file, limits)?;
-    }
+    load_diff_images(repo, &base, &head, &mut files, limits)?;
     let base_contents = anchor_contents(repo, &base, anchors, CommentSide::Old, &[], limits)?;
     let head_contents = anchor_contents(repo, &head, anchors, CommentSide::New, &files, limits)?;
     Ok(ReviewDiff {
@@ -180,21 +180,15 @@ pub fn compare_since_last_review(
     let mut review = diff_since_last_review(&old, &new, old_head, new_head);
     review.base_rev = new_base.into();
     detect_moved_code(&mut review.files, DEFAULT_MIN_MOVE_LINES);
-    for file in &mut review.files {
-        if matches!(file.file_kind, FileKind::Image { .. }) {
-            let reviewed = old
-                .iter()
-                .find(|old| old.path == file.path || file.old_path.as_deref() == Some(&old.path));
-            if let Some(reviewed) = reviewed {
-                file.image_old =
-                    image_blob(repo, &old_head_id, &reviewed.path, limits.max_image_bytes)?;
-                file.image_new =
-                    image_blob(repo, &new_head_id, &file.path, limits.max_image_bytes)?;
-            } else {
-                load_images(repo, &new_base_id, &new_head_id, file, limits)?;
-            }
-        }
-    }
+    load_since_last_review_images(
+        repo,
+        &old,
+        &old_head_id,
+        &new_base_id,
+        &new_head_id,
+        &mut review.files,
+        limits,
+    )?;
     if !anchors.is_empty() {
         let has_old = anchors.iter().any(|anchor| anchor.side == CommentSide::Old);
         let has_new = anchors.iter().any(|anchor| anchor.side == CommentSide::New);
@@ -322,15 +316,22 @@ fn same_entry(left: &TreeEntries, right: &TreeEntries, path: &str) -> bool {
 pub fn read_derived_config(repo: &Path, revision: &str) -> Result<DerivedFileConfig, DiffError> {
     let rev = commit(repo, revision)?;
     let path = ".supremal.json";
-    let Some(size) = blob_size(repo, &rev, path)? else {
+    let Some(meta) = batch_blob_meta(repo, &[(&rev, path)])?
+        .into_iter()
+        .next()
+        .flatten()
+    else {
         return Ok(DerivedFileConfig::default());
     };
-    if size > DiffLimits::default().max_file_bytes {
+    if meta.size > DiffLimits::default().max_file_bytes {
         return Err(GitError::InvalidArg(
             "derived file configuration exceeds the size limit".into(),
         ));
     }
-    let bytes = show_blob(repo, &rev, path)?;
+    let mut blobs = batch_read_blobs(repo, &[meta.oid.as_str()])?;
+    let bytes = blobs
+        .remove(&meta.oid)
+        .ok_or_else(|| GitError::InvalidArg("Git did not return blob contents".into()))?;
     crate::derived::parse_diff_rules(&bytes)
         .map_err(|error| GitError::InvalidArg(error.to_string()))
 }
@@ -359,7 +360,7 @@ fn commit(repo: &Path, revision: &str) -> Result<String, DiffError> {
     let args = ["rev-parse", "--verify", "--end-of-options", &rev];
     let data = checked(&args, git(repo, &args).output()?)?;
     let oid = std::str::from_utf8(&data).unwrap_or_default().trim();
-    if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_oid(oid) {
         return Err(GitError::InvalidArg(
             "Git did not return a commit ID".into(),
         ));
@@ -400,83 +401,337 @@ fn patch(
     ))
 }
 
-fn blob_size(repo: &Path, revision: &str, path: &str) -> Result<Option<usize>, DiffError> {
-    if path.contains('\0') {
-        return Ok(None);
-    }
-    let object = format!("{revision}:{path}");
-    let args = ["cat-file", "-t", &object];
-    let output = git(repo, &args).output()?;
-    if !output.status.success() || output.stdout.trim_ascii() != b"blob" {
-        return Ok(None);
-    }
-    let args = ["cat-file", "-s", &object];
-    let size = checked(&args, git(repo, &args).output()?)?;
-    std::str::from_utf8(&size)
-        .unwrap_or_default()
-        .trim()
-        .parse()
-        .map(Some)
-        .map_err(|_| GitError::InvalidArg("Git did not return a blob size".into()))
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BlobMeta {
+    oid: String,
+    size: usize,
 }
 
-fn show_blob(repo: &Path, revision: &str, path: &str) -> Result<Vec<u8>, DiffError> {
-    let object = format!("{revision}:{path}");
-    let args = [
-        "show",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        &object,
-        "--",
-    ];
-    checked(&args, git(repo, &args).output()?)
+fn is_oid(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn load_images(
+fn run_git_with_stdin(repo: &Path, args: &[&str], input: Vec<u8>) -> Result<Vec<u8>, DiffError> {
+    let mut child = git(repo, args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let writer = thread::spawn(move || stdin.write_all(&input));
+    let output = child.wait_with_output();
+    let write_result = writer.join().expect("Git stdin writer panicked");
+    let stdout = checked(args, output?)?;
+    write_result?;
+    Ok(stdout)
+}
+
+fn batch_blob_meta(
     repo: &Path,
-    base: &str,
-    head: &str,
-    file: &mut FileDiff,
-    limits: &DiffLimits,
-) -> Result<(), DiffError> {
+    requests: &[(&str, &str)],
+) -> Result<Vec<Option<BlobMeta>>, DiffError> {
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut unique_requests = Vec::new();
+    let mut unique_indices: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    let mut slots = Vec::with_capacity(requests.len());
+    for &(rev, path) in requests {
+        if rev.contains('\0') || path.contains('\0') {
+            slots.push(None);
+            continue;
+        }
+        let idx = *unique_indices.entry((rev, path)).or_insert_with(|| {
+            let idx = unique_requests.len();
+            unique_requests.push((rev, path));
+            idx
+        });
+        slots.push(Some(idx));
+    }
+    if unique_requests.is_empty() {
+        return Ok(vec![None; requests.len()]);
+    }
+    let mut input = Vec::new();
+    for &(rev, path) in &unique_requests {
+        input.extend_from_slice(rev.as_bytes());
+        input.push(b':');
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+    let args = [
+        "cat-file",
+        "-Z",
+        "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+    ];
+    let stdout = run_git_with_stdin(repo, &args, input)?;
+    let Some(body) = stdout.strip_suffix(&[0]) else {
+        return Err(GitError::InvalidArg(
+            "Git did not terminate batch-check output with NUL".into(),
+        ));
+    };
+    let records: Vec<&[u8]> = body.split(|&b| b == 0).collect();
+    if records.len() != unique_requests.len() {
+        return Err(GitError::InvalidArg(
+            "Git returned unexpected batch-check record count".into(),
+        ));
+    }
+    let mut unique_metas = Vec::with_capacity(records.len());
+    for record in records {
+        let Ok(line) = std::str::from_utf8(record) else {
+            unique_metas.push(None);
+            continue;
+        };
+        let mut parts = line.split(' ');
+        let (Some(oid), Some(kind), Some(size_str), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            unique_metas.push(None);
+            continue;
+        };
+        if !is_oid(oid) || kind != "blob" {
+            unique_metas.push(None);
+            continue;
+        }
+        let size = size_str
+            .parse()
+            .map_err(|_| GitError::InvalidArg("Git did not return a blob size".into()))?;
+        unique_metas.push(Some(BlobMeta {
+            oid: oid.to_owned(),
+            size,
+        }));
+    }
+    Ok(slots
+        .into_iter()
+        .map(|slot| slot.and_then(|idx| unique_metas[idx].clone()))
+        .collect())
+}
+
+fn batch_read_blobs(repo: &Path, oids: &[&str]) -> Result<BTreeMap<String, Vec<u8>>, DiffError> {
+    let unique_oids: Vec<&str> = oids
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if unique_oids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut input = Vec::new();
+    for &oid in &unique_oids {
+        if !is_oid(oid) {
+            return Err(GitError::InvalidArg("expected a full blob ID".into()));
+        }
+        input.extend_from_slice(oid.as_bytes());
+        input.push(b'\n');
+    }
+    let args = ["cat-file", "--batch"];
+    let stdout = run_git_with_stdin(repo, &args, input)?;
+    let mut blobs = BTreeMap::new();
+    let mut pos = 0;
+    for &expected_oid in &unique_oids {
+        let Some(rel_nl) = stdout[pos..].iter().position(|&b| b == b'\n') else {
+            return Err(GitError::InvalidArg(
+                "Git returned truncated cat-file --batch header".into(),
+            ));
+        };
+        let header = std::str::from_utf8(&stdout[pos..pos + rel_nl]).map_err(|_| {
+            GitError::InvalidArg("Git returned non-UTF-8 cat-file --batch header".into())
+        })?;
+        pos += rel_nl + 1;
+        let mut parts = header.split(' ');
+        let (Some(oid), Some(kind), Some(size_str), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(GitError::InvalidArg(
+                "Git returned malformed cat-file --batch header".into(),
+            ));
+        };
+        if oid != expected_oid || kind != "blob" {
+            return Err(GitError::InvalidArg(
+                "Git returned unexpected object in cat-file --batch".into(),
+            ));
+        }
+        let size: usize = size_str
+            .parse()
+            .map_err(|_| GitError::InvalidArg("Git did not return a blob size".into()))?;
+        let end = pos
+            .checked_add(size)
+            .ok_or_else(|| GitError::InvalidArg("Git blob size overflowed".into()))?;
+        let next = end
+            .checked_add(1)
+            .ok_or_else(|| GitError::InvalidArg("Git blob size overflowed".into()))?;
+        if next > stdout.len() || stdout[end] != b'\n' {
+            return Err(GitError::InvalidArg(
+                "Git returned truncated cat-file --batch payload".into(),
+            ));
+        }
+        blobs.insert(oid.to_owned(), stdout[pos..end].to_vec());
+        pos = next;
+    }
+    if pos != stdout.len() {
+        return Err(GitError::InvalidArg(
+            "Git returned trailing data from cat-file --batch".into(),
+        ));
+    }
+    Ok(blobs)
+}
+
+#[derive(Clone, Copy)]
+enum ImageSlot {
+    Old,
+    New,
+}
+
+struct ImageRequest<'a> {
+    file_index: usize,
+    slot: ImageSlot,
+    rev: &'a str,
+    path: &'a str,
+    mime: String,
+}
+
+fn push_image_request<'a>(
+    requests: &mut Vec<ImageRequest<'a>>,
+    file_index: usize,
+    slot: ImageSlot,
+    rev: &'a str,
+    path: &'a str,
+) {
+    if let FileKind::Image { mime } = classify_file_kind(path, false) {
+        requests.push(ImageRequest {
+            file_index,
+            slot,
+            rev,
+            path,
+            mime,
+        });
+    }
+}
+
+fn push_diff_image_requests<'a>(
+    requests: &mut Vec<ImageRequest<'a>>,
+    file_index: usize,
+    base: &'a str,
+    head: &'a str,
+    file: &'a FileDiff,
+) {
     if !matches!(file.file_kind, FileKind::Image { .. }) {
-        return Ok(());
+        return;
     }
     if file.change_kind != FileChangeKind::Added {
         let path = file.old_path.as_deref().unwrap_or(&file.path);
-        file.image_old = image_blob(repo, base, path, limits.max_image_bytes)?;
+        push_image_request(requests, file_index, ImageSlot::Old, base, path);
     }
     if file.change_kind != FileChangeKind::Deleted {
-        file.image_new = image_blob(repo, head, &file.path, limits.max_image_bytes)?;
+        push_image_request(requests, file_index, ImageSlot::New, head, &file.path);
     }
+}
+
+fn fetch_image_requests(
+    repo: &Path,
+    requests: &[ImageRequest<'_>],
+    limit: usize,
+) -> Result<Vec<(usize, ImageSlot, Option<ImageBlob>)>, DiffError> {
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let meta_queries: Vec<(&str, &str)> = requests.iter().map(|req| (req.rev, req.path)).collect();
+    let metas = batch_blob_meta(repo, &meta_queries)?;
+    let oids_to_read: Vec<&str> = metas
+        .iter()
+        .flatten()
+        .filter(|meta| meta.size <= limit)
+        .map(|meta| meta.oid.as_str())
+        .collect();
+    let blobs = batch_read_blobs(repo, &oids_to_read)?;
+    let mut results = Vec::with_capacity(requests.len());
+    for (req, meta) in requests.iter().zip(metas) {
+        let image = meta.map(|meta| {
+            let truncated = meta.size > limit;
+            let data_base64 = if truncated {
+                None
+            } else {
+                blobs.get(&meta.oid).map(|bytes| base64(bytes))
+            };
+            ImageBlob {
+                mime: req.mime.clone(),
+                byte_size: meta.size,
+                data_base64,
+                truncated,
+            }
+        });
+        results.push((req.file_index, req.slot, image));
+    }
+    Ok(results)
+}
+
+fn apply_image_results(
+    files: &mut [FileDiff],
+    results: Vec<(usize, ImageSlot, Option<ImageBlob>)>,
+) {
+    for (file_index, slot, image) in results {
+        match slot {
+            ImageSlot::Old => files[file_index].image_old = image,
+            ImageSlot::New => files[file_index].image_new = image,
+        }
+    }
+}
+
+fn load_diff_images(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    files: &mut [FileDiff],
+    limits: &DiffLimits,
+) -> Result<(), DiffError> {
+    let mut requests = Vec::new();
+    for (file_index, file) in files.iter().enumerate() {
+        push_diff_image_requests(&mut requests, file_index, base, head, file);
+    }
+    let results = fetch_image_requests(repo, &requests, limits.max_image_bytes)?;
+    apply_image_results(files, results);
     Ok(())
 }
 
-fn image_blob(
+fn load_since_last_review_images(
     repo: &Path,
-    rev: &str,
-    path: &str,
-    limit: usize,
-) -> Result<Option<ImageBlob>, DiffError> {
-    let FileKind::Image { mime } = classify_file_kind(path, false) else {
-        return Ok(None);
-    };
-    let Some(byte_size) = blob_size(repo, rev, path)? else {
-        return Ok(None);
-    };
-    let truncated = byte_size > limit;
-    let data_base64 = if truncated {
-        None
-    } else {
-        Some(base64(&show_blob(repo, rev, path)?))
-    };
-    Ok(Some(ImageBlob {
-        mime,
-        byte_size,
-        data_base64,
-        truncated,
-    }))
+    old: &[FileDiff],
+    old_head_id: &str,
+    new_base_id: &str,
+    new_head_id: &str,
+    files: &mut [FileDiff],
+    limits: &DiffLimits,
+) -> Result<(), DiffError> {
+    let mut requests = Vec::new();
+    for (file_index, file) in files.iter().enumerate() {
+        if !matches!(file.file_kind, FileKind::Image { .. }) {
+            continue;
+        }
+        let reviewed = old
+            .iter()
+            .find(|old| old.path == file.path || file.old_path.as_deref() == Some(&old.path));
+        if let Some(reviewed) = reviewed {
+            push_image_request(
+                &mut requests,
+                file_index,
+                ImageSlot::Old,
+                old_head_id,
+                &reviewed.path,
+            );
+            push_image_request(
+                &mut requests,
+                file_index,
+                ImageSlot::New,
+                new_head_id,
+                &file.path,
+            );
+        } else {
+            push_diff_image_requests(&mut requests, file_index, new_base_id, new_head_id, file);
+        }
+    }
+    let results = fetch_image_requests(repo, &requests, limits.max_image_bytes)?;
+    apply_image_results(files, results);
+    Ok(())
 }
 
 fn base64(bytes: &[u8]) -> String {
@@ -524,7 +779,7 @@ fn anchor_contents(
             Some((from.as_str(), file.path.as_str()))
         })
         .collect();
-    let paths: BTreeSet<_> = anchors
+    let paths: Vec<&str> = anchors
         .iter()
         .filter(|anchor| anchor.side == side)
         .map(|anchor| {
@@ -533,11 +788,26 @@ fn anchor_contents(
                 .copied()
                 .unwrap_or(&anchor.path)
         })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
+    let meta_queries: Vec<(&str, &str)> = paths.iter().map(|&path| (revision, path)).collect();
+    let metas = batch_blob_meta(repo, &meta_queries)?;
+    let eligible: Vec<(&str, &str)> = paths
+        .iter()
+        .zip(&metas)
+        .filter_map(|(&path, meta)| {
+            meta.as_ref()
+                .filter(|meta| meta.size <= limits.max_file_bytes)
+                .map(|meta| (path, meta.oid.as_str()))
+        })
+        .collect();
+    let oids: Vec<&str> = eligible.iter().map(|&(_, oid)| oid).collect();
+    let blobs = batch_read_blobs(repo, &oids)?;
     let mut contents = BTreeMap::new();
-    for path in paths {
-        if blob_size(repo, revision, path)?.is_some_and(|size| size <= limits.max_file_bytes)
-            && let Ok(text) = String::from_utf8(show_blob(repo, revision, path)?)
+    for (path, oid) in eligible {
+        if let Some(bytes) = blobs.get(oid)
+            && let Ok(text) = std::str::from_utf8(bytes)
         {
             let lines = text.split_terminator('\n').map(str::to_owned).collect();
             contents.insert(path.into(), lines);
@@ -1322,5 +1592,406 @@ mod tests {
             commit(&repo.0.path, "missing"),
             Err(GitError::CommandFailed { .. })
         ));
+    }
+
+    #[test]
+    fn batches_multiple_modified_images_including_truncated_and_missing_blobs() {
+        let repo = Repo::new();
+        repo.put("small.png", [0, 1, 2, 3]);
+        repo.put("shrunk.png", [9, 8, 7, 6, 5, 4, 3, 2]);
+        repo.put("removed.png", [4, 5, 6]);
+        let base = repo.commit();
+
+        repo.git(&["checkout", "-b", "review"]);
+        repo.put("small.png", [0, 2, 4, 6]);
+        repo.put("shrunk.png", [1, 2]);
+        repo.put("large.png", [7, 7, 7, 7, 7, 7, 7]);
+        fs::remove_file(repo.0.path.join("removed.png")).unwrap();
+        let reviewed = repo.commit();
+
+        let review = repo.review(&base, &reviewed, 4);
+        let file = |path| review.files.iter().find(|f| f.path == path).unwrap();
+
+        let small = file("small.png");
+        assert_eq!(
+            small.image_old,
+            Some(ImageBlob {
+                mime: "image/png".into(),
+                byte_size: 4,
+                data_base64: Some(base64(&[0, 1, 2, 3])),
+                truncated: false,
+            })
+        );
+        assert_eq!(
+            small.image_new,
+            Some(ImageBlob {
+                mime: "image/png".into(),
+                byte_size: 4,
+                data_base64: Some(base64(&[0, 2, 4, 6])),
+                truncated: false,
+            })
+        );
+
+        let shrunk = file("shrunk.png");
+        assert_eq!(
+            shrunk.image_old,
+            Some(ImageBlob {
+                mime: "image/png".into(),
+                byte_size: 8,
+                data_base64: None,
+                truncated: true,
+            })
+        );
+        assert_eq!(
+            shrunk.image_new,
+            Some(ImageBlob {
+                mime: "image/png".into(),
+                byte_size: 2,
+                data_base64: Some(base64(&[1, 2])),
+                truncated: false,
+            })
+        );
+
+        let large = file("large.png");
+        assert!(large.image_old.is_none());
+        assert_eq!(
+            large.image_new,
+            Some(ImageBlob {
+                mime: "image/png".into(),
+                byte_size: 7,
+                data_base64: None,
+                truncated: true,
+            })
+        );
+
+        let removed = file("removed.png");
+        assert_eq!(
+            removed.image_old,
+            Some(ImageBlob {
+                mime: "image/png".into(),
+                byte_size: 3,
+                data_base64: Some(base64(&[4, 5, 6])),
+                truncated: false,
+            })
+        );
+        assert!(removed.image_new.is_none());
+
+        // Update one reviewed image and add a brand-new image for compare_since_last_review.
+        repo.put("small.png", [1, 3, 5, 7]);
+        repo.put("fresh.png", [8, 9, 10, 11, 12]);
+        let latest = repo.commit();
+
+        let since = compare_since_last_review(
+            &repo.0.path,
+            &base,
+            &reviewed,
+            &base,
+            &latest,
+            &DerivedFileConfig::default(),
+            &DiffLimits {
+                max_image_bytes: 4,
+                ..DiffLimits::default()
+            },
+            &[],
+        )
+        .unwrap();
+        let since_file = |path| since.files.iter().find(|f| f.path == path).unwrap();
+
+        let since_small = since_file("small.png");
+        assert_eq!(
+            since_small.image_old.as_ref().unwrap().data_base64,
+            Some(base64(&[0, 2, 4, 6]))
+        );
+        assert_eq!(
+            since_small.image_new.as_ref().unwrap().data_base64,
+            Some(base64(&[1, 3, 5, 7]))
+        );
+
+        let fresh = since_file("fresh.png");
+        assert!(fresh.image_old.is_none());
+        assert_eq!(
+            fresh.image_new,
+            Some(ImageBlob {
+                mime: "image/png".into(),
+                byte_size: 5,
+                data_base64: None,
+                truncated: true,
+            })
+        );
+    }
+
+    #[test]
+    fn batches_comment_anchors_on_both_sides_and_skips_non_utf8_and_oversized_files() {
+        let repo = Repo::new();
+        repo.put("alpha.txt", "a0\nold alpha\na2\n");
+        repo.put("beta.txt", "b0\nold beta\nb2\n");
+        repo.put("invalid.txt", [0xff, 0xfe, b'\n', b'x', b'\n']);
+        repo.put("huge.txt", "012345678901234567890123456789\n");
+        let base = repo.commit();
+
+        repo.put("alpha.txt", "prefix\na0\nnew alpha\na2\n");
+        repo.put("beta.txt", "b0\nnew beta\nb2\n");
+        repo.put("invalid.txt", [0xff, 0xfe, b'\n', b'y', b'\n']);
+        repo.put("huge.txt", "abcdefghijklmnopqrstuvwxyz0123\n");
+        let head = repo.commit();
+
+        let make_anchor =
+            |id: &str, path: &str, rev: &str, side: CommentSide, target: &str| CommentAnchor {
+                id: id.into(),
+                author: "Reviewer".into(),
+                body: "Check".into(),
+                path: path.into(),
+                revision: rev.into(),
+                side,
+                line: 2,
+                target_line: target.into(),
+                context_before: vec![],
+                context_after: vec![],
+            };
+
+        let anchors = [
+            make_anchor(
+                "old-alpha",
+                "alpha.txt",
+                &base,
+                CommentSide::Old,
+                "old alpha",
+            ),
+            make_anchor("old-beta", "beta.txt", &base, CommentSide::Old, "old beta"),
+            make_anchor(
+                "new-alpha",
+                "alpha.txt",
+                &head,
+                CommentSide::New,
+                "new alpha",
+            ),
+            make_anchor("new-beta", "beta.txt", &head, CommentSide::New, "new beta"),
+            make_anchor("non-utf8", "invalid.txt", &head, CommentSide::New, "y"),
+            make_anchor(
+                "oversized",
+                "huge.txt",
+                &head,
+                CommentSide::New,
+                "abcdefghijklmnopqrstuvwxyz0123",
+            ),
+            make_anchor("missing", "absent.txt", &head, CommentSide::New, "nope"),
+        ];
+
+        let review = compare_revisions(
+            &repo.0.path,
+            &base,
+            &head,
+            &DerivedFileConfig::default(),
+            &DiffLimits {
+                max_file_bytes: 28,
+                ..DiffLimits::default()
+            },
+            &anchors,
+        )
+        .unwrap();
+
+        assert_eq!(
+            review.comments[0].placement,
+            CommentPlacement::Current {
+                path: "alpha.txt".into(),
+                line: 2,
+                side: CommentSide::Old,
+            }
+        );
+        assert_eq!(
+            review.comments[1].placement,
+            CommentPlacement::Current {
+                path: "beta.txt".into(),
+                line: 2,
+                side: CommentSide::Old,
+            }
+        );
+        assert_eq!(
+            review.comments[2].placement,
+            CommentPlacement::Current {
+                path: "alpha.txt".into(),
+                line: 3,
+                side: CommentSide::New,
+            }
+        );
+        assert_eq!(
+            review.comments[3].placement,
+            CommentPlacement::Current {
+                path: "beta.txt".into(),
+                line: 2,
+                side: CommentSide::New,
+            }
+        );
+        for index in 4..=6 {
+            assert_eq!(
+                review.comments[index].placement,
+                CommentPlacement::Outdated {
+                    original_path: anchors[index].path.clone(),
+                    original_revision: head.clone(),
+                    original_line: 2,
+                    reason: "file deleted or unavailable".into(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn handles_paths_with_spaces_newlines_and_nul_safely() {
+        let repo = Repo::new();
+        fs::create_dir_all(repo.0.path.join("dir with space")).unwrap();
+        repo.put(
+            "dir with space/note name.txt",
+            "top\nspace target\nbottom\n",
+        );
+        repo.put("dir with space/pic name.png", [1, 2, 3]);
+        let base = repo.commit();
+
+        repo.put(
+            "dir with space/note name.txt",
+            "inserted\ntop\nspace target\nbottom\n",
+        );
+        repo.put("dir with space/pic name.png", [4, 5, 6, 7]);
+        let head = repo.commit();
+
+        // Build a commit containing a filename with a literal newline via mktree -z so the test
+        // works across platforms (including Windows where '\n' is invalid in filesystem paths).
+        let nl_blob_args = ["hash-object", "-w", "--stdin"];
+        let nl_oid = String::from_utf8(
+            run_git_with_stdin(
+                &repo.0.path,
+                &nl_blob_args,
+                b"first\nnewline target\nlast\n".to_vec(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut tree_entries = repo.git(&["ls-tree", "-z", &head]);
+        tree_entries.extend_from_slice(
+            format!("100644 blob {}\tline\nbreak.txt\0", nl_oid.trim()).as_bytes(),
+        );
+        let tree_oid = String::from_utf8(
+            run_git_with_stdin(&repo.0.path, &["mktree", "-z"], tree_entries).unwrap(),
+        )
+        .unwrap();
+        let nl_head = String::from_utf8(repo.git(&[
+            "commit-tree",
+            tree_oid.trim(),
+            "-p",
+            &head,
+            "-m",
+            "newline path",
+        ]))
+        .unwrap();
+        let nl_head = nl_head.trim().to_owned();
+
+        // Direct batch_blob_meta check for NUL rejection, non-blob tree entry, spaces, and newlines.
+        let metas = batch_blob_meta(
+            &repo.0.path,
+            &[
+                (&nl_head, "bad\0path.txt"),
+                (&nl_head, "dir with space"),
+                (&nl_head, "dir with space/note name.txt"),
+                (&nl_head, "line\nbreak.txt"),
+                (&nl_head, "missing\npath.txt"),
+            ],
+        )
+        .unwrap();
+        assert!(metas[0].is_none());
+        assert!(metas[1].is_none());
+        assert!(metas[2].is_some());
+        assert_eq!(metas[3].as_ref().unwrap().oid, nl_oid.trim());
+        assert_eq!(
+            metas[3].as_ref().unwrap().size,
+            "first\nnewline target\nlast\n".len()
+        );
+        assert!(metas[4].is_none());
+
+        let anchors = [
+            CommentAnchor {
+                id: "space-path".into(),
+                author: "Reviewer".into(),
+                body: "Space".into(),
+                path: "dir with space/note name.txt".into(),
+                revision: base.clone(),
+                side: CommentSide::New,
+                line: 2,
+                target_line: "space target".into(),
+                context_before: vec!["top".into()],
+                context_after: vec!["bottom".into()],
+            },
+            CommentAnchor {
+                id: "newline-path".into(),
+                author: "Reviewer".into(),
+                body: "Newline".into(),
+                path: "line\nbreak.txt".into(),
+                revision: nl_head.clone(),
+                side: CommentSide::New,
+                line: 2,
+                target_line: "newline target".into(),
+                context_before: vec!["first".into()],
+                context_after: vec!["last".into()],
+            },
+            CommentAnchor {
+                id: "nul-path".into(),
+                author: "Reviewer".into(),
+                body: "NUL".into(),
+                path: "bad\0path.txt".into(),
+                revision: nl_head.clone(),
+                side: CommentSide::New,
+                line: 1,
+                target_line: "anything".into(),
+                context_before: vec![],
+                context_after: vec![],
+            },
+        ];
+
+        let review = compare_revisions(
+            &repo.0.path,
+            &base,
+            &nl_head,
+            &DerivedFileConfig::default(),
+            &DiffLimits::default(),
+            &anchors,
+        )
+        .unwrap();
+
+        let pic = review
+            .files
+            .iter()
+            .find(|f| f.path == "dir with space/pic name.png")
+            .unwrap();
+        assert_eq!(
+            pic.image_old.as_ref().unwrap().data_base64,
+            Some(base64(&[1, 2, 3]))
+        );
+        assert_eq!(
+            pic.image_new.as_ref().unwrap().data_base64,
+            Some(base64(&[4, 5, 6, 7]))
+        );
+        assert_eq!(
+            review.comments[0].placement,
+            CommentPlacement::Current {
+                path: "dir with space/note name.txt".into(),
+                line: 3,
+                side: CommentSide::New,
+            }
+        );
+        assert_eq!(
+            review.comments[1].placement,
+            CommentPlacement::Current {
+                path: "line\nbreak.txt".into(),
+                line: 2,
+                side: CommentSide::New,
+            }
+        );
+        assert_eq!(
+            review.comments[2].placement,
+            CommentPlacement::Outdated {
+                original_path: "bad\0path.txt".into(),
+                original_revision: nl_head,
+                original_line: 1,
+                reason: "file deleted or unavailable".into(),
+            }
+        );
     }
 }
