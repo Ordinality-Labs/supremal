@@ -288,7 +288,8 @@ fn openapi_matches_served_spec_and_every_dispatched_operation() {
             assert_eq!(
                 status,
                 match (method.as_str(), path.as_str()) {
-                    ("post", "/api/v1/actions") | ("delete", "/api/v1/reviews/drafts") => 400,
+                    ("post", "/api/v1/actions" | "/api/v1/actions/preview")
+                    | ("delete", "/api/v1/reviews/drafts") => 400,
                     ("post", "/api/v1/reviews/drafts") => 415,
                     ("post", "/v1/repos" | "/v1/repos/local/missing/rename") => 415,
                     (_, path) if path.starts_with("/v1/repos/") => 404,
@@ -296,13 +297,18 @@ fn openapi_matches_served_spec_and_every_dispatched_operation() {
                 },
                 "{method} {path}: {body}"
             );
-            if method == "post" && path == "/api/v1/actions" {
+            if method == "post"
+                && matches!(path.as_str(), "/api/v1/actions" | "/api/v1/actions/preview")
+            {
                 assert!(body.contains("Idempotency-Key"));
             }
         }
     }
     for (method, path, expected) in [
         ("POST", "/api/v1/trunk", 405),
+        ("POST", "/api/v1/grants", 405),
+        ("DELETE", "/api/v1/grants", 405),
+        ("GET", "/api/v1/actions/preview", 405),
         ("GET", "/api/v1/no-such-route", 404),
         ("GET", "/api/v1/why/%ff", 400),
         ("GET", "/api/v1/events?after=-1", 400),
@@ -817,6 +823,172 @@ fn actions_enforce_grants_replay_across_restart_conflict_and_emit_events() {
     assert_eq!(sends.load(Ordering::Relaxed), 3);
     assert_eq!(post(&server, "exhausted", &input), exhausted);
     assert_eq!(sends.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn grants_preview_outcome_and_typed_denials_work_over_http() {
+    use forge_core::action::ActionDenial;
+    use forge_store::ActionRecord;
+
+    let db = Database::new();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let server = Server::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        Some(actions::Actions::new(
+            ActionIdentity {
+                actor: "bot".into(),
+                account: "github:github.com:42".into(),
+            },
+            Box::new(Mock(Arc::clone(&sends))),
+        )),
+    )
+    .unwrap();
+
+    // 1. POST /api/v1/actions/preview is side-effect-free and returns all preview fields.
+    let preview_body = json!({
+        "kind": "add_label",
+        "repository": "org/repo",
+        "subject": "pull/42",
+        "expected_revision": "head",
+        "label": "ready"
+    })
+    .to_string();
+    let (status, _, body) = request(
+        &server,
+        &format!(
+            "{}Idempotency-Key: prev-1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{preview_body}",
+            head(&server, "POST", "/api/v1/actions/preview"),
+            preview_body.len()
+        ),
+    );
+    assert_eq!(status, 200, "{body}");
+    let preview: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(preview["ok"], true);
+    assert_eq!(preview["data"]["account"], "github:github.com:42");
+    assert_eq!(preview["data"]["target"]["repository"], "org/repo");
+    assert_eq!(preview["data"]["target"]["subject"], "pull/42");
+    assert_eq!(preview["data"]["expected_revision"], "head");
+    assert_eq!(preview["data"]["effect"], "ready");
+    assert_eq!(preview["data"]["cost"], "no monetary cost");
+    assert_eq!(preview["data"]["class"], "A1");
+    assert_eq!(preview["data"]["kind"], "add_label");
+    assert_eq!(preview["data"]["idempotency_key"], "prev-1");
+    assert_eq!(sends.load(Ordering::Relaxed), 0);
+    assert_eq!(get(&server, "/api/v1/actions")["data"]["items"], json!([]));
+
+    // 2. GET /api/v1/grants lists active grants read-only and rejects mutations.
+    assert_eq!(get(&server, "/api/v1/grants")["data"]["items"], json!([]));
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    forge_connect::action::ActionPipeline::new(&mut store, &Mock(Arc::clone(&sends)))
+        .create_grant(
+            &Grant {
+                id: "grant-1".into(),
+                actor: "bot".into(),
+                repository: "org/repo".into(),
+                max_class: ActionClass::A1,
+                kinds: vec![ActionKind::AddLabel],
+                expires_at_ms: i64::MAX,
+                rate_limit_count: 1,
+                rate_limit_window_ms: 60_000,
+                issued_by: "alice".into(),
+                issued_by_role: ActorRole::Human,
+            },
+            claims::now_ms(),
+        )
+        .unwrap();
+    drop(store);
+
+    let grants = get(&server, "/api/v1/grants");
+    assert_eq!(grants["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(grants["data"]["items"][0]["id"], "grant-1");
+    assert_eq!(grants["data"]["items"][0]["kinds"], json!(["add_label"]));
+
+    let post_action = |key: &str, body: &Value| {
+        let body = body.to_string();
+        let (status, _, resp) = request(
+            &server,
+            &format!(
+                "{}Idempotency-Key: {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                head(&server, "POST", "/api/v1/actions"),
+                body.len()
+            ),
+        );
+        (status, serde_json::from_str::<Value>(&resp).unwrap())
+    };
+
+    // 3. Missing grant -> 403 grant_required.
+    let mut input = json!({
+        "kind": "add_label",
+        "repository": "org/repo",
+        "subject": "pull/42",
+        "expected_revision": "head",
+        "label": "ready"
+    });
+    let (status, err) = post_action("k-no-grant", &input);
+    assert_eq!(status, 403);
+    assert_eq!(err["error"]["code"], "grant_required");
+
+    // 4. Stale revision -> 409 revision_mismatch.
+    input["grant_id"] = json!("grant-1");
+    input["expected_revision"] = json!("stale");
+    let (status, err) = post_action("k-stale", &input);
+    assert_eq!(status, 409);
+    assert_eq!(err["error"]["code"], "revision_mismatch");
+
+    // 5. Valid action succeeds, then second action hits rate limit -> 429 rate_limit_exceeded.
+    input["expected_revision"] = json!("head");
+    let (status, ok_resp) = post_action("k-ok", &input);
+    assert_eq!(status, 200, "{ok_resp}");
+    assert_eq!(ok_resp["data"]["outcome"], "confirmed");
+
+    let (status, err) = post_action("k-rate", &input);
+    assert_eq!(status, 429);
+    assert_eq!(err["error"]["code"], "rate_limit_exceeded");
+
+    // 6. GET /api/v1/actions exposes outcome on recorded actions.
+    let listed = get(&server, "/api/v1/actions");
+    let items = listed["data"]["items"].as_array().unwrap();
+    assert!(items.iter().any(|item| item["outcome"] == "confirmed"));
+    assert!(
+        items
+            .iter()
+            .any(|item| item["outcome"] == "no matching unexpired grant")
+    );
+
+    // 7. Stopped automation -> 503 automation_stopped.
+    SqliteStore::stop_at_path(&db.0, claims::now_ms(), "alice", "incident")
+        .unwrap()
+        .unwrap();
+    let (status, err) = post_action("k-stopped", &input);
+    assert_eq!(status, 503);
+    assert_eq!(err["error"]["code"], "automation_stopped");
+    assert_eq!(err["error"]["retryable"], false);
+
+    // 8. All 9 ActionDenial variants map to distinct codes and expected HTTP statuses.
+    let mut seen_codes = std::collections::BTreeSet::new();
+    for denial in ActionDenial::ALL {
+        let record = ActionRecord {
+            id: "a".into(),
+            idempotency_key: "k".into(),
+            action_class: "A1".into(),
+            state: "refused".into(),
+            actor: "bot".into(),
+            account: "acc".into(),
+            grant_id: None,
+            payload: "{}".into(),
+            outcome: Some(denial.reason().to_owned()),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let fault = actions::result(&record).err().unwrap();
+        let json = fault.json();
+        let code = json["error"]["code"].as_str().unwrap().to_owned();
+        assert_eq!(code, denial.code());
+        assert_eq!(json["error"]["message"], denial.reason());
+        assert!(seen_codes.insert(code), "duplicate code for {denial:?}");
+    }
+    assert_eq!(seen_codes.len(), 9);
 }
 
 #[test]

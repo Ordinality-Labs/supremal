@@ -107,20 +107,46 @@
     "/api/v1/actions": {
       "get": {
         "operationId": "actions",
+        "description": "Lists recorded actions in the local ledger, including their redacted outcome.",
         "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Cursor" }],
         "responses": { "200": { "$ref": "#/components/responses/Page" }, "default": { "$ref": "#/components/responses/Error" } }
       },
       "post": {
         "operationId": "submitAction",
-        "description": "Requires a launch-time actor/account and a matching grant. Replays a terminal outcome for the same intent. Nonterminal intents are reconciled by the action pipeline.",
+        "description": "Requires a launch-time actor/account and a matching grant. Replays a terminal outcome for the same intent. Refused, superseded, or stopped actions return distinct machine-readable denial codes.",
         "parameters": [{ "in": "header", "name": "Idempotency-Key", "required": true, "schema": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[!-~]+$" } }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ActionRequest" } } } },
         "responses": {
           "200": { "$ref": "#/components/responses/Envelope" },
+          "400": { "$ref": "#/components/responses/Error" },
           "403": { "$ref": "#/components/responses/Error" },
           "409": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" },
           "default": { "$ref": "#/components/responses/Error" }
         }
+      }
+    },
+    "/api/v1/actions/preview": {
+      "post": {
+        "operationId": "previewAction",
+        "description": "Side-effect-free action preview returning account, target, expected_revision, effect, cost, class, kind, and idempotency_key without mutating the store or contacting the host.",
+        "parameters": [{ "in": "header", "name": "Idempotency-Key", "required": true, "schema": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[!-~]+$" } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ActionRequest" } } } },
+        "responses": {
+          "200": { "$ref": "#/components/responses/Envelope" },
+          "400": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/v1/grants": {
+      "get": {
+        "operationId": "grants",
+        "description": "Read-only list of active locally issued action grants. Grants can only be created, widened, renewed, or revoked by a human operator at an interactive local terminal.",
+        "parameters": [{ "$ref": "#/components/parameters/Limit" }, { "$ref": "#/components/parameters/Cursor" }],
+        "responses": { "200": { "$ref": "#/components/responses/Page" }, "default": { "$ref": "#/components/responses/Error" } }
       }
     },
     "/api/v1/events": {

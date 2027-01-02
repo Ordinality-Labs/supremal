@@ -5,13 +5,13 @@ use std::sync::Mutex;
 
 use forge_connect::GhCliTransport;
 use forge_connect::action::{
-    ActionConditions, ActionPipeline, ActionRequest, ActionTransport, AddLabelAction,
+    ActionConditions, ActionError, ActionPipeline, ActionRequest, ActionTransport, AddLabelAction,
     GhCliActionTransport, GitHubSubject,
 };
 use forge_core::account::AccountId;
-use forge_core::action::{ActionActors, ActionState};
+use forge_core::action::{ActionActors, ActionDenial, ActionPreview, ActionState};
 use forge_store::profile::Profile;
-use forge_store::{ActionRecord, SqliteStore};
+use forge_store::{ActionRecord, GrantRecord, SqliteStore, StoreError};
 use serde_json::{Value, json};
 
 use super::http::{Fault, Request, Result};
@@ -108,18 +108,35 @@ impl Input {
     }
 }
 
+pub(super) fn preview(
+    state: &State,
+    request: &Request,
+    stream: &mut TcpStream,
+    buffered: Vec<u8>,
+) -> Result<(u16, Value)> {
+    let key = idempotency_key(request)?;
+    let input = Input::parse(request.body(stream, buffered)?)?;
+    let actions = state.actions.as_ref().ok_or_else(|| {
+        Fault::new(
+            403,
+            "actions_disabled",
+            "no action identity configured for this session",
+        )
+    })?;
+    let request = prepare(input, &actions.identity, key)?;
+    Ok((
+        200,
+        views::envelope("actions preview", true, preview_json(&request.preview)),
+    ))
+}
+
 pub(super) fn submit(
     state: &State,
     request: &Request,
     stream: &mut TcpStream,
     buffered: Vec<u8>,
 ) -> Result<(u16, Value)> {
-    let key = request
-        .header("idempotency-key")
-        .filter(|key| {
-            !key.is_empty() && key.len() <= 128 && key.bytes().all(|b| b.is_ascii_graphic())
-        })
-        .ok_or_else(|| Fault::bad_request("valid Idempotency-Key required"))?;
+    let key = idempotency_key(request)?;
     let input = Input::parse(request.body(stream, buffered)?)?;
     let actions = state.actions.as_ref().ok_or_else(|| {
         Fault::new(
@@ -157,8 +174,23 @@ pub(super) fn submit(
                 policy_allowed: true,
             })
         })
-        .map_err(|_| unavailable())?;
+        .map_err(|error| match error {
+            ActionError::Store(StoreError::AutomationStopped) => {
+                denial_fault(ActionDenial::AutomationStopped)
+            }
+            ActionError::Store(store_error) => Fault::store(store_error),
+            _ => unavailable(),
+        })?;
     result(&record)
+}
+
+fn idempotency_key(request: &Request) -> Result<&str> {
+    request
+        .header("idempotency-key")
+        .filter(|key| {
+            !key.is_empty() && key.len() <= 128 && key.bytes().all(|b| b.is_ascii_graphic())
+        })
+        .ok_or_else(|| Fault::bad_request("valid Idempotency-Key required"))
 }
 
 fn prepare(input: Input, identity: &ActionIdentity, key: &str) -> Result<ActionRequest> {
@@ -218,16 +250,46 @@ fn unavailable() -> Fault {
     Fault::new(503, "action_unavailable", "action could not be confirmed")
 }
 
-fn result(record: &ActionRecord) -> Result<(u16, Value)> {
+pub(super) fn denial_fault(denial: ActionDenial) -> Fault {
+    let status = match denial {
+        ActionDenial::AutomationStopped => 503,
+        ActionDenial::InvalidPreview => 400,
+        ActionDenial::Identity
+        | ActionDenial::HumanApproval
+        | ActionDenial::Grant
+        | ActionDenial::Permission
+        | ActionDenial::Policy => 403,
+        ActionDenial::RateLimit => 429,
+        ActionDenial::Revision => 409,
+    };
+    let fault = Fault::new(status, denial.code(), denial.reason());
+    if matches!(denial, ActionDenial::AutomationStopped) {
+        fault.non_retryable()
+    } else {
+        fault
+    }
+}
+
+pub(super) fn result(record: &ActionRecord) -> Result<(u16, Value)> {
     match ActionState::parse(&record.state) {
         Some(ActionState::Confirmed) => {
             Ok((200, views::envelope("actions", true, action_json(record))))
         }
-        Some(ActionState::Refused | ActionState::Superseded) => Err(Fault::new(
-            403,
-            "action_refused",
-            "action denied by authorization or live checks",
-        )),
+        Some(ActionState::Refused | ActionState::Superseded) => {
+            let fault = record
+                .outcome
+                .as_deref()
+                .and_then(ActionDenial::from_reason)
+                .map(denial_fault)
+                .unwrap_or_else(|| {
+                    Fault::new(
+                        403,
+                        "action_refused",
+                        "action denied by authorization or live checks",
+                    )
+                });
+            Err(fault)
+        }
         Some(ActionState::NotSent) => Err(Fault::new(
             503,
             "action_attempts_exhausted",
@@ -238,6 +300,43 @@ fn result(record: &ActionRecord) -> Result<(u16, Value)> {
     }
 }
 
+pub(super) fn preview_json(preview: &ActionPreview) -> Value {
+    json!({
+        "account": views::redact_secrets(&preview.account),
+        "target": {
+            "repository": views::redact_secrets(&preview.target.repository),
+            "subject": views::redact_secrets(&preview.target.subject),
+        },
+        "expected_revision": views::redact_secrets(&preview.expected_revision),
+        "effect": views::redact_secrets(&preview.effect),
+        "cost": views::redact_secrets(&preview.cost),
+        "class": preview.action_class.as_str(),
+        "kind": preview.action_kind.as_str(),
+        "idempotency_key": views::redact_secrets(&preview.idempotency_key),
+    })
+}
+
+pub(super) fn grant_json(record: &GrantRecord) -> Value {
+    let kinds: Vec<String> = record
+        .kinds
+        .split(',')
+        .filter(|kind| !kind.is_empty())
+        .map(views::redact_secrets)
+        .collect();
+    json!({
+        "id": views::redact_secrets(&record.id),
+        "actor": views::redact_secrets(&record.actor),
+        "repository": views::redact_secrets(&record.repository),
+        "max_class": record.max_class,
+        "kinds": kinds,
+        "expires_at_ms": record.expires_at_ms,
+        "rate_limit_count": record.rate_limit_count,
+        "rate_limit_window_ms": record.rate_limit_window_ms,
+        "issued_by": views::redact_secrets(&record.issued_by),
+        "created_at_ms": record.created_at_ms,
+    })
+}
+
 pub(super) fn action_json(record: &ActionRecord) -> Value {
     json!({
         "id": record.id,
@@ -246,6 +345,7 @@ pub(super) fn action_json(record: &ActionRecord) -> Value {
         "actor": views::redact_secrets(&record.actor),
         "account": views::redact_secrets(&record.account),
         "grant_id": record.grant_id.as_deref().map(views::redact_secrets),
+        "outcome": record.outcome.as_deref().map(views::redact_secrets),
         "created_at_ms": record.created_at_ms,
         "updated_at_ms": record.updated_at_ms,
     })

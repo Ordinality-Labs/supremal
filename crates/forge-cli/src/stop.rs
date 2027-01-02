@@ -147,6 +147,15 @@ pub(crate) fn resume(args: &[String]) -> ExitCode {
     match SqliteStore::resume_at_path(&path, ActorRole::Human) {
         Ok(()) => {
             println!("Automation enabled. Revoked grants and claims were not restored.");
+            let active_grants = SqliteStore::open_readonly(&path)
+                .and_then(|store| store.list_grants())
+                .map(|grants| grants.len())
+                .unwrap_or(0);
+            if active_grants == 0 {
+                println!(
+                    "No active grants remain. Run `sup grant create` to authorize scoped host writes."
+                );
+            }
             ExitCode::from(EXIT_OK)
         }
         Err(error) => {

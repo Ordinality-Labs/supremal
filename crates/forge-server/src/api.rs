@@ -300,7 +300,9 @@ fn reply(
         });
     }
     let page = match route {
-        Next | Incidents | Claims | Actions | Reviews | ReviewDrafts => Some(Page::parse(&params)?),
+        Next | Incidents | Claims | Actions | Grants | Reviews | ReviewDrafts => {
+            Some(Page::parse(&params)?)
+        }
         DeleteReviewDraft => {
             params.only(&["id"])?;
             None
@@ -391,7 +393,16 @@ fn reply(
                 .map(|item| (item.id.clone(), actions::action_json(&item)));
             views::envelope("actions", true, page.expect("actions page").apply(items))
         }
+        Grants => {
+            let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
+            let items = store.list_grants().map_err(Fault::store)?;
+            let items = items
+                .into_iter()
+                .map(|item| (item.id.clone(), actions::grant_json(&item)));
+            views::envelope("grants", true, page.expect("grants page").apply(items))
+        }
         SubmitAction => return actions::submit(state, request, stream, buffered),
+        PreviewAction => return actions::preview(state, request, stream, buffered),
         Events | Repos(_) => unreachable!(),
     };
     Ok((200, value))

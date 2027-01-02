@@ -142,6 +142,10 @@ pub fn validate_grant_renew(role: ActorRole) -> Result<(), GrantError> {
     validate_automation_resume(role)
 }
 
+pub fn validate_grant_revoke(role: ActorRole) -> Result<(), GrantError> {
+    validate_automation_resume(role)
+}
+
 pub fn validate_automation_resume(role: ActorRole) -> Result<(), GrantError> {
     if role != ActorRole::Human {
         return Err(GrantError::HumanRequired);
@@ -229,6 +233,32 @@ pub enum ActionDenial {
 }
 
 impl ActionDenial {
+    pub const ALL: [Self; 9] = [
+        Self::AutomationStopped,
+        Self::InvalidPreview,
+        Self::Identity,
+        Self::HumanApproval,
+        Self::Grant,
+        Self::RateLimit,
+        Self::Permission,
+        Self::Policy,
+        Self::Revision,
+    ];
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::AutomationStopped => "automation_stopped",
+            Self::InvalidPreview => "invalid_preview",
+            Self::Identity => "invalid_identity",
+            Self::HumanApproval => "human_approval_required",
+            Self::Grant => "grant_required",
+            Self::RateLimit => "rate_limit_exceeded",
+            Self::Permission => "permission_denied",
+            Self::Policy => "policy_denied",
+            Self::Revision => "revision_mismatch",
+        }
+    }
+
     pub const fn reason(self) -> &'static str {
         match self {
             Self::AutomationStopped => "automation is stopped",
@@ -240,6 +270,21 @@ impl ActionDenial {
             Self::Permission => "live permission denied",
             Self::Policy => "policy disallows the action",
             Self::Revision => "target revision changed",
+        }
+    }
+
+    pub fn from_reason(reason: &str) -> Option<Self> {
+        match reason {
+            "automation is stopped" => Some(Self::AutomationStopped),
+            "incomplete or inconsistent preview" => Some(Self::InvalidPreview),
+            "incomplete or inconsistent action identity" => Some(Self::Identity),
+            "this preview requires a person's approval" => Some(Self::HumanApproval),
+            "no matching unexpired grant" => Some(Self::Grant),
+            "grant rate limit reached" => Some(Self::RateLimit),
+            "live permission denied" => Some(Self::Permission),
+            "policy disallows the action" => Some(Self::Policy),
+            "target revision changed" => Some(Self::Revision),
+            _ => None,
         }
     }
 }
@@ -320,5 +365,36 @@ pub fn authorize_and_recheck(
         Some(reason) if current_revision.is_some() => Authorization::Superseded(reason),
         Some(reason) => Authorization::Refused(reason),
         None => Authorization::Allowed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_denials_have_distinct_codes_and_round_trip_reasons() {
+        for (i, denial) in ActionDenial::ALL.iter().enumerate() {
+            assert_eq!(ActionDenial::from_reason(denial.reason()), Some(*denial));
+            assert!(!denial.code().is_empty());
+            for other in &ActionDenial::ALL[i + 1..] {
+                assert_ne!(denial.code(), other.code());
+                assert_ne!(denial.reason(), other.reason());
+            }
+        }
+        assert_eq!(ActionDenial::from_reason("unknown"), None);
+    }
+
+    #[test]
+    fn grant_revoke_requires_human_role() {
+        assert_eq!(validate_grant_revoke(ActorRole::Human), Ok(()));
+        assert_eq!(
+            validate_grant_revoke(ActorRole::Agent),
+            Err(GrantError::HumanRequired)
+        );
+        assert_eq!(
+            validate_grant_revoke(ActorRole::RepositoryText),
+            Err(GrantError::HumanRequired)
+        );
     }
 }

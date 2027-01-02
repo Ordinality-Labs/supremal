@@ -894,3 +894,65 @@ fn limit_one_grant_blocks_while_unconfirmed_and_releases_after_not_sent() {
     assert_eq!(host.sends.get(), 3);
     assert_eq!(&*host.labels.borrow(), &["ready"]);
 }
+
+#[test]
+fn revoke_grant_requires_human_and_removes_single_grant() {
+    let db = Database::new();
+    let mut store = db.open();
+    let host = Host::default();
+    let mut g1 = grant(vec![ActionKind::AddLabel]);
+    g1.id = "g1".to_owned();
+    let mut g2 = grant(vec![ActionKind::AddLabel]);
+    g2.id = "g2".to_owned();
+    {
+        let mut pipeline = ActionPipeline::new(&mut store, &host);
+        pipeline.create_grant(&g1, NOW).unwrap();
+        pipeline.create_grant(&g2, NOW).unwrap();
+        assert!(matches!(
+            pipeline.revoke_grant(ActorRole::Agent, "g1"),
+            Err(ActionError::Grant(GrantError::HumanRequired))
+        ));
+        assert!(matches!(
+            pipeline.revoke_grant(ActorRole::RepositoryText, "g1"),
+            Err(ActionError::Grant(GrantError::HumanRequired))
+        ));
+        assert!(pipeline.revoke_grant(ActorRole::Human, "g1").unwrap());
+        assert!(!pipeline.revoke_grant(ActorRole::Human, "g1").unwrap());
+    }
+    assert!(store.get_grant("g1").unwrap().is_none());
+    assert!(store.get_grant("g2").unwrap().is_some());
+}
+
+#[test]
+fn approve_preview_records_human_a3_approval_without_sending() {
+    let db = Database::new();
+    let mut store = db.open();
+    let host = Host::default();
+    let a3_grant = grant(vec![ActionKind::Merge]);
+    ActionPipeline::new(&mut store, &host)
+        .create_grant(&a3_grant, NOW)
+        .unwrap();
+
+    let mut req = request("a3-approve", ActionKind::Merge);
+    let cond = ActionConditions {
+        now_ms: NOW,
+        permission_allowed: true,
+        policy_allowed: true,
+    };
+    assert!(matches!(
+        ActionPipeline::new(&mut store, &host).approve_preview(&req, &cond),
+        Err(ActionError::Grant(GrantError::HumanRequired))
+    ));
+
+    req.approval = Some(HumanApproval {
+        approver: "alice".to_owned(),
+        approver_role: ActorRole::Human,
+        approved_at_ms: NOW,
+        preview: req.preview.clone(),
+    });
+    let record = ActionPipeline::new(&mut store, &host)
+        .approve_preview(&req, &cond)
+        .unwrap();
+    assert_eq!(record.state, "approved");
+    assert_eq!(host.sends.get(), 0);
+}

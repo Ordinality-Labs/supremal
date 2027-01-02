@@ -688,6 +688,14 @@ impl SqliteStore {
         Ok(stmt.query_map([], grant_row)?.collect::<Result<_, _>>()?)
     }
 
+    /// Revoke (delete) a single grant by ID. Returns `true` if a matching grant existed.
+    pub fn revoke_grant(&mut self, id: &str) -> Result<bool, StoreError> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM action_grants WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
+
     pub fn count_grant_actions_since(&self, id: &str, since_ms: i64) -> Result<u64, StoreError> {
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(DISTINCT al.action_id)
@@ -1746,6 +1754,35 @@ mod tests {
         assert_eq!(store.count_grant_actions_since("grant-1", 50).unwrap(), 3);
         assert_eq!(store.count_grant_actions_since("grant-1", 100).unwrap(), 2);
         assert_eq!(store.count_grant_actions_since("grant-2", 50).unwrap(), 1);
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn revoke_grant_deletes_only_the_targeted_grant() {
+        let db = temp_db("revoke-single-grant");
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
+        let make = |id: &str| GrantRecord {
+            id: id.to_owned(),
+            actor: "bot".to_owned(),
+            repository: "org/repo".to_owned(),
+            max_class: "A1".to_owned(),
+            kinds: "add_label".to_owned(),
+            expires_at_ms: 1000,
+            rate_limit_count: 5,
+            rate_limit_window_ms: 60_000,
+            issued_by: "alice".to_owned(),
+            created_at_ms: 100,
+        };
+        store.save_grant(&make("g1")).unwrap();
+        store.save_grant(&make("g2")).unwrap();
+
+        assert!(!store.revoke_grant("missing").unwrap());
+        assert!(store.revoke_grant("g1").unwrap());
+        assert!(!store.revoke_grant("g1").unwrap());
+        assert!(store.get_grant("g1").unwrap().is_none());
+        assert!(store.get_grant("g2").unwrap().is_some());
 
         drop(store);
         cleanup(&db);

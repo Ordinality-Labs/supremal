@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use forge_server::views::{self, redact_secrets};
 use forge_store::{SqliteStore, StorageConfig};
 
+mod action;
 mod auth;
 mod browse;
 mod budget;
@@ -12,6 +13,7 @@ mod classify;
 mod diff;
 mod export;
 mod fixture;
+mod grant;
 mod mirror;
 mod packet;
 mod profile;
@@ -57,11 +59,13 @@ fn main() -> ExitCode {
     }
 
     match args[0].as_str() {
+        "action" => return action::run(&args[1..]),
         "auth" => return auth::run(&args[1..]),
         "browse" => return browse::run(&args[1..]),
         "budget" => return budget::run(&args[1..]),
         "classify" => return classify::run(&args[1..]),
         "fixture" => return fixture::run(&args[1..]),
+        "grant" => return grant::run(&args[1..]),
         "mirror" => return mirror::run(&args[1..]),
         "profile" => return profile::run(&args[1..]),
         "stop" => return stop::run(&args[1..]),

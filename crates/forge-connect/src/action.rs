@@ -10,7 +10,7 @@ use std::time::Duration;
 use forge_core::action::{
     ActionActors, ActionClass, ActionDenial, ActionKind, ActionPreview, ActionState, ActorRole,
     Authorization, AuthorizationCheck, Grant, GrantError, HumanApproval, authorize_and_recheck,
-    validate_grant_create, validate_grant_renew, validate_grant_widen,
+    validate_grant_create, validate_grant_renew, validate_grant_revoke, validate_grant_widen,
 };
 use forge_store::{
     ActionRecord, GrantRecord, NewAction, NewActionLogEntry, SqliteStore, StoreError,
@@ -222,6 +222,85 @@ impl<'a, T: ActionTransport + ?Sized> ActionPipeline<'a, T> {
         }
         record.expires_at_ms = expires_at_ms;
         Ok(self.store.save_grant_for_generation(&record, generation)?)
+    }
+
+    pub fn revoke_grant(&mut self, role: ActorRole, id: &str) -> Result<bool, ActionError> {
+        validate_grant_revoke(role)?;
+        if id.trim().is_empty() {
+            return Err(ActionError::Invalid("grant id is required"));
+        }
+        Ok(self.store.revoke_grant(id)?)
+    }
+
+    /// Record a human-approved preview in the action ledger without dispatching
+    /// to the host. Transitions `drafted -> previewed -> approved` (or `refused`
+    /// if pre-approval authorization denies the preview).
+    pub fn approve_preview(
+        &mut self,
+        request: &ActionRequest,
+        conditions: &ActionConditions,
+    ) -> Result<ActionRecord, ActionError> {
+        let generation = self.store.automation_generation()?;
+        if self.store.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped.into());
+        }
+        let Some(approval) = request.approval.as_ref() else {
+            return Err(GrantError::HumanRequired.into());
+        };
+        if approval.approver_role != ActorRole::Human {
+            return Err(GrantError::HumanRequired.into());
+        }
+        let preview = &request.preview;
+        let payload = intent_payload(request);
+        if let Some(existing) = self
+            .store
+            .get_action_by_idempotency_key(&preview.idempotency_key)?
+        {
+            if !request.matches_record(&existing) {
+                return Err(ActionError::Invalid(
+                    "idempotency key belongs to a different intent",
+                ));
+            }
+            return Ok(existing);
+        }
+        if self.store.is_automation_stopped()? || self.store.automation_generation()? != generation
+        {
+            return Err(StoreError::AutomationStopped.into());
+        }
+        let now = conditions.now_ms;
+        let log = event(request, ActionState::Drafted, "intent", &payload, now);
+        self.store.record_action_with_log(
+            &NewAction {
+                id: request.id.clone(),
+                idempotency_key: preview.idempotency_key.clone(),
+                action_class: preview.action_class.as_str().to_owned(),
+                state: ActionState::Drafted.as_str().to_owned(),
+                actor: request.actors.requesting_actor().to_owned(),
+                account: request.actors.account.clone(),
+                grant_id: request.grant_id.clone(),
+                payload,
+                outcome: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+            },
+            &log,
+        )?;
+        self.transition(
+            request,
+            ActionState::Drafted,
+            ActionState::Previewed,
+            "preview recorded",
+            now,
+        )?;
+        let (next, detail) = match self.authorize(request, conditions, None)? {
+            Authorization::Allowed => (ActionState::Approved, "human approval recorded"),
+            Authorization::Refused(reason) => (ActionState::Refused, reason.reason()),
+            Authorization::Superseded(_) => unreachable!(),
+        };
+        self.transition(request, ActionState::Previewed, next, detail, now)?;
+        self.store
+            .get_action(&request.id)?
+            .ok_or(ActionError::Invalid("missing action"))
     }
 
     pub fn execute(
