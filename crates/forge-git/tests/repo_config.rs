@@ -9,7 +9,11 @@ use forge_core::check_class::CheckClass;
 use forge_core::config::{DerivedFileFormat, MergeMethod};
 use forge_core::derived::DerivedRuleKind;
 use forge_core::trunk::CheckVerdict;
-use forge_git::config::{CONFIG_PATH, parse_config, trunk_check_commands};
+use forge_git::config::{
+    CONFIG_PATH, parse_config, to_trunk_check_command_with_sandbox, trunk_check_commands,
+    trunk_check_commands_with_sandbox,
+};
+use forge_git::sandbox::{SandboxConfig, SandboxLimits, SandboxRuntime};
 use forge_git::{ManagedMirror, QueuedHead};
 use serde_json::json;
 
@@ -326,6 +330,91 @@ if (tree / "forbidden.txt").exists():
     assert_eq!(report.steps[0].checks[0].verdict, CheckVerdict::Fail);
     assert!(report.steps[0].checks[0].used_trusted_trunk_tool);
     assert!(report.first_breakage.is_some());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn load_trunk_checks_with_sandbox_attaches_operator_config_to_every_check() {
+    let root = temp_dir("sandbox-config-attachment");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    git_ok(&source, &["init", "-b", "main"]);
+    git_ok(&source, &["config", "user.name", "Test"]);
+    git_ok(&source, &["config", "user.email", "test@example.invalid"]);
+
+    let trunk_config = json!({
+        "schema_version": 1,
+        "trunk_checks": [
+            {
+                "name": "check-one",
+                "run": ["{tool}/scripts/check-one.sh", "{tree}"],
+                "class": "whole-tree",
+                "fast": true
+            },
+            {
+                "name": "check-two",
+                "run": [python_exe(), "{tool}/scripts/check-two.py"],
+                "subject": "{tree}",
+                "class": "local",
+                "fast": false
+            }
+        ]
+    });
+    fs::write(source.join(CONFIG_PATH), trunk_config.to_string()).unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "trunk config with two checks"]);
+    let trunk = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    let sandbox = SandboxConfig {
+        runtime: SandboxRuntime::Disabled,
+        image: String::from("operator-trusted-image:latest"),
+        limits: SandboxLimits {
+            memory_bytes: 64 * 1024 * 1024,
+            disk_bytes: 1024 * 1024,
+            processes: 16,
+        },
+    };
+
+    // Direct conversion helpers.
+    let parsed = parse_config(trunk_config.to_string().as_bytes()).unwrap();
+    let single_none = to_trunk_check_command_with_sandbox(&parsed.trunk_checks[0], None).unwrap();
+    assert_eq!(single_none.sandbox, None);
+    assert!(!single_none.spec.requires_sandbox);
+
+    let single_some =
+        to_trunk_check_command_with_sandbox(&parsed.trunk_checks[0], Some(&sandbox)).unwrap();
+    assert_eq!(single_some.sandbox.as_ref(), Some(&sandbox));
+    assert!(!single_some.spec.requires_sandbox);
+
+    let all_with_sandbox = trunk_check_commands_with_sandbox(&parsed, Some(&sandbox));
+    assert_eq!(all_with_sandbox.len(), 2);
+    for cmd in &all_with_sandbox {
+        assert_eq!(cmd.sandbox.as_ref(), Some(&sandbox));
+        assert!(!cmd.spec.requires_sandbox);
+    }
+
+    // Mirror loaders: load_trunk_checks leaves sandbox as None, while
+    // load_trunk_checks_with_sandbox attaches the operator SandboxConfig.
+    let mirror = ManagedMirror::ensure_from_local(&data, "sandbox-cfg", &source).unwrap();
+    let without_sandbox = mirror.load_trunk_checks(&trunk).unwrap();
+    assert_eq!(without_sandbox.len(), 2);
+    for cmd in &without_sandbox {
+        assert_eq!(cmd.sandbox, None);
+    }
+
+    let with_sandbox = mirror
+        .load_trunk_checks_with_sandbox(&trunk, Some(&sandbox))
+        .unwrap();
+    assert_eq!(with_sandbox.len(), 2);
+    for cmd in &with_sandbox {
+        assert_eq!(cmd.sandbox.as_ref(), Some(&sandbox));
+    }
+
+    let with_none = mirror.load_trunk_checks_with_sandbox(&trunk, None).unwrap();
+    assert_eq!(with_none, without_sandbox);
 
     let _ = fs::remove_dir_all(&root);
 }

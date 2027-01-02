@@ -18,7 +18,7 @@ use forge_core::config::RepositoryConfig;
 use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
 
 use crate::config::{
-    TrunkConfigError, parse_config, read_repo_config_at_commit, trunk_check_commands,
+    TrunkConfigError, parse_config, read_repo_config_at_commit, trunk_check_commands_with_sandbox,
 };
 use crate::sandbox::{SandboxConfig, run_check_in_sandbox};
 use crate::{
@@ -75,8 +75,19 @@ impl ManagedMirror {
         &self,
         trunk_commit: &str,
     ) -> Result<Vec<TrunkCheckCommand>, TrunkConfigError> {
+        self.load_trunk_checks_with_sandbox(trunk_commit, None)
+    }
+
+    /// Load configured `trunk_checks` from the pinned trusted `trunk_commit`'s
+    /// `.supremal.json` into [`TrunkCheckCommand`] values, attaching an
+    /// operator-supplied [`SandboxConfig`] to every loaded command.
+    pub fn load_trunk_checks_with_sandbox(
+        &self,
+        trunk_commit: &str,
+        sandbox: Option<&SandboxConfig>,
+    ) -> Result<Vec<TrunkCheckCommand>, TrunkConfigError> {
         let config = self.load_trunk_config(trunk_commit)?;
-        Ok(trunk_check_commands(&config))
+        Ok(trunk_check_commands_with_sandbox(&config, sandbox))
     }
 
     /// Rehearse the next batch using `trunk_checks` loaded strictly from the
@@ -87,7 +98,20 @@ impl ManagedMirror {
         trunk_commit: &str,
         queue: &[QueuedHead],
     ) -> Result<BatchRehearsalReport, TrunkConfigError> {
-        let checks = self.load_trunk_checks(trunk_commit)?;
+        self.rehearse_next_batch_from_trunk_config_with_sandbox(trunk_commit, queue, None)
+    }
+
+    /// Rehearse the next batch using `trunk_checks` loaded strictly from the
+    /// pinned trusted `trunk_commit`'s `.supremal.json` with an optional
+    /// operator-supplied [`SandboxConfig`]. Candidate changes to `.supremal.json`
+    /// are never read and cannot alter the checks or policy.
+    pub fn rehearse_next_batch_from_trunk_config_with_sandbox(
+        &self,
+        trunk_commit: &str,
+        queue: &[QueuedHead],
+        sandbox: Option<&SandboxConfig>,
+    ) -> Result<BatchRehearsalReport, TrunkConfigError> {
+        let checks = self.load_trunk_checks_with_sandbox(trunk_commit, sandbox)?;
         Ok(self.rehearse_next_batch(trunk_commit, queue, &checks)?)
     }
 
@@ -252,7 +276,12 @@ impl ManagedMirror {
 
                 if requires_sandbox {
                     if let Some(config) = &cmd_cfg.sandbox {
-                        run_check_in_sandbox(config, cmd_cfg, &tool_dir, &tree_dir)
+                        let sandbox_tool_dir = if !spec.requires_sandbox {
+                            &tree_dir
+                        } else {
+                            &tool_dir
+                        };
+                        run_check_in_sandbox(config, cmd_cfg, sandbox_tool_dir, &tree_dir)
                     } else {
                         CandidateCheckOutcome {
                             check: spec.name.clone(),
