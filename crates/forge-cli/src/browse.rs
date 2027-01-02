@@ -2,18 +2,28 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
+use forge_git::ManagedMirror;
 use forge_git::browse::{BrowseLimits, RepositoryReader, TreeEntry};
 use serde_json::{Value, json};
 
 use crate::{
-    EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets,
+    EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, MirrorRefreshMetadata,
+    emit_json, redact_secrets,
 };
 
-const USAGE: &str = "Usage: sup browse <tree|file|history|blame> --repo PATH [--rev REV] [--path PATH | --path-hex HEX] [--limit N] [--max-bytes N] [--start-line N | --skip N] [--json | --raw]";
+const USAGE: &str = "Usage: sup browse <tree|file|history|blame> (--repo PATH | --data-dir DIR --mirror-id ID) [--rev REV] [--path PATH | --path-hex HEX] [--limit N] [--max-bytes N] [--start-line N | --skip N] [--json | --raw]";
+
+enum RepoSource<'a> {
+    Path(&'a Path),
+    ManagedMirror {
+        data_dir: &'a Path,
+        mirror_id: &'a str,
+    },
+}
 
 struct Options<'a> {
     command: &'a str,
-    repo: &'a Path,
+    source: RepoSource<'a>,
     revision: &'a str,
     path: Option<Vec<u8>>,
     limits: BrowseLimits,
@@ -28,8 +38,18 @@ fn options(args: &[String]) -> Option<Options<'_>> {
     if !matches!(command, "tree" | "file" | "history" | "blame") {
         return None;
     }
-    let (mut repo, mut rev, mut path, mut hex, mut limit, mut max_bytes, mut start, mut skip) =
-        (None, None, None, None, None, None, None, None);
+    let (
+        mut repo,
+        mut data_dir,
+        mut mirror_id,
+        mut rev,
+        mut path,
+        mut hex,
+        mut limit,
+        mut max_bytes,
+        mut start,
+        mut skip,
+    ) = (None, None, None, None, None, None, None, None, None, None);
     let (mut json, mut raw) = (false, false);
     let mut args = args[1..].iter().map(String::as_str);
     while let Some(flag) = args.next() {
@@ -43,6 +63,8 @@ fn options(args: &[String]) -> Option<Options<'_>> {
                 continue;
             }
             "--repo" => &mut repo,
+            "--data-dir" => &mut data_dir,
+            "--mirror-id" => &mut mirror_id,
             "--rev" => &mut rev,
             "--path" => &mut path,
             "--path-hex" => &mut hex,
@@ -98,9 +120,17 @@ fn options(args: &[String]) -> Option<Options<'_>> {
     {
         return None;
     }
+    let source = match (repo, data_dir, mirror_id) {
+        (Some(repo), None, None) => RepoSource::Path(Path::new(repo)),
+        (None, Some(data_dir), Some(mirror_id)) => RepoSource::ManagedMirror {
+            data_dir: Path::new(data_dir),
+            mirror_id,
+        },
+        _ => return None,
+    };
     Some(Options {
         command,
-        repo: Path::new(repo?),
+        source,
         revision: rev.unwrap_or("HEAD"),
         path,
         limits,
@@ -155,7 +185,23 @@ pub fn run(args: &[String]) -> ExitCode {
 }
 
 fn read(options: &Options<'_>) -> Result<(Value, Vec<u8>, bool), forge_git::GitError> {
-    let reader = RepositoryReader::open(options.repo, options.revision, options.limits)?;
+    let (mirror, mirror_meta) = match options.source {
+        RepoSource::Path(_) => (None, None),
+        RepoSource::ManagedMirror {
+            data_dir,
+            mirror_id,
+        } => {
+            let mirror = ManagedMirror::open_existing(data_dir, mirror_id)?;
+            let meta = MirrorRefreshMetadata::from_mirror(&mirror);
+            (Some(mirror), Some(meta))
+        }
+    };
+    let repo_path = match (&options.source, &mirror) {
+        (RepoSource::Path(path), None) => *path,
+        (_, Some(mirror)) => mirror.mirror_dir(),
+        _ => unreachable!("validated source"),
+    };
+    let reader = RepositoryReader::open(repo_path, options.revision, options.limits)?;
     let path = options.path.as_deref();
     let mut raw = Vec::new();
     let mut derived = None;
@@ -236,6 +282,10 @@ fn read(options: &Options<'_>) -> Result<(Value, Vec<u8>, bool), forge_git::GitE
     data["revision"] = json!(reader.revision());
     data["truncated"] = json!(truncated);
     data["trust"] = json!("untrusted_repository_data");
+    if let Some(meta) = mirror_meta {
+        data["mirror_last_refreshed_at_ms"] = json!(meta.last_refreshed_at_ms);
+        data["mirror_refresh_age_ms"] = json!(meta.refresh_age_ms);
+    }
     Ok((data, raw, truncated))
 }
 
