@@ -186,7 +186,7 @@ impl SqliteStore {
         if !canonical.starts_with(&canonical_root) {
             return Err(root_conflict().into());
         }
-        Ok((lookup, canonical))
+        Ok((lookup, strip_windows_verbatim_prefix(canonical)))
     }
 
     pub fn get_hosted_repo_by_id(&self, actor: &str, id: &HostedRepoId) -> Result<HostedRepo> {
@@ -772,6 +772,45 @@ fn read_repo(row: &Row<'_>) -> rusqlite::Result<HostedRepo> {
     })
 }
 
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if let Some(stripped) = strip_verbatim_wide(&wide) {
+            return PathBuf::from(std::ffi::OsString::from_wide(&stripped));
+        }
+    }
+    path
+}
+
+#[cfg(any(windows, test))]
+fn strip_verbatim_wide(wide: &[u16]) -> Option<Vec<u16>> {
+    const VERBATIM_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    let rest = wide.strip_prefix(&VERBATIM_PREFIX)?;
+    if rest.len() > 4
+        && matches!(rest[0], 0x55 | 0x75)
+        && matches!(rest[1], 0x4E | 0x6E)
+        && matches!(rest[2], 0x43 | 0x63)
+        && rest[3] == b'\\' as u16
+    {
+        let mut unc = Vec::with_capacity(rest.len() - 2);
+        unc.push(b'\\' as u16);
+        unc.push(b'\\' as u16);
+        unc.extend_from_slice(&rest[4..]);
+        return Some(unc);
+    }
+    if rest.len() >= 2
+        && rest[0] <= 0x7F
+        && (rest[0] as u8).is_ascii_alphabetic()
+        && rest[1] == b':' as u16
+        && (rest.len() == 2 || rest[2] == b'\\' as u16)
+    {
+        return Some(rest.to_vec());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use forge_core::hosted_repo::RepoState;
@@ -1189,5 +1228,33 @@ mod tests {
         ));
         drop(store);
         cleanup(&db);
+    }
+
+    #[test]
+    fn strip_verbatim_wide_normalizes_drive_and_unc_paths() {
+        let to_wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let from_wide = |w: Vec<u16>| String::from_utf16(&w).unwrap();
+
+        assert_eq!(
+            strip_verbatim_wide(&to_wide(r"\\?\C:\Users\runner\repo.git")).map(from_wide),
+            Some(r"C:\Users\runner\repo.git".to_owned())
+        );
+        assert_eq!(
+            strip_verbatim_wide(&to_wide(r"\\?\d:\work")).map(from_wide),
+            Some(r"d:\work".to_owned())
+        );
+        assert_eq!(
+            strip_verbatim_wide(&to_wide(r"\\?\UNC\server\share\repo.git")).map(from_wide),
+            Some(r"\\server\share\repo.git".to_owned())
+        );
+        assert_eq!(
+            strip_verbatim_wide(&to_wide(r"\\?\Volume{1234}\repo.git")),
+            None
+        );
+        assert_eq!(
+            strip_verbatim_wide(&to_wide(r"C:\Users\runner\repo.git")),
+            None
+        );
+        assert_eq!(strip_verbatim_wide(&to_wide("/tmp/repo.git")), None);
     }
 }

@@ -215,6 +215,7 @@ impl RepositoryReader {
         let mut entries = Vec::new();
         let mut lines = bytes.split(|b| *b == b'\n').peekable();
         while let Some(line) = lines.next() {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
             if line.is_empty() {
                 continue;
             }
@@ -794,7 +795,9 @@ fn parse_grep(
             }
             return Err(invalid("incomplete Git grep match line"));
         };
-        let content = &after_line[..nl];
+        let content = after_line[..nl]
+            .strip_suffix(b"\r")
+            .unwrap_or(&after_line[..nl]);
         matches.push(SearchMatch {
             path,
             line,
@@ -888,6 +891,22 @@ fn timeout() -> io::Error {
         io::ErrorKind::TimedOut,
         "repository browsing time limit exceeded",
     )
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use super::*;
+
+    #[test]
+    fn parse_grep_strips_crlf_line_endings() {
+        let rev = "0123456789abcdef0123456789abcdef01234567";
+        let raw = format!("{rev}:src/main.rs\042\0hello needle\r\n");
+        let matches = parse_grep(raw.as_bytes(), rev, false, 10).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].path, b"src/main.rs");
+        assert_eq!(matches[0].line, 42);
+        assert_eq!(matches[0].text, "hello needle");
+    }
 }
 
 #[cfg(all(test, unix))]

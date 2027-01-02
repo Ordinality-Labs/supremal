@@ -681,7 +681,12 @@ fn web_server_serves_hosted_repository_browse_refs_and_search_routes() {
             .args(args)
             .output()
             .unwrap();
-        assert!(out.status.success(), "git {:?}", args);
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
     run_git(&["init", "-b", "main"]);
     run_git(&["config", "user.name", "Web Tester"]);
