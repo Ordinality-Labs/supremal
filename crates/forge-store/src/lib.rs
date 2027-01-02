@@ -52,7 +52,7 @@ pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
 pub use sqlite_roles::{SqliteRelationshipStore, SqliteSearchStore};
 pub use storage_config::{RoleStatus, StorageConfig};
 
-pub(crate) fn redact_stored_text(text: &str) -> String {
+pub fn redact_stored_text(text: &str) -> String {
     if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(text) {
         if redact_json_strings(&mut parsed) {
             return serde_json::to_string(&parsed).unwrap_or_else(|_| redact_secrets(text));
@@ -62,7 +62,7 @@ pub(crate) fn redact_stored_text(text: &str) -> String {
     redact_secrets(text)
 }
 
-fn redact_json_strings(value: &mut serde_json::Value) -> bool {
+pub(crate) fn redact_json_strings(value: &mut serde_json::Value) -> bool {
     match value {
         serde_json::Value::String(text) => {
             let scrubbed = redact_secrets(text);

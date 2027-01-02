@@ -8,7 +8,7 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::migrations::REVIEW_SCHEMA_VERSION;
-use crate::{SqliteStore, StoreError};
+use crate::{SqliteStore, StoreError, redact_json_strings, redact_stored_text};
 
 fn invalid() -> StoreError {
     StoreError::InvalidInput("invalid review record".to_owned())
@@ -44,7 +44,7 @@ impl SqliteStore {
                     source.instance,
                     source.account,
                     item.id,
-                    review_item_json(item).to_string()
+                    redact_stored_text(&review_item_json(item).to_string())
                 ],
             )?;
         }
@@ -70,7 +70,10 @@ impl SqliteStore {
         self.conn.execute(
             "INSERT INTO review_drafts (id, payload) VALUES (?1, ?2)
              ON CONFLICT (id) DO UPDATE SET payload = excluded.payload",
-            params![draft.id, review_draft_json(draft).to_string()],
+            params![
+                draft.id,
+                redact_stored_text(&review_draft_json(draft).to_string())
+            ],
         )?;
         Ok(())
     }
@@ -256,5 +259,177 @@ fn array(value: &Value) -> Result<&[Value], StoreError> {
 }
 
 fn decode(payload: &str) -> Result<Value, StoreError> {
-    serde_json::from_str(payload).map_err(|_| invalid())
+    let mut value: Value = serde_json::from_str(payload).map_err(|_| invalid())?;
+    redact_json_strings(&mut value);
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    fn temp_db(label: &str) -> (PathBuf, PathBuf) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sup-store-review-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("supremal.db");
+        (dir, db)
+    }
+
+    fn fixture_token(tag: &str) -> String {
+        format!("{}{}{tag}0123456789AbCdEfGhIjKl", "gh", "p_")
+    }
+
+    fn sample_target() -> ReviewTarget {
+        ReviewTarget {
+            source: ReviewAccount {
+                provider: "github".into(),
+                instance: "github.com".into(),
+                account: "alice".into(),
+            },
+            repository: "owner/repo".into(),
+            change: "42".into(),
+        }
+    }
+
+    fn sample_item(title: String) -> ReviewInboxItem {
+        ReviewInboxItem {
+            id: "pr-42".into(),
+            target: sample_target(),
+            title,
+            kind: ReviewItemKind::ReviewRequest,
+            facts: FourFacts {
+                host_says: HostSays {
+                    approval_state: Some("review_required".into()),
+                    approval_rules: Some("codeowners".into()),
+                },
+                supremal_saw: SupremalSaw {
+                    revision: "abc123".into(),
+                    trunk: None,
+                    rehearsal: None,
+                    observed_at_ms: 100,
+                },
+                proof_verifies: ProofVerifies::NotRequired,
+                allowed_now: AllowedNow {
+                    actions: vec![ActionKind::Comment],
+                },
+            },
+            approvals: vec![],
+        }
+    }
+
+    #[test]
+    fn write_redacts_review_items_and_drafts_in_sqlite() {
+        let (dir, db_path) = temp_db("write");
+        let item_token = fixture_token("ItemWrite");
+        let draft_token = fixture_token("DraftWrite");
+        let mut store = SqliteStore::open(&db_path).unwrap();
+        let item = sample_item(format!("Review token {item_token}"));
+        store
+            .replace_review_items(&item.target.source, std::slice::from_ref(&item))
+            .unwrap();
+        let draft = ReviewDraft {
+            id: "d1".into(),
+            target: sample_target(),
+            revision: "abc123".into(),
+            body: format!("Authorization: Bearer {draft_token}"),
+        };
+        store.save_review_draft(&draft).unwrap();
+
+        let raw_item: String = store
+            .conn
+            .query_row(
+                "SELECT payload FROM review_items WHERE id = 'pr-42'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!raw_item.contains(&item_token));
+        assert!(raw_item.contains("[REDACTED]"));
+
+        let raw_draft: String = store
+            .conn
+            .query_row(
+                "SELECT payload FROM review_drafts WHERE id = 'd1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!raw_draft.contains(&draft_token));
+        assert!(raw_draft.contains("[REDACTED]"));
+
+        let items = store.list_review_items().unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(!items[0].title.contains(&item_token));
+        assert!(items[0].title.contains("[REDACTED]"));
+
+        let stored_draft = store.get_review_draft("d1").unwrap().unwrap();
+        assert!(!stored_draft.body.contains(&draft_token));
+        assert!(stored_draft.body.contains("[REDACTED]"));
+
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_redacts_legacy_unredacted_review_rows() {
+        let (dir, db_path) = temp_db("legacy-read");
+        let item_token = fixture_token("LegacyItem");
+        let draft_token = fixture_token("LegacyDraft");
+        let store = SqliteStore::open(&db_path).unwrap();
+        let item = sample_item(format!("Legacy title {item_token}"));
+        let draft = ReviewDraft {
+            id: "legacy-draft".into(),
+            target: sample_target(),
+            revision: "abc123".into(),
+            body: format!("Legacy body {draft_token}"),
+        };
+        // Simulate legacy rows written before storage redaction was applied.
+        store
+            .conn
+            .execute(
+                "INSERT INTO review_items (provider, instance, account, id, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    item.target.source.provider,
+                    item.target.source.instance,
+                    item.target.source.account,
+                    item.id,
+                    review_item_json(&item).to_string()
+                ],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO review_drafts (id, payload) VALUES (?1, ?2)",
+                params![draft.id, review_draft_json(&draft).to_string()],
+            )
+            .unwrap();
+
+        let items = store.list_review_items().unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(!items[0].title.contains(&item_token));
+        assert!(items[0].title.contains("[REDACTED]"));
+
+        let fetched = store.get_review_draft("legacy-draft").unwrap().unwrap();
+        assert!(!fetched.body.contains(&draft_token));
+        assert!(fetched.body.contains("[REDACTED]"));
+
+        let listed = store.list_review_drafts().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].body.contains(&draft_token));
+        assert!(listed[0].body.contains("[REDACTED]"));
+
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

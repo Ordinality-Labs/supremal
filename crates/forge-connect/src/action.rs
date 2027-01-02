@@ -114,7 +114,8 @@ impl ActionRequest {
     pub fn matches_record(&self, record: &ActionRecord) -> bool {
         record.id == self.id
             && record.idempotency_key == self.preview.idempotency_key
-            && record.payload == intent_payload(self)
+            && forge_store::redact_stored_text(&record.payload)
+                == forge_store::redact_stored_text(&intent_payload(self))
             && record.grant_id == self.grant_id
     }
 }

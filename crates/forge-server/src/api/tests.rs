@@ -549,6 +549,104 @@ fn review_drafts_are_saved_listed_and_deleted_locally() {
     assert_eq!(get(&server, path)["data"]["items"], json!([]));
 }
 
+#[test]
+fn review_endpoints_redact_tokens_in_items_drafts_and_save_responses() {
+    let db = Database::new();
+    let item_token = format!("{}{}{}", "gh", "p_", "ApiItemCanary0123456789AbCdEfGh");
+    let draft_token = format!("{}{}{}", "gh", "p_", "ApiDraftCanary0123456789AbCdEfGh");
+
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    let target = ReviewTarget {
+        source: ReviewAccount {
+            provider: "github".into(),
+            instance: "github.com".into(),
+            account: "alice".into(),
+        },
+        repository: "owner/repo".into(),
+        change: "42".into(),
+    };
+    store
+        .replace_review_items(
+            &target.source,
+            &[ReviewInboxItem {
+                id: "pr-42".into(),
+                target: target.clone(),
+                title: format!("Review item with {item_token}"),
+                kind: ReviewItemKind::ReviewRequest,
+                facts: FourFacts {
+                    host_says: HostSays {
+                        approval_state: Some("review_required".into()),
+                        approval_rules: Some(format!("rules {item_token}")),
+                    },
+                    supremal_saw: SupremalSaw {
+                        revision: "abc".into(),
+                        trunk: None,
+                        rehearsal: None,
+                        observed_at_ms: 10,
+                    },
+                    proof_verifies: ProofVerifies::NotRequired,
+                    allowed_now: AllowedNow {
+                        actions: vec![ActionKind::Comment],
+                    },
+                },
+                approvals: vec![],
+            }],
+        )
+        .unwrap();
+    drop(store);
+
+    let server = db.bind();
+    let inbox = get(&server, "/api/v1/reviews");
+    let inbox_text = inbox.to_string();
+    assert!(!inbox_text.contains(&item_token));
+    assert!(
+        inbox["data"]["items"][0]["title"]
+            .as_str()
+            .unwrap()
+            .contains("[REDACTED]")
+    );
+
+    let draft_path = "/api/v1/reviews/drafts";
+    let draft_body = json!({
+        "id": "draft-redact",
+        "provider": "github",
+        "instance": "github.com",
+        "account": "alice",
+        "repository": "owner/repo",
+        "change": "42",
+        "revision": "abc",
+        "body": format!("Authorization: Bearer {draft_token}")
+    });
+    let payload = draft_body.to_string();
+    let (status, _, response_body) = request(
+        &server,
+        &format!(
+            "{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+            head(&server, "POST", draft_path),
+            payload.len(),
+        ),
+    );
+    assert_eq!(status, 200);
+    assert!(!response_body.contains(&draft_token));
+    let saved: Value = serde_json::from_str(&response_body).unwrap();
+    assert!(
+        saved["data"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("[REDACTED]")
+    );
+
+    let listed = get(&server, draft_path);
+    let listed_text = listed.to_string();
+    assert!(!listed_text.contains(&draft_token));
+    assert!(
+        listed["data"]["items"][0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("[REDACTED]")
+    );
+}
+
 fn append(store: &mut SqliteStore, id: &str) {
     store
         .append_observation(&ObservationInput {

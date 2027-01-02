@@ -345,16 +345,22 @@ fn reply(
                     item.id,
                 ])
                 .to_string();
-                (key, review_item_json(&item))
+                (
+                    key,
+                    crate::web::redaction::redacted(review_item_json(&item)),
+                )
             });
             views::envelope("reviews", true, page.expect("reviews page").apply(items))
         }
         ReviewDrafts => {
             let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
             let drafts = store.list_review_drafts().map_err(Fault::store)?;
-            let items = drafts
-                .into_iter()
-                .map(|draft| (draft.id.clone(), review_draft_json(&draft)));
+            let items = drafts.into_iter().map(|draft| {
+                (
+                    draft.id.clone(),
+                    crate::web::redaction::redacted(review_draft_json(&draft)),
+                )
+            });
             views::envelope(
                 "reviews draft list",
                 true,
@@ -366,7 +372,11 @@ fn reply(
                 .map_err(|_| Fault::bad_request("invalid review draft"))?;
             let store = SqliteStore::open(&state.db).map_err(Fault::store)?;
             store.save_review_draft(&draft).map_err(Fault::store)?;
-            views::envelope("reviews draft save", true, review_draft_json(&draft))
+            views::envelope(
+                "reviews draft save",
+                true,
+                crate::web::redaction::redacted(review_draft_json(&draft)),
+            )
         }
         DeleteReviewDraft => {
             let id = params

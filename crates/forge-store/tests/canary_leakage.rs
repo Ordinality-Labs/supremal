@@ -2,7 +2,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use forge_core::action::ActionKind;
 use forge_core::auth::{CredentialRef, CredentialStatus, Provider};
+use forge_core::review::{
+    AllowedNow, FourFacts, HostSays, ProofVerifies, ReviewAccount, ReviewDraft, ReviewInboxItem,
+    ReviewItemKind, ReviewTarget, SupremalSaw,
+};
 use forge_store::export::{ExportOptions, ExportSource, export_bundle};
 use forge_store::roles::RecordsStore;
 use forge_store::{
@@ -131,6 +136,12 @@ fn seeded_canaries_never_reach_sqlite_wal_or_export_bundle() {
     let db_path = data_dir.join("supremal.db");
 
     let mut store = SqliteStore::open(&db_path).unwrap();
+    let review_source = ReviewAccount {
+        provider: "github".into(),
+        instance: "github.com".into(),
+        account: "acct-canary".into(),
+    };
+    let mut review_items = Vec::with_capacity(tokens.len());
     for (idx, token) in tokens.iter().enumerate() {
         let ts = 1_700_000_000_000 + (idx as i64) * 1_000;
         let obs_payload = format!(
@@ -208,7 +219,48 @@ fn seeded_canaries_never_reach_sqlite_wal_or_export_bundle() {
                 updated_at_ms: ts,
             })
             .unwrap();
+
+        let review_target = ReviewTarget {
+            source: review_source.clone(),
+            repository: "owner/repo".into(),
+            change: format!("{}", idx + 1),
+        };
+        review_items.push(ReviewInboxItem {
+            id: format!("rev-canary-{idx}"),
+            target: review_target.clone(),
+            title: format!("Review item with {}", token.value),
+            kind: ReviewItemKind::ReviewRequest,
+            facts: FourFacts {
+                host_says: HostSays {
+                    approval_state: Some("review_required".into()),
+                    approval_rules: Some(format!("rule {}", token.value)),
+                },
+                supremal_saw: SupremalSaw {
+                    revision: format!("rev-{idx}"),
+                    trunk: None,
+                    rehearsal: None,
+                    observed_at_ms: ts,
+                },
+                proof_verifies: ProofVerifies::NotRequired,
+                allowed_now: AllowedNow {
+                    actions: vec![ActionKind::Comment],
+                },
+            },
+            approvals: vec![],
+        });
+
+        store
+            .save_review_draft(&ReviewDraft {
+                id: format!("draft-canary-{idx}"),
+                target: review_target,
+                revision: format!("rev-{idx}"),
+                body: format!("Draft body containing {}", token.value),
+            })
+            .unwrap();
     }
+    store
+        .replace_review_items(&review_source, &review_items)
+        .unwrap();
 
     // Check raw SQLite database and live WAL sidecars before closing the writer.
     let active_leaks = find_canary_leaks(&data_dir, &tokens);
@@ -248,6 +300,14 @@ fn seeded_canaries_never_reach_sqlite_wal_or_export_bundle() {
         manifest.counts.tables.get("action_log").copied(),
         Some(tokens.len())
     );
+    assert_eq!(
+        manifest.counts.tables.get("review_items").copied(),
+        Some(tokens.len())
+    );
+    assert_eq!(
+        manifest.counts.tables.get("review_drafts").copied(),
+        Some(tokens.len())
+    );
 
     let export_leaks = find_canary_leaks(&bundle_dir, &tokens);
     assert!(
@@ -256,7 +316,14 @@ fn seeded_canaries_never_reach_sqlite_wal_or_export_bundle() {
     );
 
     // Confirm redaction placeholders actually reached persisted records and exported JSONL.
-    for table in ["observations", "view_incidents", "actions", "action_log"] {
+    for table in [
+        "observations",
+        "view_incidents",
+        "actions",
+        "action_log",
+        "review_items",
+        "review_drafts",
+    ] {
         let jsonl = fs::read_to_string(bundle_dir.join(format!("records/{table}.jsonl"))).unwrap();
         assert!(
             jsonl.contains("[REDACTED]"),

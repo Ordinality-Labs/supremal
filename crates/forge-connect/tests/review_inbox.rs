@@ -398,3 +398,67 @@ fn draft_survives_reopening_and_a_stale_revision_blocks_dispatch() {
     assert_eq!(result.state, ActionState::Confirmed.as_str());
     assert_eq!(host.sent.borrow().len(), 1);
 }
+
+#[test]
+fn retry_succeeds_for_redacted_review_action_body_and_rejects_mismatched_intent() {
+    let db = Database::new();
+    let mut store = db.open();
+    let target = target("forge-a.example", "alice");
+    let host = Host {
+        source: target.source.clone(),
+        revision: "abc",
+        sent: RefCell::default(),
+        lose_response: true,
+    };
+    let canary = format!("{}{}{}", "gh", "p_", "RetryCanary0123456789AbCdEfGhIj");
+    let action = ReviewAction::Comment {
+        body: format!("Please rotate {canary} before merge"),
+    };
+    let preview = action
+        .preview(&target, "abc", "retry-redacted-body")
+        .unwrap();
+    install(&mut store, &preview);
+
+    let req = request(preview);
+    let execution = ReviewExecution {
+        target: &target,
+        action: &action,
+        draft_id: None,
+    };
+
+    let first = execution
+        .execute(&mut store, &host, &req, conditions)
+        .unwrap();
+    assert_eq!(first.state, ActionState::Confirmed.as_str());
+    assert!(!first.payload.contains(&canary));
+    assert!(first.payload.contains("[REDACTED]"));
+
+    // Retry with the same unredacted request must match the redacted stored record.
+    let retry = execution
+        .execute(&mut store, &host, &req, conditions)
+        .unwrap();
+    assert_eq!(retry.state, ActionState::Confirmed.as_str());
+    assert_eq!(host.sent.borrow().len(), 1);
+
+    // A different intent reusing the same idempotency_key must still be rejected.
+    let different_action = ReviewAction::Comment {
+        body: "completely different review body".into(),
+    };
+    let different_preview = different_action
+        .preview(&target, "abc", "retry-redacted-body")
+        .unwrap();
+    let different_req = request(different_preview);
+    let different_execution = ReviewExecution {
+        target: &target,
+        action: &different_action,
+        draft_id: None,
+    };
+    let err = different_execution
+        .execute(&mut store, &host, &different_req, conditions)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("idempotency key belongs to a different intent"),
+        "unexpected error: {err}"
+    );
+}

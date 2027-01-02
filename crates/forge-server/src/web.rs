@@ -12,7 +12,7 @@ use ctutils::CtEq;
 use forge_core::trunk::{CheckVerdict, TrunkHealth};
 use serde_json::{Value, json};
 
-mod redaction;
+pub(crate) mod redaction;
 use crate::api::http::{self, Query, Request};
 use crate::hosted_repo;
 mod snapshot;

@@ -147,8 +147,25 @@ impl Options {
     }
 }
 
+fn redact_json_strings(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = crate::redact_secrets(text),
+        Value::Array(items) => {
+            for item in items {
+                redact_json_strings(item);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                redact_json_strings(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn run(args: &[String]) -> ExitCode {
-    let (command, exit, data, json) = match parse(args) {
+    let (command, exit, mut data, json) = match parse(args) {
         Some(options) => {
             let (exit, data) = options.execute().unwrap_or_else(|error| {
                 (
@@ -171,6 +188,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
             args.iter().any(|arg| arg == "--json"),
         ),
     };
+    redact_json_strings(&mut data);
     if json {
         emit_json(command, exit == EXIT_OK, &data.to_string());
     } else if exit == EXIT_OK {

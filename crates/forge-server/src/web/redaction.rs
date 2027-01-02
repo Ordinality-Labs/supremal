@@ -1,7 +1,7 @@
 use forge_core::packet::redact_secrets;
 use serde_json::{Map, Value};
 
-pub(super) fn redacted(value: Value) -> Value {
+pub(crate) fn redacted(value: Value) -> Value {
     match value {
         Value::String(text) => Value::String(redact_secrets(&text)),
         Value::Array(items) => Value::Array(items.into_iter().map(redacted).collect()),
