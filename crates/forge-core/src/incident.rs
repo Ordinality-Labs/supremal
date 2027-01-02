@@ -3,10 +3,12 @@
 extern crate alloc;
 
 use alloc::borrow::Cow;
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::queue_control::{RecognizedRepair, TrunkIncident};
 use crate::trunk::CheckVerdict;
 
 /// Reduced failure identity: `(check, kind, subject)`.
@@ -464,6 +466,648 @@ pub const fn should_open_incident(
 /// Never closes an incident because a check was skipped or not evaluated.
 pub const fn should_close_incident(later_trunk_verdict: CheckVerdict) -> bool {
     matches!(later_trunk_verdict, CheckVerdict::Pass)
+}
+
+/// Owned reduced failure identity: `(check, kind, subject)`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OwnedFailureSignature {
+    pub check: String,
+    pub kind: String,
+    pub subject: String,
+}
+
+impl OwnedFailureSignature {
+    pub fn new(
+        check: impl Into<String>,
+        kind: impl Into<String>,
+        subject: impl Into<String>,
+    ) -> Self {
+        Self {
+            check: check.into(),
+            kind: kind.into(),
+            subject: subject.into(),
+        }
+    }
+
+    pub fn from_signature(signature: &FailureSignature<'_>) -> Self {
+        Self {
+            check: signature.check.into(),
+            kind: signature.kind.into(),
+            subject: signature.subject.as_ref().into(),
+        }
+    }
+
+    pub fn as_borrowed(&self) -> FailureSignature<'_> {
+        FailureSignature {
+            check: self.check.as_str(),
+            kind: self.kind.as_str(),
+            subject: Cow::Borrowed(self.subject.as_str()),
+        }
+    }
+}
+
+impl From<FailureSignature<'_>> for OwnedFailureSignature {
+    fn from(signature: FailureSignature<'_>) -> Self {
+        Self::from_signature(&signature)
+    }
+}
+
+/// Root cause of an incident: either a whole check or a narrower reduced signature.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IncidentCause {
+    /// A trunk check failed without a narrower parsed signature.
+    Check { check: String },
+    /// A specific reduced failure signature `(check, kind, subject)`.
+    Signature(OwnedFailureSignature),
+}
+
+impl IncidentCause {
+    pub fn check(&self) -> &str {
+        match self {
+            Self::Check { check } => check.as_str(),
+            Self::Signature(sig) => sig.check.as_str(),
+        }
+    }
+
+    pub fn signature(&self) -> Option<&OwnedFailureSignature> {
+        match self {
+            Self::Check { .. } => None,
+            Self::Signature(sig) => Some(sig),
+        }
+    }
+
+    /// Canonical deterministic key for deduplication and occurrence-scoped IDs.
+    pub fn key(&self) -> String {
+        match self {
+            Self::Check { check } => check.clone(),
+            Self::Signature(sig) => format!("{}:{}:{}", sig.check, sig.kind, sig.subject),
+        }
+    }
+
+    fn format_reason(&self, id: &str) -> String {
+        let base = match self {
+            Self::Check { check } if !check.trim().is_empty() => format!("{check} broken"),
+            Self::Signature(sig) if !sig.check.trim().is_empty() => {
+                if sig.subject.trim().is_empty() {
+                    format!("{} ({})", sig.check, sig.kind)
+                } else {
+                    format!("{} ({}: {})", sig.check, sig.kind, sig.subject)
+                }
+            }
+            _ => String::from("trunk incident"),
+        };
+        format!("{base} [{id}]")
+    }
+}
+
+/// Confidence/severity state of an incident.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncidentSeverity {
+    /// Opened from repeated batch failures without a common change; never pauses the queue.
+    Suspected,
+    /// Confirmed by a failing trunk verdict; eligible to pause the queue.
+    Confirmed,
+}
+
+/// Metadata about the first bad trunk landing that introduced an incident.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstBadLanding {
+    pub commit_seq: u64,
+    pub commit_oid: String,
+    pub landing_pr: Option<u64>,
+    pub timestamp_ms: i64,
+    pub failing_files: Vec<String>,
+}
+
+/// Open change recognized as repairing an incident.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncidentRepair {
+    pub pull_request: u64,
+    pub revision_oid: Option<String>,
+    pub has_priority_label: bool,
+    pub recognized_at_ms: i64,
+}
+
+impl IncidentRepair {
+    pub const fn to_recognized_repair(&self) -> RecognizedRepair {
+        RecognizedRepair {
+            pull_request: self.pull_request,
+            has_priority_label: self.has_priority_label,
+        }
+    }
+}
+
+/// Passing trunk verdict that closed an incident.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosingVerdict {
+    pub check: String,
+    pub commit_seq: u64,
+    pub commit_oid: String,
+    pub landing_pr: Option<u64>,
+    pub timestamp_ms: i64,
+    pub verdict: CheckVerdict,
+}
+
+/// Occurrence-scoped incident record owned by `IncidentLedger` (Design §3 & §5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Incident {
+    /// Occurrence-scoped Supremal identifier, e.g. `"inc:file-size-ratchet#1"`.
+    pub id: String,
+    /// 1-based occurrence counter for this cause.
+    pub occurrence: u64,
+    pub cause: IncidentCause,
+    pub severity: IncidentSeverity,
+    /// Non-empty human-readable reason projected into `TrunkIncident::Confirmed`.
+    pub reason: String,
+    pub opened_at_ms: i64,
+    /// Trunk commit sequence at which this incident opened (or was confirmed).
+    /// Closing requires a `CheckVerdict::Pass` on a commit strictly later than this.
+    pub opened_commit_seq: Option<u64>,
+    pub first_bad_landing: Option<FirstBadLanding>,
+    pub repairing_change: Option<IncidentRepair>,
+    pub closing_verdict: Option<ClosingVerdict>,
+    /// Number of matching trunk/batch failure observations folded into this incident.
+    pub observation_count: usize,
+}
+
+impl Incident {
+    pub const fn is_open(&self) -> bool {
+        self.closing_verdict.is_none()
+    }
+
+    pub const fn is_confirmed(&self) -> bool {
+        matches!(self.severity, IncidentSeverity::Confirmed)
+    }
+
+    pub fn closed_at_ms(&self) -> Option<i64> {
+        self.closing_verdict.as_ref().map(|v| v.timestamp_ms)
+    }
+}
+
+/// Trunk check verdict event fed into `IncidentLedger`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrunkVerdictEvent {
+    pub check: String,
+    pub verdict: CheckVerdict,
+    pub commit_seq: u64,
+    pub commit_oid: String,
+    pub landing_pr: Option<u64>,
+    pub timestamp_ms: i64,
+    /// Optional narrower failure signature parsed from the check diagnostic.
+    pub signature: Option<OwnedFailureSignature>,
+    /// Optional failing file paths extracted from the check diagnostic.
+    pub failing_files: Vec<String>,
+}
+
+/// Queue batch outcome event fed into `IncidentLedger`'s sliding window.
+///
+/// Both passing and failing batches occupy slots in the bounded
+/// `IncidentThresholds::window_size` window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchOutcomeEvent {
+    pub batch_id: u64,
+    pub members: Vec<u64>,
+    pub timestamp_ms: i64,
+    /// Failure signatures observed in this batch (empty when the batch did not fail).
+    pub failure_signatures: Vec<OwnedFailureSignature>,
+}
+
+/// Target selector for attaching a recognized repair to open incident(s).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepairTarget {
+    IncidentId(String),
+    Cause(IncidentCause),
+    Check(String),
+}
+
+/// Event attaching a recognized repairing change to an open incident.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairRecognizedEvent {
+    pub target: RepairTarget,
+    pub repair: IncidentRepair,
+}
+
+/// Typed domain event accepted by `IncidentLedger::apply`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IncidentEvent {
+    TrunkVerdict(TrunkVerdictEvent),
+    BatchOutcome(BatchOutcomeEvent),
+    RepairRecognized(RepairRecognizedEvent),
+}
+
+/// State transition emitted by `IncidentLedger::apply`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IncidentTransition {
+    Opened {
+        incident_id: String,
+        cause: IncidentCause,
+        severity: IncidentSeverity,
+    },
+    PromotedToConfirmed {
+        incident_id: String,
+        cause: IncidentCause,
+    },
+    Updated {
+        incident_id: String,
+        cause: IncidentCause,
+    },
+    RepairAttached {
+        incident_id: String,
+        pull_request: u64,
+    },
+    Closed {
+        incident_id: String,
+        cause: IncidentCause,
+        commit_seq: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BatchWindowEntry {
+    batch_id: u64,
+    members: BTreeSet<u64>,
+    signatures: BTreeSet<OwnedFailureSignature>,
+}
+
+/// Pure, `#![no_std]`, event-sourced incident ledger aggregate (Design §5 & §9).
+///
+/// Owns the bounded sliding batch window, multi-cause deduplication,
+/// occurrence-scoped re-breakage IDs, monotonic check-scoped closing, and
+/// `TrunkIncident` projection for `QueuePolicy::decide`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncidentLedger {
+    thresholds: IncidentThresholds,
+    incidents: Vec<Incident>,
+    occurrences_by_cause: BTreeMap<IncidentCause, u64>,
+    recent_batches: VecDeque<BatchWindowEntry>,
+    latest_trunk_commit_seq: Option<u64>,
+}
+
+impl Default for IncidentLedger {
+    fn default() -> Self {
+        Self::new(IncidentThresholds::DEFAULT)
+    }
+}
+
+impl IncidentLedger {
+    pub fn new(thresholds: IncidentThresholds) -> Self {
+        Self {
+            thresholds,
+            incidents: Vec::new(),
+            occurrences_by_cause: BTreeMap::new(),
+            recent_batches: VecDeque::new(),
+            latest_trunk_commit_seq: None,
+        }
+    }
+
+    pub const fn thresholds(&self) -> IncidentThresholds {
+        self.thresholds
+    }
+
+    pub fn incidents(&self) -> &[Incident] {
+        &self.incidents
+    }
+
+    pub fn open_incidents(&self) -> impl Iterator<Item = &Incident> {
+        self.incidents.iter().filter(|incident| incident.is_open())
+    }
+
+    pub fn incident(&self, id: &str) -> Option<&Incident> {
+        self.incidents.iter().find(|incident| incident.id == id)
+    }
+
+    pub fn recent_batches_len(&self) -> usize {
+        self.recent_batches.len()
+    }
+
+    /// Apply a sequence of domain events deterministically, collecting all emitted transitions.
+    pub fn apply_all<I>(&mut self, events: I) -> Vec<IncidentTransition>
+    where
+        I: IntoIterator<Item = IncidentEvent>,
+    {
+        let mut transitions = Vec::new();
+        for event in events {
+            transitions.extend(self.apply(event));
+        }
+        transitions
+    }
+
+    /// Apply a single domain event and return all emitted transitions.
+    pub fn apply(&mut self, event: IncidentEvent) -> Vec<IncidentTransition> {
+        match event {
+            IncidentEvent::TrunkVerdict(verdict) => self.apply_trunk_verdict(verdict),
+            IncidentEvent::BatchOutcome(batch) => self.apply_batch_outcome(batch),
+            IncidentEvent::RepairRecognized(repair) => self.apply_repair_recognized(repair),
+        }
+    }
+
+    /// Project the current active incidents into `TrunkIncident` for `QueuePolicy::decide`.
+    ///
+    /// Confirmed incidents take precedence over suspected ones. Suspected-only
+    /// state yields `TrunkIncident::Suspected`, which never pauses the queue.
+    pub fn trunk_incident(&self) -> TrunkIncident<'_> {
+        let mut has_suspected = false;
+        for incident in self.open_incidents() {
+            match incident.severity {
+                IncidentSeverity::Confirmed => {
+                    return TrunkIncident::Confirmed {
+                        reason: incident.reason.as_str(),
+                    };
+                }
+                IncidentSeverity::Suspected => {
+                    has_suspected = true;
+                }
+            }
+        }
+        if has_suspected {
+            TrunkIncident::Suspected
+        } else {
+            TrunkIncident::Passing
+        }
+    }
+
+    fn apply_trunk_verdict(&mut self, event: TrunkVerdictEvent) -> Vec<IncidentTransition> {
+        self.latest_trunk_commit_seq = Some(
+            self.latest_trunk_commit_seq
+                .map_or(event.commit_seq, |prev| prev.max(event.commit_seq)),
+        );
+
+        match event.verdict {
+            CheckVerdict::NotEvaluated => Vec::new(),
+            CheckVerdict::Pass => self.apply_trunk_pass(event),
+            CheckVerdict::Fail => self.apply_trunk_fail(event),
+        }
+    }
+
+    fn apply_trunk_pass(&mut self, event: TrunkVerdictEvent) -> Vec<IncidentTransition> {
+        if !should_close_incident(event.verdict) {
+            return Vec::new();
+        }
+        let mut transitions = Vec::new();
+        for incident in &mut self.incidents {
+            if !incident.is_open() || incident.cause.check() != event.check {
+                continue;
+            }
+            let strictly_later = match incident.opened_commit_seq {
+                Some(opened_seq) => event.commit_seq > opened_seq,
+                None => true,
+            };
+            if !strictly_later {
+                continue;
+            }
+            incident.closing_verdict = Some(ClosingVerdict {
+                check: event.check.clone(),
+                commit_seq: event.commit_seq,
+                commit_oid: event.commit_oid.clone(),
+                landing_pr: event.landing_pr,
+                timestamp_ms: event.timestamp_ms,
+                verdict: event.verdict,
+            });
+            transitions.push(IncidentTransition::Closed {
+                incident_id: incident.id.clone(),
+                cause: incident.cause.clone(),
+                commit_seq: event.commit_seq,
+            });
+        }
+        transitions
+    }
+
+    fn apply_trunk_fail(&mut self, event: TrunkVerdictEvent) -> Vec<IncidentTransition> {
+        if !should_open_incident(true, 0, false, self.thresholds) {
+            return Vec::new();
+        }
+
+        let landing = FirstBadLanding {
+            commit_seq: event.commit_seq,
+            commit_oid: event.commit_oid.clone(),
+            landing_pr: event.landing_pr,
+            timestamp_ms: event.timestamp_ms,
+            failing_files: event.failing_files.clone(),
+        };
+
+        if let Some(sig) = event.signature {
+            let cause = IncidentCause::Signature(sig);
+            return self.open_or_confirm_cause(cause, landing, event.timestamp_ms);
+        }
+
+        // Check-level trunk failure: promote any open Suspected incidents for this check first.
+        let mut transitions = Vec::new();
+        let mut matched_open = false;
+        for incident in &mut self.incidents {
+            if !incident.is_open() || incident.cause.check() != event.check {
+                continue;
+            }
+            matched_open = true;
+            incident.observation_count = incident.observation_count.saturating_add(1);
+            if incident.severity == IncidentSeverity::Suspected {
+                incident.severity = IncidentSeverity::Confirmed;
+                incident.opened_commit_seq = Some(
+                    incident
+                        .opened_commit_seq
+                        .map_or(landing.commit_seq, |prev| prev.max(landing.commit_seq)),
+                );
+                if incident.first_bad_landing.is_none() {
+                    incident.first_bad_landing = Some(landing.clone());
+                }
+                transitions.push(IncidentTransition::PromotedToConfirmed {
+                    incident_id: incident.id.clone(),
+                    cause: incident.cause.clone(),
+                });
+            } else {
+                transitions.push(IncidentTransition::Updated {
+                    incident_id: incident.id.clone(),
+                    cause: incident.cause.clone(),
+                });
+            }
+        }
+        if matched_open {
+            return transitions;
+        }
+
+        let cause = IncidentCause::Check { check: event.check };
+        self.open_or_confirm_cause(cause, landing, event.timestamp_ms)
+    }
+
+    fn open_or_confirm_cause(
+        &mut self,
+        cause: IncidentCause,
+        landing: FirstBadLanding,
+        timestamp_ms: i64,
+    ) -> Vec<IncidentTransition> {
+        if let Some(existing) = self
+            .incidents
+            .iter_mut()
+            .find(|incident| incident.is_open() && incident.cause == cause)
+        {
+            existing.observation_count = existing.observation_count.saturating_add(1);
+            if existing.severity == IncidentSeverity::Suspected {
+                existing.severity = IncidentSeverity::Confirmed;
+                existing.opened_commit_seq = Some(
+                    existing
+                        .opened_commit_seq
+                        .map_or(landing.commit_seq, |prev| prev.max(landing.commit_seq)),
+                );
+                if existing.first_bad_landing.is_none() {
+                    existing.first_bad_landing = Some(landing);
+                }
+                return alloc::vec![IncidentTransition::PromotedToConfirmed {
+                    incident_id: existing.id.clone(),
+                    cause: existing.cause.clone(),
+                }];
+            }
+            return alloc::vec![IncidentTransition::Updated {
+                incident_id: existing.id.clone(),
+                cause: existing.cause.clone(),
+            }];
+        }
+
+        let opened = self.push_new_incident(
+            cause,
+            IncidentSeverity::Confirmed,
+            timestamp_ms,
+            Some(landing.commit_seq),
+            Some(landing),
+        );
+        alloc::vec![opened]
+    }
+
+    fn apply_batch_outcome(&mut self, event: BatchOutcomeEvent) -> Vec<IncidentTransition> {
+        if self.thresholds.window_size == 0 {
+            return Vec::new();
+        }
+
+        let members: BTreeSet<u64> = event.members.into_iter().collect();
+        let signatures: BTreeSet<OwnedFailureSignature> =
+            event.failure_signatures.into_iter().collect();
+
+        self.recent_batches.push_back(BatchWindowEntry {
+            batch_id: event.batch_id,
+            members,
+            signatures: signatures.clone(),
+        });
+        while self.recent_batches.len() > self.thresholds.window_size {
+            self.recent_batches.pop_front();
+        }
+
+        let mut transitions = Vec::new();
+        for sig in signatures {
+            let (matching_count, common_change_present) = self.window_stats_for_signature(&sig);
+            if !should_open_incident(
+                false,
+                matching_count,
+                common_change_present,
+                self.thresholds,
+            ) {
+                continue;
+            }
+
+            let cause = IncidentCause::Signature(sig);
+            if let Some(existing) = self
+                .incidents
+                .iter_mut()
+                .find(|incident| incident.is_open() && incident.cause == cause)
+            {
+                existing.observation_count = existing.observation_count.saturating_add(1);
+                transitions.push(IncidentTransition::Updated {
+                    incident_id: existing.id.clone(),
+                    cause: existing.cause.clone(),
+                });
+            } else {
+                let opened = self.push_new_incident(
+                    cause,
+                    IncidentSeverity::Suspected,
+                    event.timestamp_ms,
+                    self.latest_trunk_commit_seq,
+                    None,
+                );
+                transitions.push(opened);
+            }
+        }
+        transitions
+    }
+
+    fn window_stats_for_signature(&self, sig: &OwnedFailureSignature) -> (usize, bool) {
+        let mut matching_count = 0_usize;
+        let mut common_members: Option<BTreeSet<u64>> = None;
+
+        for entry in &self.recent_batches {
+            if !entry.signatures.contains(sig) {
+                continue;
+            }
+            matching_count += 1;
+            match &mut common_members {
+                None => {
+                    common_members = Some(entry.members.clone());
+                }
+                Some(intersection) => {
+                    intersection.retain(|member| entry.members.contains(member));
+                }
+            }
+        }
+
+        let common_change_present = common_members.is_some_and(|set| !set.is_empty());
+        (matching_count, common_change_present)
+    }
+
+    fn apply_repair_recognized(&mut self, event: RepairRecognizedEvent) -> Vec<IncidentTransition> {
+        let mut transitions = Vec::new();
+        for incident in &mut self.incidents {
+            if !incident.is_open() {
+                continue;
+            }
+            let matches = match &event.target {
+                RepairTarget::IncidentId(id) => incident.id == *id,
+                RepairTarget::Cause(cause) => incident.cause == *cause,
+                RepairTarget::Check(check) => incident.cause.check() == check.as_str(),
+            };
+            if !matches {
+                continue;
+            }
+            incident.repairing_change = Some(event.repair.clone());
+            transitions.push(IncidentTransition::RepairAttached {
+                incident_id: incident.id.clone(),
+                pull_request: event.repair.pull_request,
+            });
+        }
+        transitions
+    }
+
+    fn push_new_incident(
+        &mut self,
+        cause: IncidentCause,
+        severity: IncidentSeverity,
+        opened_at_ms: i64,
+        opened_commit_seq: Option<u64>,
+        first_bad_landing: Option<FirstBadLanding>,
+    ) -> IncidentTransition {
+        let occurrence = self
+            .occurrences_by_cause
+            .entry(cause.clone())
+            .and_modify(|count| *count += 1)
+            .or_insert(1);
+        let occurrence = *occurrence;
+        let id = format!("inc:{}#{occurrence}", cause.key());
+        let reason = cause.format_reason(&id);
+        let transition = IncidentTransition::Opened {
+            incident_id: id.clone(),
+            cause: cause.clone(),
+            severity,
+        };
+        self.incidents.push(Incident {
+            id,
+            occurrence,
+            cause,
+            severity,
+            reason,
+            opened_at_ms,
+            opened_commit_seq,
+            first_bad_landing,
+            repairing_change: None,
+            closing_verdict: None,
+            observation_count: 1,
+        });
+        transition
+    }
 }
 
 /// Reduce a failure diagnostic to a stable `(check, kind, subject)` signature.
@@ -1876,5 +2520,478 @@ error: could not compile `pqvcs-cli-wc` (lib) due to 1 previous error
 unexpected boom";
         assert!(extract_failing_files(generic).is_empty());
         assert!(extract_failing_files("").is_empty());
+    }
+
+    fn ratchet_sig(path: &str) -> OwnedFailureSignature {
+        OwnedFailureSignature::new("file-size-ratchet", "over-baseline", path)
+    }
+
+    fn trunk_event(
+        check: &str,
+        verdict: CheckVerdict,
+        commit_seq: u64,
+        landing_pr: Option<u64>,
+        timestamp_ms: i64,
+    ) -> IncidentEvent {
+        IncidentEvent::TrunkVerdict(TrunkVerdictEvent {
+            check: check.into(),
+            verdict,
+            commit_seq,
+            commit_oid: format!("oid-{commit_seq}"),
+            landing_pr,
+            timestamp_ms,
+            signature: None,
+            failing_files: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn ledger_opens_suspected_on_3_of_10_batches_without_common_change_and_evicts_old_batches() {
+        let mut ledger = IncidentLedger::default();
+        let sig = ratchet_sig("docs/prototypes/app.js");
+
+        // 2 failing batches are below the 3-of-10 threshold.
+        for (batch_id, pr) in [(1, 101), (2, 102)] {
+            let transitions = ledger.apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+                batch_id,
+                members: alloc::vec![pr],
+                timestamp_ms: batch_id as i64 * 1000,
+                failure_signatures: alloc::vec![sig.clone()],
+            }));
+            assert!(transitions.is_empty());
+        }
+        assert_eq!(ledger.trunk_incident(), TrunkIncident::Passing);
+
+        // 9 passing batches evict batch 1 from the 10-batch window (only batch 2 remains).
+        for batch_id in 3..=11 {
+            assert!(
+                ledger
+                    .apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+                        batch_id,
+                        members: alloc::vec![batch_id + 100],
+                        timestamp_ms: batch_id as i64 * 1000,
+                        failure_signatures: Vec::new(),
+                    }))
+                    .is_empty()
+            );
+        }
+        assert_eq!(ledger.recent_batches_len(), 10);
+
+        // One more failing batch only makes 2 in the last 10 (batch 2 and batch 12).
+        assert!(
+            ledger
+                .apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+                    batch_id: 12,
+                    members: alloc::vec![112],
+                    timestamp_ms: 12_000,
+                    failure_signatures: alloc::vec![sig.clone()],
+                }))
+                .is_empty()
+        );
+        assert_eq!(ledger.trunk_incident(), TrunkIncident::Passing);
+
+        // Batch 12 evicted batch 2, so batches 13 and 14 bring matching count to 3.
+        assert!(
+            ledger
+                .apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+                    batch_id: 13,
+                    members: alloc::vec![113],
+                    timestamp_ms: 13_000,
+                    failure_signatures: alloc::vec![sig.clone()],
+                }))
+                .is_empty()
+        );
+        let opened = ledger.apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+            batch_id: 14,
+            members: alloc::vec![114],
+            timestamp_ms: 14_000,
+            failure_signatures: alloc::vec![sig.clone()],
+        }));
+        assert_eq!(
+            opened,
+            alloc::vec![IncidentTransition::Opened {
+                incident_id: "inc:file-size-ratchet:over-baseline:docs/prototypes/app.js#1".into(),
+                cause: IncidentCause::Signature(sig),
+                severity: IncidentSeverity::Suspected,
+            }]
+        );
+        assert_eq!(ledger.trunk_incident(), TrunkIncident::Suspected);
+    }
+
+    #[test]
+    fn ledger_suppresses_batch_incident_when_common_change_is_present() {
+        let mut ledger = IncidentLedger::default();
+        let sig = ratchet_sig("crates/foo/src/lib.rs");
+
+        // All 4 failing batches share PR #77 -> single culprit, not a systemic incident.
+        for (batch_id, extra_pr) in [(1, 10), (2, 20), (3, 30), (4, 40)] {
+            let transitions = ledger.apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+                batch_id,
+                members: alloc::vec![77, extra_pr],
+                timestamp_ms: batch_id as i64 * 1000,
+                failure_signatures: alloc::vec![sig.clone()],
+            }));
+            assert!(transitions.is_empty());
+        }
+        assert!(ledger.incidents().is_empty());
+        assert_eq!(ledger.trunk_incident(), TrunkIncident::Passing);
+
+        // Once a batch WITHOUT PR #77 fails with the same signature, intersection becomes empty.
+        let transitions = ledger.apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+            batch_id: 5,
+            members: alloc::vec![99],
+            timestamp_ms: 5000,
+            failure_signatures: alloc::vec![sig.clone()],
+        }));
+        assert_eq!(transitions.len(), 1);
+        assert!(matches!(
+            transitions[0],
+            IncidentTransition::Opened {
+                severity: IncidentSeverity::Suspected,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn ledger_deduplicates_repeated_failures_and_promotes_suspected_to_confirmed() {
+        let mut ledger = IncidentLedger::default();
+        let sig = ratchet_sig("scripts/experiment-2/selftest-perf.sh");
+
+        for (batch_id, member) in [(1, 10), (2, 20), (3, 30)] {
+            ledger.apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+                batch_id,
+                members: alloc::vec![member],
+                timestamp_ms: batch_id as i64 * 1000,
+                failure_signatures: alloc::vec![sig.clone()],
+            }));
+        }
+        assert_eq!(ledger.incidents().len(), 1);
+        assert_eq!(ledger.trunk_incident(), TrunkIncident::Suspected);
+
+        // 4th failing batch deduplicates against the existing open incident.
+        let dup_batch = ledger.apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+            batch_id: 4,
+            members: alloc::vec![40],
+            timestamp_ms: 4000,
+            failure_signatures: alloc::vec![sig.clone()],
+        }));
+        assert_eq!(
+            dup_batch,
+            alloc::vec![IncidentTransition::Updated {
+                incident_id: ledger.incidents()[0].id.clone(),
+                cause: IncidentCause::Signature(sig.clone()),
+            }]
+        );
+        assert_eq!(ledger.incidents().len(), 1);
+
+        // Trunk failure promotes Suspected -> Confirmed without opening a duplicate.
+        let promoted = ledger.apply(trunk_event(
+            "file-size-ratchet",
+            CheckVerdict::Fail,
+            410,
+            Some(4568),
+            5000,
+        ));
+        assert_eq!(
+            promoted,
+            alloc::vec![IncidentTransition::PromotedToConfirmed {
+                incident_id: ledger.incidents()[0].id.clone(),
+                cause: IncidentCause::Signature(sig.clone()),
+            }]
+        );
+        assert_eq!(ledger.incidents().len(), 1);
+        assert_eq!(ledger.incidents()[0].severity, IncidentSeverity::Confirmed);
+        assert_eq!(
+            ledger.incidents()[0]
+                .first_bad_landing
+                .as_ref()
+                .and_then(|l| l.landing_pr),
+            Some(4568)
+        );
+
+        // Consecutive trunk failure updates existing incident and preserves first_bad_landing.
+        let dup_trunk = ledger.apply(trunk_event(
+            "file-size-ratchet",
+            CheckVerdict::Fail,
+            411,
+            Some(4493),
+            6000,
+        ));
+        assert_eq!(
+            dup_trunk,
+            alloc::vec![IncidentTransition::Updated {
+                incident_id: ledger.incidents()[0].id.clone(),
+                cause: IncidentCause::Signature(sig),
+            }]
+        );
+        assert_eq!(ledger.incidents().len(), 1);
+        assert_eq!(
+            ledger.incidents()[0]
+                .first_bad_landing
+                .as_ref()
+                .and_then(|l| l.landing_pr),
+            Some(4568)
+        );
+    }
+
+    #[test]
+    fn ledger_tracks_multiple_concurrent_causes_and_enforces_monotonic_check_scoped_close() {
+        let mut ledger = IncidentLedger::default();
+
+        // Open two distinct ratchet signatures AND a second check concurrently.
+        let sig_a = ratchet_sig("docs/prototypes/a.js");
+        let sig_b = ratchet_sig("docs/prototypes/b.js");
+        ledger.apply(IncidentEvent::TrunkVerdict(TrunkVerdictEvent {
+            check: "file-size-ratchet".into(),
+            verdict: CheckVerdict::Fail,
+            commit_seq: 10,
+            commit_oid: "oid-10".into(),
+            landing_pr: Some(100),
+            timestamp_ms: 1000,
+            signature: Some(sig_a),
+            failing_files: alloc::vec!["docs/prototypes/a.js".into()],
+        }));
+        ledger.apply(IncidentEvent::TrunkVerdict(TrunkVerdictEvent {
+            check: "file-size-ratchet".into(),
+            verdict: CheckVerdict::Fail,
+            commit_seq: 12,
+            commit_oid: "oid-12".into(),
+            landing_pr: Some(102),
+            timestamp_ms: 1200,
+            signature: Some(sig_b),
+            failing_files: alloc::vec!["docs/prototypes/b.js".into()],
+        }));
+        ledger.apply(trunk_event(
+            "check (linux)",
+            CheckVerdict::Fail,
+            10,
+            Some(100),
+            1000,
+        ));
+        assert_eq!(ledger.open_incidents().count(), 3);
+
+        // NotEvaluated never closes any incident.
+        assert!(
+            ledger
+                .apply(trunk_event(
+                    "file-size-ratchet",
+                    CheckVerdict::NotEvaluated,
+                    15,
+                    None,
+                    1500
+                ))
+                .is_empty()
+        );
+        assert_eq!(ledger.open_incidents().count(), 3);
+
+        // Pass on an earlier or equal commit (commit_seq <= 10) closes nothing.
+        assert!(
+            ledger
+                .apply(trunk_event(
+                    "file-size-ratchet",
+                    CheckVerdict::Pass,
+                    10,
+                    None,
+                    1050
+                ))
+                .is_empty()
+        );
+        assert_eq!(ledger.open_incidents().count(), 3);
+
+        // Pass at commit_seq = 11 closes only sig_a (opened at 10), not sig_b (opened at 12)
+        // and not check (linux).
+        let closed_11 = ledger.apply(trunk_event(
+            "file-size-ratchet",
+            CheckVerdict::Pass,
+            11,
+            Some(101),
+            1100,
+        ));
+        assert_eq!(closed_11.len(), 1);
+        assert_eq!(ledger.open_incidents().count(), 2);
+
+        // Pass at commit_seq = 13 closes sig_b, leaving check (linux) open.
+        let closed_13 = ledger.apply(trunk_event(
+            "file-size-ratchet",
+            CheckVerdict::Pass,
+            13,
+            Some(103),
+            1300,
+        ));
+        assert_eq!(closed_13.len(), 1);
+        assert_eq!(ledger.open_incidents().count(), 1);
+        assert_eq!(
+            ledger.open_incidents().next().unwrap().cause.check(),
+            "check (linux)"
+        );
+
+        // Pass for check (linux) at commit_seq = 14 closes the final incident.
+        let closed_14 = ledger.apply(trunk_event(
+            "check (linux)",
+            CheckVerdict::Pass,
+            14,
+            Some(104),
+            1400,
+        ));
+        assert_eq!(closed_14.len(), 1);
+        assert_eq!(ledger.open_incidents().count(), 0);
+        assert_eq!(ledger.trunk_incident(), TrunkIncident::Passing);
+    }
+
+    #[test]
+    fn ledger_assigns_distinct_occurrence_scoped_ids_on_rebreakage_and_attaches_repairs() {
+        let mut ledger = IncidentLedger::default();
+
+        // Occurrence 1 opens, gets a repair attached, and closes.
+        ledger.apply(trunk_event(
+            "file-size-ratchet",
+            CheckVerdict::Fail,
+            410,
+            Some(4568),
+            1000,
+        ));
+        let first_id = ledger.incidents()[0].id.clone();
+        assert_eq!(first_id, "inc:file-size-ratchet#1");
+
+        let attached = ledger.apply(IncidentEvent::RepairRecognized(RepairRecognizedEvent {
+            target: RepairTarget::Check("file-size-ratchet".into()),
+            repair: IncidentRepair {
+                pull_request: 4581,
+                revision_oid: Some("rev-4581".into()),
+                has_priority_label: false,
+                recognized_at_ms: 1500,
+            },
+        }));
+        assert_eq!(
+            attached,
+            alloc::vec![IncidentTransition::RepairAttached {
+                incident_id: first_id.clone(),
+                pull_request: 4581,
+            }]
+        );
+        assert_eq!(
+            ledger
+                .incident(&first_id)
+                .unwrap()
+                .repairing_change
+                .as_ref()
+                .unwrap()
+                .to_recognized_repair(),
+            RecognizedRepair {
+                pull_request: 4581,
+                has_priority_label: false,
+            }
+        );
+
+        ledger.apply(trunk_event(
+            "file-size-ratchet",
+            CheckVerdict::Pass,
+            415,
+            Some(4581),
+            2000,
+        ));
+        assert!(!ledger.incident(&first_id).unwrap().is_open());
+
+        // Occurrence 2 re-breaks the same check -> new distinct ID, closed #1 preserved.
+        ledger.apply(trunk_event(
+            "file-size-ratchet",
+            CheckVerdict::Fail,
+            438,
+            Some(4884),
+            3000,
+        ));
+        assert_eq!(ledger.incidents().len(), 2);
+        let second_id = ledger.incidents()[1].id.clone();
+        assert_eq!(second_id, "inc:file-size-ratchet#2");
+        assert_ne!(first_id, second_id);
+        assert_eq!(ledger.incidents()[0].occurrence, 1);
+        assert_eq!(ledger.incidents()[1].occurrence, 2);
+        assert!(!ledger.incidents()[0].is_open());
+        assert!(ledger.incidents()[1].is_open());
+        assert!(ledger.incidents()[1].repairing_change.is_none());
+    }
+
+    #[test]
+    fn trunk_incident_projection_drives_queue_policy_without_pausing_on_suspected() {
+        use crate::queue_control::{
+            QueueAction, QueueActionGrant, QueueActionKind, QueueDecision, QueueInput, QueuePolicy,
+            QueueRepairStrategy,
+        };
+
+        let policy = QueuePolicy {
+            strategy: QueueRepairStrategy::PauseThenPriority,
+            max_pause_duration_ms: 60_000,
+        };
+        let grant = QueueActionGrant {
+            automation_generation: 1,
+            repository: "Ordinality-Labs/ordinality",
+            actor: "forge",
+            kinds: &[
+                QueueActionKind::Pause,
+                QueueActionKind::Resume,
+                QueueActionKind::LabelTrunkFix,
+            ],
+            expires_at_ms: 100_000,
+        };
+
+        let mut ledger = IncidentLedger::default();
+        assert_eq!(ledger.trunk_incident(), TrunkIncident::Passing);
+
+        // Open a Suspected incident from 3-of-10 batches -> QueuePolicy must NOT pause.
+        let sig = ratchet_sig("docs/prototypes/app.js");
+        for (batch_id, pr) in [(1, 10), (2, 20), (3, 30)] {
+            ledger.apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+                batch_id,
+                members: alloc::vec![pr],
+                timestamp_ms: batch_id as i64 * 1000,
+                failure_signatures: alloc::vec![sig.clone()],
+            }));
+        }
+        assert_eq!(ledger.trunk_incident(), TrunkIncident::Suspected);
+        let suspected_decisions = policy.decide(
+            QueueInput {
+                repository: "Ordinality-Labs/ordinality",
+                actor: "forge",
+                now_ms: 5_000,
+                incident: ledger.trunk_incident(),
+                repair: None,
+                pause: None,
+            },
+            Some(grant),
+        );
+        assert!(suspected_decisions.is_empty());
+
+        // Confirm on trunk -> QueuePolicy pauses with a non-empty reason.
+        ledger.apply(trunk_event(
+            "file-size-ratchet",
+            CheckVerdict::Fail,
+            448,
+            Some(4851),
+            6_000,
+        ));
+        let confirmed = ledger.trunk_incident();
+        let TrunkIncident::Confirmed { reason } = confirmed else {
+            panic!("expected Confirmed trunk incident, got {confirmed:?}");
+        };
+        assert!(!reason.trim().is_empty());
+        let confirmed_decisions = policy.decide(
+            QueueInput {
+                repository: "Ordinality-Labs/ordinality",
+                actor: "forge",
+                now_ms: 6_000,
+                incident: confirmed,
+                repair: None,
+                pause: None,
+            },
+            Some(grant),
+        );
+        assert_eq!(
+            confirmed_decisions,
+            alloc::vec![QueueDecision::Granted(QueueAction::Pause {
+                reason,
+                deadline_ms: 66_000,
+            })]
+        );
     }
 }
