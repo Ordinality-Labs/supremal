@@ -1003,10 +1003,12 @@ mod tests {
             .trim()
             .to_owned();
 
-        // Build >90 KB of ref edits (exceeding standard 64 KB pipe buffer) while keeping
-        // fsync count bounded for CI nextest timeouts.
+        // Build >140 KB of stdin commands (exceeding standard 64 KB pipe buffers) while
+        // keeping loose-ref fsync count bounded so macOS/Windows CI stay well under nextest's
+        // 5s/10s slow-timeout budget.
+        use std::fmt::Write as _;
         let mut edits = String::new();
-        for index in 0..800 {
+        for index in 0..20 {
             edit_ref(
                 &mut edits,
                 &format!("refs/heads/batch-pipe-buffer-test-branch-{index:04}"),
@@ -1014,9 +1016,16 @@ mod tests {
                 Some(&commit),
             );
         }
-        assert!(edits.len() > 80_000);
+        for index in 0..1_500 {
+            writeln!(
+                edits,
+                "verify refs/heads/verify-pipe-buffer-padding-branch-{index:04} 0000000000000000000000000000000000000000"
+            )
+            .unwrap();
+        }
+        assert!(edits.len() > 140_000);
         update_refs(&repo, &edits).unwrap();
-        assert_eq!(local_refs(&repo, &["refs/heads/"]).unwrap().len(), 800);
+        assert_eq!(local_refs(&repo, &["refs/heads/"]).unwrap().len(), 20);
 
         // Also verify a failing large batch (>200 KB) that produces stderr diagnostics returns an error without deadlocking.
         let mut bad_edits = String::new();
