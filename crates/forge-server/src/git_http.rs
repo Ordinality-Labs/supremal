@@ -1140,6 +1140,7 @@ fn repository_git(path: &Path) -> Command {
             "GIT_CONFIG_GLOBAL",
             if cfg!(windows) { "NUL" } else { "/dev/null" },
         )
+        .args(["-c", "core.longpaths=true"])
         .current_dir(path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

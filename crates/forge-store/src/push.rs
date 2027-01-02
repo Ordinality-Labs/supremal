@@ -960,7 +960,7 @@ impl Quarantine {
     fn new(objects: &Path) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = objects.join(format!("incoming-supremal-{}-{id}", std::process::id()));
+        let path = objects.join(format!("incoming-{}-{id}", std::process::id()));
         fs::create_dir(&path)?;
         let guard = Self(path);
         fs::create_dir(guard.0.join("pack"))?;

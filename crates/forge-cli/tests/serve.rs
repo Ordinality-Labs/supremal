@@ -198,7 +198,7 @@ fn git_mode_with_db_serves_hosted_repo_clone_and_push() {
     use forge_core::hosted_repo::{RepoLimits, RepoVisibility};
     use forge_store::hosted_repo::NewHostedRepo;
 
-    let root = std::env::temp_dir().join(format!("sup-cli-git-db-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("sup-gdb-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir(&root).unwrap();
     let db = root.join("sup.db");

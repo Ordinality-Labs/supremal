@@ -2356,7 +2356,15 @@ fn git_cmd() -> Command {
         .env("GIT_CONFIG_GLOBAL", null)
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
-        .args(["-c", "core.fsync=all", "-c", "core.fsyncMethod=fsync", "-c"])
+        .args([
+            "-c",
+            "core.fsync=all",
+            "-c",
+            "core.fsyncMethod=fsync",
+            "-c",
+            "core.longpaths=true",
+            "-c",
+        ])
         .arg(format!("core.hooksPath={null}"));
     cmd
 }
