@@ -16,6 +16,7 @@ use forge_core::trunk::CheckVerdict;
 use serde_json::Value;
 
 const RATCHET_CHECK: &str = "file-size-ratchet";
+const RATCHET_JOBS: [&str; 2] = ["check (linux static)", "check (linux automation)"];
 
 /// Format a UTC Unix timestamp in milliseconds as `"MM-DD HH:MM"`, matching
 /// `scripts/replay_check.py`'s `utc_minute`.
@@ -42,8 +43,9 @@ fn format_utc_minute(timestamp_ms: i64) -> String {
 #[derive(Debug, Default)]
 struct BatchAccumulator {
     members: Vec<u64>,
+    base_commit_seq: Option<u64>,
     last_timestamp_ms: i64,
-    failed_checks: BTreeSet<String>,
+    failed_ratchet_jobs: BTreeSet<String>,
     saw_check: bool,
 }
 
@@ -63,7 +65,7 @@ fn replays_ordinality_recorded_window_and_matches_expected_ratchet_incidents() {
     let reader = BufReader::new(GzDecoder::new(file));
 
     let mut batches: BTreeMap<u64, BatchAccumulator> = BTreeMap::new();
-    let mut trunk_and_batch_events: Vec<IncidentEvent> = Vec::new();
+    let mut timed_events: Vec<(i64, u8, u64, IncidentEvent)> = Vec::new();
     let mut ratchet_only_events: Vec<IncidentEvent> = Vec::new();
     let mut main_commit_seq: u64 = 0;
 
@@ -89,10 +91,11 @@ fn replays_ordinality_recorded_window_and_matches_expected_ratchet_incidents() {
                             .collect()
                     })
                     .unwrap_or_default();
+                let commit_seq = main_commit_seq;
                 let trunk_event = IncidentEvent::TrunkVerdict(TrunkVerdictEvent {
                     check: RATCHET_CHECK.into(),
                     verdict,
-                    commit_seq: main_commit_seq,
+                    commit_seq,
                     commit_oid: event["oid"].as_str().unwrap().into(),
                     landing_pr: event["landing_pr"].as_u64(),
                     timestamp_ms,
@@ -101,7 +104,7 @@ fn replays_ordinality_recorded_window_and_matches_expected_ratchet_incidents() {
                 });
                 main_commit_seq += 1;
                 ratchet_only_events.push(trunk_event.clone());
-                trunk_and_batch_events.push(trunk_event);
+                timed_events.push((timestamp_ms, 0, commit_seq, trunk_event));
             }
             "batch_opened" => {
                 let number = event["number"].as_u64().unwrap();
@@ -115,8 +118,9 @@ fn replays_ordinality_recorded_window_and_matches_expected_ratchet_incidents() {
                     number,
                     BatchAccumulator {
                         members,
+                        base_commit_seq: main_commit_seq.checked_sub(1),
                         last_timestamp_ms: timestamp_ms,
-                        failed_checks: BTreeSet::new(),
+                        failed_ratchet_jobs: BTreeSet::new(),
                         saw_check: false,
                     },
                 );
@@ -128,8 +132,9 @@ fn replays_ordinality_recorded_window_and_matches_expected_ratchet_incidents() {
                 if let Some(batch) = batches.get_mut(&number) {
                     batch.saw_check = true;
                     batch.last_timestamp_ms = batch.last_timestamp_ms.max(timestamp_ms);
-                    if matches!(conclusion, "FAILURE" | "TIMED_OUT") {
-                        batch.failed_checks.insert(name.to_owned());
+                    if matches!(conclusion, "FAILURE" | "TIMED_OUT") && RATCHET_JOBS.contains(&name)
+                    {
+                        batch.failed_ratchet_jobs.insert(name.to_owned());
                     }
                 }
             }
@@ -140,48 +145,74 @@ fn replays_ordinality_recorded_window_and_matches_expected_ratchet_incidents() {
     assert_eq!(main_commit_seq, 454);
     assert_eq!(batches.len(), 941);
 
-    // Append batch outcomes into the combined stream to exercise the 3-of-10
-    // sliding window alongside trunk ratchet verdicts.
+    // Interleave batch outcomes with trunk verdicts in chronological order,
+    // stamping each batch with the trunk commit sequence it was opened against.
     for (batch_id, batch) in batches {
         if !batch.saw_check {
             continue;
         }
-        let failure_signatures = batch
-            .failed_checks
-            .into_iter()
-            .map(|check| OwnedFailureSignature::new(check.clone(), "batch-fail", check))
-            .collect();
-        trunk_and_batch_events.push(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+        assert!(
+            batch.base_commit_seq.is_some(),
+            "batch {batch_id} should have a base trunk commit sequence"
+        );
+        let failure_signatures = if batch.failed_ratchet_jobs.is_empty() {
+            Vec::new()
+        } else {
+            vec![OwnedFailureSignature::new(
+                RATCHET_CHECK,
+                "batch-fail",
+                RATCHET_CHECK,
+            )]
+        };
+        timed_events.push((
+            batch.last_timestamp_ms,
+            1,
             batch_id,
-            members: batch.members,
-            timestamp_ms: batch.last_timestamp_ms,
-            failure_signatures,
-        }));
+            IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+                batch_id,
+                members: batch.members,
+                timestamp_ms: batch.last_timestamp_ms,
+                trunk_commit_seq: batch.base_commit_seq,
+                failure_signatures,
+            }),
+        ));
     }
+
+    timed_events.sort_by_key(|(ts, kind_order, id, _)| (*ts, *kind_order, *id));
+    let trunk_and_batch_events: Vec<IncidentEvent> = timed_events
+        .into_iter()
+        .map(|(_, _, _, event)| event)
+        .collect();
 
     let mut ledger = IncidentLedger::default();
     let transitions = ledger.apply_all(trunk_and_batch_events.clone());
     assert!(!transitions.is_empty());
 
-    // Filter the recorded ratchet incidents and verify exact match with expected.json.
-    let ratchet_incidents: Vec<_> = ledger
-        .incidents()
-        .iter()
-        .filter(|incident| {
-            incident.cause
-                == IncidentCause::Check {
-                    check: RATCHET_CHECK.into(),
-                }
-        })
-        .collect();
-    assert_eq!(ratchet_incidents.len(), 3);
+    // Assert across all checks: exactly the 3 expected file-size-ratchet incidents,
+    // 1 open Confirmed incident (#4851), and 0 leaked open Suspected incidents.
+    let all_incidents = ledger.incidents();
+    assert_eq!(all_incidents.len(), 3);
+    assert_eq!(ledger.open_incidents().count(), 1);
+    assert_eq!(
+        ledger
+            .open_incidents()
+            .filter(|incident| incident.severity == IncidentSeverity::Suspected)
+            .count(),
+        0
+    );
 
-    for (index, (actual, expected)) in ratchet_incidents
+    for (index, (actual, expected)) in all_incidents
         .iter()
         .zip(expected_incidents.iter())
         .enumerate()
     {
         let occurrence = (index + 1) as u64;
+        assert_eq!(
+            actual.cause,
+            IncidentCause::Check {
+                check: RATCHET_CHECK.into(),
+            }
+        );
         assert_eq!(actual.occurrence, occurrence);
         assert_eq!(actual.id, format!("inc:{RATCHET_CHECK}#{occurrence}"));
         assert_eq!(actual.severity, IncidentSeverity::Confirmed);

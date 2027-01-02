@@ -668,6 +668,8 @@ pub struct BatchOutcomeEvent {
     pub batch_id: u64,
     pub members: Vec<u64>,
     pub timestamp_ms: i64,
+    /// Trunk commit sequence under this batch, when known.
+    pub trunk_commit_seq: Option<u64>,
     /// Failure signatures observed in this batch (empty when the batch did not fail).
     pub failure_signatures: Vec<OwnedFailureSignature>,
 }
@@ -722,9 +724,13 @@ pub enum IncidentTransition {
     },
 }
 
+const MIN_SEEN_BATCH_ID_CAPACITY: usize = 256;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BatchWindowEntry {
     batch_id: u64,
+    window_seq: u64,
+    trunk_commit_seq: Option<u64>,
     members: BTreeSet<u64>,
     signatures: BTreeSet<OwnedFailureSignature>,
 }
@@ -740,7 +746,11 @@ pub struct IncidentLedger {
     incidents: Vec<Incident>,
     occurrences_by_cause: BTreeMap<IncidentCause, u64>,
     recent_batches: VecDeque<BatchWindowEntry>,
-    latest_trunk_commit_seq: Option<u64>,
+    seen_batch_ids: BTreeSet<u64>,
+    seen_batch_order: VecDeque<u64>,
+    batch_insertion_seq: u64,
+    latest_passing_commit_by_check: BTreeMap<String, u64>,
+    batch_fence_by_check: BTreeMap<String, u64>,
 }
 
 impl Default for IncidentLedger {
@@ -756,7 +766,11 @@ impl IncidentLedger {
             incidents: Vec::new(),
             occurrences_by_cause: BTreeMap::new(),
             recent_batches: VecDeque::new(),
-            latest_trunk_commit_seq: None,
+            seen_batch_ids: BTreeSet::new(),
+            seen_batch_order: VecDeque::new(),
+            batch_insertion_seq: 0,
+            latest_passing_commit_by_check: BTreeMap::new(),
+            batch_fence_by_check: BTreeMap::new(),
         }
     }
 
@@ -827,11 +841,6 @@ impl IncidentLedger {
     }
 
     fn apply_trunk_verdict(&mut self, event: TrunkVerdictEvent) -> Vec<IncidentTransition> {
-        self.latest_trunk_commit_seq = Some(
-            self.latest_trunk_commit_seq
-                .map_or(event.commit_seq, |prev| prev.max(event.commit_seq)),
-        );
-
         match event.verdict {
             CheckVerdict::NotEvaluated => Vec::new(),
             CheckVerdict::Pass => self.apply_trunk_pass(event),
@@ -839,10 +848,21 @@ impl IncidentLedger {
         }
     }
 
+    fn is_stale_for_check(&self, check: &str, commit_seq: u64) -> bool {
+        self.latest_passing_commit_by_check
+            .get(check)
+            .is_some_and(|&pass_seq| commit_seq <= pass_seq)
+    }
+
     fn apply_trunk_pass(&mut self, event: TrunkVerdictEvent) -> Vec<IncidentTransition> {
         if !should_close_incident(event.verdict) {
             return Vec::new();
         }
+        self.latest_passing_commit_by_check
+            .entry(event.check.clone())
+            .and_modify(|watermark| *watermark = (*watermark).max(event.commit_seq))
+            .or_insert(event.commit_seq);
+
         let mut transitions = Vec::new();
         for incident in &mut self.incidents {
             if !incident.is_open() || incident.cause.check() != event.check {
@@ -850,7 +870,7 @@ impl IncidentLedger {
             }
             let strictly_later = match incident.opened_commit_seq {
                 Some(opened_seq) => event.commit_seq > opened_seq,
-                None => true,
+                None => false,
             };
             if !strictly_later {
                 continue;
@@ -869,11 +889,21 @@ impl IncidentLedger {
                 commit_seq: event.commit_seq,
             });
         }
+        if !transitions.is_empty() {
+            let fence_seq = self.batch_insertion_seq;
+            self.batch_fence_by_check
+                .entry(event.check)
+                .and_modify(|fence| *fence = (*fence).max(fence_seq))
+                .or_insert(fence_seq);
+        }
         transitions
     }
 
     fn apply_trunk_fail(&mut self, event: TrunkVerdictEvent) -> Vec<IncidentTransition> {
         if !should_open_incident(true, 0, false, self.thresholds) {
+            return Vec::new();
+        }
+        if self.is_stale_for_check(&event.check, event.commit_seq) {
             return Vec::new();
         }
 
@@ -886,11 +916,14 @@ impl IncidentLedger {
         };
 
         if let Some(sig) = event.signature {
+            if self.is_stale_for_check(&sig.check, event.commit_seq) {
+                return Vec::new();
+            }
             let cause = IncidentCause::Signature(sig);
             return self.open_or_confirm_cause(cause, landing, event.timestamp_ms);
         }
 
-        // Check-level trunk failure: promote any open Suspected incidents for this check first.
+        // Check-level trunk failure: promote or update any open incidents for this check first.
         let mut transitions = Vec::new();
         let mut matched_open = false;
         for incident in &mut self.incidents {
@@ -899,16 +932,20 @@ impl IncidentLedger {
             }
             matched_open = true;
             incident.observation_count = incident.observation_count.saturating_add(1);
+            incident.opened_commit_seq = Some(
+                incident
+                    .opened_commit_seq
+                    .map_or(landing.commit_seq, |prev| prev.min(landing.commit_seq)),
+            );
+            if incident
+                .first_bad_landing
+                .as_ref()
+                .is_none_or(|prev| landing.commit_seq < prev.commit_seq)
+            {
+                incident.first_bad_landing = Some(landing.clone());
+            }
             if incident.severity == IncidentSeverity::Suspected {
                 incident.severity = IncidentSeverity::Confirmed;
-                incident.opened_commit_seq = Some(
-                    incident
-                        .opened_commit_seq
-                        .map_or(landing.commit_seq, |prev| prev.max(landing.commit_seq)),
-                );
-                if incident.first_bad_landing.is_none() {
-                    incident.first_bad_landing = Some(landing.clone());
-                }
                 transitions.push(IncidentTransition::PromotedToConfirmed {
                     incident_id: incident.id.clone(),
                     cause: incident.cause.clone(),
@@ -940,16 +977,20 @@ impl IncidentLedger {
             .find(|incident| incident.is_open() && incident.cause == cause)
         {
             existing.observation_count = existing.observation_count.saturating_add(1);
+            existing.opened_commit_seq = Some(
+                existing
+                    .opened_commit_seq
+                    .map_or(landing.commit_seq, |prev| prev.min(landing.commit_seq)),
+            );
+            if existing
+                .first_bad_landing
+                .as_ref()
+                .is_none_or(|prev| landing.commit_seq < prev.commit_seq)
+            {
+                existing.first_bad_landing = Some(landing);
+            }
             if existing.severity == IncidentSeverity::Suspected {
                 existing.severity = IncidentSeverity::Confirmed;
-                existing.opened_commit_seq = Some(
-                    existing
-                        .opened_commit_seq
-                        .map_or(landing.commit_seq, |prev| prev.max(landing.commit_seq)),
-                );
-                if existing.first_bad_landing.is_none() {
-                    existing.first_bad_landing = Some(landing);
-                }
                 return alloc::vec![IncidentTransition::PromotedToConfirmed {
                     incident_id: existing.id.clone(),
                     cause: existing.cause.clone(),
@@ -971,8 +1012,25 @@ impl IncidentLedger {
         alloc::vec![opened]
     }
 
+    fn record_seen_batch_id(&mut self, batch_id: u64) -> bool {
+        if !self.seen_batch_ids.insert(batch_id) {
+            return false;
+        }
+        self.seen_batch_order.push_back(batch_id);
+        let max_seen = self.thresholds.window_size.max(MIN_SEEN_BATCH_ID_CAPACITY);
+        while self.seen_batch_order.len() > max_seen {
+            if let Some(evicted) = self.seen_batch_order.pop_front() {
+                self.seen_batch_ids.remove(&evicted);
+            }
+        }
+        true
+    }
+
     fn apply_batch_outcome(&mut self, event: BatchOutcomeEvent) -> Vec<IncidentTransition> {
         if self.thresholds.window_size == 0 {
+            return Vec::new();
+        }
+        if !self.record_seen_batch_id(event.batch_id) {
             return Vec::new();
         }
 
@@ -980,8 +1038,13 @@ impl IncidentLedger {
         let signatures: BTreeSet<OwnedFailureSignature> =
             event.failure_signatures.into_iter().collect();
 
+        self.batch_insertion_seq = self.batch_insertion_seq.saturating_add(1);
+        let window_seq = self.batch_insertion_seq;
+
         self.recent_batches.push_back(BatchWindowEntry {
             batch_id: event.batch_id,
+            window_seq,
+            trunk_commit_seq: event.trunk_commit_seq,
             members,
             signatures: signatures.clone(),
         });
@@ -991,6 +1054,11 @@ impl IncidentLedger {
 
         let mut transitions = Vec::new();
         for sig in signatures {
+            if let Some(batch_seq) = event.trunk_commit_seq
+                && self.is_stale_for_check(&sig.check, batch_seq)
+            {
+                continue;
+            }
             let (matching_count, common_change_present) = self.window_stats_for_signature(&sig);
             if !should_open_incident(
                 false,
@@ -1002,12 +1070,19 @@ impl IncidentLedger {
             }
 
             let cause = IncidentCause::Signature(sig);
-            if let Some(existing) = self
-                .incidents
-                .iter_mut()
-                .find(|incident| incident.is_open() && incident.cause == cause)
-            {
+            if let Some(existing) = self.incidents.iter_mut().find(|incident| {
+                incident.is_open()
+                    && (incident.cause == cause
+                        || matches!(&incident.cause, IncidentCause::Check { check } if check == cause.check()))
+            }) {
                 existing.observation_count = existing.observation_count.saturating_add(1);
+                if let Some(batch_seq) = event.trunk_commit_seq {
+                    existing.opened_commit_seq = Some(
+                        existing
+                            .opened_commit_seq
+                            .map_or(batch_seq, |prev| prev.min(batch_seq)),
+                    );
+                }
                 transitions.push(IncidentTransition::Updated {
                     incident_id: existing.id.clone(),
                     cause: existing.cause.clone(),
@@ -1017,7 +1092,7 @@ impl IncidentLedger {
                     cause,
                     IncidentSeverity::Suspected,
                     event.timestamp_ms,
-                    self.latest_trunk_commit_seq,
+                    event.trunk_commit_seq,
                     None,
                 );
                 transitions.push(opened);
@@ -1027,10 +1102,22 @@ impl IncidentLedger {
     }
 
     fn window_stats_for_signature(&self, sig: &OwnedFailureSignature) -> (usize, bool) {
+        let fence_seq = self.batch_fence_by_check.get(&sig.check).copied();
+        let pass_watermark = self.latest_passing_commit_by_check.get(&sig.check).copied();
         let mut matching_count = 0_usize;
         let mut common_members: Option<BTreeSet<u64>> = None;
 
         for entry in &self.recent_batches {
+            if fence_seq.is_some_and(|fence| entry.window_seq <= fence) {
+                continue;
+            }
+            if pass_watermark.is_some_and(|watermark| {
+                entry
+                    .trunk_commit_seq
+                    .is_some_and(|batch_seq| batch_seq <= watermark)
+            }) {
+                continue;
+            }
             if !entry.signatures.contains(sig) {
                 continue;
             }
@@ -2556,6 +2643,7 @@ unexpected boom";
                 batch_id,
                 members: alloc::vec![pr],
                 timestamp_ms: batch_id as i64 * 1000,
+                trunk_commit_seq: None,
                 failure_signatures: alloc::vec![sig.clone()],
             }));
             assert!(transitions.is_empty());
@@ -2570,6 +2658,7 @@ unexpected boom";
                         batch_id,
                         members: alloc::vec![batch_id + 100],
                         timestamp_ms: batch_id as i64 * 1000,
+                        trunk_commit_seq: None,
                         failure_signatures: Vec::new(),
                     }))
                     .is_empty()
@@ -2584,6 +2673,7 @@ unexpected boom";
                     batch_id: 12,
                     members: alloc::vec![112],
                     timestamp_ms: 12_000,
+                    trunk_commit_seq: None,
                     failure_signatures: alloc::vec![sig.clone()],
                 }))
                 .is_empty()
@@ -2597,6 +2687,7 @@ unexpected boom";
                     batch_id: 13,
                     members: alloc::vec![113],
                     timestamp_ms: 13_000,
+                    trunk_commit_seq: None,
                     failure_signatures: alloc::vec![sig.clone()],
                 }))
                 .is_empty()
@@ -2605,6 +2696,7 @@ unexpected boom";
             batch_id: 14,
             members: alloc::vec![114],
             timestamp_ms: 14_000,
+            trunk_commit_seq: None,
             failure_signatures: alloc::vec![sig.clone()],
         }));
         assert_eq!(
@@ -2629,6 +2721,7 @@ unexpected boom";
                 batch_id,
                 members: alloc::vec![77, extra_pr],
                 timestamp_ms: batch_id as i64 * 1000,
+                trunk_commit_seq: None,
                 failure_signatures: alloc::vec![sig.clone()],
             }));
             assert!(transitions.is_empty());
@@ -2641,6 +2734,7 @@ unexpected boom";
             batch_id: 5,
             members: alloc::vec![99],
             timestamp_ms: 5000,
+            trunk_commit_seq: None,
             failure_signatures: alloc::vec![sig.clone()],
         }));
         assert_eq!(transitions.len(), 1);
@@ -2663,6 +2757,7 @@ unexpected boom";
                 batch_id,
                 members: alloc::vec![member],
                 timestamp_ms: batch_id as i64 * 1000,
+                trunk_commit_seq: None,
                 failure_signatures: alloc::vec![sig.clone()],
             }));
         }
@@ -2674,6 +2769,7 @@ unexpected boom";
             batch_id: 4,
             members: alloc::vec![40],
             timestamp_ms: 4000,
+            trunk_commit_seq: None,
             failure_signatures: alloc::vec![sig.clone()],
         }));
         assert_eq!(
@@ -2945,6 +3041,7 @@ unexpected boom";
                 batch_id,
                 members: alloc::vec![pr],
                 timestamp_ms: batch_id as i64 * 1000,
+                trunk_commit_seq: Some(448),
                 failure_signatures: alloc::vec![sig.clone()],
             }));
         }
@@ -2993,5 +3090,403 @@ unexpected boom";
                 deadline_ms: 66_000,
             })]
         );
+    }
+
+    #[test]
+    fn late_trunk_fail_at_or_before_check_passing_watermark_never_reopens_or_pauses() {
+        use crate::queue_control::{
+            QueueAction, QueueActionGrant, QueueActionKind, QueueDecision, QueueInput, QueuePolicy,
+            QueueRepairStrategy,
+        };
+
+        let policy = QueuePolicy {
+            strategy: QueueRepairStrategy::PauseThenPriority,
+            max_pause_duration_ms: 60_000,
+        };
+        let grant = QueueActionGrant {
+            automation_generation: 1,
+            repository: "Ordinality-Labs/ordinality",
+            actor: "forge",
+            kinds: &[
+                QueueActionKind::Pause,
+                QueueActionKind::Resume,
+                QueueActionKind::LabelTrunkFix,
+            ],
+            expires_at_ms: 100_000,
+        };
+
+        let mut ledger = IncidentLedger::default();
+        ledger.apply(trunk_event(
+            "file-size-ratchet",
+            CheckVerdict::Fail,
+            10,
+            Some(100),
+            1_000,
+        ));
+        ledger.apply(trunk_event(
+            "file-size-ratchet",
+            CheckVerdict::Pass,
+            12,
+            Some(102),
+            2_000,
+        ));
+        assert_eq!(ledger.trunk_incident(), TrunkIncident::Passing);
+
+        // Late or retried failing verdicts at or before commit 12 must be ignored.
+        for stale_seq in [9, 10, 11, 12] {
+            let transitions = ledger.apply(trunk_event(
+                "file-size-ratchet",
+                CheckVerdict::Fail,
+                stale_seq,
+                Some(90 + stale_seq),
+                3_000,
+            ));
+            assert!(transitions.is_empty(), "stale seq {stale_seq} reopened");
+        }
+        assert_eq!(ledger.incidents().len(), 1);
+        assert_eq!(ledger.trunk_incident(), TrunkIncident::Passing);
+        assert!(
+            policy
+                .decide(
+                    QueueInput {
+                        repository: "Ordinality-Labs/ordinality",
+                        actor: "forge",
+                        now_ms: 3_500,
+                        incident: ledger.trunk_incident(),
+                        repair: None,
+                        pause: None,
+                    },
+                    Some(grant),
+                )
+                .is_empty()
+        );
+
+        // Passing a different check at commit 20 does not suppress a newer failure on ratchet.
+        ledger.apply(trunk_event(
+            "check (linux)",
+            CheckVerdict::Pass,
+            20,
+            Some(120),
+            4_000,
+        ));
+        let reopened = ledger.apply(trunk_event(
+            "file-size-ratchet",
+            CheckVerdict::Fail,
+            15,
+            Some(115),
+            5_000,
+        ));
+        assert_eq!(reopened.len(), 1);
+        assert_eq!(ledger.incidents().len(), 2);
+        let TrunkIncident::Confirmed { reason } = ledger.trunk_incident() else {
+            panic!("expected Confirmed after genuine newer breakage");
+        };
+        assert_eq!(
+            policy.decide(
+                QueueInput {
+                    repository: "Ordinality-Labs/ordinality",
+                    actor: "forge",
+                    now_ms: 5_000,
+                    incident: ledger.trunk_incident(),
+                    repair: None,
+                    pause: None,
+                },
+                Some(grant),
+            ),
+            alloc::vec![QueueDecision::Granted(QueueAction::Pause {
+                reason,
+                deadline_ms: 65_000,
+            })]
+        );
+    }
+
+    #[test]
+    fn earlier_trunk_fail_updates_first_bad_landing_and_promotion_uses_causal_min() {
+        let mut ledger = IncidentLedger::default();
+
+        // Out-of-order Confirmed incident: commit 412 arrives before commit 410.
+        ledger.apply(trunk_event(
+            "file-size-ratchet",
+            CheckVerdict::Fail,
+            412,
+            Some(4570),
+            2_000,
+        ));
+        let updated = ledger.apply(trunk_event(
+            "file-size-ratchet",
+            CheckVerdict::Fail,
+            410,
+            Some(4568),
+            1_000,
+        ));
+        assert_eq!(updated.len(), 1);
+        assert_eq!(ledger.incidents().len(), 1);
+        let incident = &ledger.incidents()[0];
+        assert_eq!(incident.opened_commit_seq, Some(410));
+        assert_eq!(
+            incident.first_bad_landing.as_ref().map(|l| l.commit_seq),
+            Some(410)
+        );
+        assert_eq!(
+            incident
+                .first_bad_landing
+                .as_ref()
+                .and_then(|l| l.landing_pr),
+            Some(4568)
+        );
+
+        // Pass at commit 411 closes it because opened_commit_seq moved back to 410.
+        let closed = ledger.apply(trunk_event(
+            "file-size-ratchet",
+            CheckVerdict::Pass,
+            411,
+            Some(4569),
+            3_000,
+        ));
+        assert_eq!(closed.len(), 1);
+        assert_eq!(ledger.open_incidents().count(), 0);
+
+        // Suspected opened at base commit 420, then promoted by earlier trunk fail at 418.
+        let sig = OwnedFailureSignature::new("check (linux)", "nextest-fail", "crate::test");
+        for (batch_id, pr) in [(1, 10), (2, 20), (3, 30)] {
+            ledger.apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+                batch_id,
+                members: alloc::vec![pr],
+                timestamp_ms: 4_000 + batch_id as i64 * 100,
+                trunk_commit_seq: Some(420),
+                failure_signatures: alloc::vec![sig.clone()],
+            }));
+        }
+        let promoted = ledger.apply(IncidentEvent::TrunkVerdict(TrunkVerdictEvent {
+            check: "check (linux)".into(),
+            verdict: CheckVerdict::Fail,
+            commit_seq: 418,
+            commit_oid: "oid-418".into(),
+            landing_pr: Some(4600),
+            timestamp_ms: 4_500,
+            signature: Some(sig),
+            failing_files: Vec::new(),
+        }));
+        assert!(matches!(
+            promoted.as_slice(),
+            [IncidentTransition::PromotedToConfirmed { .. }]
+        ));
+        let linux_inc = &ledger.incidents()[1];
+        assert_eq!(linux_inc.opened_commit_seq, Some(418));
+        assert_eq!(
+            linux_inc.first_bad_landing.as_ref().map(|l| l.commit_seq),
+            Some(418)
+        );
+        // Pass at commit 419 closes it because causal minimum is 418, not max(420, 418).
+        let closed_linux = ledger.apply(trunk_event(
+            "check (linux)",
+            CheckVerdict::Pass,
+            419,
+            Some(4601),
+            5_000,
+        ));
+        assert_eq!(closed_linux.len(), 1);
+        assert_eq!(ledger.open_incidents().count(), 0);
+    }
+
+    #[test]
+    fn duplicate_batch_id_is_ignored_without_inflating_counts_or_evicting_window() {
+        let mut ledger = IncidentLedger::default();
+        let sig = ratchet_sig("docs/prototypes/app.js");
+
+        for (batch_id, pr) in [(1, 10), (2, 20)] {
+            assert!(
+                ledger
+                    .apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+                        batch_id,
+                        members: alloc::vec![pr],
+                        timestamp_ms: batch_id as i64 * 1000,
+                        trunk_commit_seq: Some(50),
+                        failure_signatures: alloc::vec![sig.clone()],
+                    }))
+                    .is_empty()
+            );
+        }
+        assert_eq!(ledger.recent_batches_len(), 2);
+
+        // Redelivering batch 2 must not reach 3-of-10 or grow recent_batches.
+        let dup = ledger.apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+            batch_id: 2,
+            members: alloc::vec![99],
+            timestamp_ms: 2_500,
+            trunk_commit_seq: Some(50),
+            failure_signatures: alloc::vec![sig.clone()],
+        }));
+        assert!(dup.is_empty());
+        assert_eq!(ledger.recent_batches_len(), 2);
+        assert!(ledger.incidents().is_empty());
+
+        // Fill window to 10 with passing batches (3..=10); redelivering batch 1 must not evict batch 2.
+        for batch_id in 3..=10 {
+            ledger.apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+                batch_id,
+                members: alloc::vec![batch_id + 100],
+                timestamp_ms: batch_id as i64 * 1000,
+                trunk_commit_seq: Some(50),
+                failure_signatures: Vec::new(),
+            }));
+        }
+        assert_eq!(ledger.recent_batches_len(), 10);
+        assert!(
+            ledger
+                .apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+                    batch_id: 1,
+                    members: alloc::vec![10],
+                    timestamp_ms: 11_000,
+                    trunk_commit_seq: Some(50),
+                    failure_signatures: alloc::vec![sig.clone()],
+                }))
+                .is_empty()
+        );
+        assert_eq!(ledger.recent_batches_len(), 10);
+        assert!(ledger.incidents().is_empty());
+    }
+
+    #[test]
+    fn per_check_close_fence_and_stale_batch_base_prevent_reopening_suspected() {
+        let mut ledger = IncidentLedger::default();
+        let ratchet = ratchet_sig("docs/prototypes/app.js");
+        let linux = OwnedFailureSignature::new("check (linux)", "nextest-fail", "crate::test");
+
+        // 3 failing batches open a Suspected ratchet incident at commit 10.
+        for (batch_id, pr) in [(1, 10), (2, 20), (3, 30)] {
+            ledger.apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+                batch_id,
+                members: alloc::vec![pr],
+                timestamp_ms: batch_id as i64 * 1000,
+                trunk_commit_seq: Some(10),
+                failure_signatures: alloc::vec![ratchet.clone()],
+            }));
+        }
+        assert_eq!(ledger.open_incidents().count(), 1);
+        assert_eq!(ledger.incidents()[0].opened_commit_seq, Some(10));
+
+        // 2 failing batches for another check (below threshold).
+        for (batch_id, pr) in [(4, 40), (5, 50)] {
+            ledger.apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+                batch_id,
+                members: alloc::vec![pr],
+                timestamp_ms: batch_id as i64 * 1000,
+                trunk_commit_seq: Some(10),
+                failure_signatures: alloc::vec![linux.clone()],
+            }));
+        }
+
+        // Closing file-size-ratchet at commit 11 sets both watermark (11) and close fence.
+        let closed = ledger.apply(trunk_event(
+            "file-size-ratchet",
+            CheckVerdict::Pass,
+            11,
+            Some(111),
+            6_000,
+        ));
+        assert_eq!(closed.len(), 1);
+        assert_eq!(ledger.open_incidents().count(), 0);
+
+        // A single post-close ratchet failure (even with unknown base) cannot combine with pre-close batches.
+        assert!(
+            ledger
+                .apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+                    batch_id: 6,
+                    members: alloc::vec![60],
+                    timestamp_ms: 7_000,
+                    trunk_commit_seq: None,
+                    failure_signatures: alloc::vec![ratchet.clone()],
+                }))
+                .is_empty()
+        );
+        assert_eq!(ledger.open_incidents().count(), 0);
+
+        // Stale pre-fix batches (trunk_commit_seq <= 11) never open Suspected even with 3 of them.
+        for (batch_id, pr) in [(7, 70), (8, 80), (9, 90)] {
+            assert!(
+                ledger
+                    .apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+                        batch_id,
+                        members: alloc::vec![pr],
+                        timestamp_ms: batch_id as i64 * 1000,
+                        trunk_commit_seq: Some(11),
+                        failure_signatures: alloc::vec![ratchet.clone()],
+                    }))
+                    .is_empty()
+            );
+        }
+        assert_eq!(ledger.open_incidents().count(), 0);
+
+        // The close fence on file-size-ratchet must not block check (linux) from opening on its 3rd batch.
+        let linux_opened = ledger.apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+            batch_id: 10,
+            members: alloc::vec![100],
+            timestamp_ms: 10_000,
+            trunk_commit_seq: Some(12),
+            failure_signatures: alloc::vec![linux],
+        }));
+        assert_eq!(linux_opened.len(), 1);
+        assert_eq!(ledger.open_incidents().count(), 1);
+    }
+
+    #[test]
+    fn passing_verdict_does_not_close_suspected_with_unknown_opened_commit_seq() {
+        let mut ledger = IncidentLedger::default();
+        let sig = ratchet_sig("docs/prototypes/app.js");
+
+        for (batch_id, pr) in [(1, 10), (2, 20), (3, 30)] {
+            ledger.apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+                batch_id,
+                members: alloc::vec![pr],
+                timestamp_ms: batch_id as i64 * 1000,
+                trunk_commit_seq: None,
+                failure_signatures: alloc::vec![sig.clone()],
+            }));
+        }
+        assert_eq!(ledger.open_incidents().count(), 1);
+        assert_eq!(ledger.incidents()[0].opened_commit_seq, None);
+
+        // Passing verdict cannot close a Suspected incident with unknown base commit.
+        let pass_attempt = ledger.apply(trunk_event(
+            "file-size-ratchet",
+            CheckVerdict::Pass,
+            100,
+            Some(200),
+            4_000,
+        ));
+        assert!(pass_attempt.is_empty());
+        assert_eq!(ledger.open_incidents().count(), 1);
+
+        // Promoting via a later trunk failure establishes opened_commit_seq = Some(101),
+        // after which a strictly later pass (102) closes it.
+        ledger.apply(trunk_event(
+            "file-size-ratchet",
+            CheckVerdict::Fail,
+            101,
+            Some(201),
+            5_000,
+        ));
+        assert_eq!(ledger.incidents()[0].opened_commit_seq, Some(101));
+        assert!(
+            ledger
+                .apply(trunk_event(
+                    "file-size-ratchet",
+                    CheckVerdict::Pass,
+                    101,
+                    Some(201),
+                    5_500,
+                ))
+                .is_empty()
+        );
+        let closed = ledger.apply(trunk_event(
+            "file-size-ratchet",
+            CheckVerdict::Pass,
+            102,
+            Some(202),
+            6_000,
+        ));
+        assert_eq!(closed.len(), 1);
+        assert_eq!(ledger.open_incidents().count(), 0);
     }
 }
