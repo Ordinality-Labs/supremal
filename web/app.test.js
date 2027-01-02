@@ -397,6 +397,11 @@ function keyboardFixture(t, views = { landing, trunk }, { onLine = true, localSt
     status.selector = ".view-status";
     content.selector = ".content";
     panel.children.push(status, content);
+    if (view === "repositories") {
+      const repoResult = new Element("", panel);
+      repoResult.selector = ".repo-result";
+      panel.children.push(repoResult);
+    }
     if (view === "reviews") {
       content.ownerDocument = dom;
       content.append = (...children) => content.children.push(...children);
@@ -409,7 +414,13 @@ function keyboardFixture(t, views = { landing, trunk }, { onLine = true, localSt
           heading.isConnected = false;
           elements.delete(heading.id);
         }
-        content.children = Array.from(html.matchAll(/<h2 id="([^"]+)"/g), ([, id]) => new Element(id, content));
+        const headings = Array.from(html.matchAll(/<h2 id="([^"]+)"/g), ([, id]) => new Element(id, content));
+        const times = Array.from(html.matchAll(/<time\b/g), () => {
+          const time = new Element("", content);
+          time.selector = "time";
+          return time;
+        });
+        content.children = [...headings, ...times];
       },
     });
     tab.setAttribute("aria-controls", panel.id);
@@ -429,10 +440,15 @@ function keyboardFixture(t, views = { landing, trunk }, { onLine = true, localSt
   const fetch = async url => {
     calls.push(url);
     if (throwError) throw new Error("connection refused");
-    const key = url.startsWith("/api/repos?") ? "repositories" : url.split("/").at(-1);
+    const key = url.startsWith("/api/repos?") ? "repositories" : Object.hasOwn(views, url) ? url : url.split("/").at(-1);
     return { ok: !fail, json: async () => structuredClone(views[key] ?? null) };
   };
-  for (const [key, value] of Object.entries({ document, window, location, history, navigator: { onLine }, fetch, localStorage })) {
+  class FormData {
+    constructor(form) {
+      return new Map(form?.fields ?? []);
+    }
+  }
+  for (const [key, value] of Object.entries({ document, window, location, history, navigator: { onLine }, fetch, localStorage, FormData })) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value, configurable: true });
     t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key]);
@@ -673,6 +689,132 @@ test("UTC toggle persists across reloads, handles storage errors, and emits view
     assert.equal(get("utc-toggle").getAttribute("aria-pressed"), "true");
     assert.equal(get("live-announcer").textContent, "UTC time shown.");
   }
+});
+
+test("Repositories routes recovery deadlines through formatAge and escapes bidi in action aria-labels", () => {
+  const base = Date.UTC(2027, 0, 1, 12, 0, 0);
+  const future = base + 3 * 86400_000;
+  const repo = {
+    id: "r1", owner: "local", name: "demo\u202E", state: "deleted",
+    visibility: "private", description: "", size_bytes: 12, purge_after_ms: future,
+  };
+
+  const localHtml = renderRepositories({ actor: "local", items: [repo] }, base, { showUtc: false });
+  assert.match(localHtml, /Recoverable until <time datetime="2027-01-04T12:00:00\.000Z" title="2027-01-04T12:00:00\.000Z \(UTC\)">In 3d · /);
+  assert.match(localHtml, /class="sr-only"> local time; 2027-01-04T12:00:00\.000Z \(UTC\)<\/span><\/time>/);
+  assert.doesNotMatch(localHtml, /class="utc"/);
+  const ariaLabel = localHtml.match(/aria-label="([^"]+)"/)[1];
+  assert.equal(ariaLabel, "Restore local/demo[Bidirectional control character U+202E (RLO)]");
+  assert.doesNotMatch(ariaLabel, /\u202E/);
+
+  const utcHtml = renderRepositories({ actor: "local", items: [repo] }, base, { showUtc: true });
+  assert.match(utcHtml, /class="utc" aria-hidden="true"> · 2027-01-04T12:00:00\.000Z \(UTC\)<\/span><\/time>/);
+
+  const outOfRange = renderRepositories({ actor: "local", items: [{ ...repo, purge_after_ms: 9e15 }] }, base, { showUtc: true });
+  assert.match(outOfRange, /<p>Recoverable until Time unknown<\/p>/);
+  assert.doesNotMatch(outOfRange, /<time\b/);
+
+  for (const missing of [null, undefined]) {
+    const noDeadline = renderRepositories({ actor: "local", items: [{ ...repo, purge_after_ms: missing }] }, base, { showUtc: true });
+    assert.doesNotMatch(noDeadline, /Recoverable until/);
+  }
+});
+
+test("UTC toggle is view-aware on Repositories depending on rendered recovery deadlines", async t => {
+  const future = Date.now() + 5 * 86400_000;
+  const activeRepo = { id: "a1", owner: "local", name: "active", state: "active", visibility: "private", description: "", size_bytes: 10 };
+  const badDeadlineRepo = { ...activeRepo, id: "a2", name: "bad", state: "deleted", purge_after_ms: 9e15 };
+  const deletedRepo = { ...activeRepo, id: "a3", name: "gone", state: "deleted", purge_after_ms: future };
+
+  const views = {
+    landing,
+    trunk,
+    repositories: { data: { actor: "local", items: [activeRepo] } },
+  };
+  const { get, key, settle } = keyboardFixture(t, views);
+  const live = get("live-announcer");
+  const panel = get("repositories-panel");
+  await settle();
+
+  key(get("landing-tab"), "4");
+  await settle();
+  assert.doesNotMatch(panel.querySelector(".content").innerHTML, /<time\b/);
+  key(get("repositories-tab"), "u");
+  assert.equal(live.textContent, "UTC time enabled for views with timestamps.");
+  key(get("repositories-tab"), "u");
+  assert.equal(live.textContent, "UTC time disabled for views with timestamps.");
+
+  views.repositories = { data: { actor: "local", items: [badDeadlineRepo] } };
+  key(get("repositories-tab"), "r");
+  await settle();
+  assert.match(panel.querySelector(".content").innerHTML, /Recoverable until Time unknown/);
+  assert.doesNotMatch(panel.querySelector(".content").innerHTML, /<time\b/);
+  key(get("repositories-tab"), "u");
+  assert.equal(live.textContent, "UTC time enabled for views with timestamps.");
+  key(get("repositories-tab"), "u");
+  assert.equal(live.textContent, "UTC time disabled for views with timestamps.");
+
+  views.repositories = { data: { actor: "local", items: [deletedRepo] } };
+  key(get("repositories-tab"), "r");
+  await settle();
+  assert.match(panel.querySelector(".content").innerHTML, /<time\b/);
+  assert.doesNotMatch(panel.querySelector(".content").innerHTML, /class="utc"/);
+  key(get("repositories-tab"), "u");
+  assert.equal(live.textContent, "UTC time shown.");
+  assert.match(panel.querySelector(".content").innerHTML, /class="utc"/);
+  key(get("repositories-tab"), "u");
+  assert.equal(live.textContent, "UTC time hidden.");
+  assert.doesNotMatch(panel.querySelector(".content").innerHTML, /class="utc"/);
+});
+
+test("Repositories lookup isolates bidi controls in .repo-result and plainText-escapes error and update messages", async t => {
+  const foundRepo = {
+    id: "r1", owner: "local", name: "target", state: "active", visibility: "public",
+    description: "Notes <img src=x>\u202E", size_bytes: 7,
+  };
+  const emptyDescRepo = { ...foundRepo, name: "clean", description: "" };
+  const views = {
+    landing,
+    trunk,
+    repositories: { data: { actor: "local", items: [] } },
+    "/api/repos/local/old": { data: { repo: foundRepo, redirected_from: "local/old\u200F" } },
+    "/api/repos/local/clean": { data: { repo: emptyDescRepo } },
+    "/api/repos/local/missing": { error: { message: "Not found: local/bad\u202E" } },
+    "/api/repos": { data: { ...foundRepo, name: "created\u2066" } },
+  };
+  const { get, key, rejectNext, recover, settle } = keyboardFixture(t, views);
+  const panel = get("repositories-panel");
+  const result = panel.querySelector(".repo-result");
+  await settle();
+  key(get("landing-tab"), "4");
+  await settle();
+
+  const submit = (action, fields) => {
+    const form = { dataset: { repoAction: action }, fields, reset() {} };
+    panel.dispatch("submit", { target: form });
+  };
+
+  submit("show", [["address", "local/old"]]);
+  await settle();
+  assert.match(result.innerHTML, /^Found <bdi dir="auto">local\/target<\/bdi> \(Public, Active\)\. <bdi dir="auto">Notes &lt;img src=x&gt;<span class="bidi-mark"[^>]*><span aria-hidden="true">U\+202E<\/span>/);
+  assert.match(result.innerHTML, /Redirected from <bdi dir="auto">local\/old<span class="bidi-mark"[^>]*><span aria-hidden="true">U\+200F<\/span>/);
+  assert.doesNotMatch(result.innerHTML, /<img|[\u202E\u200F]/);
+
+  submit("show", [["address", "local/clean"]]);
+  await settle();
+  assert.equal(result.innerHTML, 'Found <bdi dir="auto">local/clean</bdi> (Public, Active).');
+
+  rejectNext();
+  submit("show", [["address", "local/missing"]]);
+  await settle();
+  assert.equal(result.textContent, "Not found: local/bad[Bidirectional control character U+202E (RLO)]");
+  assert.doesNotMatch(result.textContent, /\u202E/);
+
+  recover();
+  submit("create", [["name", "created"], ["description", ""]]);
+  await settle();
+  assert.equal(result.textContent, "Repository updated: local/created[Bidirectional control character U+2066 (LRI)].");
+  assert.doesNotMatch(result.textContent, /\u2066/);
 });
 
 test("refresh preserves the Reviews workspace when the comparison has not changed", async t => {
