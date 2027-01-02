@@ -18,6 +18,8 @@ use forge_core::git_http::{
     GitAccessLogEntry, GitAccessToken, GitAction, GitHttpRoute, GitTransferLimits,
     authorize_git_request, parse_git_http_route, validate_repo_path,
 };
+use forge_store::SqliteStore;
+use forge_store::authority_switch::AuthoritySwitchError;
 use native_tls::{Identity, Protocol, TlsAcceptor};
 use serde_json::{Value, json};
 
@@ -217,6 +219,7 @@ pub fn jsonl_access_writer(writer: impl Write + Send + 'static) -> AccessLogger 
 pub struct GitHttpConfig {
     pub bind: SocketAddr,
     pub repos_root: PathBuf,
+    pub store_db: Option<PathBuf>,
     pub tls: Option<TlsConfig>,
     pub limits: GitTransferLimits,
     pub tokens: Arc<GitTokenStore>,
@@ -629,13 +632,20 @@ fn handle<'a>(
     buffered.get_mut().authenticated().map_err(Fault::io)?;
     drop(permit);
     let _permit = UserTransfer::acquire(state, scope.user)?;
-    let path = repository(&state.config.repos_root, repo)?;
+    let path = resolve_repository(state, repo)?;
     let limits = &state.config.limits;
     let body = request.body(advertise, action, limits.max_request_body_bytes)?;
     let protocol = request.protocol()?;
-    if action == GitAction::Write {
+    let requested_epoch = match request.header("x-supremal-fencing-epoch") {
+        Some(value) => Some(value.trim().parse::<u64>().map_err(|_| Fault(400))?),
+        None => None,
+    };
+    let observed_epoch = if action == GitAction::Write {
         check_receive_pack(&path, transfer)?;
-    }
+        check_write_authority(state, repo, &path, requested_epoch)?
+    } else {
+        None
+    };
     let mut command = git_command(&path, action, advertise, protocol, limits);
     if !advertise {
         if body.expect_continue {
@@ -658,6 +668,7 @@ fn handle<'a>(
         command.stdin(Stdio::from(input));
         if action == GitAction::Write {
             check_receive_pack(&path, transfer)?;
+            check_write_authority(state, repo, &path, requested_epoch.or(observed_epoch))?;
         }
     }
     let mut stdout = transfer.start(command)?;
@@ -759,16 +770,53 @@ fn parse_port(value: &str) -> Option<u16> {
     value.parse().ok()
 }
 
-fn repository(root: &Path, repo: &str) -> http::Result<PathBuf> {
-    let path = root.join(format!("{repo}.git"));
-    if path.canonicalize().ok().as_deref() != Some(&path)
-        || !path.join("HEAD").is_file()
-        || !path.join("objects").is_dir()
-        || !path.join("refs").is_dir()
-    {
+fn resolve_repository(state: &State, repo: &str) -> http::Result<PathBuf> {
+    if let Ok(path) = repository(&state.config.repos_root, repo) {
+        return Ok(path);
+    }
+    let Some(db_path) = &state.config.store_db else {
+        return Err(Fault(404));
+    };
+    let store = SqliteStore::open_readonly(db_path).map_err(|_| Fault(500))?;
+    let hosted = store.resolve_hosted_repo(repo).map_err(|_| Fault(404))?;
+    let path = store
+        .hosted_repo_path(&hosted.id)
+        .map_err(|_| Fault(500))?
+        .canonicalize()
+        .map_err(|_| Fault(404))?;
+    if !is_bare_git_dir(&path) {
         return Err(Fault(404));
     }
     Ok(path)
+}
+
+fn repository(root: &Path, repo: &str) -> http::Result<PathBuf> {
+    let path = root.join(format!("{repo}.git"));
+    if path.canonicalize().ok().as_deref() != Some(&path) || !is_bare_git_dir(&path) {
+        return Err(Fault(404));
+    }
+    Ok(path)
+}
+
+fn is_bare_git_dir(path: &Path) -> bool {
+    path.join("HEAD").is_file() && path.join("objects").is_dir() && path.join("refs").is_dir()
+}
+
+fn check_write_authority(
+    state: &State,
+    repo: &str,
+    path: &Path,
+    client_epoch: Option<u64>,
+) -> http::Result<Option<u64>> {
+    let Some(db_path) = &state.config.store_db else {
+        return Ok(None);
+    };
+    let store = SqliteStore::open_readonly(db_path).map_err(|_| Fault(500))?;
+    match store.check_write_fencing(Some(repo), Some(path), client_epoch) {
+        Ok(epoch) => Ok(epoch),
+        Err(AuthoritySwitchError::Switch(_)) => Err(Fault(403)),
+        Err(_) => Err(Fault(500)),
+    }
 }
 
 fn repository_git(path: &Path) -> Command {

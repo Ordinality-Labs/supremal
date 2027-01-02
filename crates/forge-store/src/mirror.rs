@@ -1,8 +1,12 @@
 //! Persist direction, sync observations, retention, and outgoing leases.
 
+use forge_core::authority_switch::{SwitchState, SwitchStep, WritableAuthority};
+use forge_core::hosted_repo::HostedRepoId;
 use forge_core::mirror::{MirrorConfig, MirrorState, Refs, RepositoryAuthority};
 use rusqlite::{OptionalExtension, Row, params};
 
+use crate::authority_switch::insert_authority_switch_tx;
+use crate::migrations::AUTHORITY_SWITCH_SCHEMA_VERSION;
 use crate::{SqliteStore, StoreError};
 
 pub fn mirror_repository_name(repo_id: &str) -> String {
@@ -14,11 +18,16 @@ pub fn mirror_repository_name(repo_id: &str) -> String {
 
 const SELECT: &str = "SELECT repo_id, direction, remote_address, local_path, retention_secs,
     state, stopped_reason, last_attempt_at_ms, last_success_at_ms, last_source_commit_at_ms,
-    refs_behind FROM repository_mirrors";
+    refs_behind, hosted_repo_id FROM repository_mirrors";
+
+const SELECT_LEGACY: &str = "SELECT repo_id, direction, remote_address, local_path, retention_secs,
+    state, stopped_reason, last_attempt_at_ms, last_success_at_ms, last_source_commit_at_ms,
+    refs_behind, NULL FROM repository_mirrors";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct RepositoryMirror {
     pub repo_id: String,
+    pub hosted_repo_id: Option<HostedRepoId>,
     pub config: MirrorConfig,
     pub local_path: String,
     pub retention_secs: u64,
@@ -73,19 +82,132 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub fn create_hosted_mirror(
+        &mut self,
+        repo_id: &str,
+        hosted_repo_id: &HostedRepoId,
+        config: &MirrorConfig,
+        local_path: &str,
+        retention_secs: u64,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let retention_secs = i64::try_from(retention_secs).map_err(|_| {
+            StoreError::InvalidInput("retention exceeds SQLite integer range".into())
+        })?;
+        let authority = match config.authority() {
+            RepositoryAuthority::Remote { .. } => "remote",
+            RepositoryAuthority::Local => "local",
+        };
+        let initial_switch = match config {
+            MirrorConfig::Incoming { .. } => SwitchState::new(1),
+            MirrorConfig::Outgoing { .. } => SwitchState {
+                step: SwitchStep::MirrorBack,
+                authority: WritableAuthority::Supremal,
+                epoch: 1,
+                sealed: false,
+                refs_matched: true,
+                human_approved: true,
+            },
+        };
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO repository_mirrors
+                (repo_id, direction, authority_kind, remote_address, local_path, retention_secs,
+                 state, lag_reason, created_at_ms, updated_at_ms, hosted_repo_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'never_synced', 'mirror has never synced', ?7, ?7, ?8)",
+            params![
+                repo_id,
+                config.direction().as_str(),
+                authority,
+                config.remote_address(),
+                local_path,
+                retention_secs,
+                now_ms,
+                hosted_repo_id.0,
+            ],
+        )?;
+        let switch_exists: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM repository_authority_switches WHERE hosted_repo_id = ?1)",
+            [&hosted_repo_id.0],
+            |row| row.get(0),
+        )?;
+        if !switch_exists {
+            insert_authority_switch_tx(&tx, hosted_repo_id, initial_switch, now_ms)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn update_mirror_direction(
+        &mut self,
+        repo_id: &str,
+        config: &MirrorConfig,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let authority = match config.authority() {
+            RepositoryAuthority::Remote { .. } => "remote",
+            RepositoryAuthority::Local => "local",
+        };
+        let tx = self.conn.transaction()?;
+        let updated = tx.execute(
+            "UPDATE repository_mirrors
+             SET direction = ?2, authority_kind = ?3, remote_address = ?4, updated_at_ms = ?5
+             WHERE repo_id = ?1",
+            params![
+                repo_id,
+                config.direction().as_str(),
+                authority,
+                config.remote_address(),
+                now_ms,
+            ],
+        )?;
+        if updated != 1 {
+            return Err(StoreError::InvalidInput("mirror not found".into()));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn get_mirror(&self, repo_id: &str) -> Result<Option<RepositoryMirror>, StoreError> {
+        let select = if self.schema_version()? >= AUTHORITY_SWITCH_SCHEMA_VERSION {
+            SELECT
+        } else {
+            SELECT_LEGACY
+        };
         Ok(self
             .conn
             .query_row(
-                &format!("{SELECT} WHERE repo_id = ?1"),
+                &format!("{select} WHERE repo_id = ?1"),
                 [repo_id],
                 read_mirror,
             )
             .optional()?)
     }
 
+    pub fn get_mirror_by_hosted_repo_id(
+        &self,
+        hosted_repo_id: &HostedRepoId,
+    ) -> Result<Option<RepositoryMirror>, StoreError> {
+        if self.schema_version()? < AUTHORITY_SWITCH_SCHEMA_VERSION {
+            return Ok(None);
+        }
+        Ok(self
+            .conn
+            .query_row(
+                &format!("{SELECT} WHERE hosted_repo_id = ?1"),
+                [&hosted_repo_id.0],
+                read_mirror,
+            )
+            .optional()?)
+    }
+
     pub fn list_mirrors(&self) -> Result<Vec<RepositoryMirror>, StoreError> {
-        let mut statement = self.conn.prepare(&format!("{SELECT} ORDER BY repo_id"))?;
+        let select = if self.schema_version()? >= AUTHORITY_SWITCH_SCHEMA_VERSION {
+            SELECT
+        } else {
+            SELECT_LEGACY
+        };
+        let mut statement = self.conn.prepare(&format!("{select} ORDER BY repo_id"))?;
         Ok(statement
             .query_map([], read_mirror)?
             .collect::<Result<Vec<_>, _>>()?)
@@ -225,6 +347,7 @@ fn read_mirror(row: &Row<'_>) -> rusqlite::Result<RepositoryMirror> {
     };
     Ok(RepositoryMirror {
         repo_id: row.get(0)?,
+        hosted_repo_id: row.get::<_, Option<String>>(11)?.map(HostedRepoId),
         config,
         local_path: row.get(3)?,
         retention_secs: u64::try_from(row.get::<_, i64>(4)?)

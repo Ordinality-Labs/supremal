@@ -2,6 +2,7 @@
 //!
 //! Role APIs speak in Supremal's own types without leaking backend details.
 
+pub mod authority_switch;
 mod automation;
 pub mod backup;
 pub mod budget;

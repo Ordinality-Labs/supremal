@@ -106,7 +106,7 @@ pub fn run(args: &[String]) -> ExitCode {
 fn run_git(args: &[String]) -> ExitCode {
     let Some(options) = git_options(args) else {
         eprintln!(
-            "Usage: sup serve --git --repos-dir PATH [--bind ADDR] [--tls-cert PATH --tls-key PATH] [--access-log PATH] [--token-file PATH] [--max-concurrent-per-user N] [--transfer-timeout-secs N] [--max-memory-mb N] [--json]"
+            "Usage: sup serve --git --repos-dir PATH [--store PATH] [--bind ADDR] [--tls-cert PATH --tls-key PATH] [--access-log PATH] [--token-file PATH] [--max-concurrent-per-user N] [--transfer-timeout-secs N] [--max-memory-mb N] [--json]"
         );
         return ExitCode::from(EXIT_USAGE);
     };
@@ -146,6 +146,7 @@ fn run_git(args: &[String]) -> ExitCode {
 struct GitOptions<'a> {
     bind: SocketAddr,
     root: &'a str,
+    store: Option<&'a str>,
     tls: Option<(&'a str, &'a str)>,
     access_log: Option<&'a str>,
     tokens: Option<&'a str>,
@@ -169,9 +170,14 @@ impl GitOptions<'_> {
             .map(jsonl_access_log)
             .transpose()?
             .unwrap_or_else(|| jsonl_access_writer(io::stderr()));
+        let store_db = self
+            .store
+            .map(PathBuf::from)
+            .or_else(SqliteStore::configured_path);
         GitHttpServer::bind(GitHttpConfig {
             bind: self.bind,
             repos_root: self.root.into(),
+            store_db,
             tls,
             limits: self.limits,
             tokens: Arc::new(tokens),
@@ -188,6 +194,7 @@ fn git_options(args: &[String]) -> Option<GitOptions<'_>> {
             "--git" | "--json" => "",
             "--bind"
             | "--repos-dir"
+            | "--store"
             | "--tls-cert"
             | "--tls-key"
             | "--access-log"
@@ -222,6 +229,7 @@ fn git_options(args: &[String]) -> Option<GitOptions<'_>> {
     Some(GitOptions {
         bind: value("--bind").unwrap_or("127.0.0.1:0").parse().ok()?,
         root: value("--repos-dir")?,
+        store: value("--store"),
         tls,
         access_log: value("--access-log"),
         tokens: value("--token-file"),

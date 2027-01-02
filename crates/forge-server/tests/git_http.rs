@@ -72,6 +72,7 @@ fn config(root: &Path, tokens: Value) -> GitHttpConfig {
     GitHttpConfig {
         bind: "127.0.0.1:0".parse().unwrap(),
         repos_root: root.to_owned(),
+        store_db: None,
         tls: None,
         limits: GitTransferLimits::default(),
         tokens: Arc::new(GitTokenStore::from_reader(tokens.to_string().as_bytes()).unwrap()),
@@ -714,4 +715,206 @@ fn loopback_security_guards_reject_cross_origin_rebinding_and_emit_defensive_hea
     let not_found = get(&server, "/not-a-git-route", auth);
     assert!(not_found.starts_with("HTTP/1.1 404 "));
     assert_defensive_headers(&not_found);
+}
+
+#[test]
+fn git_http_enforces_authority_switch_fencing_and_allows_reads_during_remote_and_frozen() {
+    use forge_core::authority_switch::{SwitchStep, WritableAuthority};
+    use forge_core::hosted_repo::{RepoLimits, RepoVisibility};
+    use forge_core::mirror::MirrorConfig;
+    use forge_store::SqliteStore;
+    use forge_store::hosted_repo::NewHostedRepo;
+
+    let temp = Temp::new();
+    let db_path = temp.0.join("supremal.db");
+    let mut store = SqliteStore::open(&db_path).unwrap();
+    let hosted = store
+        .create_hosted_repo(
+            "alice",
+            NewHostedRepo {
+                owner: "alice",
+                name: "app",
+                visibility: RepoVisibility::Private,
+                description: "http fencing test",
+            },
+            RepoLimits::default(),
+            100,
+        )
+        .unwrap();
+    let hosted_path = store.hosted_repo_path(&hosted.id).unwrap();
+    let canonical_path = hosted_path.canonicalize().unwrap();
+
+    // Seed an initial commit directly into the bare repo so read-only clones work.
+    let seed = temp.0.join("seed");
+    fs::create_dir(&seed).unwrap();
+    checked(git(&seed).args(["init", "-b", "main"]));
+    fs::write(seed.join("README.md"), "seed\n").unwrap();
+    checked(git(&seed).args(["add", "README.md"]));
+    checked(git(&seed).args(["commit", "-m", "initial"]));
+    checked(git(&seed).args(["push", canonical_path.to_str().unwrap(), "main"]));
+    checked(git(&canonical_path).args(["symbolic-ref", "HEAD", "refs/heads/main"]));
+
+    // Attach incoming mirror (starts SwitchState at Mirror / Remote / epoch 1).
+    store
+        .create_hosted_mirror(
+            "alice/app",
+            &hosted.id,
+            &MirrorConfig::Incoming {
+                source: "https://example.invalid/alice/app.git".into(),
+            },
+            canonical_path.to_str().unwrap(),
+            86_400,
+            100,
+        )
+        .unwrap();
+
+    // Also create a standalone incoming mirror under repos_root to verify standalone refusal.
+    let repos_root = temp.0.join("repos");
+    fs::create_dir(&repos_root).unwrap();
+    init(&repos_root, "sha1");
+    let standalone_path = repos_root.join("repo.git").canonicalize().unwrap();
+    store
+        .create_mirror(
+            "repo",
+            &MirrorConfig::Incoming {
+                source: "https://example.invalid/standalone.git".into(),
+            },
+            standalone_path.to_str().unwrap(),
+            86_400,
+            100,
+        )
+        .unwrap();
+
+    let writer_credential = format!("writer-cred-{}", std::process::id());
+    let standalone_credential = format!("standalone-cred-{}", std::process::id());
+    let tokens = json!([
+        token(
+            "t-hosted",
+            "alice",
+            "alice/app",
+            &writer_credential,
+            "write",
+            u64::MAX
+        ),
+        token(
+            "t-standalone",
+            "alice",
+            "repo",
+            &standalone_credential,
+            "write",
+            u64::MAX
+        ),
+    ]);
+    let mut cfg = config(&repos_root, tokens);
+    cfg.store_db = Some(db_path.clone());
+    let server = GitHttpServer::bind(cfg).unwrap();
+    let addr = server.local_addr();
+    let url = format!("http://{addr}/alice/app.git");
+    let auth = format!("Authorization: Bearer {writer_credential}\r\n");
+
+    // 1. Standalone incoming mirror rejects git-receive-pack advertisement with HTTP 403.
+    let standalone_auth = format!("Authorization: Bearer {standalone_credential}\r\n");
+    let standalone_resp = get(
+        &server,
+        "/repo.git/info/refs?service=git-receive-pack",
+        &standalone_auth,
+    );
+    assert!(
+        standalone_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "expected 403 for standalone incoming mirror, got:\n{standalone_resp}"
+    );
+
+    // 2. Hosted incoming mirror (Remote authority): receive-pack returns 403, read-only clone succeeds.
+    let remote_resp = get(
+        &server,
+        "/alice/app.git/info/refs?service=git-receive-pack",
+        &auth,
+    );
+    assert!(
+        remote_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "expected 403 during Remote authority, got:\n{remote_resp}"
+    );
+    let clone_dir = temp.0.join("clone");
+    checked(client(&temp.0, &writer_credential, "2", false).args([
+        "clone",
+        &url,
+        clone_dir.to_str().unwrap(),
+    ]));
+    fs::write(clone_dir.join("change.txt"), "one\n").unwrap();
+    checked(git(&clone_dir).args(["add", "change.txt"]));
+    checked(git(&clone_dir).args(["commit", "-m", "push-1"]));
+    let push_remote = client(&clone_dir, &writer_credential, "2", false)
+        .args(["push", "origin", "main"])
+        .output()
+        .unwrap();
+    assert!(!push_remote.status.success(), "push must fail while Remote");
+
+    // 3. FreezeSource (Frozen authority): receive-pack returns 403, read-only fetch still succeeds.
+    store
+        .advance_authority_switch(&hosted.id, SwitchStep::FreezeSource, false, false, 200)
+        .unwrap();
+    let frozen_resp = get(
+        &server,
+        "/alice/app.git/info/refs?service=git-receive-pack",
+        &auth,
+    );
+    assert!(
+        frozen_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "expected 403 during Frozen authority, got:\n{frozen_resp}"
+    );
+    checked(client(&clone_dir, &writer_credential, "2", false).args(["fetch", "origin"]));
+
+    // 4. FinalSyncAndCompare -> Switch (Supremal, epoch 3): stale epoch returns 403, valid push succeeds.
+    store
+        .advance_authority_switch(
+            &hosted.id,
+            SwitchStep::FinalSyncAndCompare,
+            true,
+            false,
+            300,
+        )
+        .unwrap();
+    let switched = store
+        .advance_authority_switch(&hosted.id, SwitchStep::Switch, true, true, 400)
+        .unwrap();
+    assert_eq!(switched.state.authority, WritableAuthority::Supremal);
+    assert_eq!(switched.state.epoch, 3);
+
+    let stale_req = format!(
+        "GET /alice/app.git/info/refs?service=git-receive-pack HTTP/1.1\r\nHost: {addr}\r\n{auth}X-Supremal-Fencing-Epoch: 2\r\n\r\n"
+    );
+    let stale_resp = String::from_utf8(exchange(&server, stale_req.as_bytes())).unwrap();
+    assert!(
+        stale_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "expected 403 for stale fencing epoch, got:\n{stale_resp}"
+    );
+
+    checked(client(&clone_dir, &writer_credential, "2", false).args(["push", "origin", "main"]));
+
+    // 5. Rollback to Remote (epoch 4): subsequent push is immediately rejected with HTTP 403.
+    let rolled = store
+        .rollback_authority_switch(&hosted.id, true, true, 500)
+        .unwrap();
+    assert_eq!(rolled.state.authority, WritableAuthority::Remote);
+    assert_eq!(rolled.state.epoch, 4);
+    let rollback_resp = get(
+        &server,
+        "/alice/app.git/info/refs?service=git-receive-pack",
+        &auth,
+    );
+    assert!(
+        rollback_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "expected 403 after rollback, got:\n{rollback_resp}"
+    );
+    fs::write(clone_dir.join("change2.txt"), "two\n").unwrap();
+    checked(git(&clone_dir).args(["add", "change2.txt"]));
+    checked(git(&clone_dir).args(["commit", "-m", "push-2"]));
+    let push_after_rollback = client(&clone_dir, &writer_credential, "2", false)
+        .args(["push", "origin", "main"])
+        .output()
+        .unwrap();
+    assert!(
+        !push_after_rollback.status.success(),
+        "push must fail immediately after rollback"
+    );
 }

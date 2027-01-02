@@ -9,8 +9,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = AUTHORITY_SWITCH_SCHEMA_VERSION;
 
+pub const AUTHORITY_SWITCH_SCHEMA_VERSION: u32 = 25;
 pub(crate) const CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
@@ -714,10 +715,47 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             tx.commit()
         }
         CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION => migrate_claim_targets(conn),
+        AUTHORITY_SWITCH_SCHEMA_VERSION => migrate_authority_switches(conn),
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
     }
+}
+
+fn migrate_authority_switches(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS repository_authority_switches (
+            hosted_repo_id TEXT PRIMARY KEY NOT NULL REFERENCES hosted_repos(id) ON DELETE CASCADE,
+            step TEXT NOT NULL CHECK (step IN ('mirror', 'freeze_source', 'final_sync_and_compare', 'switch', 'mirror_back', 'seal')),
+            authority TEXT NOT NULL CHECK (authority IN ('remote', 'frozen', 'supremal')),
+            epoch INTEGER NOT NULL CHECK (epoch >= 0),
+            sealed INTEGER NOT NULL CHECK (sealed IN (0, 1)),
+            refs_matched INTEGER NOT NULL CHECK (refs_matched IN (0, 1)),
+            human_approved INTEGER NOT NULL CHECK (human_approved IN (0, 1)),
+            updated_at_ms INTEGER NOT NULL
+        );",
+    )?;
+    let has_hosted_repo_id = {
+        let mut stmt = tx.prepare("PRAGMA table_info(repository_mirrors)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        cols.iter().any(|name| name == "hosted_repo_id")
+    };
+    if !has_hosted_repo_id {
+        tx.execute_batch(
+            "ALTER TABLE repository_mirrors
+                ADD COLUMN hosted_repo_id TEXT REFERENCES hosted_repos(id) ON DELETE SET NULL;",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS repository_mirrors_hosted_repo_id
+            ON repository_mirrors (hosted_repo_id) WHERE hosted_repo_id IS NOT NULL;
+         INSERT OR IGNORE INTO schema_migrations (version) VALUES (25);
+         PRAGMA user_version = 25;",
+    )?;
+    tx.commit()
 }
 
 fn migrate_claim_targets(conn: &mut Connection) -> rusqlite::Result<()> {
@@ -1358,6 +1396,88 @@ mod tests {
             .unwrap();
         assert_eq!(rows, vec![("inc-42".into(), 2), ("inc-99".into(), 1)]);
         drop(stmt);
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_five_adds_authority_switches_and_hosted_mirror_link() {
+        let db = crate::tests::temp_db("migration-authority-switches");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO repository_mirrors
+                (repo_id, direction, authority_kind, remote_address, local_path, retention_secs,
+                 state, lag_reason, created_at_ms, updated_at_ms)
+             VALUES
+                ('standalone-1', 'incoming', 'remote', 'https://example.invalid/s1.git', '/tmp/s1.git', 86400,
+                 'never_synced', 'never', 1, 1),
+                ('standalone-2', 'outgoing', 'local', 'https://example.invalid/s2.git', '/tmp/s2.git', 86400,
+                 'never_synced', 'never', 1, 1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut store = crate::SqliteStore::open_for_test(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db, CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION).exists());
+
+        // Existing standalone mirrors remain readable with hosted_repo_id = None.
+        let s1 = store.get_mirror("standalone-1").unwrap().unwrap();
+        assert_eq!(s1.hosted_repo_id, None);
+        let s2 = store.get_mirror("standalone-2").unwrap().unwrap();
+        assert_eq!(s2.hosted_repo_id, None);
+
+        // Hosted mirror links uniquely to hosted_repos(id) and persists SwitchState.
+        let hosted = store
+            .create_hosted_repo(
+                "alice",
+                crate::hosted_repo::NewHostedRepo {
+                    owner: "alice",
+                    name: "app",
+                    visibility: forge_core::hosted_repo::RepoVisibility::Private,
+                    description: "test",
+                },
+                forge_core::hosted_repo::RepoLimits::default(),
+                10,
+            )
+            .unwrap();
+        let hosted_path = store.hosted_repo_path(&hosted.id).unwrap();
+        store
+            .create_hosted_mirror(
+                "alice/app",
+                &hosted.id,
+                &forge_core::mirror::MirrorConfig::Incoming {
+                    source: "https://example.invalid/alice/app.git".into(),
+                },
+                hosted_path.to_str().unwrap(),
+                86_400,
+                20,
+            )
+            .unwrap();
+        let linked = store.get_mirror("alice/app").unwrap().unwrap();
+        assert_eq!(linked.hosted_repo_id, Some(hosted.id.clone()));
+        assert!(store.get_authority_switch(&hosted.id).unwrap().is_some());
+
+        // Duplicate hosted_repo_id link is rejected by unique index.
+        let dup = store.create_hosted_mirror(
+            "alice/app-dup",
+            &hosted.id,
+            &forge_core::mirror::MirrorConfig::Incoming {
+                source: "https://example.invalid/alice/app.git".into(),
+            },
+            "/tmp/other-path.git",
+            86_400,
+            30,
+        );
+        assert!(dup.is_err());
+
         drop(store);
         crate::tests::cleanup(&db);
     }

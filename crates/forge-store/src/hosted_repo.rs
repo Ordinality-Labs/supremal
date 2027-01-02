@@ -128,7 +128,7 @@ impl SqliteStore {
             ],
         )?;
         let initialized = (|| {
-            BareGitDataStore::open(&path)?;
+            BareGitDataStore::open_with_format(&path, Some("reftable"))?;
             let size = disk_size(&path)?;
             check_repo_size_limit(size, limits)?;
             Ok(size)
@@ -410,6 +410,41 @@ impl SqliteStore {
         Ok(size)
     }
 
+    /// Return the bare Git directory path for a hosted repository under
+    /// `<db_parent>/hosted-repos/<sha256(db_name)>/<id>.git`.
+    pub fn hosted_repo_path(&self, id: &HostedRepoId) -> std::result::Result<PathBuf, StoreError> {
+        repo_path(&self.hosted_root(), id)
+    }
+
+    /// Resolve an active or archived hosted repository by 32-hex ID or `owner/name`
+    /// (including redirects), without actor visibility filtering for operator tooling.
+    pub fn resolve_hosted_repo(&self, target: &str) -> Result<HostedRepo> {
+        if self.schema_version()? < crate::migrations::HOSTED_REPOS_SCHEMA_VERSION {
+            return Err(HostedRepoError::NotFound);
+        }
+        if valid_id(target) {
+            return self
+                .conn
+                .query_row(
+                    &format!(
+                        "SELECT {COLUMNS} FROM hosted_repos r WHERE id = ?1 AND state IN ('active', 'archived')"
+                    ),
+                    [target],
+                    read_repo,
+                )
+                .optional()?
+                .ok_or(HostedRepoError::NotFound);
+        }
+        let Some((owner, name)) = target.split_once('/') else {
+            return Err(HostedRepoError::NotFound);
+        };
+        validate_owner(owner)?;
+        validate_repo_name(name)?;
+        self.lookup_hosted_repo(owner, name)?
+            .map(|lookup| lookup.repo)
+            .ok_or(HostedRepoError::NotFound)
+    }
+
     fn lookup_hosted_repo(&self, owner: &str, name: &str) -> Result<Option<RepoLookup>> {
         if self.schema_version()? < crate::migrations::HOSTED_REPOS_SCHEMA_VERSION {
             return Ok(None);
@@ -488,10 +523,7 @@ impl SqliteStore {
     }
 
     fn hosted_root(&self) -> PathBuf {
-        let name = self.path().file_name().unwrap_or_default();
-        self.path()
-            .with_file_name("hosted-repos")
-            .join(crate::sha256_hex(name.as_encoded_bytes()))
+        hosted_root_for_db(self.path())
     }
 
     fn owns_hosted_root(&self) -> std::result::Result<bool, StoreError> {
@@ -614,6 +646,34 @@ fn now_ms() -> i64 {
 
 fn root_conflict() -> StoreError {
     StoreError::InvalidInput("hosted-repos directory is not managed by this database".into())
+}
+
+pub(crate) fn hosted_root_for_db(db_path: &Path) -> PathBuf {
+    let name = db_path.file_name().unwrap_or_default();
+    db_path
+        .with_file_name("hosted-repos")
+        .join(crate::sha256_hex(name.as_encoded_bytes()))
+}
+
+pub(crate) fn hosted_repo_id_from_path(db_path: &Path, git_dir: &Path) -> Option<HostedRepoId> {
+    let file_name = git_dir.file_name()?.to_str()?;
+    let id = file_name.strip_suffix(".git")?;
+    if !valid_id(id) {
+        return None;
+    }
+    let root = hosted_root_for_db(db_path);
+    let expected = root.join(file_name);
+    let matches = expected == git_dir
+        || std::path::absolute(&expected)
+            .ok()
+            .zip(std::path::absolute(git_dir).ok())
+            .is_some_and(|(a, b)| a == b)
+        || expected
+            .canonicalize()
+            .ok()
+            .zip(git_dir.canonicalize().ok())
+            .is_some_and(|(a, b)| a == b);
+    matches.then(|| HostedRepoId(id.to_owned()))
 }
 
 fn valid_id(id: &str) -> bool {

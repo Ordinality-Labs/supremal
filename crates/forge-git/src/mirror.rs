@@ -19,6 +19,9 @@ const PRE_RECEIVE: &[u8] = b"#!/bin/sh\n\
 source=$(git config --local --get supremal.mirrorSource)\n\
 printf 'Incoming mirror is read-only; push to the authoritative repository: %s\\n' \"$source\" >&2\n\
 exit 1\n";
+const PRE_RECEIVE_FROZEN: &[u8] = b"#!/bin/sh\n\
+printf 'Repository is frozen for authority switch; writes are temporarily disabled.\\n' >&2\n\
+exit 1\n";
 
 pub use forge_core::mirror::check_push_allowed as check_incoming_push;
 
@@ -137,11 +140,102 @@ pub fn protect_incoming(path: &Path, remote: &str) -> Result<(), MirrorError> {
             false,
         )?;
     }
+    checked(
+        Some(path),
+        &[
+            "config",
+            "--local",
+            "--replace-all",
+            "http.receivepack",
+            "false",
+        ],
+        false,
+    )?;
     install_push_refusal(path, remote)?;
     Ok(())
 }
 
+/// Freeze native and HTTP pushes while an authority switch is in the `Frozen` phase.
+pub fn protect_frozen(path: &Path) -> Result<(), MirrorError> {
+    ensure_bare(path)?;
+    checked(
+        Some(path),
+        &[
+            "config",
+            "--local",
+            "--replace-all",
+            "receive.hideRefs",
+            "refs/",
+        ],
+        false,
+    )?;
+    checked(
+        Some(path),
+        &[
+            "config",
+            "--local",
+            "--replace-all",
+            "http.receivepack",
+            "false",
+        ],
+        false,
+    )?;
+    install_hook(path, PRE_RECEIVE_FROZEN)?;
+    Ok(())
+}
+
+/// Remove incoming/frozen mirror write refusals when Supremal becomes authoritative.
+pub fn unprotect_for_supremal(path: &Path) -> Result<(), MirrorError> {
+    ensure_bare(path)?;
+    for key in [
+        "receive.hideRefs",
+        "core.hooksPath",
+        "supremal.mirrorSource",
+        "http.receivepack",
+    ] {
+        unset_config(path, key)?;
+    }
+    Ok(())
+}
+
+/// Compare local `refs/heads/` and `refs/tags/` against a remote repository.
+pub fn compare_refs_with_remote(path: &Path, remote: &str) -> Result<bool, MirrorError> {
+    let remote = resolve_remote(remote)?;
+    ensure_bare(path)?;
+    reject_same_repository(path, &remote)?;
+    let (remote_map, _) = remote_refs(path, &remote, &["refs/heads/", "refs/tags/"], false)?;
+    let local_map = local_refs(path, &["refs/heads/", "refs/tags/"])?;
+    Ok(differing_refs(&local_map, &remote_map).is_empty())
+}
+
+fn unset_config(path: &Path, key: &str) -> Result<(), MirrorError> {
+    let output = git(
+        Some(path),
+        &["config", "--local", "--unset-all", key],
+        false,
+    )?;
+    match output.status.code() {
+        Some(0 | 5) => Ok(()),
+        _ => Err(command_error("config", &output)),
+    }
+}
+
 fn install_push_refusal(path: &Path, remote: &str) -> Result<(), MirrorError> {
+    checked(
+        Some(path),
+        &[
+            "config",
+            "--local",
+            "--replace-all",
+            "supremal.mirrorSource",
+            remote,
+        ],
+        false,
+    )?;
+    install_hook(path, PRE_RECEIVE)
+}
+
+fn install_hook(path: &Path, script: &[u8]) -> Result<(), MirrorError> {
     let directory = path.join(HOOKS);
     match fs::create_dir(&directory) {
         Ok(()) => {}
@@ -156,11 +250,20 @@ fn install_push_refusal(path: &Path, remote: &str) -> Result<(), MirrorError> {
         .create_new(true)
         .open(&hook)
     {
-        Ok(mut file) => file.write_all(PRE_RECEIVE)?,
+        Ok(mut file) => file.write_all(script)?,
         Err(error)
             if error.kind() == std::io::ErrorKind::AlreadyExists
-                && hook.symlink_metadata()?.file_type().is_file()
-                && fs::read(&hook)? == PRE_RECEIVE => {}
+                && hook.symlink_metadata()?.file_type().is_file() =>
+        {
+            let existing = fs::read(&hook)?;
+            if existing != script {
+                if existing == PRE_RECEIVE || existing == PRE_RECEIVE_FROZEN {
+                    fs::write(&hook, script)?;
+                } else {
+                    return Err(error.into());
+                }
+            }
+        }
         Err(error) => return Err(error.into()),
     }
     #[cfg(unix)]
@@ -168,17 +271,6 @@ fn install_push_refusal(path: &Path, remote: &str) -> Result<(), MirrorError> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
     }
-    checked(
-        Some(path),
-        &[
-            "config",
-            "--local",
-            "--replace-all",
-            "supremal.mirrorSource",
-            remote,
-        ],
-        false,
-    )?;
     checked(
         Some(path),
         &[

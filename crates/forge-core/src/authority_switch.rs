@@ -4,12 +4,39 @@
 //! `Mirror` -> `FreezeSource` -> `FinalSyncAndCompare` -> `Switch` -> `MirrorBack` -> `Seal`.
 //! Until sealed, a switch can be rolled back while advancing the fencing epoch.
 
+use core::fmt;
+
 /// Which host may currently accept writes for the repository.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WritableAuthority {
     Remote,
     Frozen,
     Supremal,
+}
+
+impl WritableAuthority {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Remote => "remote",
+            Self::Frozen => "frozen",
+            Self::Supremal => "supremal",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "remote" => Some(Self::Remote),
+            "frozen" => Some(Self::Frozen),
+            "supremal" => Some(Self::Supremal),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for WritableAuthority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Ordered steps of switching authoritative hosting to Supremal.
@@ -33,6 +60,24 @@ impl SwitchStep {
             Self::MirrorBack => "mirror_back",
             Self::Seal => "seal",
         }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "mirror" => Some(Self::Mirror),
+            "freeze_source" => Some(Self::FreezeSource),
+            "final_sync_and_compare" => Some(Self::FinalSyncAndCompare),
+            "switch" => Some(Self::Switch),
+            "mirror_back" => Some(Self::MirrorBack),
+            "seal" => Some(Self::Seal),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for SwitchStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -114,6 +159,40 @@ pub enum SwitchError {
         requested: WritableAuthority,
         current: WritableAuthority,
     },
+}
+
+impl fmt::Display for SwitchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadySealed => f.write_str("authority switch is already sealed"),
+            Self::RefsNotMatched => {
+                f.write_str("repository refs are not matched between source and Supremal")
+            }
+            Self::ApprovalRequired => f.write_str("human approval is required for this transition"),
+            Self::InvalidStep { current, requested } => {
+                write!(
+                    f,
+                    "invalid authority switch transition from {current} to {requested}"
+                )
+            }
+            Self::RollbackNotAllowed { step } => {
+                write!(f, "rollback is not allowed from step {step}")
+            }
+            Self::StaleEpoch { presented, current } => {
+                write!(
+                    f,
+                    "stale fencing epoch {presented} (current epoch is {current})"
+                )
+            }
+            Self::RepositoryFrozen => f.write_str("repository is frozen for authority switch"),
+            Self::WrongAuthority { requested, current } => {
+                write!(
+                    f,
+                    "repository write authority is {current}, not {requested}"
+                )
+            }
+        }
+    }
 }
 
 /// Advance the switch state machine by one step, preserving at most one writable copy.

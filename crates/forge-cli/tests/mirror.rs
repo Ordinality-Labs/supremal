@@ -327,3 +327,275 @@ fn backup_restores_mirror_repositories_retention_and_outgoing_leases() {
     );
     assert_eq!(db.mirror_remote_refs("out").unwrap().len(), 1);
 }
+
+#[test]
+fn hosted_mirror_reuses_hosted_storage_and_runs_full_switch_lifecycle_and_rollback() {
+    let dir = Sandbox::new();
+    dir.git(&["init", "--bare", "-b", "main", "source.git"]);
+    dir.git(&["init", "-b", "main", "work"]);
+    dir.git(&[
+        "-C",
+        "work",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "seed",
+    ]);
+    dir.git(&["-C", "work", "push", "../source.git", "main"]);
+
+    // 1. Create hosted repo via `sup repo create`.
+    let repo_out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_DATA_DIR")
+        .args([
+            "repo",
+            "create",
+            "alice/app",
+            "--actor",
+            "alice",
+            "--store",
+            "mirror.db",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        repo_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repo_out.stderr)
+    );
+    let repo_json: Value = serde_json::from_slice(&repo_out.stdout).unwrap();
+    let hosted_id = repo_json["data"]["id"].as_str().unwrap().to_owned();
+
+    // 2. Attach incoming mirror to hosted repo; verify zero duplicate bare dirs under git/repository-mirrors.
+    let add = json(
+        dir.sup(&[
+            "add",
+            "--hosted-repo",
+            "alice/app",
+            "--direction",
+            "incoming",
+            "--remote",
+            "source.git",
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(add["hosted_repo_id"], hosted_id);
+    assert_eq!(add["direction"], "incoming");
+    assert_eq!(add["switch"]["step"], "mirror");
+    assert_eq!(add["switch"]["authority"], "remote");
+    assert_eq!(add["switch"]["epoch"], 1);
+    let mirror_path = PathBuf::from(add["path"].as_str().unwrap());
+    assert!(
+        mirror_path.to_string_lossy().contains("hosted-repos"),
+        "expected hosted-repos path, got {}",
+        mirror_path.display()
+    );
+    assert!(
+        mirror_path
+            .file_name()
+            .is_some_and(|name| name == format!("{hosted_id}.git").as_str()),
+        "expected <id>.git, got {}",
+        mirror_path.display()
+    );
+    assert!(
+        !dir.0.join("git/repository-mirrors").exists(),
+        "must not create duplicate bare directory under git/repository-mirrors"
+    );
+
+    // Push-check refuses while Remote.
+    let pc_remote = json(
+        dir.sup(&["push-check", "--repo", "alice/app", "--json"]),
+        false,
+    );
+    assert_eq!(pc_remote["allowed"], false);
+    assert_eq!(pc_remote["authority"], "remote");
+
+    // 3. FreezeSource -> Frozen, epoch 2, push-check refuses with frozen error.
+    let frozen = json(
+        dir.sup(&[
+            "switch",
+            "advance",
+            "--repo",
+            "alice/app",
+            "--step",
+            "freeze_source",
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(frozen["step"], "freeze_source");
+    assert_eq!(frozen["authority"], "frozen");
+    assert_eq!(frozen["epoch"], 2);
+    let pc_frozen = json(
+        dir.sup(&["push-check", "--repo", "alice/app", "--json"]),
+        false,
+    );
+    assert_eq!(pc_frozen["allowed"], false);
+    assert!(pc_frozen["reason"].as_str().unwrap().contains("frozen"));
+
+    // 4. FinalSyncAndCompare with --sync verifies refs match.
+    let synced = json(
+        dir.sup(&[
+            "switch",
+            "advance",
+            "--repo",
+            "alice/app",
+            "--step",
+            "final_sync_and_compare",
+            "--sync",
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(synced["step"], "final_sync_and_compare");
+    assert_eq!(synced["authority"], "frozen");
+    assert_eq!(synced["refs_matched"], true);
+
+    // 5. Switch with --approve promotes Supremal, flips mirror to outgoing, and allows pushes.
+    let switched = json(
+        dir.sup(&[
+            "switch",
+            "advance",
+            "--repo",
+            "alice/app",
+            "--step",
+            "switch",
+            "--approve",
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(switched["step"], "switch");
+    assert_eq!(switched["authority"], "supremal");
+    assert_eq!(switched["epoch"], 3);
+    let st_switched = json(dir.sup(&["status", "--repo", "alice/app", "--json"]), true);
+    assert_eq!(st_switched["direction"], "outgoing");
+    let pc_supremal = json(
+        dir.sup(&["push-check", "--repo", "alice/app", "--json"]),
+        true,
+    );
+    assert_eq!(pc_supremal["allowed"], true);
+
+    // 6. Unsealed rollback returns authority to Remote, increments epoch, and restores incoming mirror.
+    let rolled = json(
+        dir.sup(&[
+            "switch",
+            "rollback",
+            "--repo",
+            "alice/app",
+            "--writes-carried-back",
+            "--approve",
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(rolled["step"], "mirror");
+    assert_eq!(rolled["authority"], "remote");
+    assert_eq!(rolled["epoch"], 4);
+    let st_rolled = json(dir.sup(&["status", "--repo", "alice/app", "--json"]), true);
+    assert_eq!(st_rolled["direction"], "incoming");
+    let pc_rolled = json(
+        dir.sup(&["push-check", "--repo", "alice/app", "--json"]),
+        false,
+    );
+    assert_eq!(pc_rolled["allowed"], false);
+
+    // 7. Complete full cutover through MirrorBack -> Seal and verify rollback is blocked.
+    json(
+        dir.sup(&[
+            "switch",
+            "advance",
+            "--repo",
+            "alice/app",
+            "--step",
+            "freeze_source",
+            "--json",
+        ]),
+        true,
+    );
+    json(
+        dir.sup(&[
+            "switch",
+            "advance",
+            "--repo",
+            "alice/app",
+            "--step",
+            "final_sync_and_compare",
+            "--sync",
+            "--json",
+        ]),
+        true,
+    );
+    json(
+        dir.sup(&[
+            "switch",
+            "advance",
+            "--repo",
+            "alice/app",
+            "--step",
+            "switch",
+            "--approve",
+            "--json",
+        ]),
+        true,
+    );
+    json(
+        dir.sup(&[
+            "switch",
+            "advance",
+            "--repo",
+            "alice/app",
+            "--step",
+            "mirror_back",
+            "--json",
+        ]),
+        true,
+    );
+    let sealed = json(
+        dir.sup(&[
+            "switch",
+            "advance",
+            "--repo",
+            "alice/app",
+            "--step",
+            "seal",
+            "--approve",
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(sealed["step"], "seal");
+    assert_eq!(sealed["sealed"], true);
+    assert_eq!(sealed["authority"], "supremal");
+
+    let status_sealed = json(
+        dir.sup(&["switch", "status", "--repo", "alice/app", "--json"]),
+        true,
+    );
+    assert_eq!(status_sealed["sealed"], true);
+
+    let rollback_sealed = json(
+        dir.sup(&[
+            "switch",
+            "rollback",
+            "--repo",
+            "alice/app",
+            "--writes-carried-back",
+            "--approve",
+            "--json",
+        ]),
+        false,
+    );
+    assert!(
+        rollback_sealed["error"]
+            .as_str()
+            .unwrap()
+            .contains("sealed")
+    );
+}

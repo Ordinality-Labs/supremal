@@ -9,11 +9,13 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use forge_core::authority_switch::SwitchError;
 use forge_core::push::{
     PolicyDenial, Publication, PushAccess, PushPolicy, RefUpdate, Refs, publication, reconcile_refs,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+use crate::authority_switch::{AuthoritySwitchError, check_write_fencing_conn};
 use crate::git_data::{
     backend, check_id, checked, lock_repository, output_str, sync_dir, sync_file,
 };
@@ -26,6 +28,8 @@ pub struct PushRequest<'a> {
     pub pack: &'a [u8],
     /// All updates are atomic unless the caller opts out.
     pub atomic: bool,
+    /// Optional authority-switch fencing epoch presented by the caller.
+    pub fencing_epoch: Option<u64>,
 }
 
 impl<'a> PushRequest<'a> {
@@ -35,6 +39,7 @@ impl<'a> PushRequest<'a> {
             updates,
             pack,
             atomic: true,
+            fencing_epoch: None,
         }
     }
 }
@@ -56,6 +61,7 @@ pub struct PushReceipt {
 #[derive(Debug)]
 pub enum PushError {
     Unauthorized,
+    Authority(SwitchError),
     Policy(PolicyDenial),
     RefConflict(Vec<String>),
     Storage(StoreError),
@@ -67,6 +73,7 @@ impl fmt::Display for PushError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unauthorized => f.write_str("push is not authorized"),
+            Self::Authority(reason) => write!(f, "push rejected by write fence: {reason}"),
             Self::Policy(reason) => write!(f, "push denied by policy: {reason:?}"),
             Self::RefConflict(refs) => write!(f, "ref conflict: {}", refs.join(", ")),
             Self::Storage(error) => error.fmt(f),
@@ -79,6 +86,24 @@ impl fmt::Display for PushError {
 
 impl std::error::Error for PushError {}
 
+impl From<SwitchError> for PushError {
+    fn from(error: SwitchError) -> Self {
+        Self::Authority(error)
+    }
+}
+
+impl From<AuthoritySwitchError> for PushError {
+    fn from(error: AuthoritySwitchError) -> Self {
+        match error {
+            AuthoritySwitchError::Switch(err) => Self::Authority(err),
+            AuthoritySwitchError::Store(err) => Self::Storage(err),
+            AuthoritySwitchError::NotFound | AuthoritySwitchError::AlreadyExists => {
+                Self::Storage(StoreError::InvalidInput(error.to_string()))
+            }
+        }
+    }
+}
+
 impl From<PolicyDenial> for PushError {
     fn from(error: PolicyDenial) -> Self {
         Self::Policy(error)
@@ -88,6 +113,12 @@ impl From<PolicyDenial> for PushError {
 impl From<StoreError> for PushError {
     fn from(error: StoreError) -> Self {
         Self::Storage(error)
+    }
+}
+
+impl From<rusqlite::Error> for PushError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Storage(error.into())
     }
 }
 
@@ -128,6 +159,7 @@ pub struct PushRepository {
     name: String,
     git: BareGitDataStore,
     root: PathBuf,
+    db_path: PathBuf,
     db: Mutex<Connection>,
 }
 
@@ -153,11 +185,13 @@ impl PushRepository {
                 "empty repository identifier".into(),
             ));
         }
+        let db_path = std::path::absolute(database.as_ref())?;
         let repo = Self {
             name,
             git,
             root,
-            db: Mutex::new(SqliteStore::open_transactional(database.as_ref())?),
+            db: Mutex::new(SqliteStore::open_transactional(&db_path)?),
+            db_path,
         };
         repo.repair_from_git()?;
         Ok(repo)
@@ -191,6 +225,13 @@ impl PushRepository {
             .lock()
             .map_err(|_| backend("push database lock poisoned"))?;
         let refs = self.repair_locked(&mut db)?;
+        let observed_epoch = check_write_fencing_conn(
+            &db,
+            Some(&self.db_path),
+            Some(&self.name),
+            Some(&self.root),
+            request.fencing_epoch,
+        )?;
         validate_updates(request.updates)?;
 
         point(CreateQuarantine)?;
@@ -337,10 +378,13 @@ impl PushRepository {
             RefTransaction::spawn(isolated(&["update-ref", "--no-deref", "--stdin"]))?;
         let id = insert_intent(
             &mut db,
+            &self.db_path,
             &self.name,
+            &self.root,
             &access.actor,
             &updates,
             transaction.child.id(),
+            request.fencing_epoch.or(observed_epoch),
         )?;
         let mut installed = Vec::new();
         let mut commit_attempted = false;
@@ -764,14 +808,28 @@ fn write_updates(tx: &Transaction<'_>, id: i64, updates: &[RefUpdate]) -> rusqli
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Intent insertion atomically re-verifies write fencing with repository identity and epoch"
+)]
 fn insert_intent(
     db: &mut Connection,
+    db_path: &Path,
     repository: &str,
+    root: &Path,
     actor: &str,
     updates: &[RefUpdate],
     git_pid: u32,
-) -> Result<i64, StoreError> {
+    expected_epoch: Option<u64>,
+) -> Result<i64, PushError> {
     let tx = db.transaction()?;
+    check_write_fencing_conn(
+        &tx,
+        Some(db_path),
+        Some(repository),
+        Some(root),
+        expected_epoch,
+    )?;
     tx.execute(
         "INSERT INTO push_records (repository, actor, accepted, git_pid) VALUES (?1, ?2, 0, ?3)",
         (repository, actor, git_pid),
