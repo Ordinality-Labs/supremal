@@ -24,6 +24,11 @@ use crate::action::{
 };
 use crate::ci_evidence::{CommitObject, ReportedCheck, TestedCandidate};
 use crate::github::GhCliTransport;
+use crate::model::{
+    CheckAnnotation, CheckDiagnostics, MAX_CHECK_ANNOTATIONS, MAX_HYDRATED_FAILING_JOBS,
+    MAX_JOB_LOG_EXCERPT_BYTES, RateBudget, RequestPriority, is_failing_conclusion,
+    parse_check_annotations_json, read_bounded_log_stream, sanitize_job_log_excerpt,
+};
 
 /// Default GitHub Actions reporter identity (GitHub Actions App ID 15368).
 pub const GITHUB_ACTIONS_REPORTER: &str = "github-app:15368";
@@ -64,6 +69,7 @@ pub struct WorkflowJobSummary {
     pub labels: Vec<String>,
     pub started_at_ms: Option<i64>,
     pub completed_at_ms: Option<i64>,
+    pub diagnostics: Option<CheckDiagnostics>,
 }
 
 /// Transport abstraction for GitHub Actions dispatch, run monitoring, and cancellation.
@@ -138,6 +144,24 @@ pub trait GitHubActionsTransport {
         run_id: u64,
         dispatch: Dispatch<'_>,
     ) -> Result<(), TransportError>;
+
+    /// Fetch bounded check-run annotations (`GET repos/{repo}/check-runs/{check_run_id}/annotations?per_page=50`).
+    fn get_check_run_annotations(
+        &self,
+        repo: &str,
+        check_run_id: u64,
+    ) -> Result<Vec<CheckAnnotation>, TransportError> {
+        let _ = (repo, check_run_id);
+        Ok(Vec::new())
+    }
+
+    /// Fetch raw job logs (`GET repos/{repo}/actions/jobs/{job_id}/logs`).
+    ///
+    /// Returns `Ok(None)` when logs are unavailable or expired.
+    fn get_job_logs(&self, repo: &str, job_id: u64) -> Result<Option<String>, TransportError> {
+        let _ = (repo, job_id);
+        Ok(None)
+    }
 }
 
 /// Live GitHub Actions transport backed by `gh api` and a profile-scoped [`GhCliTransport`].
@@ -184,6 +208,38 @@ impl GhCliActionsTransport {
         }
         serde_json::from_slice(&output.stdout)
             .map_err(|err| TransportError::Failed(format!("invalid JSON from gh api: {err}")))
+    }
+
+    fn api_get_raw_text(&self, endpoint: &str) -> Result<String, TransportError> {
+        let mut command = self.transport.command(&[
+            "api",
+            "--hostname",
+            self.transport.account().instance(),
+            "--method",
+            "GET",
+            endpoint,
+        ])?;
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command
+            .spawn()
+            .map_err(|err| TransportError::Failed(format!("gh api GET failed: {err}")))?;
+        let stdout = match child.stdout.take() {
+            Some(pipe) => read_bounded_log_stream(pipe, 256 * 1024)
+                .map_err(|err| TransportError::Failed(format!("could not read gh log: {err}")))?,
+            None => String::new(),
+        };
+        let status = child
+            .wait()
+            .map_err(|err| TransportError::Failed(format!("could not wait for gh api: {err}")))?;
+        if !status.success() {
+            return Err(TransportError::Failed(format!(
+                "gh api GET {endpoint} exited with {status}"
+            )));
+        }
+        Ok(stdout)
     }
 
     fn api_post(
@@ -399,6 +455,29 @@ impl GitHubActionsTransport for GhCliActionsTransport {
         let _ = self.api_post(&endpoint, None, dispatch)?;
         Ok(())
     }
+
+    fn get_check_run_annotations(
+        &self,
+        repo: &str,
+        check_run_id: u64,
+    ) -> Result<Vec<CheckAnnotation>, TransportError> {
+        self.require_account(repo)?;
+        let value = self.api_get(&format!(
+            "repos/{repo}/check-runs/{check_run_id}/annotations?per_page={MAX_CHECK_ANNOTATIONS}"
+        ))?;
+        Ok(parse_check_annotations_json(&value))
+    }
+
+    fn get_job_logs(&self, repo: &str, job_id: u64) -> Result<Option<String>, TransportError> {
+        self.require_account(repo)?;
+        let raw = self.api_get_raw_text(&format!("repos/{repo}/actions/jobs/{job_id}/logs"))?;
+        let excerpt = sanitize_job_log_excerpt(&raw, MAX_JOB_LOG_EXCERPT_BYTES);
+        if excerpt.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(excerpt))
+        }
+    }
 }
 
 /// Request to dispatch a GitHub Actions workflow using its `runner` input.
@@ -503,11 +582,27 @@ impl From<StoreError> for DispatchError {
 pub struct GitHubActionsDispatcher<'a, T: GitHubActionsTransport> {
     store: &'a mut SqliteStore,
     transport: &'a T,
+    budget: Option<RateBudget>,
 }
 
 impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
     pub fn new(store: &'a mut SqliteStore, transport: &'a T) -> Self {
-        Self { store, transport }
+        Self {
+            store,
+            transport,
+            budget: None,
+        }
+    }
+
+    /// Attach a [`RateBudget`] to gate on-demand diagnostic hydration during `follow_run`.
+    pub fn with_budget(mut self, budget: RateBudget) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    /// Return the configured [`RateBudget`], if any.
+    pub fn budget(&self) -> Option<&RateBudget> {
+        self.budget.as_ref()
     }
 
     /// Dispatch a workflow run through [`ActionPipeline`], passing `inputs.runner`
@@ -872,7 +967,7 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             });
         }
 
-        let jobs = self.transport.list_run_jobs(&record.repository, run_id)?;
+        let mut jobs = self.transport.list_run_jobs(&record.repository, run_id)?;
         let (duration_secs, minutes_used) = compute_run_usage(&latest_run, &jobs);
 
         let observed_names: Vec<String> = jobs.iter().map(|j| j.name.clone()).collect();
@@ -894,7 +989,8 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
         };
 
         let mut bound_results = Vec::with_capacity(jobs.len());
-        for job in &jobs {
+        let mut hydrated_jobs = 0usize;
+        for job in &mut jobs {
             let candidate = TestedCandidate::resolve(
                 Some(&latest_run.head_sha),
                 Some(&policy.base_sha),
@@ -922,6 +1018,65 @@ impl<'a, T: GitHubActionsTransport> GitHubActionsDispatcher<'a, T> {
             });
             self.store.append_ci_result(scope, &result)?;
             bound_results.push(result);
+
+            if hydrated_jobs < MAX_HYDRATED_FAILING_JOBS
+                && is_failing_conclusion(job.conclusion.as_deref())
+            {
+                let mut annotations = Vec::new();
+                let mut log_excerpt = None;
+                let mut attempted = false;
+
+                let can_fetch_annotations = self
+                    .budget
+                    .as_mut()
+                    .is_none_or(|b| b.can_spend_for(1, RequestPriority::Background, now_ms));
+                if can_fetch_annotations {
+                    attempted = true;
+                    if let Some(ref mut b) = self.budget {
+                        b.record_rest_cost(1, now_ms);
+                    }
+                    if let Ok(mut fetched) = self
+                        .transport
+                        .get_check_run_annotations(&record.repository, job.id)
+                    {
+                        fetched.truncate(MAX_CHECK_ANNOTATIONS);
+                        annotations = fetched;
+                    }
+                }
+
+                let can_fetch_logs = attempted
+                    && self
+                        .budget
+                        .as_mut()
+                        .is_none_or(|b| b.can_spend_for(1, RequestPriority::Background, now_ms));
+                if can_fetch_logs {
+                    if let Some(ref mut b) = self.budget {
+                        b.record_rest_cost(1, now_ms);
+                    }
+                    if let Ok(Some(raw_log)) =
+                        self.transport.get_job_logs(&record.repository, job.id)
+                    {
+                        let sanitized =
+                            sanitize_job_log_excerpt(&raw_log, MAX_JOB_LOG_EXCERPT_BYTES);
+                        if !sanitized.trim().is_empty() {
+                            log_excerpt = Some(sanitized);
+                        }
+                    }
+                }
+
+                if attempted {
+                    hydrated_jobs += 1;
+                }
+
+                if !annotations.is_empty() || log_excerpt.is_some() {
+                    job.diagnostics = Some(CheckDiagnostics {
+                        summary: None,
+                        text: None,
+                        annotations,
+                        log_excerpt,
+                    });
+                }
+            }
         }
 
         record.status = if latest_run.is_cancelled() {
@@ -1343,6 +1498,7 @@ fn parse_workflow_job(value: &Value) -> Result<WorkflowJobSummary, TransportErro
         labels,
         started_at_ms,
         completed_at_ms,
+        diagnostics: None,
     })
 }
 

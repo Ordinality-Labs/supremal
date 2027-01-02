@@ -150,6 +150,8 @@ fn breaking_batches_show_linux_static_and_automation_skipped() {
                 conclusion: c["conclusion"].as_str().map(ToOwned::to_owned),
                 started_at: None,
                 completed_at: None,
+                external_id: None,
+                diagnostics: None,
             })
             .collect();
         let (_ran, failed, skipped, outcome) = classify_batch_jobs(&checks);
@@ -172,6 +174,8 @@ fn check_entry(name: &str, conclusion: Option<&str>) -> CheckEntry {
         conclusion: conclusion.map(ToOwned::to_owned),
         started_at: None,
         completed_at: None,
+        external_id: None,
+        diagnostics: None,
     }
 }
 
@@ -288,6 +292,8 @@ fn parses_batch_members_and_stack_and_preserves_unknown_dequeue_reasons() {
             conclusion: Some("NEUTRAL".to_owned()),
             started_at: Some("2026-12-30T01:00:00Z".to_owned()),
             completed_at: Some("2026-12-30T01:10:00Z".to_owned()),
+            external_id: None,
+            diagnostics: None,
         },
         Some(4631),
     )

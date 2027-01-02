@@ -31,6 +31,17 @@ pub const TRUNK_POLL_INTERVAL_MS: u64 = 30_000;
 /// Open changes and latest checks poll interval: 60 seconds.
 pub const OPEN_CHANGES_POLL_INTERVAL_MS: u64 = 60_000;
 
+/// Maximum bytes retained for a check run `summary` field (16 KiB).
+pub const MAX_CHECK_SUMMARY_BYTES: usize = 16 * 1024;
+/// Maximum bytes retained for a check run `text` field (16 KiB).
+pub const MAX_CHECK_TEXT_BYTES: usize = 16 * 1024;
+/// Maximum number of annotations retained per check run.
+pub const MAX_CHECK_ANNOTATIONS: usize = 50;
+/// Maximum bytes retained for a single job log excerpt (64 KiB).
+pub const MAX_JOB_LOG_EXCERPT_BYTES: usize = 64 * 1024;
+/// Maximum number of failing jobs hydrated per poll or workflow run.
+pub const MAX_HYDRATED_FAILING_JOBS: usize = 5;
+
 /// Priority tier for connector API requests, ordered from highest to lowest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestPriority {
@@ -591,6 +602,16 @@ impl RateBudget {
         self.last_remaining = Some(remaining);
     }
 
+    /// Account for a REST API call (such as on-demand diagnostic hydration)
+    /// against both the local hourly budget and the last observed remote quota.
+    pub fn record_rest_cost(&mut self, cost: u32, now_ms: i64) {
+        self.maybe_reset_window(now_ms);
+        self.spent = self.spent.saturating_add(cost);
+        if let Some(rem) = self.last_remaining {
+            self.last_remaining = Some(rem.saturating_sub(cost));
+        }
+    }
+
     /// Backoff multiplier applied as budget or GitHub remaining points drop.
     pub fn slowdown_factor(&self) -> u32 {
         let budget_pct = self
@@ -617,6 +638,433 @@ impl RateBudget {
     }
 }
 
+/// Structured check-run annotation returned by GitHub's REST annotations API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckAnnotation {
+    pub path: String,
+    pub start_line: Option<u64>,
+    pub level: Option<String>,
+    pub message: String,
+}
+
+/// Bounded structured failure diagnostics hydrated for a check run or Actions job.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckDiagnostics {
+    pub summary: Option<String>,
+    pub text: Option<String>,
+    pub annotations: Vec<CheckAnnotation>,
+    pub log_excerpt: Option<String>,
+}
+
+impl CheckDiagnostics {
+    /// Returns true if no diagnostic text or annotations are present.
+    pub fn is_empty(&self) -> bool {
+        self.summary.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.text.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.annotations.is_empty()
+            && self
+                .log_excerpt
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+    }
+
+    /// Deterministically render annotations, summary, text, and log excerpt
+    /// into plain multi-line text suitable for `parse_failure_signature` and
+    /// `extract_failing_files`.
+    pub fn format_diagnostic_text(&self) -> String {
+        let mut lines: Vec<String> = Vec::new();
+
+        for ann in &self.annotations {
+            let path = ann.path.trim();
+            let message = ann.message.trim();
+            if !path.is_empty() {
+                if let Some(line) = ann.start_line {
+                    lines.push(format!("{path}:{line}: {message}"));
+                    if !message.starts_with("ERROR: ") {
+                        lines.push(format!("ERROR: {path}: {message}"));
+                    }
+                } else if message.starts_with("ERROR: ") {
+                    lines.push(message.to_owned());
+                } else {
+                    lines.push(format!("ERROR: {path}: {message}"));
+                }
+            } else if !message.is_empty() {
+                lines.push(message.to_owned());
+            }
+        }
+
+        if let Some(summary) = self.summary.as_deref().map(str::trim)
+            && !summary.is_empty()
+        {
+            lines.push(summary.to_owned());
+        }
+
+        if let Some(text) = self.text.as_deref().map(str::trim)
+            && !text.is_empty()
+        {
+            lines.push(text.to_owned());
+        }
+
+        if let Some(log_excerpt) = self.log_excerpt.as_deref().map(str::trim)
+            && !log_excerpt.is_empty()
+        {
+            lines.push(log_excerpt.to_owned());
+        }
+
+        lines.join("\n")
+    }
+}
+
+/// Returns true if a check run or workflow job conclusion represents a failure
+/// eligible for on-demand diagnostic hydration.
+pub fn is_failing_conclusion(conclusion: Option<&str>) -> bool {
+    conclusion.is_some_and(|c| {
+        c.eq_ignore_ascii_case("FAILURE")
+            || c.eq_ignore_ascii_case("TIMED_OUT")
+            || c.eq_ignore_ascii_case("ACTION_REQUIRED")
+            || c.eq_ignore_ascii_case("STARTUP_FAILURE")
+    })
+}
+
+/// Truncate `value` to at most `max_bytes` from the start on a valid UTF-8 char boundary.
+pub fn truncate_utf8_prefix(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+
+/// Truncate `value` to at most `max_bytes` from the end on a valid UTF-8 char boundary.
+pub fn truncate_utf8_suffix(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut start = value.len() - max_bytes;
+    while start < value.len() && !value.is_char_boundary(start) {
+        start += 1;
+    }
+    value[start..].to_owned()
+}
+
+/// Strip ANSI CSI, OSC, and 2-byte escape sequences as well as carriage returns.
+pub fn strip_ansi_escapes(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                i += 1;
+            }
+            0x1b => {
+                i += 1;
+                if i >= bytes.len() {
+                    break;
+                }
+                match bytes[i] {
+                    b'[' => {
+                        // CSI sequence: ESC [ ... <final byte in 0x40..=0x7E>
+                        i += 1;
+                        while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                            i += 1;
+                        }
+                        if i < bytes.len() {
+                            i += 1;
+                        }
+                    }
+                    b']' => {
+                        // OSC sequence: ESC ] ... (BEL | ESC \)
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == 0x07 {
+                                i += 1;
+                                break;
+                            }
+                            if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                    0x40..=0x5F => {
+                        i += 1;
+                    }
+                    _ => {}
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Strip a leading GitHub Actions UTC timestamp (e.g. `2026-04-12T18:23:45.1234567Z `)
+/// and optional UTF-8 BOM from a log line.
+pub fn strip_github_actions_timestamp(line: &str) -> &str {
+    let line = line.strip_prefix('\u{feff}').unwrap_or(line);
+    let b = line.as_bytes();
+    // Minimum prefix: YYYY-MM-DDTHH:MM:SSZ (20 bytes)
+    if b.len() < 20 {
+        return line;
+    }
+    let digits = |range: std::ops::Range<usize>| b[range].iter().all(u8::is_ascii_digit);
+    if !(digits(0..4)
+        && b[4] == b'-'
+        && digits(5..7)
+        && b[7] == b'-'
+        && digits(8..10)
+        && (b[10] == b'T' || b[10] == b't')
+        && digits(11..13)
+        && b[13] == b':'
+        && digits(14..16)
+        && b[16] == b':'
+        && digits(17..19))
+    {
+        return line;
+    }
+    let mut pos = 19;
+    if pos < b.len() && b[pos] == b'.' {
+        pos += 1;
+        let frac_start = pos;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos == frac_start {
+            return line;
+        }
+    }
+    if pos >= b.len() || (b[pos] != b'Z' && b[pos] != b'z') {
+        return line;
+    }
+    pos += 1;
+    if pos < b.len() && (b[pos] == b' ' || b[pos] == b'\t') {
+        pos += 1;
+    }
+    &line[pos..]
+}
+
+fn is_diagnostic_error_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("ERROR:")
+        || trimmed.starts_with("error[")
+        || trimmed.starts_with("error:")
+        || trimmed.starts_with("FAILED:")
+        || trimmed.starts_with("FAIL [")
+        || trimmed.starts_with("FAIL:")
+        || trimmed.starts_with("##[error]")
+        || trimmed.starts_with("--> ")
+        || trimmed.starts_with("= note:")
+        || trimmed.starts_with("-D clippy::")
+        || trimmed.contains("clippy::")
+        || trimmed.starts_with("Traceback (")
+        || trimmed.starts_with("File \"")
+        || trimmed.starts_with("AssertionError")
+        || trimmed.contains("panicked at")
+}
+
+/// Sanitize a raw GitHub Actions job log by stripping ANSI escape sequences and
+/// leading UTC timestamps, then retaining the most relevant diagnostic lines
+/// (prioritizing error lines and the log tail) within `max_bytes` on valid UTF-8
+/// boundaries.
+pub fn sanitize_job_log_excerpt(raw: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 || raw.is_empty() {
+        return String::new();
+    }
+
+    let cleaned_lines: Vec<String> = raw
+        .lines()
+        .map(|line| {
+            let no_ansi = strip_ansi_escapes(line);
+            strip_github_actions_timestamp(&no_ansi).to_owned()
+        })
+        .collect();
+
+    let total_bytes: usize = cleaned_lines.iter().map(String::len).sum::<usize>()
+        + cleaned_lines.len().saturating_sub(1);
+    if total_bytes <= max_bytes {
+        return cleaned_lines.join("\n");
+    }
+
+    // Compute how many trailing lines fit in the full budget.
+    let full_tail_start = tail_start_index(&cleaned_lines, max_bytes);
+
+    // Check if there are diagnostic error lines before the full tail.
+    let mut prior_error_indices: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < full_tail_start {
+        if is_diagnostic_error_line(&cleaned_lines[i]) {
+            prior_error_indices.push(i);
+            // Keep up to 2 immediate continuation lines (e.g., `--> path` or `= note:`).
+            let mut extra = 1;
+            while extra <= 2 && i + extra < full_tail_start {
+                let next = cleaned_lines[i + extra].trim();
+                if next.is_empty() {
+                    break;
+                }
+                if !is_diagnostic_error_line(next) {
+                    prior_error_indices.push(i + extra);
+                } else {
+                    break;
+                }
+                extra += 1;
+            }
+        }
+        i += 1;
+    }
+
+    if prior_error_indices.is_empty() {
+        return build_tail_excerpt(&cleaned_lines, max_bytes);
+    }
+
+    // Reserve at least half of `max_bytes` for the log tail, and up to the
+    // remainder for earlier prioritized error lines.
+    let tail_budget = (max_bytes / 2).max(1);
+    let tail_excerpt = build_tail_excerpt(&cleaned_lines, tail_budget);
+    let tail_start = tail_start_index(&cleaned_lines, tail_budget);
+
+    let error_budget = max_bytes.saturating_sub(tail_excerpt.len() + 1);
+    let mut error_block = String::new();
+    for idx in prior_error_indices {
+        if idx >= tail_start {
+            break;
+        }
+        let line = &cleaned_lines[idx];
+        let needed = if error_block.is_empty() {
+            line.len()
+        } else {
+            line.len() + 1
+        };
+        if error_block.len() + needed <= error_budget {
+            if !error_block.is_empty() {
+                error_block.push('\n');
+            }
+            error_block.push_str(line);
+        } else if error_block.is_empty() && error_budget > 0 {
+            error_block.push_str(&truncate_utf8_prefix(line, error_budget));
+            break;
+        } else {
+            break;
+        }
+    }
+
+    if error_block.is_empty() {
+        return build_tail_excerpt(&cleaned_lines, max_bytes);
+    }
+    if tail_excerpt.is_empty() {
+        return truncate_utf8_prefix(&error_block, max_bytes);
+    }
+
+    let mut combined = String::with_capacity(error_block.len() + 1 + tail_excerpt.len());
+    combined.push_str(&error_block);
+    combined.push('\n');
+    combined.push_str(&tail_excerpt);
+    combined
+}
+
+fn tail_start_index(lines: &[String], max_bytes: usize) -> usize {
+    let mut used = 0usize;
+    let mut start = lines.len();
+    for idx in (0..lines.len()).rev() {
+        let line_len = lines[idx].len();
+        let added = if start == lines.len() {
+            line_len
+        } else {
+            line_len + 1
+        };
+        if used + added > max_bytes {
+            break;
+        }
+        used += added;
+        start = idx;
+    }
+    start
+}
+
+fn build_tail_excerpt(lines: &[String], max_bytes: usize) -> String {
+    if max_bytes == 0 || lines.is_empty() {
+        return String::new();
+    }
+    let start = tail_start_index(lines, max_bytes);
+    if start < lines.len() {
+        return lines[start..].join("\n");
+    }
+    // The single last line alone exceeds `max_bytes`; preserve its UTF-8 suffix.
+    truncate_utf8_suffix(lines.last().map_or("", String::as_str), max_bytes)
+}
+
+/// Parse GitHub REST check-run annotations JSON into bounded [`CheckAnnotation`] items.
+pub fn parse_check_annotations_json(value: &serde_json::Value) -> Vec<CheckAnnotation> {
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len().min(MAX_CHECK_ANNOTATIONS));
+    for item in items.iter().take(MAX_CHECK_ANNOTATIONS) {
+        let path = item
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let message = item
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let message = truncate_utf8_prefix(message, MAX_CHECK_TEXT_BYTES);
+        if path.is_empty() && message.is_empty() {
+            continue;
+        }
+        let start_line = item.get("start_line").and_then(serde_json::Value::as_u64);
+        let level = item
+            .get("annotation_level")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned);
+        out.push(CheckAnnotation {
+            path,
+            start_line,
+            level,
+            message,
+        });
+    }
+    out
+}
+
+/// Read a potentially large UTF-8/plain-text stream into a bounded buffer,
+/// keeping the trailing `max_buffer_bytes` so huge job logs never exhaust memory.
+pub(crate) fn read_bounded_log_stream(
+    mut reader: impl std::io::Read,
+    max_buffer_bytes: usize,
+) -> std::io::Result<String> {
+    let cap = max_buffer_bytes.max(MAX_JOB_LOG_EXCERPT_BYTES);
+    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() + n <= cap {
+            buf.extend_from_slice(&chunk[..n]);
+        } else if n >= cap {
+            buf.clear();
+            buf.extend_from_slice(&chunk[n - cap..n]);
+        } else {
+            let overflow = buf.len() + n - cap;
+            buf.drain(..overflow);
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// Raw-preserving check run or status context from GitHub.
 ///
 /// Unfamiliar `status` and `conclusion` strings are kept verbatim so future
@@ -629,6 +1077,8 @@ pub struct CheckEntry {
     pub conclusion: Option<String>,
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
+    pub external_id: Option<u64>,
+    pub diagnostics: Option<CheckDiagnostics>,
 }
 
 /// A single revision (commit) of a proposal. Replaced revisions are kept with

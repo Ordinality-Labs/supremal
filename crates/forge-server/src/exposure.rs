@@ -410,6 +410,8 @@ mod tests {
             conclusion: conclusion.map(str::to_owned),
             started_at: None,
             completed_at: None,
+            external_id: None,
+            diagnostics: None,
         }
     }
 

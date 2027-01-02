@@ -35,7 +35,8 @@ pub use forgejo::{
 };
 pub use github::{
     DEFAULT_GITHUB_HOST, GhCliAccountConfig, GhCliConfigTransport, GhCliTransport, GitHubConnector,
-    GitHubViewerIdentity, SCRUBBED_GH_ENV_VARS, stale_from_cache, with_offline_fallback,
+    GitHubDiagnosticFetcher, GitHubViewerIdentity, SCRUBBED_GH_ENV_VARS, stale_from_cache,
+    with_offline_fallback,
 };
 pub use gitlab::{
     CurlGitLabTransport, GitLabConnector, GitLabHttpResponse, GitLabHttpTransport,
@@ -48,10 +49,14 @@ pub use mergify::{
     parse_live_status_json, summarize_dequeue_reasons,
 };
 pub use model::{
-    CheckEntry, DEFAULT_BACKGROUND_REMOTE_FLOOR, DEFAULT_FOREGROUND_REMOTE_FLOOR,
-    DEFAULT_FOREGROUND_RESERVE_PCT, DEFAULT_HISTORY_FLOOR_PCT, DEFAULT_HOURLY_BUDGET, FetchOutcome,
-    GraphQlTransport, OPEN_CHANGES_POLL_INTERVAL_MS, ProposalRecord, REMOTE_LOW_THRESHOLD,
+    CheckAnnotation, CheckDiagnostics, CheckEntry, DEFAULT_BACKGROUND_REMOTE_FLOOR,
+    DEFAULT_FOREGROUND_REMOTE_FLOOR, DEFAULT_FOREGROUND_RESERVE_PCT, DEFAULT_HISTORY_FLOOR_PCT,
+    DEFAULT_HOURLY_BUDGET, FetchOutcome, GraphQlTransport, MAX_CHECK_ANNOTATIONS,
+    MAX_CHECK_SUMMARY_BYTES, MAX_CHECK_TEXT_BYTES, MAX_HYDRATED_FAILING_JOBS,
+    MAX_JOB_LOG_EXCERPT_BYTES, OPEN_CHANGES_POLL_INTERVAL_MS, ProposalRecord, REMOTE_LOW_THRESHOLD,
     RateBudget, RateBudgetKey, RateBudgetState, RateBudgetStore, RateLimitSnapshot,
     RequestPriority, RevisionRecord, TRUNK_POLL_INTERVAL_MS, TransportError, TrunkTip,
-    merge_revisions, parse_rfc3339_ms,
+    is_failing_conclusion, merge_revisions, parse_check_annotations_json, parse_rfc3339_ms,
+    sanitize_job_log_excerpt, strip_ansi_escapes, strip_github_actions_timestamp,
+    truncate_utf8_prefix, truncate_utf8_suffix,
 };

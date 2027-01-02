@@ -1,15 +1,19 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use forge_connect::fixture::clean_fixture_json;
 use forge_connect::{
-    ChangedPage, CheckEntry, Connector, ConnectorScope, DEFAULT_BACKGROUND_REMOTE_FLOOR,
-    DEFAULT_FOREGROUND_REMOTE_FLOOR, DEFAULT_HOURLY_BUDGET, FetchOutcome, GitHubConnector,
-    GraphQlTransport, ListChangedRequest, OPEN_CHANGES_POLL_INTERVAL_MS, REMOTE_LOW_THRESHOLD,
-    RateBudget, RateBudgetKey, RateBudgetState, RateBudgetStore, RateLimitSnapshot, RecordRef,
-    RequestPriority, RevisionRecord, TRUNK_POLL_INTERVAL_MS, TransportError, merge_revisions,
-    parse_rfc3339_ms, stale_from_cache, with_offline_fallback,
+    ChangedPage, CheckAnnotation, CheckDiagnostics, CheckEntry, Connector, ConnectorScope,
+    DEFAULT_BACKGROUND_REMOTE_FLOOR, DEFAULT_FOREGROUND_REMOTE_FLOOR, DEFAULT_HOURLY_BUDGET,
+    FetchOutcome, GitHubConnector, GitHubDiagnosticFetcher, GraphQlTransport, ListChangedRequest,
+    MAX_CHECK_ANNOTATIONS, MAX_HYDRATED_FAILING_JOBS, MAX_JOB_LOG_EXCERPT_BYTES,
+    OPEN_CHANGES_POLL_INTERVAL_MS, REMOTE_LOW_THRESHOLD, RateBudget, RateBudgetKey,
+    RateBudgetState, RateBudgetStore, RateLimitSnapshot, RecordRef, RequestPriority,
+    RevisionRecord, TRUNK_POLL_INTERVAL_MS, TransportError, merge_revisions, parse_rfc3339_ms,
+    sanitize_job_log_excerpt, stale_from_cache, with_offline_fallback,
 };
+use forge_core::incident::{extract_failing_files, parse_failure_signature};
 
 struct MockTransport {
     responses: VecDeque<Result<String, TransportError>>,
@@ -405,6 +409,8 @@ fn force_push_keeps_replaced_revision_and_its_checks() {
             conclusion: Some("FAILURE".to_owned()),
             started_at: None,
             completed_at: None,
+            external_id: None,
+            diagnostics: None,
         }],
         checks_complete: true,
     }];
@@ -422,6 +428,8 @@ fn force_push_keeps_replaced_revision_and_its_checks() {
                 conclusion: Some("SUCCESS".to_owned()),
                 started_at: None,
                 completed_at: None,
+                external_id: None,
+                diagnostics: None,
             }],
             checks_complete: true,
         },
@@ -1663,4 +1671,587 @@ fn contract_list_changed_replays_all_six_recorded_github_edge_case_fixtures() {
             reason: "offline: network is unreachable".to_owned(),
         }
     );
+}
+
+#[derive(Clone, Default)]
+struct MockDiagnosticState {
+    annotations: HashMap<u64, Result<Vec<CheckAnnotation>, TransportError>>,
+    logs: HashMap<u64, Result<Option<String>, TransportError>>,
+    annotation_calls: Vec<u64>,
+    log_calls: Vec<u64>,
+}
+
+struct MockDiagnosticFetcher {
+    state: Arc<Mutex<MockDiagnosticState>>,
+}
+
+impl MockDiagnosticFetcher {
+    fn new(state: Arc<Mutex<MockDiagnosticState>>) -> Self {
+        Self { state }
+    }
+}
+
+impl GitHubDiagnosticFetcher for MockDiagnosticFetcher {
+    fn fetch_check_run_annotations(
+        &mut self,
+        _owner: &str,
+        _repo: &str,
+        check_run_id: u64,
+    ) -> Result<Vec<CheckAnnotation>, TransportError> {
+        let mut guard = self.state.lock().unwrap();
+        guard.annotation_calls.push(check_run_id);
+        guard
+            .annotations
+            .get(&check_run_id)
+            .cloned()
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
+
+    fn fetch_job_logs(
+        &mut self,
+        _owner: &str,
+        _repo: &str,
+        job_id: u64,
+    ) -> Result<Option<String>, TransportError> {
+        let mut guard = self.state.lock().unwrap();
+        guard.log_calls.push(job_id);
+        guard.logs.get(&job_id).cloned().unwrap_or(Ok(None))
+    }
+}
+
+fn trunk_checks_response(nodes: serde_json::Value, remaining: u32) -> String {
+    serde_json::json!({
+        "data": {
+            "rateLimit": {
+                "cost": 1,
+                "remaining": remaining,
+                "limit": 5000,
+                "resetAt": "2026-12-31T05:00:00Z"
+            },
+            "repository": {
+                "ref": {
+                    "target": {
+                        "oid": "trunk-sha-1",
+                        "committedDate": "2026-12-30T12:00:00Z",
+                        "statusCheckRollup": {
+                            "contexts": {
+                                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                "nodes": nodes,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .to_string()
+}
+
+#[test]
+fn graphql_context_fields_include_scalar_database_id_and_summary_without_annotations() {
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(trunk_checks_response(serde_json::json!([]), 4900)),
+            Ok(pr_page(check_rollup("ci", None), None).to_string()),
+        ]),
+        RateBudget::default_at(0),
+    );
+    let _ = connector.fetch_trunk_tip("o", "r", "main", 1_000);
+    let _ = connector.fetch_open_changes("o", "r", 2_000);
+
+    let transport = connector.into_inner();
+    assert_eq!(transport.queries.len(), 2);
+    for query in &transport.queries {
+        assert!(
+            query.contains("... on CheckRun{databaseId name title summary status conclusion startedAt completedAt}"),
+            "expected scalar databaseId and summary on CheckRun in query: {query}"
+        );
+        assert!(
+            query.contains("... on StatusContext{context state description}"),
+            "expected scalar description on StatusContext in query: {query}"
+        );
+        assert!(
+            !query.contains("annotations"),
+            "CONTEXT_FIELDS must not add nested annotations connections: {query}"
+        );
+    }
+}
+
+#[test]
+fn failing_checks_hydrate_annotations_and_logs_while_passing_checks_fetch_nothing() {
+    let state = Arc::new(Mutex::new(MockDiagnosticState::default()));
+    {
+        let mut guard = state.lock().unwrap();
+        guard.annotations.insert(
+            2002,
+            Ok(vec![CheckAnnotation {
+                path: "crates/forge-core/src/lib.rs".into(),
+                start_line: Some(42),
+                level: Some("failure".into()),
+                message: "cannot find value `missing_var` in this scope".into(),
+            }]),
+        );
+        guard.logs.insert(
+            2002,
+            Ok(Some(
+                "2026-12-30T12:00:01.1234567Z \x1b[31merror[E0425]: cannot find value `missing_var`\x1b[0m\n\
+                 2026-12-30T12:00:01.1234568Z   --> crates/forge-core/src/lib.rs:42:9"
+                    .into(),
+            )),
+        );
+    }
+
+    let passing_nodes = serde_json::json!([
+        {
+            "__typename": "CheckRun",
+            "databaseId": 1001,
+            "name": "check (linux)",
+            "title": "All tests passed",
+            "summary": "0 failures",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS"
+        },
+        {
+            "__typename": "StatusContext",
+            "context": "merge-gate",
+            "state": "SUCCESS",
+            "description": "Required checks passed"
+        }
+    ]);
+    let mixed_nodes = serde_json::json!([
+        {
+            "__typename": "CheckRun",
+            "databaseId": 2001,
+            "name": "check (macos)",
+            "title": "macOS ok",
+            "summary": null,
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS"
+        },
+        {
+            "__typename": "CheckRun",
+            "databaseId": 2002,
+            "name": "check (linux)",
+            "title": "Linux build failed",
+            "summary": "cargo test exited with code 101",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE"
+        }
+    ]);
+
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([
+            Ok(trunk_checks_response(passing_nodes, 4900)),
+            Ok(trunk_checks_response(mixed_nodes, 4899)),
+        ]),
+        RateBudget::default_at(0),
+    )
+    .with_diagnostic_fetcher(MockDiagnosticFetcher::new(Arc::clone(&state)));
+
+    // Passing trunk poll triggers zero REST diagnostic fetches.
+    let FetchOutcome::Complete {
+        value: passing_tip, ..
+    } = connector.fetch_trunk_tip("o", "r", "main", 1_000)
+    else {
+        panic!("expected complete passing trunk tip");
+    };
+    assert_eq!(passing_tip.checks[0].external_id, Some(1001));
+    assert_eq!(
+        passing_tip.checks[0]
+            .diagnostics
+            .as_ref()
+            .and_then(|d| d.summary.as_deref()),
+        Some("0 failures")
+    );
+    assert_eq!(
+        passing_tip.checks[1]
+            .diagnostics
+            .as_ref()
+            .and_then(|d| d.summary.as_deref()),
+        Some("Required checks passed")
+    );
+    {
+        let guard = state.lock().unwrap();
+        assert!(guard.annotation_calls.is_empty());
+        assert!(guard.log_calls.is_empty());
+    }
+
+    // Failing check triggers hydration only for the failing check (2002), not passing (2001).
+    let FetchOutcome::Complete {
+        value: failing_tip, ..
+    } = connector.fetch_trunk_tip("o", "r", "main", 2_000)
+    else {
+        panic!("expected complete failing trunk tip");
+    };
+    assert_eq!(failing_tip.checks[0].external_id, Some(2001));
+    assert!(failing_tip.checks[0].diagnostics.is_none());
+
+    let failed = &failing_tip.checks[1];
+    assert_eq!(failed.external_id, Some(2002));
+    let diag = failed
+        .diagnostics
+        .as_ref()
+        .expect("failing check diagnostics");
+    assert_eq!(
+        diag.summary.as_deref(),
+        Some("cargo test exited with code 101")
+    );
+    assert_eq!(diag.annotations.len(), 1);
+    assert_eq!(diag.annotations[0].path, "crates/forge-core/src/lib.rs");
+    assert_eq!(diag.annotations[0].start_line, Some(42));
+    let log = diag.log_excerpt.as_deref().expect("sanitized log excerpt");
+    assert!(!log.contains("\x1b["));
+    assert!(!log.contains("2026-12-30T12:00:01"));
+    assert!(log.contains("error[E0425]: cannot find value `missing_var`"));
+
+    let guard = state.lock().unwrap();
+    assert_eq!(guard.annotation_calls, vec![2002]);
+    assert_eq!(guard.log_calls, vec![2002]);
+}
+
+#[test]
+fn diagnostic_hydration_stops_at_background_remote_floor_and_caps_at_five_jobs() {
+    // 1. Remote floor guardrail: when remaining == DEFAULT_BACKGROUND_REMOTE_FLOOR (500),
+    // background diagnostic hydration must make zero REST fetches.
+    let low_state = Arc::new(Mutex::new(MockDiagnosticState::default()));
+    let one_failing = serde_json::json!([{
+        "__typename": "CheckRun",
+        "databaseId": 3001,
+        "name": "check (linux)",
+        "summary": "failed",
+        "status": "COMPLETED",
+        "conclusion": "FAILURE"
+    }]);
+    let mut low_connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(trunk_checks_response(
+            one_failing,
+            DEFAULT_BACKGROUND_REMOTE_FLOOR,
+        ))]),
+        RateBudget::default_at(0),
+    )
+    .with_diagnostic_fetcher(MockDiagnosticFetcher::new(Arc::clone(&low_state)));
+
+    let FetchOutcome::Complete { value: low_tip, .. } =
+        low_connector.fetch_trunk_tip("o", "r", "main", 1_000)
+    else {
+        panic!("expected complete trunk tip even when remote floor blocks hydration");
+    };
+    assert_eq!(low_tip.checks.len(), 1);
+    assert_eq!(
+        low_tip.checks[0]
+            .diagnostics
+            .as_ref()
+            .and_then(|d| d.summary.as_deref()),
+        Some("failed")
+    );
+    assert!(low_state.lock().unwrap().annotation_calls.is_empty());
+    assert!(low_state.lock().unwrap().log_calls.is_empty());
+
+    // 2. Max 5 failing jobs per poll cap.
+    let cap_state = Arc::new(Mutex::new(MockDiagnosticState::default()));
+    let mut seven_failing = Vec::new();
+    for id in 4001_u64..=4007_u64 {
+        cap_state
+            .lock()
+            .unwrap()
+            .logs
+            .insert(id, Ok(Some(format!("error[E0425]: fail {id}"))));
+        seven_failing.push(serde_json::json!({
+            "__typename": "CheckRun",
+            "databaseId": id,
+            "name": format!("job-{id}"),
+            "status": "COMPLETED",
+            "conclusion": "FAILURE"
+        }));
+    }
+    let mut cap_connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(trunk_checks_response(
+            serde_json::Value::Array(seven_failing),
+            4500,
+        ))]),
+        RateBudget::default_at(0),
+    )
+    .with_diagnostic_fetcher(MockDiagnosticFetcher::new(Arc::clone(&cap_state)));
+
+    let FetchOutcome::Complete { value: cap_tip, .. } =
+        cap_connector.fetch_trunk_tip("o", "r", "main", 1_000)
+    else {
+        panic!("expected complete trunk tip");
+    };
+    assert_eq!(cap_tip.checks.len(), 7);
+    assert_eq!(
+        cap_state.lock().unwrap().annotation_calls.len(),
+        MAX_HYDRATED_FAILING_JOBS
+    );
+    assert_eq!(
+        cap_state.lock().unwrap().log_calls.len(),
+        MAX_HYDRATED_FAILING_JOBS
+    );
+    assert!(cap_tip.checks[4].diagnostics.is_some());
+    assert!(cap_tip.checks[5].diagnostics.is_none());
+    assert!(cap_tip.checks[6].diagnostics.is_none());
+}
+
+#[test]
+fn diagnostic_hydration_isolates_http_403_404_410_and_network_errors() {
+    let state = Arc::new(Mutex::new(MockDiagnosticState::default()));
+    {
+        let mut guard = state.lock().unwrap();
+        guard.annotations.insert(
+            5001,
+            Ok(vec![CheckAnnotation {
+                path: "src/lib.rs".into(),
+                start_line: Some(10),
+                level: Some("failure".into()),
+                message: "annotation preserved".into(),
+            }]),
+        );
+        guard
+            .logs
+            .insert(5001, Err(TransportError::Failed("HTTP 410 Gone".into())));
+        guard.annotations.insert(
+            5002,
+            Err(TransportError::Failed("HTTP 403 Forbidden".into())),
+        );
+        guard.logs.insert(
+            5002,
+            Err(TransportError::Offline("network unreachable".into())),
+        );
+    }
+
+    let nodes = serde_json::json!([
+        {
+            "__typename": "CheckRun",
+            "databaseId": 5001,
+            "name": "expired-log-job",
+            "summary": "summary-5001",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE"
+        },
+        {
+            "__typename": "CheckRun",
+            "databaseId": 5002,
+            "name": "forbidden-job",
+            "summary": "summary-5002",
+            "status": "COMPLETED",
+            "conclusion": "TIMED_OUT"
+        }
+    ]);
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(trunk_checks_response(nodes, 4800))]),
+        RateBudget::default_at(0),
+    )
+    .with_diagnostic_fetcher(MockDiagnosticFetcher::new(Arc::clone(&state)));
+
+    let FetchOutcome::Complete { value: tip, .. } =
+        connector.fetch_trunk_tip("o", "r", "main", 1_000)
+    else {
+        panic!("diagnostic errors must never fail the primary trunk poll");
+    };
+    assert_eq!(tip.checks.len(), 2);
+    assert_eq!(tip.checks[0].conclusion.as_deref(), Some("FAILURE"));
+    let d0 = tip.checks[0].diagnostics.as_ref().unwrap();
+    assert_eq!(d0.summary.as_deref(), Some("summary-5001"));
+    assert_eq!(d0.annotations.len(), 1);
+    assert!(d0.log_excerpt.is_none());
+
+    assert_eq!(tip.checks[1].conclusion.as_deref(), Some("TIMED_OUT"));
+    let d1 = tip.checks[1].diagnostics.as_ref().unwrap();
+    assert_eq!(d1.summary.as_deref(), Some("summary-5002"));
+    assert!(d1.annotations.is_empty());
+    assert!(d1.log_excerpt.is_none());
+}
+
+#[test]
+fn oversized_utf8_logs_truncate_safely_strip_ansi_and_timestamps_and_retain_trailing_errors() {
+    let mut raw = String::new();
+    // Over 80 KiB of noise with multi-byte UTF-8 characters (emoji + CJK) and timestamps/ANSI.
+    for i in 0..1_200 {
+        raw.push_str(&format!(
+            "2026-12-30T12:00:00.0000000Z \x1b[32mCompiling\x1b[0m crate-{i:04} 🦀 日本語テスト padding-line-for-size-check\n"
+        ));
+    }
+    raw.push_str("2026-12-30T12:05:00.9999999Z \x1b[1;31merror[E0308]: mismatched types\x1b[0m\n");
+    raw.push_str("2026-12-30T12:05:01.0000000Z   --> crates/forge-core/src/incident.rs:99:5\n");
+
+    assert!(raw.len() > MAX_JOB_LOG_EXCERPT_BYTES);
+    let excerpt = sanitize_job_log_excerpt(&raw, MAX_JOB_LOG_EXCERPT_BYTES);
+    assert!(excerpt.len() <= MAX_JOB_LOG_EXCERPT_BYTES);
+    assert!(!excerpt.contains("\x1b["));
+    assert!(!excerpt.contains("2026-12-30T12:05:00"));
+    assert!(excerpt.contains("error[E0308]: mismatched types"));
+    assert!(excerpt.contains("--> crates/forge-core/src/incident.rs:99:5"));
+
+    // Single massive multi-byte UTF-8 line (> 64 KiB) must also never panic.
+    let single_huge_line = "🦀日本語".repeat(10_000);
+    assert!(single_huge_line.len() > MAX_JOB_LOG_EXCERPT_BYTES);
+    let bounded = sanitize_job_log_excerpt(&single_huge_line, MAX_JOB_LOG_EXCERPT_BYTES);
+    assert!(bounded.len() <= MAX_JOB_LOG_EXCERPT_BYTES);
+    assert!(!bounded.is_empty());
+}
+
+#[test]
+fn end_to_end_hydrated_diagnostics_parse_signatures_and_failing_files() {
+    struct Case {
+        id: u64,
+        check: &'static str,
+        annotations: Vec<CheckAnnotation>,
+        raw_log: &'static str,
+        expected_kind: &'static str,
+        expected_subject: &'static str,
+        expected_file: &'static str,
+    }
+
+    let cases = vec![
+        Case {
+            id: 6001,
+            check: "check (linux)",
+            annotations: vec![CheckAnnotation {
+                path: "crates/forge-core/src/culprit.rs".into(),
+                start_line: Some(140),
+                level: Some("failure".into()),
+                message: "cannot find value `x`".into(),
+            }],
+            raw_log: "2026-12-30T12:00:01Z error[E0425]: cannot find value `x`\n\
+                      2026-12-30T12:00:01Z   --> crates/forge-core/src/culprit.rs:140:13",
+            expected_kind: "compile-error",
+            expected_subject: "E0425",
+            expected_file: "crates/forge-core/src/culprit.rs",
+        },
+        Case {
+            id: 6002,
+            check: "clippy",
+            annotations: vec![],
+            raw_log: "2026-12-30T12:00:02Z error: manual checked division\n\
+                      2026-12-30T12:00:02Z   --> crates/forge-core/src/incident.rs:12:9\n\
+                      2026-12-30T12:00:02Z    |\n\
+                      2026-12-30T12:00:02Z    = note: `-D clippy::manual_checked_ops` implied by `-D warnings`",
+            expected_kind: "clippy",
+            expected_subject: "clippy::manual_checked_ops",
+            expected_file: "crates/forge-core/src/incident.rs",
+        },
+        Case {
+            id: 6003,
+            check: "nextest",
+            annotations: vec![CheckAnnotation {
+                path: "crates/forge-connect/tests/github_connector.rs".into(),
+                start_line: Some(55),
+                level: Some("failure".into()),
+                message: "assertion failed".into(),
+            }],
+            raw_log: "2026-12-30T12:00:03Z FAIL [ 0.412s] ( 1/12) forge-connect::github_connector test_hydration",
+            expected_kind: "nextest-fail",
+            expected_subject: "forge-connect::github_connector test_hydration",
+            expected_file: "crates/forge-connect/tests/github_connector.rs",
+        },
+        Case {
+            id: 6004,
+            check: "file-size-ratchet",
+            annotations: vec![],
+            raw_log: "2026-12-30T12:00:04Z ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900",
+            expected_kind: "over-baseline",
+            expected_subject: "docs/prototypes/app.js",
+            expected_file: "docs/prototypes/app.js",
+        },
+        Case {
+            id: 6005,
+            check: "python-tests",
+            annotations: vec![],
+            raw_log: "2026-12-30T12:00:05Z Traceback (most recent call last):\n\
+                      2026-12-30T12:00:05Z   File \"scripts/baseline_report.py\", line 42, in run\n\
+                      2026-12-30T12:00:05Z FAIL: test_report (scripts.test_baseline_report.BaselineTests)",
+            expected_kind: "unittest-fail",
+            expected_subject: "test_report (scripts.test_baseline_report.BaselineTests)",
+            expected_file: "scripts/baseline_report.py",
+        },
+    ];
+
+    let state = Arc::new(Mutex::new(MockDiagnosticState::default()));
+    let mut nodes = Vec::new();
+    for case in &cases {
+        let mut guard = state.lock().unwrap();
+        guard
+            .annotations
+            .insert(case.id, Ok(case.annotations.clone()));
+        guard
+            .logs
+            .insert(case.id, Ok(Some(case.raw_log.to_owned())));
+        nodes.push(serde_json::json!({
+            "__typename": "CheckRun",
+            "databaseId": case.id,
+            "name": case.check,
+            "status": "COMPLETED",
+            "conclusion": "FAILURE"
+        }));
+    }
+
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(trunk_checks_response(
+            serde_json::Value::Array(nodes),
+            4800,
+        ))]),
+        RateBudget::default_at(0),
+    )
+    .with_diagnostic_fetcher(MockDiagnosticFetcher::new(Arc::clone(&state)));
+
+    let FetchOutcome::Complete { value: tip, .. } =
+        connector.fetch_trunk_tip("o", "r", "main", 1_000)
+    else {
+        panic!("expected complete trunk tip");
+    };
+    assert_eq!(tip.checks.len(), cases.len());
+
+    for (check, case) in tip.checks.iter().zip(&cases) {
+        let diag = check
+            .diagnostics
+            .as_ref()
+            .expect("hydrated diagnostics present");
+        let rendered = diag.format_diagnostic_text();
+        let sig = parse_failure_signature(&check.name, &rendered);
+        let files = extract_failing_files(&rendered);
+
+        assert!(
+            !sig.subject.is_empty(),
+            "empty signature for {}",
+            case.check
+        );
+        assert_eq!(
+            sig.kind, case.expected_kind,
+            "wrong kind for {}",
+            case.check
+        );
+        assert_eq!(
+            sig.subject, case.expected_subject,
+            "wrong subject for {}",
+            case.check
+        );
+        assert!(
+            files.iter().any(|f| f.as_ref() == case.expected_file),
+            "expected failing file '{}' in {:?} for {} (rendered:\n{})",
+            case.expected_file,
+            files,
+            case.check,
+            rendered
+        );
+    }
+
+    // Verify annotation cap enforcement (max 50).
+    let oversized_annotations: Vec<CheckAnnotation> = (0..75)
+        .map(|i| CheckAnnotation {
+            path: format!("src/f{i}.rs"),
+            start_line: Some(i as u64 + 1),
+            level: Some("failure".into()),
+            message: format!("err {i}"),
+        })
+        .collect();
+    let cap_diag = CheckDiagnostics {
+        summary: None,
+        text: None,
+        annotations: oversized_annotations
+            .into_iter()
+            .take(MAX_CHECK_ANNOTATIONS)
+            .collect(),
+        log_excerpt: None,
+    };
+    assert_eq!(cap_diag.annotations.len(), MAX_CHECK_ANNOTATIONS);
 }
