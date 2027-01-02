@@ -1,7 +1,7 @@
 use super::{
     BreakageView, ChangeBucket, ChangeRow, CheckHistoryEntry, CheckVerdict, DataStatus,
-    ExposureView, LandingView, OpenIncidentView, TrunkCheckView, TrunkHealth, TrunkSummary,
-    TrunkView, Value, Views, WaitState,
+    ExposureView, LandingView, OpenIncidentView, StaleSource, TrunkCheckView, TrunkHealth,
+    TrunkSummary, TrunkView, Value, Views, WaitState,
 };
 
 type Parsed<T> = Result<T, &'static str>;
@@ -152,6 +152,18 @@ fn parse_trunk(value: &Value) -> Parsed<TrunkView> {
     Ok(TrunkView {
         data_status: data_status(&value["data_status"])?,
         missing_sources: array(&value["missing_sources"], string)?,
+        stale_sources: optional(&value["stale_sources"], |v| {
+            array(v, |entry| {
+                Ok(StaleSource {
+                    source: string(&entry["source"])?,
+                    age_ms: entry["age_ms"]
+                        .as_i64()
+                        .ok_or("expected stale source age in milliseconds")?,
+                    reason: string(&entry["reason"])?,
+                })
+            })
+        })?
+        .unwrap_or_default(),
         checks: array(&value["checks"], |check| {
             Ok(TrunkCheckView {
                 name: string(&check["name"])?,

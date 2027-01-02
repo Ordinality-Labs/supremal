@@ -330,6 +330,17 @@ fn cmd_trunk(json: bool, fail_on_broken: bool, repo_path: Option<&str>) -> ExitC
         if !view.missing_sources.is_empty() {
             println!("  missing sources: {}", view.missing_sources.join(", "));
         }
+        if !view.stale_sources.is_empty() {
+            println!("  stale sources:");
+            for entry in &view.stale_sources {
+                println!(
+                    "    - {} (age_ms: {}) — {}",
+                    redact_secrets(&entry.source),
+                    entry.age_ms,
+                    redact_secrets(&entry.reason)
+                );
+            }
+        }
         if view.exposure.is_empty() {
             println!("  exposure: none detected");
         } else {

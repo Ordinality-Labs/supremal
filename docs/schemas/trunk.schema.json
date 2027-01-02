@@ -28,6 +28,18 @@
           "type": "array",
           "items": { "type": "string" }
         },
+        "stale_sources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["source", "age_ms", "reason"],
+            "properties": {
+              "source": { "type": "string" },
+              "age_ms": { "type": "integer" },
+              "reason": { "type": "string" }
+            }
+          }
+        },
         "exposure": {
           "type": "array",
           "items": {

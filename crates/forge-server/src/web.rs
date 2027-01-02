@@ -186,10 +186,18 @@ pub struct ExposureView {
     pub skip_rate: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleSource {
+    pub source: String,
+    pub age_ms: i64,
+    pub reason: String,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct TrunkView {
     pub data_status: DataStatus,
     pub missing_sources: Vec<String>,
+    pub stale_sources: Vec<StaleSource>,
     pub checks: Vec<TrunkCheckView>,
     pub breakages: Vec<BreakageView>,
     pub exposure: Vec<ExposureView>,
@@ -304,10 +312,25 @@ impl TrunkView {
             "repairing_change": breakage.repairing_change, "status": breakage.status, "age": breakage.age,
         })).collect();
         let exposure: Vec<_> = self.exposure.iter().map(ExposureView::to_json).collect();
-        redaction::redacted(json!({
+        let mut trunk = json!({
             "data_status": self.data_status.as_str(), "missing_sources": self.missing_sources,
             "checks": checks, "breakages": breakages, "exposure": exposure,
-        }))
+        });
+        if !self.stale_sources.is_empty() {
+            let stale_sources: Vec<_> = self
+                .stale_sources
+                .iter()
+                .map(|entry| {
+                    json!({
+                        "source": entry.source,
+                        "age_ms": entry.age_ms,
+                        "reason": entry.reason,
+                    })
+                })
+                .collect();
+            trunk["stale_sources"] = Value::Array(stale_sources);
+        }
+        redaction::redacted(trunk)
     }
 }
 

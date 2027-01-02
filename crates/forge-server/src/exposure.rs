@@ -16,7 +16,7 @@ use forge_connect::exposure::{
 use forge_connect::model::FetchOutcome;
 use forge_core::culprit::{CheckSkipRule, is_check_exposed};
 
-use crate::web::{DataStatus, ExposureView, TrunkView};
+use crate::web::{DataStatus, ExposureView, StaleSource, TrunkView};
 
 /// Default trunk branch analyzed when none is specified.
 pub const DEFAULT_TRUNK_BRANCH: &str = "main";
@@ -91,12 +91,25 @@ pub fn analyze_repo_offline(repo_root: &Path) -> io::Result<TrunkView> {
 /// [`forge_core::culprit::is_check_exposed`].
 pub fn analyze_exposure(input: &ExposureAnalysisInput) -> TrunkView {
     let mut missing_sources = Vec::new();
+    let mut stale_sources = Vec::new();
     let mut partial_or_missing = false;
 
     let (rulesets, has_rulesets) = match &input.rulesets {
         Some(FetchOutcome::Complete { value, .. }) => (value.as_slice(), true),
         Some(FetchOutcome::Empty { .. }) => (&[][..], true),
-        Some(FetchOutcome::Partial { value, .. } | FetchOutcome::Stale { value, .. }) => {
+        Some(FetchOutcome::Stale {
+            value,
+            age_ms,
+            reason,
+        }) => {
+            stale_sources.push(StaleSource {
+                source: "rulesets".to_owned(),
+                age_ms: *age_ms,
+                reason: reason.clone(),
+            });
+            (value.as_slice(), !value.is_empty())
+        }
+        Some(FetchOutcome::Partial { value, .. }) => {
             missing_sources.push("rulesets".to_owned());
             partial_or_missing = true;
             (value.as_slice(), !value.is_empty())
@@ -116,7 +129,19 @@ pub fn analyze_exposure(input: &ExposureAnalysisInput) -> TrunkView {
     let (history_obs, has_history) = match &input.historical_checks {
         Some(FetchOutcome::Complete { value, .. }) => (value.as_slice(), true),
         Some(FetchOutcome::Empty { .. }) => (&[][..], true),
-        Some(FetchOutcome::Partial { value, .. } | FetchOutcome::Stale { value, .. }) => {
+        Some(FetchOutcome::Stale {
+            value,
+            age_ms,
+            reason,
+        }) => {
+            stale_sources.push(StaleSource {
+                source: "historical_checks".to_owned(),
+                age_ms: *age_ms,
+                reason: reason.clone(),
+            });
+            (value.as_slice(), !value.is_empty())
+        }
+        Some(FetchOutcome::Partial { value, .. }) => {
             missing_sources.push("historical_checks".to_owned());
             partial_or_missing = true;
             (value.as_slice(), !value.is_empty())
@@ -372,6 +397,8 @@ pub fn analyze_exposure(input: &ExposureAnalysisInput) -> TrunkView {
 
     let data_status = if partial_or_missing {
         DataStatus::Partial
+    } else if !stale_sources.is_empty() {
+        DataStatus::Offline
     } else {
         DataStatus::Ready
     };
@@ -379,6 +406,7 @@ pub fn analyze_exposure(input: &ExposureAnalysisInput) -> TrunkView {
     TrunkView {
         data_status,
         missing_sources,
+        stale_sources,
         checks: Vec::new(),
         breakages: Vec::new(),
         exposure: exposures.into_values().collect(),
@@ -698,5 +726,203 @@ jobs:
             index_rust.observed_skipped_paths,
             vec!["README.md".to_owned()]
         );
+    }
+
+    #[test]
+    fn stale_host_fetches_report_offline_and_preserve_age_and_reason() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let workflows = scan_workflows_dir(&repo_root).unwrap();
+
+        let cached_rulesets = vec![BranchRulesetSummary {
+            id: 7,
+            name: "main".to_owned(),
+            enforcement: "active".to_owned(),
+            target_branches: vec!["refs/heads/main".to_owned()],
+            required_checks: vec![RequiredStatusCheck {
+                context: "index_rust".to_owned(),
+                integration_id: Some(15368),
+            }],
+        }];
+        let cached_history = vec![HistoricalRunObservation {
+            commit_sha: "abc1234".to_owned(),
+            scope: ObservationScope::TrunkCommit,
+            batch_id: None,
+            observed_at_ms: 1_798_649_000_000,
+            changed_paths: vec!["README.md".to_owned()],
+            checks: vec![make_check("index_rust", Some("SKIPPED"))],
+        }];
+
+        let input = ExposureAnalysisInput {
+            repository: Some("Ordinality-Labs/supremal".to_owned()),
+            account: Some("github:github.com:1".to_owned()),
+            trunk_branch: "main".to_owned(),
+            workflows: workflows.clone(),
+            rulesets: Some(FetchOutcome::Stale {
+                value: cached_rulesets,
+                age_ms: 120_000,
+                reason: "serving cached rulesets while host is unreachable".to_owned(),
+            }),
+            historical_checks: Some(FetchOutcome::Stale {
+                value: cached_history.clone(),
+                age_ms: 300_000,
+                reason: "serving cached check history after network timeout".to_owned(),
+            }),
+        };
+
+        let view = analyze_exposure(&input);
+        assert_eq!(view.data_status, DataStatus::Offline);
+        assert!(view.missing_sources.is_empty());
+        assert_eq!(
+            view.stale_sources,
+            vec![
+                StaleSource {
+                    source: "rulesets".to_owned(),
+                    age_ms: 120_000,
+                    reason: "serving cached rulesets while host is unreachable".to_owned(),
+                },
+                StaleSource {
+                    source: "historical_checks".to_owned(),
+                    age_ms: 300_000,
+                    reason: "serving cached check history after network timeout".to_owned(),
+                },
+            ]
+        );
+
+        let index_rust = view
+            .exposure
+            .iter()
+            .find(|e| e.check == "index_rust")
+            .unwrap();
+        assert_eq!(
+            index_rust.source.as_deref(),
+            Some("static_workflow+rulesets+historical_skips")
+        );
+        assert_eq!(
+            index_rust.observed_skipped_paths,
+            vec!["README.md".to_owned()]
+        );
+
+        // One fresh source and one stale source still maps to Offline (not Partial).
+        let single_stale = ExposureAnalysisInput {
+            repository: Some("Ordinality-Labs/supremal".to_owned()),
+            account: Some("github:github.com:1".to_owned()),
+            trunk_branch: "main".to_owned(),
+            workflows,
+            rulesets: Some(FetchOutcome::Complete {
+                value: vec![],
+                fetched_at_ms: 1_798_650_000_000,
+            }),
+            historical_checks: Some(FetchOutcome::Stale {
+                value: cached_history,
+                age_ms: 45_000,
+                reason: "cached history".to_owned(),
+            }),
+        };
+        let single_view = analyze_exposure(&single_stale);
+        assert_eq!(single_view.data_status, DataStatus::Offline);
+        assert!(single_view.missing_sources.is_empty());
+        assert_eq!(
+            single_view.stale_sources,
+            vec![StaleSource {
+                source: "historical_checks".to_owned(),
+                age_ms: 45_000,
+                reason: "cached history".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn mixed_stale_and_degraded_fetches_report_partial_with_separate_sources() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let workflows = scan_workflows_dir(&repo_root).unwrap();
+
+        let input = ExposureAnalysisInput {
+            repository: Some("Ordinality-Labs/supremal".to_owned()),
+            account: Some("github:github.com:1".to_owned()),
+            trunk_branch: "main".to_owned(),
+            workflows,
+            rulesets: Some(FetchOutcome::RateLimited {
+                remaining: 0,
+                reset_at: Some("2027-01-01T12:00:00Z".to_owned()),
+                message: "GitHub API rate limit exceeded".to_owned(),
+                fetched_at_ms: 1_798_650_000_000,
+            }),
+            historical_checks: Some(FetchOutcome::Stale {
+                value: vec![HistoricalRunObservation {
+                    commit_sha: "abc".to_owned(),
+                    scope: ObservationScope::TrunkCommit,
+                    batch_id: None,
+                    observed_at_ms: 1_798_649_000_000,
+                    changed_paths: vec!["README.md".to_owned()],
+                    checks: vec![make_check("index_rust", Some("SKIPPED"))],
+                }],
+                age_ms: 90_000,
+                reason: "using cached history during rate limit".to_owned(),
+            }),
+        };
+
+        let view = analyze_exposure(&input);
+        assert_eq!(view.data_status, DataStatus::Partial);
+        assert_eq!(view.missing_sources, vec!["rulesets".to_owned()]);
+        assert_eq!(
+            view.stale_sources,
+            vec![StaleSource {
+                source: "historical_checks".to_owned(),
+                age_ms: 90_000,
+                reason: "using cached history during rate limit".to_owned(),
+            }]
+        );
+        let index_rust = view
+            .exposure
+            .iter()
+            .find(|e| e.check == "index_rust")
+            .unwrap();
+        assert_eq!(
+            index_rust.observed_skipped_paths,
+            vec!["README.md".to_owned()]
+        );
+    }
+
+    #[test]
+    fn stale_source_reason_redacts_secrets_in_trunk_view_and_envelope() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let workflows = scan_workflows_dir(&repo_root).unwrap();
+        let token = concat!("ghp_", "staleSourceExposureFixture0123456789");
+
+        let input = ExposureAnalysisInput {
+            repository: Some("Ordinality-Labs/supremal".to_owned()),
+            account: Some("github:github.com:1".to_owned()),
+            trunk_branch: "main".to_owned(),
+            workflows,
+            rulesets: Some(FetchOutcome::Stale {
+                value: vec![],
+                age_ms: 60_000,
+                reason: format!("refresh failed with Authorization: Bearer {token}"),
+            }),
+            historical_checks: Some(FetchOutcome::Complete {
+                value: vec![],
+                fetched_at_ms: 1_798_650_000_000,
+            }),
+        };
+
+        let view = analyze_exposure(&input);
+        assert_eq!(view.data_status, DataStatus::Offline);
+
+        let rendered = view.to_json();
+        assert!(!rendered.to_string().contains(token));
+        assert_eq!(rendered["data_status"], "offline");
+        assert_eq!(rendered["stale_sources"][0]["source"], "rulesets");
+        assert_eq!(rendered["stale_sources"][0]["age_ms"], 60_000);
+        assert!(
+            rendered["stale_sources"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("[REDACTED]")
+        );
+
+        let envelope = crate::views::trunk_from_view(&view);
+        assert!(!envelope.to_string().contains(token));
+        assert_eq!(envelope["data"]["data_status"], "offline");
+        assert_eq!(envelope["data"]["stale_sources"], rendered["stale_sources"]);
     }
 }
