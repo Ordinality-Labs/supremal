@@ -1390,11 +1390,16 @@ pub fn parse_python_unittest_signature<'a>(
 /// Extract deduplicated repository-relative failing file paths from all lines
 /// of a diagnostic, preserving first-seen order.
 ///
-/// Recognizes ratchet and guardrail `ERROR: <path>:` lines, rustc/Clippy
-/// `--> <path>:<line>:<col>` locations, Python `File "<path>"` tracebacks,
-/// and parenthesized `(<path>:<line>)` / `(<path>:<line>:<col>)` references.
-/// Absolute runner paths, synthetic markers such as `<string>`, crate-only
-/// headers, and non-path messages are ignored.
+/// Recognizes ratchet and guardrail `ERROR: <path>:`, prose-prefixed
+/// `ERROR: stale baseline entry: <path>:` / `ERROR: ... in path <path>`,
+/// bare `<path>:<line>: <msg>` and `<path>: <msg>` guardrail lines,
+/// rustc/Clippy `--> <path>` and `::: <path>` spans, Rust `panicked at`
+/// locations, Python `File "<path>"` tracebacks, and parenthesized
+/// `(<path>:<line>)` / `(<path>:<line>:<col>)` references.
+/// Sandboxed `{tree}/`, `{tree}\`, `/tree/`, and `\tree\` prefixes are
+/// stripped and relative Windows backslashes are normalized to `/`.
+/// Absolute runner paths, drive/UNC/rooted paths, synthetic markers such as
+/// `<string>`, crate-only headers, and non-path prose are ignored.
 pub fn extract_failing_files(diagnostic: &str) -> Vec<Cow<'_, str>> {
     let mut files = Vec::new();
     let mut seen = BTreeSet::new();
@@ -1405,23 +1410,81 @@ pub fn extract_failing_files(diagnostic: &str) -> Vec<Cow<'_, str>> {
             continue;
         }
 
-        if let Some(rest) = line.strip_prefix("ERROR: ")
-            && let Some((candidate, _)) = rest.split_once(": ")
-        {
-            push_if_valid_path(candidate, &mut seen, &mut files);
+        if let Some(rest) = line.strip_prefix("ERROR: ") {
+            if let Some((candidate, after_first)) = rest.split_once(": ")
+                && !push_if_valid_path(candidate, &mut seen, &mut files)
+                && let Some((second_candidate, _)) = after_first.split_once(": ")
+            {
+                push_if_valid_path(second_candidate, &mut seen, &mut files);
+            }
+            if let Some((_, after_in_path)) = rest.split_once(" in path ")
+                && let Some(token) = after_in_path.split_whitespace().next()
+            {
+                let candidate = token.trim_end_matches([':', ',', '.', ';']);
+                push_if_valid_path(candidate, &mut seen, &mut files);
+            }
+        } else {
+            extract_bare_guardrail_path(line, &mut seen, &mut files);
         }
 
-        if let Some(rest) = line.strip_prefix("--> ")
+        if let Some(rest) = line
+            .strip_prefix("--> ")
+            .or_else(|| line.strip_prefix("::: "))
             && let Some(candidate) = rest.split_whitespace().next()
         {
             push_if_valid_path(candidate, &mut seen, &mut files);
         }
 
+        extract_rust_panic_path(line, &mut seen, &mut files);
         extract_python_traceback_paths(line, &mut seen, &mut files);
         extract_parenthesized_paths(line, &mut seen, &mut files);
     }
 
     files
+}
+
+fn extract_bare_guardrail_path<'a>(
+    line: &'a str,
+    seen: &mut BTreeSet<Cow<'a, str>>,
+    files: &mut Vec<Cow<'a, str>>,
+) {
+    let Some((candidate, _)) = line.split_once(": ") else {
+        return;
+    };
+    let trimmed = candidate.trim();
+    let (_, has_line_col) = strip_line_col(trimmed);
+    if let Some(normalized) = normalize_repo_path(trimmed)
+        && (has_line_col || has_slash_and_extension(&normalized))
+        && seen.insert(normalized.clone())
+    {
+        files.push(normalized);
+    }
+}
+
+fn extract_rust_panic_path<'a>(
+    line: &'a str,
+    seen: &mut BTreeSet<Cow<'a, str>>,
+    files: &mut Vec<Cow<'a, str>>,
+) {
+    let Some((_, after_panic)) = line.split_once(" panicked at ") else {
+        return;
+    };
+    let location_source = if after_panic.starts_with('\'') {
+        let Some((_, after_msg)) = after_panic.rsplit_once("', ") else {
+            return;
+        };
+        after_msg
+    } else {
+        after_panic
+    };
+    let Some(token) = location_source.split_whitespace().next() else {
+        return;
+    };
+    let token = token.trim_end_matches(':');
+    let (path_part, has_line_col) = strip_line_col(token);
+    if has_line_col {
+        push_if_valid_path(path_part, seen, files);
+    }
 }
 
 fn extract_python_traceback_paths<'a>(
@@ -1468,12 +1531,22 @@ fn push_if_valid_path<'a>(
     raw: &'a str,
     seen: &mut BTreeSet<Cow<'a, str>>,
     files: &mut Vec<Cow<'a, str>>,
-) {
-    if let Some(normalized) = normalize_repo_path(raw)
-        && seen.insert(normalized.clone())
-    {
+) -> bool {
+    let Some(normalized) = normalize_repo_path(raw) else {
+        return false;
+    };
+    if seen.insert(normalized.clone()) {
         files.push(normalized);
     }
+    true
+}
+
+fn strip_tree_prefix(path: &str) -> &str {
+    path.strip_prefix("{tree}/")
+        .or_else(|| path.strip_prefix("{tree}\\"))
+        .or_else(|| path.strip_prefix("/tree/"))
+        .or_else(|| path.strip_prefix("\\tree\\"))
+        .unwrap_or(path)
 }
 
 fn normalize_repo_path(raw: &str) -> Option<Cow<'_, str>> {
@@ -1487,25 +1560,48 @@ fn normalize_repo_path(raw: &str) -> Option<Cow<'_, str>> {
     }
 
     let (without_loc, _) = strip_line_col(trimmed);
-    if without_loc.is_empty()
-        || without_loc.starts_with('/')
-        || without_loc.starts_with('\\')
-        || without_loc.starts_with("~/")
-        || has_windows_drive_prefix(without_loc)
+    let without_tree = strip_tree_prefix(without_loc);
+    if without_tree.is_empty()
+        || without_tree.starts_with('/')
+        || without_tree.starts_with('\\')
+        || without_tree.starts_with("~/")
+        || without_tree.starts_with("~\\")
+        || has_windows_drive_prefix(without_tree)
     {
         return None;
     }
 
-    let mut path = without_loc;
+    if !without_tree.contains('\\') {
+        let mut path = without_tree;
+        while let Some(stripped) = path.strip_prefix("./") {
+            path = stripped;
+        }
+        if !is_valid_repo_relative_path(path) {
+            return None;
+        }
+        return Some(Cow::Borrowed(path));
+    }
+
+    let replaced = without_tree.replace('\\', "/");
+    let mut path = replaced.as_str();
     while let Some(stripped) = path.strip_prefix("./") {
         path = stripped;
     }
-
     if !is_valid_repo_relative_path(path) {
         return None;
     }
+    if path.len() == replaced.len() {
+        Some(Cow::Owned(replaced))
+    } else {
+        Some(Cow::Owned(String::from(path)))
+    }
+}
 
-    Some(Cow::Borrowed(path))
+fn has_slash_and_extension(path: &str) -> bool {
+    let Some((_, last_segment)) = path.rsplit_once('/') else {
+        return false;
+    };
+    has_file_extension(last_segment)
 }
 
 fn strip_line_col(input: &str) -> (&str, bool) {
@@ -2520,6 +2616,144 @@ error: could not compile `pqvcs-cli-wc` (lib) due to 1 previous error
 unexpected boom";
         assert!(extract_failing_files(generic).is_empty());
         assert!(extract_failing_files("").is_empty());
+    }
+
+    #[test]
+    fn extracts_bare_and_prose_prefixed_guardrail_lines() {
+        let diagnostic = "\
+ERROR: Found 2 Python import guardrail violation(s):
+  scripts/check_python_imports.py:359: disallowed dynamic import
+  scripts\\automation\\helper.py:12: disallowed sys.path mutation
+crates/pqvcs-cli/src/lib.rs:226: disallowed #[path = ...] attribute
+crates/pqvcs-cli/tests/integration.rs:14: top-level #![cfg(feature = \"net\")] is missing required-features
+crates/pqvcs-cli/Cargo.toml: `pqvcs-cli` has 5 standalone `tests/*.rs` integration test binaries
+crates\\pqvcs-core\\Cargo.toml: `[lib]` test harness is enabled with zero `#[test]` functions
+ERROR: stale baseline entry: crates/pqvcs-cli/src/old.rs: baseline allows 2, found 1
+ERROR: forbidden legacy brand token 'old' in path crates/legacy-name/src/lib.rs (use 'new' instead)
+ERROR: forbidden legacy token 'old' in path {tree}/crates/legacy-name/src/mod.rs.
+ERROR:   crates/pqvcs-cli/src/main.rs:19: forbidden legacy token 'old'";
+
+        assert_eq!(
+            extract_failing_files(diagnostic),
+            alloc::vec![
+                Cow::Borrowed("scripts/check_python_imports.py"),
+                Cow::Owned(String::from("scripts/automation/helper.py")),
+                Cow::Borrowed("crates/pqvcs-cli/src/lib.rs"),
+                Cow::Borrowed("crates/pqvcs-cli/tests/integration.rs"),
+                Cow::Borrowed("crates/pqvcs-cli/Cargo.toml"),
+                Cow::Owned(String::from("crates/pqvcs-core/Cargo.toml")),
+                Cow::Borrowed("crates/pqvcs-cli/src/old.rs"),
+                Cow::Borrowed("crates/legacy-name/src/lib.rs"),
+                Cow::Borrowed("crates/legacy-name/src/mod.rs"),
+                Cow::Borrowed("crates/pqvcs-cli/src/main.rs"),
+            ]
+        );
+    }
+
+    #[test]
+    fn extracts_secondary_spans_and_rust_panic_locations() {
+        let diagnostic = "\
+error[E0308]: mismatched types
+  --> crates/forge-core/src/incident.rs:10:5
+  ::: crates/forge-core/src/culprit.rs:20:9
+  ::: crates\\forge-core\\src\\diff.rs:30:1
+  ::: /tree/crates/forge-core/src/trunk.rs:40:2
+  ::: /home/runner/work/repo/ignored.rs:1:1
+thread 'tests::modern' panicked at crates/forge-core/src/reproduce.rs:42:9:
+assertion `left == right` failed
+thread 'tests::legacy' panicked at 'explicit panic', crates/forge-core/src/sim.rs:88:13
+thread 'tests::quoted' panicked at 'bad value 'x', expected y', crates\\forge-core\\src\\why.rs:12:5
+thread 'tests::sandboxed' panicked at {tree}/crates/forge-core/src/packet.rs:7:3:
+thread 'tests::no_line' panicked at crates/forge-core/src/ignored.rs
+thread 'tests::abs' panicked at /home/runner/work/repo/src/lib.rs:5:1:
+thread 'tests::drive' panicked at C:\\repo\\src\\lib.rs:5:1:";
+
+        assert_eq!(
+            extract_failing_files(diagnostic),
+            alloc::vec![
+                Cow::Borrowed("crates/forge-core/src/incident.rs"),
+                Cow::Borrowed("crates/forge-core/src/culprit.rs"),
+                Cow::Owned(String::from("crates/forge-core/src/diff.rs")),
+                Cow::Borrowed("crates/forge-core/src/trunk.rs"),
+                Cow::Borrowed("crates/forge-core/src/reproduce.rs"),
+                Cow::Borrowed("crates/forge-core/src/sim.rs"),
+                Cow::Owned(String::from("crates/forge-core/src/why.rs")),
+                Cow::Borrowed("crates/forge-core/src/packet.rs"),
+            ]
+        );
+    }
+
+    #[test]
+    fn normalizes_tree_prefixes_and_windows_backslashes_preserving_borrowing() {
+        let borrowed_cases = [
+            ("{tree}/crates/a/src/lib.rs:10:5", "crates/a/src/lib.rs"),
+            ("/tree/crates/b/src/lib.rs:10", "crates/b/src/lib.rs"),
+            ("{tree}/./crates/c/src/lib.rs", "crates/c/src/lib.rs"),
+            ("././crates/d/src/lib.rs", "crates/d/src/lib.rs"),
+        ];
+        for (input, expected) in borrowed_cases {
+            let normalized = normalize_repo_path(input);
+            assert!(
+                matches!(normalized, Some(Cow::Borrowed(s)) if s == expected),
+                "expected Borrowed({expected:?}) for {input:?}, got {normalized:?}"
+            );
+        }
+
+        let owned_cases = [
+            ("{tree}\\crates\\e\\src\\lib.rs:10:5", "crates/e/src/lib.rs"),
+            ("\\tree\\crates\\f\\src\\lib.rs:10", "crates/f/src/lib.rs"),
+            (".\\crates\\g\\src\\lib.rs", "crates/g/src/lib.rs"),
+            ("crates\\h\\src\\lib.rs", "crates/h/src/lib.rs"),
+        ];
+        for (input, expected) in owned_cases {
+            let normalized = normalize_repo_path(input);
+            assert!(
+                matches!(normalized, Some(Cow::Owned(ref s)) if s == expected),
+                "expected Owned({expected:?}) for {input:?}, got {normalized:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_drive_unc_rooted_non_tree_prefix_and_prose_false_positives() {
+        let rejected_paths = [
+            "/treehouse/file.rs",
+            "\\treehouse\\file.rs",
+            "{tree}/",
+            "/tree/",
+            "/tree//etc/passwd",
+            "{tree}/C:\\repo\\a.rs",
+            "{tree}/../escape.rs",
+            "C:\\repo\\a.rs",
+            "C:/repo/a.rs",
+            "\\\\server\\share\\a.rs",
+            "\\repo\\a.rs",
+            "/home/runner/work/repo/a.rs",
+            "~/repo/a.rs",
+            "~\\repo\\a.rs",
+        ];
+        for raw in rejected_paths {
+            assert_eq!(
+                normalize_repo_path(raw),
+                None,
+                "expected {raw:?} to be rejected"
+            );
+        }
+
+        let prose_and_invalid_diagnostic = "\
+pass/fail: ok
+read/write: permission denied
+e.g.: example text
+v1.2: release notes
+scripts.test_foo: failed
+Cargo.toml: root file without slash or line number
+  --> /treehouse/file.rs:10:1
+  --> C:\\repo\\a.rs:10:1
+  --> \\\\server\\share\\a.rs:10:1
+  ::: \\rooted\\a.rs:10:1
+ERROR: stale baseline entry: /home/runner/work/a.rs: ignored
+ERROR: forbidden legacy token 'x' in path /treehouse/a.rs (use 'y' instead)";
+        assert!(extract_failing_files(prose_and_invalid_diagnostic).is_empty());
     }
 
     fn ratchet_sig(path: &str) -> OwnedFailureSignature {
