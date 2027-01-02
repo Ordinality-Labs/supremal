@@ -19,7 +19,16 @@
         "shown": { "type": "integer", "minimum": 0 },
         "partial": { "type": "boolean" },
         "next_cursor": { "type": ["string", "null"] },
-        "has_more": { "type": "boolean" }
+        "has_more": { "type": "boolean" },
+        "ord_rehearsal_incomplete_reason": { "type": "string", "minLength": 1 },
+        "ord_rehearsal": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ord_rehearsal_pair" }
+        },
+        "disagreements": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/rehearsal_disagreement" }
+        }
       }
     }
   },
@@ -58,7 +67,7 @@
         "message": { "type": "string", "minLength": 1 },
         "actor": { "enum": ["agent", "maintainer", "none"] },
         "do_not_push": { "type": "boolean" },
-        "evidence_age_ms": { "type": "integer", "minimum": 0 },
+        "evidence_age_ms": { "type": ["integer", "null"], "minimum": 0 },
         "evidence": { "$ref": "#/$defs/evidence" },
         "conflict_paths": {
           "type": "array",
@@ -178,6 +187,82 @@
         "kind": { "const": "queued_or_running" },
         "queue_position": { "type": ["integer", "null"], "minimum": 1 },
         "normal_duration_ms": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "rehearsal_outcome": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status"],
+          "properties": {
+            "status": { "const": "clean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "paths"],
+          "properties": {
+            "status": { "const": "conflict" },
+            "paths": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "message"],
+          "properties": {
+            "status": { "const": "error" },
+            "message": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "ord_rehearsal_pair": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["left_commit", "right_commit", "left", "right", "outcome"],
+      "properties": {
+        "left_commit": { "type": "string", "minLength": 1 },
+        "right_commit": { "type": "string", "minLength": 1 },
+        "left": { "type": "string", "minLength": 1 },
+        "right": { "type": "string", "minLength": 1 },
+        "outcome": { "$ref": "#/$defs/rehearsal_outcome" }
+      }
+    },
+    "rehearsal_disagreement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "left_commit",
+        "right_commit",
+        "left",
+        "right",
+        "engine",
+        "kind",
+        "git",
+        "ord"
+      ],
+      "properties": {
+        "left_commit": { "type": "string", "minLength": 1 },
+        "right_commit": { "type": "string", "minLength": 1 },
+        "left": { "type": "string", "minLength": 1 },
+        "right": { "type": "string", "minLength": 1 },
+        "engine": { "type": "string", "minLength": 1 },
+        "kind": {
+          "enum": [
+            "git_clean_vcs_conflict",
+            "git_conflict_vcs_clean",
+            "conflict_paths_differ",
+            "engine_error"
+          ]
+        },
+        "git": { "$ref": "#/$defs/rehearsal_outcome" },
+        "ord": { "$ref": "#/$defs/rehearsal_outcome" }
       }
     }
   }

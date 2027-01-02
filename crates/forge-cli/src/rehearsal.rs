@@ -17,6 +17,7 @@ use forge_git::{
     CacheKey, Comparison, MergeKind, Rehearsal, RehearsalCache, RehearsalLimits, TrialMergeResult,
     safe_git_command,
 };
+use forge_store::backup::format_utc_timestamp;
 use forge_store::{CachedMerge, RehearsalKey, RehearsalKind, SqliteStore};
 use serde_json::{Value, json};
 
@@ -144,7 +145,7 @@ fn run_local(
     } else {
         None
     };
-    let (trunk, heads, labels) = match inputs(git_repo, &options, default_trunk.as_deref()) {
+    let inputs = match inputs(git_repo, &options, default_trunk.as_deref()) {
         Ok(inputs) => inputs,
         Err(error) => return failure(command, options.json, EXIT_UNREADABLE, &error.to_string()),
     };
@@ -158,8 +159,8 @@ fn run_local(
     };
     let result = forge_git::rehearse(
         git_repo,
-        &trunk,
-        &heads,
+        &inputs.trunk,
+        &inputs.unique_heads,
         limits,
         cache.as_mut().map(|cache| cache as &mut dyn RehearsalCache),
         options.landing_order,
@@ -176,30 +177,32 @@ fn run_local(
     } else {
         HashMap::new()
     };
+    let ord = match ord_rehearsal(
+        options.repo,
+        &inputs.trunk,
+        &inputs.unique_heads,
+        &report,
+        ord,
+        remaining(),
+    ) {
+        Ok(ord) => ord,
+        Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
+    };
     if command == "next" {
-        let now_ms = if cache_timestamps.is_empty() {
-            0
-        } else {
-            cache_timestamp_ms().unwrap_or(0)
-        };
+        let now_ms = cache_timestamp_ms().unwrap_or(0);
         return output_next(
             &options,
-            &heads,
-            &labels,
+            &inputs,
             &report,
+            ord.as_ref(),
             &cache_timestamps,
             now_ms,
             backend.as_ref(),
         );
     }
-    let ord = match ord_rehearsal(options.repo, &trunk, &heads, &report, ord, remaining()) {
-        Ok(ord) => ord,
-        Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
-    };
     output_rehearsal(
         options.json,
-        &trunk,
-        &labels,
+        &inputs,
         &report,
         ord.as_ref(),
         backend.as_ref(),
@@ -369,14 +372,29 @@ fn compare_ordinality_rehearsal(
     }))
 }
 
-type Labels = HashMap<String, String>;
-type Inputs = (String, Vec<String>, Labels);
+struct HeadEntry {
+    label: String,
+    commit: String,
+}
+
+struct RehearsalInputs {
+    trunk: String,
+    entries: Vec<HeadEntry>,
+    unique_heads: Vec<String>,
+    labels_by_commit: HashMap<String, Vec<String>>,
+}
+
+impl RehearsalInputs {
+    fn primary_label(&self, commit: &str) -> &str {
+        self.labels_by_commit[commit][0].as_str()
+    }
+}
 
 fn inputs(
     repo: &Path,
     options: &Options<'_>,
     default_trunk: Option<&str>,
-) -> Result<Inputs, forge_git::GitError> {
+) -> Result<RehearsalInputs, forge_git::GitError> {
     let trunk_ref = if let Some(trunk) = options.trunk.or(default_trunk) {
         trunk
     } else {
@@ -408,15 +426,29 @@ fn inputs(
             .zip(commits)
             .collect()
     };
-    let mut heads = Vec::new();
-    let mut labels = HashMap::new();
+    let mut entries = Vec::with_capacity(candidates.len());
+    let mut unique_heads = Vec::new();
+    let mut labels_by_commit: HashMap<String, Vec<String>> = HashMap::new();
     for (label, oid) in candidates {
-        if let std::collections::hash_map::Entry::Vacant(entry) = labels.entry(oid) {
-            heads.push(entry.key().clone());
-            entry.insert(redact_secrets(&label));
+        let redacted = redact_secrets(&label);
+        entries.push(HeadEntry {
+            label: redacted.clone(),
+            commit: oid.clone(),
+        });
+        let commit_labels = labels_by_commit.entry(oid.clone()).or_insert_with(|| {
+            unique_heads.push(oid);
+            Vec::new()
+        });
+        if !commit_labels.contains(&redacted) {
+            commit_labels.push(redacted);
         }
     }
-    Ok((trunk, heads, labels))
+    Ok(RehearsalInputs {
+        trunk,
+        entries,
+        unique_heads,
+        labels_by_commit,
+    })
 }
 
 fn failure(command: &str, json: bool, code: u8, error: &str) -> ExitCode {
@@ -434,10 +466,66 @@ fn failure(command: &str, json: bool, code: u8, error: &str) -> ExitCode {
     ExitCode::from(code)
 }
 
+fn attach_ord_json(data: &mut Value, ord: &OrdRehearsal, inputs: &RehearsalInputs) {
+    if let Some(reason) = ord.incomplete_reason {
+        data["ord_rehearsal_incomplete_reason"] = json!(reason);
+    }
+    data["ord_rehearsal"] = json!(
+        ord.pairs
+            .iter()
+            .map(|pair| json!({
+                "left_commit": pair.left,
+                "right_commit": pair.right,
+                "left": inputs.primary_label(&pair.left),
+                "right": inputs.primary_label(&pair.right),
+                "outcome": outcome_json(&pair.outcome),
+            }))
+            .collect::<Vec<_>>()
+    );
+    data["disagreements"] = json!(
+        ord.disagreements
+            .iter()
+            .map(|row| json!({
+                "left_commit": row.left,
+                "right_commit": row.right,
+                "left": inputs.primary_label(&row.left),
+                "right": inputs.primary_label(&row.right),
+                "engine": row.vcs_engine,
+                "kind": disagreement_code(row.kind),
+                "git": outcome_json(&row.git),
+                "ord": outcome_json(&row.vcs),
+            }))
+            .collect::<Vec<_>>()
+    );
+}
+
+fn print_ord_text(ord: &OrdRehearsal, inputs: &RehearsalInputs) {
+    if let Some(reason) = ord.incomplete_reason {
+        println!("{reason}.");
+    }
+    println!("Ordinality rehearsal: {} pair(s).", ord.pairs.len());
+    for pair in &ord.pairs {
+        println!(
+            "  {} vs {}: {}",
+            inputs.primary_label(&pair.left),
+            inputs.primary_label(&pair.right),
+            outcome_text(&pair.outcome),
+        );
+    }
+    for row in &ord.disagreements {
+        println!(
+            "Disagreement, {} vs {}: Git {}; ord {}.",
+            inputs.primary_label(&row.left),
+            inputs.primary_label(&row.right),
+            outcome_text(&row.git),
+            outcome_text(&row.vcs),
+        );
+    }
+}
+
 fn output_rehearsal(
     json: bool,
-    trunk: &str,
-    labels: &Labels,
+    inputs: &RehearsalInputs,
     report: &Rehearsal,
     ord: Option<&OrdRehearsal>,
     jj: Option<&JujutsuGitBackend>,
@@ -473,15 +561,15 @@ fn output_rehearsal(
     if json {
         let mut data = json!({
             "status": status,
-            "trunk_commit": trunk,
+            "trunk_commit": &inputs.trunk,
             "coverage": {
                 "heads_total": coverage.heads_total, "heads_checked": coverage.heads_checked,
                 "pairs_total": coverage.pairs_total, "pairs_checked": coverage.pairs_checked,
                 "hit_head_limit": coverage.hit_head_limit, "hit_time_limit": coverage.hit_time_limit,
                 "complete": coverage.complete(),
             },
-            "trunk": report.trunk.iter().map(|row| comparison(row, None, Some(&labels[&row.right_commit]))).collect::<Vec<_>>(),
-            "pairs": report.pairs.iter().map(|row| comparison(row, Some(&labels[&row.left_commit]), Some(&labels[&row.right_commit]))).collect::<Vec<_>>(),
+            "trunk": report.trunk.iter().map(|row| comparison(row, None, Some(inputs.primary_label(&row.right_commit)))).collect::<Vec<_>>(),
+            "pairs": report.pairs.iter().map(|row| comparison(row, Some(inputs.primary_label(&row.left_commit)), Some(inputs.primary_label(&row.right_commit)))).collect::<Vec<_>>(),
         });
         if let Some(landing) = &report.landing_order {
             data["landing_order"] = json!({
@@ -492,36 +580,7 @@ fn output_rehearsal(
             });
         }
         if let Some(ord) = ord {
-            if let Some(reason) = ord.incomplete_reason {
-                data["ord_rehearsal_incomplete_reason"] = json!(reason);
-            }
-            data["ord_rehearsal"] = json!(
-                ord.pairs
-                    .iter()
-                    .map(|pair| json!({
-                        "left_commit": pair.left,
-                        "right_commit": pair.right,
-                        "left": labels[&pair.left],
-                        "right": labels[&pair.right],
-                        "outcome": outcome_json(&pair.outcome),
-                    }))
-                    .collect::<Vec<_>>()
-            );
-            data["disagreements"] = json!(
-                ord.disagreements
-                    .iter()
-                    .map(|row| json!({
-                        "left_commit": row.left,
-                        "right_commit": row.right,
-                        "left": labels[&row.left],
-                        "right": labels[&row.right],
-                        "engine": row.vcs_engine,
-                        "kind": disagreement_code(row.kind),
-                        "git": outcome_json(&row.git),
-                        "ord": outcome_json(&row.vcs),
-                    }))
-                    .collect::<Vec<_>>()
-            );
+            attach_ord_json(&mut data, ord, inputs);
         }
         if let Some(jj) = jj {
             data["jujutsu_git_backend"] = jj.json();
@@ -545,13 +604,17 @@ fn output_rehearsal(
             println!("Time limit reached.");
         }
         for row in report.trunk.iter().filter(|row| !row.result.clean) {
-            println!("Trunk vs {}: {}", labels[&row.right_commit], paths(row));
+            println!(
+                "Trunk vs {}: {}",
+                inputs.primary_label(&row.right_commit),
+                paths(row)
+            );
         }
         for row in report.pairs.iter().filter(|row| !row.result.clean) {
             println!(
                 "{} vs {}: {}",
-                labels[&row.left_commit],
-                labels[&row.right_commit],
+                inputs.primary_label(&row.left_commit),
+                inputs.primary_label(&row.right_commit),
                 paths(row)
             );
         }
@@ -565,27 +628,7 @@ fn output_rehearsal(
             );
         }
         if let Some(ord) = ord {
-            if let Some(reason) = ord.incomplete_reason {
-                println!("{reason}.");
-            }
-            println!("Ordinality rehearsal: {} pair(s).", ord.pairs.len());
-            for pair in &ord.pairs {
-                println!(
-                    "  {} vs {}: {}",
-                    labels[&pair.left],
-                    labels[&pair.right],
-                    outcome_text(&pair.outcome),
-                );
-            }
-            for row in &ord.disagreements {
-                println!(
-                    "Disagreement, {} vs {}: Git {}; ord {}.",
-                    labels[&row.left],
-                    labels[&row.right],
-                    outcome_text(&row.git),
-                    outcome_text(&row.vcs),
-                );
-            }
+            print_ord_text(ord, inputs);
         }
     }
     ExitCode::from(if complete { EXIT_OK } else { EXIT_INCOMPLETE })
@@ -634,7 +677,7 @@ fn paths(row: &Comparison) -> String {
     }
 }
 
-fn comparison(row: &Comparison, left: Option<&String>, right: Option<&String>) -> Value {
+fn comparison(row: &Comparison, left: Option<&str>, right: Option<&str>) -> Value {
     json!({
         "left_commit": row.left_commit, "right_commit": row.right_commit,
         "left": left, "right": right,
@@ -714,27 +757,31 @@ fn redacted_sorted_paths(paths: &[String]) -> Vec<String> {
 
 fn collect_sibling_conflicts<'a>(
     report: &'a Rehearsal,
-    labels: &Labels,
+    labels_by_commit: &HashMap<String, Vec<String>>,
 ) -> HashMap<&'a str, Vec<SiblingConflict>> {
     let mut by_head: HashMap<&'a str, Vec<SiblingConflict>> = HashMap::new();
     for row in report.pairs.iter().filter(|row| !row.result.clean) {
         let paths = redacted_sorted_paths(&row.result.conflict_paths);
-        by_head
-            .entry(row.left_commit.as_str())
-            .or_default()
-            .push(SiblingConflict {
-                change: labels[&row.right_commit].clone(),
-                commit: row.right_commit.clone(),
-                conflict_paths: paths.clone(),
-            });
-        by_head
-            .entry(row.right_commit.as_str())
-            .or_default()
-            .push(SiblingConflict {
-                change: labels[&row.left_commit].clone(),
-                commit: row.left_commit.clone(),
-                conflict_paths: paths,
-            });
+        for right_label in &labels_by_commit[&row.right_commit] {
+            by_head
+                .entry(row.left_commit.as_str())
+                .or_default()
+                .push(SiblingConflict {
+                    change: right_label.clone(),
+                    commit: row.right_commit.clone(),
+                    conflict_paths: paths.clone(),
+                });
+        }
+        for left_label in &labels_by_commit[&row.left_commit] {
+            by_head
+                .entry(row.right_commit.as_str())
+                .or_default()
+                .push(SiblingConflict {
+                    change: left_label.clone(),
+                    commit: row.left_commit.clone(),
+                    conflict_paths: paths.clone(),
+                });
+        }
     }
     for conflicts in by_head.values_mut() {
         conflicts.sort_by(|a, b| (&a.change, &a.commit).cmp(&(&b.change, &b.commit)));
@@ -757,9 +804,12 @@ fn head_evidence_age_ms(
     report: &Rehearsal,
     cache_timestamps: &CacheTimestamps,
     now_ms: i64,
-) -> u64 {
+) -> Option<u64> {
+    if !report.trunk.iter().any(|row| row.right_commit == head) {
+        return None;
+    }
     if cache_timestamps.is_empty() {
-        return 0;
+        return Some(0);
     }
     let trunk_ts = report
         .trunk
@@ -784,9 +834,9 @@ fn head_evidence_age_ms(
             ))
         });
     let Some(&oldest_ms) = trunk_ts.chain(pair_ts).min() else {
-        return 0;
+        return Some(0);
     };
-    u64::try_from(now_ms.saturating_sub(oldest_ms).max(0)).unwrap_or(0)
+    Some(u64::try_from(now_ms.saturating_sub(oldest_ms).max(0)).unwrap_or(0))
 }
 
 fn format_next_text_line(
@@ -826,11 +876,30 @@ fn format_next_text_line(
     }
 }
 
+fn head_has_incomplete_ord(head: &str, git_pair_count: usize, ord: Option<&OrdRehearsal>) -> bool {
+    let Some(ord) = ord else {
+        return false;
+    };
+    if ord.incomplete_reason.is_some() {
+        return true;
+    }
+    let mut ord_pair_count = 0usize;
+    for pair in &ord.pairs {
+        if pair.left == head || pair.right == head {
+            if matches!(pair.outcome, RehearsalOutcome::Error { .. }) {
+                return true;
+            }
+            ord_pair_count += 1;
+        }
+    }
+    ord_pair_count < git_pair_count
+}
+
 fn output_next(
     options: &Options<'_>,
-    heads: &[String],
-    labels: &Labels,
+    inputs: &RehearsalInputs,
     report: &Rehearsal,
+    ord: Option<&OrdRehearsal>,
     cache_timestamps: &CacheTimestamps,
     now_ms: i64,
     jj: Option<&JujutsuGitBackend>,
@@ -840,13 +909,13 @@ fn output_next(
     {
         jj.print();
     }
-    let sibling_conflicts_by_head = collect_sibling_conflicts(report, labels);
+    let sibling_conflicts_by_head = collect_sibling_conflicts(report, &inputs.labels_by_commit);
     let trunk: HashMap<_, _> = report
         .trunk
         .iter()
         .map(|row| {
             (
-                &row.right_commit,
+                row.right_commit.as_str(),
                 (
                     row.result.clean,
                     redacted_sorted_paths(&row.result.conflict_paths),
@@ -854,46 +923,69 @@ fn output_next(
             )
         })
         .collect();
-    let shown = options.output_limit.unwrap_or(heads.len()).min(heads.len());
-    let has_more = shown < heads.len();
-    let partial = has_more || !report.coverage.complete();
-    let items: Vec<_> = heads
+    let eligible_count = report.trunk.iter().filter(|row| row.result.clean).count();
+    let expected_git_pairs = eligible_count.saturating_sub(1);
+    let mut git_pair_counts: HashMap<&str, usize> = HashMap::new();
+    for row in &report.pairs {
+        *git_pair_counts.entry(row.left_commit.as_str()).or_insert(0) += 1;
+        *git_pair_counts
+            .entry(row.right_commit.as_str())
+            .or_insert(0) += 1;
+    }
+    let observed_since = format_utc_timestamp(now_ms);
+    let shown = options
+        .output_limit
+        .unwrap_or(inputs.entries.len())
+        .min(inputs.entries.len());
+    let has_more = shown < inputs.entries.len();
+    let ord_complete = ord.is_none_or(|ord| ord.complete);
+    let partial = has_more || !report.coverage.complete() || !ord_complete;
+    let items: Vec<_> = inputs
+        .entries
         .iter()
         .take(shown)
-        .map(|head| {
+        .map(|entry| {
+            let head = entry.commit.as_str();
             let trunk_entry = trunk.get(head);
+            let has_trunk_result = trunk_entry.is_some();
             let conflicts_with_trunk = matches!(trunk_entry, Some((false, _)));
             let trunk_conflict_paths: &[String] = trunk_entry
                 .filter(|(clean, _)| !clean)
                 .map_or(&[], |(_, paths)| paths.as_slice());
             let trunk_paths: Vec<&str> = trunk_conflict_paths.iter().map(String::as_str).collect();
             let head_sibling_conflicts: &[SiblingConflict] = sibling_conflicts_by_head
-                .get(head.as_str())
+                .get(head)
                 .map_or(&[], Vec::as_slice);
             let data_missing_or_stale = !conflicts_with_trunk;
+            let actual_git_pairs = git_pair_counts.get(head).copied().unwrap_or(0);
+            let head_rehearsal_incomplete = !has_trunk_result
+                || actual_git_pairs < expected_git_pairs
+                || head_has_incomplete_ord(head, actual_git_pairs, ord);
             let missing_source = if !data_missing_or_stale {
                 None
-            } else if !report.coverage.complete() {
+            } else if head_rehearsal_incomplete {
                 Some("rehearsal")
             } else {
                 Some("ci_and_queue")
             };
+            let missing_since = data_missing_or_stale.then_some(observed_since.as_str());
             let evidence_age_ms = head_evidence_age_ms(head, report, cache_timestamps, now_ms);
             let decision = decide_next_step(&ChangeState {
                 data_missing_or_stale,
                 missing_source,
+                missing_since,
                 conflicts_with_trunk,
                 trunk_conflict_paths: &trunk_paths,
                 conflicts_with_change_ahead: false,
                 queued: false,
-                evidence_age_ms,
+                evidence_age_ms: evidence_age_ms.unwrap_or(0),
                 ..ChangeState::EMPTY
             });
             if !options.json {
                 println!(
                     "{}",
                     format_next_text_line(
-                        &labels[head],
+                        &entry.label,
                         decision.message,
                         trunk_conflict_paths,
                         head_sibling_conflicts,
@@ -901,7 +993,7 @@ fn output_next(
                 );
             }
             json!({
-                "change": labels[head],
+                "change": &entry.label,
                 "commit": head,
                 "rule_order": decision.rule_order,
                 "step": match decision.step {
@@ -914,7 +1006,7 @@ fn output_next(
                 "reason_code": decision.reason_code,
                 "message": decision.message,
                 "do_not_push": decision.do_not_push,
-                "evidence_age_ms": decision.evidence_age_ms,
+                "evidence_age_ms": evidence_age_ms,
                 "evidence": evidence_json(decision.evidence),
                 "conflict_paths": trunk_conflict_paths,
                 "sibling_conflicts": head_sibling_conflicts
@@ -931,20 +1023,26 @@ fn output_next(
     if options.json {
         let mut data = json!({
             "items": items,
-            "total": heads.len(),
+            "total": inputs.entries.len(),
             "shown": shown,
             "partial": partial,
             "next_cursor": Value::Null,
             "has_more": has_more,
         });
+        if let Some(ord) = ord {
+            attach_ord_json(&mut data, ord, inputs);
+        }
         if let Some(jj) = jj {
             data["jujutsu_git_backend"] = jj.json();
         }
         emit_json("next", !partial, &data.to_string());
     } else {
+        if let Some(ord) = ord {
+            print_ord_text(ord, inputs);
+        }
         println!(
             "Next steps: {shown} of {} open changes (partial: {partial}).",
-            heads.len()
+            inputs.entries.len()
         );
     }
     ExitCode::from(if partial { EXIT_INCOMPLETE } else { EXIT_OK })
@@ -1318,17 +1416,22 @@ mod tests {
         );
         assert_eq!(
             head_evidence_age_ms(&"a".repeat(40), &report, &timestamps, 15_500),
-            5_500
+            Some(5_500)
         );
         // Future timestamp (clock skew) clamps to 0.
         assert_eq!(
             head_evidence_age_ms(&"a".repeat(40), &report, &timestamps, 9_000),
-            0
+            Some(0)
         );
-        // Missing cache returns 0.
+        // Missing cache on a rehearsed head returns Some(0).
         assert_eq!(
             head_evidence_age_ms(&"a".repeat(40), &report, &CacheTimestamps::new(), 15_500),
-            0
+            Some(0)
+        );
+        // Unrehearsed (skipped) head returns None.
+        assert_eq!(
+            head_evidence_age_ms(&"c".repeat(40), &report, &timestamps, 15_500),
+            None
         );
     }
 }
