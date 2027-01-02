@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use forge_core::batch_rehearsal::CandidateStatus;
 use forge_core::check_class::CheckClass;
-use forge_core::config::{DerivedFileFormat, MergeMethod};
+use forge_core::config::{DerivedFileFormat, MergeMethod, TrunkCheckConfig};
 use forge_core::derived::DerivedRuleKind;
 use forge_core::trunk::CheckVerdict;
-use forge_git::config::{CONFIG_PATH, parse_config, trunk_check_commands};
+use forge_git::config::{CONFIG_PATH, parse_config, to_trunk_check_command, trunk_check_commands};
 use forge_git::{ManagedMirror, QueuedHead};
 use serde_json::json;
 
@@ -70,7 +70,7 @@ fn parses_unified_config_with_all_sections_and_maps_trunk_checks() {
         "trunk_checks": [
             {
                 "name": "file-size-ratchet",
-                "run": ["python3", "{tool}/scripts/check-file-size-ratchet.py", "--check-slack"],
+                "run": ["python3", "{tool}/scripts/check-file-size-ratchet.py", "--check-slack", "--root", "{subject}"],
                 "subject": "{tree}",
                 "class": "whole-tree",
                 "checker_paths": ["scripts/check-file-size-ratchet.py"],
@@ -123,6 +123,7 @@ fn parses_unified_config_with_all_sections_and_maps_trunk_checks() {
         vec![
             "{tool}/scripts/check-file-size-ratchet.py",
             "--check-slack",
+            "--root",
             "{tree}"
         ]
     );
@@ -247,7 +248,7 @@ if (tree / "forbidden.txt").exists():
         "trunk_checks": [
             {
                 "name": "forbid-marker",
-                "run": [python_exe(), "{tool}/scripts/check_forbidden.py"],
+                "run": [python_exe(), "{tool}/scripts/check_forbidden.py", "{subject}"],
                 "subject": "{tree}",
                 "class": "whole-tree",
                 "checker_paths": ["scripts/check_forbidden.py"],
@@ -277,7 +278,7 @@ if (tree / "forbidden.txt").exists():
         "trunk_checks": [
             {
                 "name": "forbid-marker",
-                "run": [python_exe(), "{tool}/scripts/always_pass.py"],
+                "run": [python_exe(), "{tool}/scripts/always_pass.py", "{subject}"],
                 "subject": "{tree}",
                 "class": "local",
                 "timeout_secs": 15,
@@ -326,6 +327,212 @@ if (tree / "forbidden.txt").exists():
     assert_eq!(report.steps[0].checks[0].verdict, CheckVerdict::Fail);
     assert!(report.steps[0].checks[0].used_trusted_trunk_tool);
     assert!(report.first_breakage.is_some());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rejects_subject_without_explicit_placeholder_and_does_not_append_positionally() {
+    let raw = json!({
+        "schema_version": 1,
+        "trunk_checks": [
+            {
+                "name": "file-size-ratchet",
+                "run": ["python3", "{tool}/scripts/check-file-size-ratchet.py", "--check-slack"],
+                "subject": "{tree}",
+                "class": "whole-tree",
+                "checker_paths": ["scripts/check-file-size-ratchet.py"]
+            }
+        ]
+    });
+
+    let errors = parse_config(raw.to_string().as_bytes())
+        .expect_err("subject without {subject} in run must be rejected");
+    assert!(
+        errors.iter().any(|e| e.path == "trunk_checks[0].run"),
+        "expected error on trunk_checks[0].run, got: {errors:?}"
+    );
+
+    // Even if called directly on an unvalidated struct, to_trunk_check_command must not
+    // append subject implicitly as a trailing positional argument.
+    let unvalidated = TrunkCheckConfig {
+        name: "file-size-ratchet".into(),
+        run: vec![
+            "python3".into(),
+            "{tool}/scripts/check-file-size-ratchet.py".into(),
+            "--check-slack".into(),
+        ],
+        subject: Some("{tree}".into()),
+        class: CheckClass::WholeTree,
+        checker_paths: vec!["scripts/check-file-size-ratchet.py".into()],
+        timeout_secs: 30,
+        fast: true,
+        inputs: Vec::new(),
+    };
+    let cmd = to_trunk_check_command(&unvalidated).expect("command");
+    assert_eq!(
+        cmd.args,
+        vec!["{tool}/scripts/check-file-size-ratchet.py", "--check-slack"]
+    );
+}
+
+#[test]
+fn rehearsal_file_size_ratchet_with_explicit_root_rejects_oversized_candidate_file() {
+    let root = temp_dir("file-size-ratchet-rehearsal");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(source.join("scripts")).unwrap();
+    fs::create_dir_all(source.join("crates/demo/src")).unwrap();
+
+    git_ok(&source, &["init", "-b", "main"]);
+    git_ok(&source, &["config", "user.name", "Test"]);
+    git_ok(&source, &["config", "user.email", "test@example.invalid"]);
+
+    // Mirror Ordinality's ratchet CLI contract: --root selects the tree to scan
+    // (defaulting to the script's own checkout), and positional paths outside --root
+    // are skipped. Passing `--root {subject}` must evaluate the candidate tree and
+    // reject a 1,200-line file under crates/.
+    fs::write(
+        source.join("scripts/check-file-size-ratchet.py"),
+        r#"import argparse, pathlib, sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--root", default=str(pathlib.Path(__file__).resolve().parent.parent))
+parser.add_argument("--check-slack", action="store_true")
+parser.add_argument("paths", nargs="*")
+args = parser.parse_args()
+
+resolved_root = pathlib.Path(args.root).resolve()
+candidates = []
+if args.paths:
+    for raw in args.paths:
+        p = pathlib.Path(raw).resolve()
+        try:
+            p.relative_to(resolved_root)
+        except ValueError:
+            continue
+        if p.is_dir():
+            candidates.extend(sorted(p.rglob("*.rs")))
+        elif p.is_file():
+            candidates.append(p)
+else:
+    crates_dir = resolved_root / "crates"
+    if crates_dir.is_dir():
+        candidates.extend(sorted(crates_dir.rglob("*.rs")))
+
+violations = []
+for path in candidates:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if len(lines) > 800:
+        rel = path.relative_to(resolved_root).as_posix()
+        violations.append(f"{rel}: {len(lines)} lines exceeds 800-line cap")
+
+if violations:
+    for line in violations:
+        print(line, file=sys.stderr)
+    sys.exit(1)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        source.join("crates/demo/src/lib.rs"),
+        "pub fn ok() -> usize { 1 }\n",
+    )
+    .unwrap();
+
+    let trunk_config = json!({
+        "schema_version": 1,
+        "trunk_checks": [
+            {
+                "name": "file-size-ratchet",
+                "run": [
+                    python_exe(),
+                    "{tool}/scripts/check-file-size-ratchet.py",
+                    "--check-slack",
+                    "--root",
+                    "{subject}"
+                ],
+                "subject": "{tree}",
+                "class": "whole-tree",
+                "checker_paths": ["scripts/check-file-size-ratchet.py"],
+                "timeout_secs": 30,
+                "fast": true,
+                "inputs": ["crates/"]
+            }
+        ],
+        "policy": {
+            "trunk_branch": "main",
+            "required_checks": ["file-size-ratchet"]
+        }
+    });
+    fs::write(source.join(CONFIG_PATH), trunk_config.to_string()).unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(&source, &["commit", "-m", "initial trunk with ratchet"]);
+    let trunk = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Clean candidate stays under the 800-line cap and must pass.
+    git_ok(&source, &["checkout", "-b", "pr-clean", &trunk]);
+    fs::write(
+        source.join("crates/demo/src/lib.rs"),
+        "pub fn ok() -> usize { 2 }\n",
+    )
+    .unwrap();
+    git_ok(&source, &["add", "crates/demo/src/lib.rs"]);
+    git_ok(&source, &["commit", "-m", "small change"]);
+    let clean_head = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Broken candidate introduces a 1,200-line file under crates/ and must fail.
+    git_ok(&source, &["checkout", "-b", "pr-oversized", &trunk]);
+    let oversized: String = (0..1200)
+        .map(|i| format!("pub const LINE_{i}: usize = {i};\n"))
+        .collect();
+    fs::write(source.join("crates/demo/src/lib.rs"), oversized).unwrap();
+    git_ok(&source, &["add", "crates/demo/src/lib.rs"]);
+    git_ok(&source, &["commit", "-m", "oversized file"]);
+    let broken_head = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "demo", &source).unwrap();
+
+    let clean_report = mirror
+        .rehearse_next_batch_from_trunk_config(
+            &trunk,
+            &[QueuedHead {
+                change_id: 1,
+                revision: clean_head,
+            }],
+        )
+        .unwrap();
+    assert_eq!(clean_report.steps.len(), 1);
+    assert_eq!(clean_report.steps[0].checks[0].verdict, CheckVerdict::Pass);
+    assert!(clean_report.first_breakage.is_none());
+
+    let broken_report = mirror
+        .rehearse_next_batch_from_trunk_config(
+            &trunk,
+            &[QueuedHead {
+                change_id: 2,
+                revision: broken_head,
+            }],
+        )
+        .unwrap();
+    assert_eq!(broken_report.steps.len(), 1);
+    assert_eq!(
+        broken_report.steps[0].status,
+        CandidateStatus::CheckFailed {
+            failing_checks: vec!["file-size-ratchet".into()]
+        }
+    );
+    assert_eq!(broken_report.steps[0].checks[0].verdict, CheckVerdict::Fail);
+    assert!(broken_report.steps[0].checks[0].used_trusted_trunk_tool);
+    assert!(
+        broken_report.steps[0].checks[0]
+            .diagnostic
+            .as_deref()
+            .is_some_and(|d| d.contains("crates/demo/src/lib.rs") && d.contains("1200")),
+        "unexpected diagnostic: {:?}",
+        broken_report.steps[0].checks[0].diagnostic
+    );
+    assert!(broken_report.first_breakage.is_some());
 
     let _ = fs::remove_dir_all(&root);
 }

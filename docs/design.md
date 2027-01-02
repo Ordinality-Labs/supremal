@@ -109,7 +109,7 @@ A repository's `.supremal.json` configuration on trusted trunk names fast checks
   "trunk_checks": [
     {
       "name": "file-size-ratchet",
-      "run": ["python", "{tool}/scripts/check-file-size-ratchet.py", "--check-slack"],
+      "run": ["python", "{tool}/scripts/check-file-size-ratchet.py", "--check-slack", "--root", "{subject}"],
       "subject": "{tree}",
       "class": "whole-tree",
       "checker_paths": ["scripts/check-file-size-ratchet.py"],
@@ -120,7 +120,7 @@ A repository's `.supremal.json` configuration on trusted trunk names fast checks
 }
 ```
 
-`{tool}` is a checkout of the last trusted trunk commit. `{tree}` is the tree being judged and is treated as data. A change can therefore not rewrite the checker that judges it. If a check cannot separate the two, or a change edits the checker, it runs only in the sandbox of section 20 and says so. The ratchet has no option for judging another directory yet; adding one is part of the first Ordinality task.
+`{tool}` is a checkout of the last trusted trunk commit. `{tree}` is the tree being judged and is treated as data. When `subject` is set, `run` must place `{subject}` explicitly where the checker expects its target path (for example after `--root`), rather than relying on implicit positional appending. A change can therefore not rewrite the checker that judges it. If a check cannot separate the two, or a change edits the checker, it runs only in the sandbox of section 20 and says so.
 
 ## 5. Failure signatures and incidents
 

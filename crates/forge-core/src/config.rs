@@ -426,6 +426,18 @@ pub fn validate_config(config: &RepositoryConfig) -> Vec<ConfigValidationError> 
                     ),
                 ));
             }
+            if !check.run.is_empty()
+                && !check
+                    .run
+                    .iter()
+                    .skip(1)
+                    .any(|arg| arg.contains("{subject}"))
+            {
+                errors.push(ConfigValidationError::new(
+                    format!("{prefix}.run"),
+                    "run must include an explicit `{subject}` placeholder when `subject` is set",
+                ));
+            }
         }
 
         for (path_idx, path) in check.checker_paths.iter().enumerate() {
@@ -568,6 +580,8 @@ mod tests {
                     "python3".into(),
                     "{tool}/scripts/check-file-size-ratchet.py".into(),
                     "--check-slack".into(),
+                    "--root".into(),
+                    "{subject}".into(),
                 ],
                 subject: Some("{tree}".into()),
                 class: CheckClass::WholeTree,
@@ -662,5 +676,61 @@ mod tests {
         assert!(paths.contains(&"policy.priority_labels[1]"));
         assert!(paths.contains(&"policy.batch_size_min"));
         assert!(paths.contains(&"policy.solo_paths[0]"));
+    }
+
+    #[test]
+    fn rejects_trunk_check_subject_without_explicit_placeholder() {
+        let cfg = RepositoryConfig {
+            trunk_checks: vec![
+                TrunkCheckConfig {
+                    name: "missing-placeholder".into(),
+                    run: vec![
+                        "python3".into(),
+                        "{tool}/scripts/check-file-size-ratchet.py".into(),
+                        "--check-slack".into(),
+                    ],
+                    subject: Some("{tree}".into()),
+                    class: CheckClass::WholeTree,
+                    checker_paths: vec!["scripts/check-file-size-ratchet.py".into()],
+                    timeout_secs: 30,
+                    fast: true,
+                    inputs: Vec::new(),
+                },
+                TrunkCheckConfig {
+                    name: "embedded-placeholder".into(),
+                    run: vec![
+                        "python3".into(),
+                        "{tool}/scripts/check.py".into(),
+                        "--root={subject}".into(),
+                    ],
+                    subject: Some("{tree}/crates".into()),
+                    class: CheckClass::Local,
+                    checker_paths: Vec::new(),
+                    timeout_secs: 30,
+                    fast: true,
+                    inputs: Vec::new(),
+                },
+                TrunkCheckConfig {
+                    name: "direct-tree-without-subject".into(),
+                    run: vec!["{tool}/scripts/check-fmt".into(), "{tree}".into()],
+                    subject: None,
+                    class: CheckClass::Local,
+                    checker_paths: Vec::new(),
+                    timeout_secs: 30,
+                    fast: false,
+                    inputs: Vec::new(),
+                },
+            ],
+            ..RepositoryConfig::default()
+        };
+
+        let errors = validate_config(&cfg);
+        assert_eq!(errors.len(), 1, "errors: {errors:?}");
+        assert_eq!(errors[0].path, "trunk_checks[0].run");
+        assert!(
+            errors[0].message.contains("{subject}"),
+            "message: {}",
+            errors[0].message
+        );
     }
 }
