@@ -98,6 +98,7 @@ pub struct VerdictDecision {
 /// A skipped, neutral, cancelled, timed-out, or untrusted run is never a pass.
 pub const fn judge_check(input: &CheckJudgmentInput) -> VerdictDecision {
     let mut fallback_reason = NotEvaluatedReason::Absent;
+    let mut fallback_ran_in_sandbox = false;
 
     // 1. Observed (trusted reporter only; non-terminal conclusions never pass).
     if let Some(obs) = input.observed {
@@ -133,7 +134,7 @@ pub const fn judge_check(input: &CheckJudgmentInput) -> VerdictDecision {
     }
 
     // 2. Evaluated (checker edits require a sandbox; unsandboxed runs require a
-    //    trusted trunk tool; limit hits stay NotEvaluated).
+    //    trusted trunk tool; guard/limit hits fall through to Carried/NotEvaluated).
     if let Some(eval) = input.evaluated {
         let reason = if eval.sandbox_unavailable {
             Some(NotEvaluatedReason::SandboxUnavailable)
@@ -154,28 +155,26 @@ pub const fn judge_check(input: &CheckJudgmentInput) -> VerdictDecision {
         } else {
             None
         };
-        if reason.is_some() {
+        if let Some(eval_reason) = reason {
+            fallback_reason = eval_reason;
+            fallback_ran_in_sandbox = eval.ran_in_sandbox;
+        } else {
             return VerdictDecision {
-                verdict: CheckVerdict::NotEvaluated,
-                basis: VerdictBasis::NotEvaluated,
-                reason,
+                verdict: if eval.passed {
+                    CheckVerdict::Pass
+                } else {
+                    CheckVerdict::Fail
+                },
+                basis: VerdictBasis::Evaluated,
+                reason: None,
                 ran_in_sandbox: eval.ran_in_sandbox,
             };
         }
-        return VerdictDecision {
-            verdict: if eval.passed {
-                CheckVerdict::Pass
-            } else {
-                CheckVerdict::Fail
-            },
-            basis: VerdictBasis::Evaluated,
-            reason: None,
-            ran_in_sandbox: eval.ran_in_sandbox,
-        };
     }
 
     // 3. Carried: failure carries forward until a pass; pass carries forward
-    //    only when the check declares its inputs and none changed.
+    //    only when the check declares its inputs, none changed, and the change
+    //    does not edit the checker.
     if let Some(prev) = input.previous_verdict {
         match prev {
             CheckVerdict::Fail => {
@@ -187,7 +186,7 @@ pub const fn judge_check(input: &CheckJudgmentInput) -> VerdictDecision {
                 };
             }
             CheckVerdict::Pass => {
-                if input.declares_inputs && input.inputs_unchanged {
+                if input.declares_inputs && input.inputs_unchanged && !input.change_edits_checker {
                     return VerdictDecision {
                         verdict: CheckVerdict::Pass,
                         basis: VerdictBasis::Carried,
@@ -195,7 +194,7 @@ pub const fn judge_check(input: &CheckJudgmentInput) -> VerdictDecision {
                         ran_in_sandbox: false,
                     };
                 }
-                if input.declares_inputs && !input.inputs_unchanged {
+                if input.declares_inputs && !input.inputs_unchanged && input.evaluated.is_none() {
                     fallback_reason = NotEvaluatedReason::InputsChanged;
                 }
             }
@@ -208,7 +207,7 @@ pub const fn judge_check(input: &CheckJudgmentInput) -> VerdictDecision {
         verdict: CheckVerdict::NotEvaluated,
         basis: VerdictBasis::NotEvaluated,
         reason: Some(fallback_reason),
-        ran_in_sandbox: false,
+        ran_in_sandbox: fallback_ran_in_sandbox,
     }
 }
 
@@ -674,5 +673,206 @@ mod tests {
             classify_trunk(&[], HostGateStatus::Green).health,
             TrunkHealth::Unknown
         );
+    }
+
+    #[test]
+    fn blocked_local_checks_fall_through_to_carried_failure() {
+        let cases = [
+            (
+                EvaluationRun {
+                    passed: true,
+                    sandbox_unavailable: true,
+                    ..EvaluationRun::default()
+                },
+                false,
+            ),
+            (
+                EvaluationRun {
+                    passed: true,
+                    used_trusted_tool: true,
+                    ran_in_sandbox: false,
+                    ..EvaluationRun::default()
+                },
+                true,
+            ),
+            (
+                EvaluationRun {
+                    passed: true,
+                    used_trusted_tool: false,
+                    ran_in_sandbox: false,
+                    ..EvaluationRun::default()
+                },
+                false,
+            ),
+            (
+                EvaluationRun {
+                    passed: true,
+                    used_trusted_tool: true,
+                    hit_timeout: true,
+                    ..EvaluationRun::default()
+                },
+                false,
+            ),
+            (
+                EvaluationRun {
+                    passed: true,
+                    used_trusted_tool: true,
+                    hit_memory_limit: true,
+                    ..EvaluationRun::default()
+                },
+                false,
+            ),
+            (
+                EvaluationRun {
+                    passed: true,
+                    hit_disk_limit: true,
+                    ran_in_sandbox: true,
+                    ..EvaluationRun::default()
+                },
+                false,
+            ),
+            (
+                EvaluationRun {
+                    passed: true,
+                    hit_process_limit: true,
+                    ran_in_sandbox: true,
+                    ..EvaluationRun::default()
+                },
+                false,
+            ),
+            (
+                EvaluationRun {
+                    passed: true,
+                    used_trusted_tool: true,
+                    hit_network_block: true,
+                    ..EvaluationRun::default()
+                },
+                false,
+            ),
+        ];
+
+        for (eval, change_edits_checker) in cases {
+            let decision = judge_check(&CheckJudgmentInput {
+                evaluated: Some(eval),
+                previous_verdict: Some(CheckVerdict::Fail),
+                change_edits_checker,
+                ..empty_input()
+            });
+            assert_eq!(decision.verdict, CheckVerdict::Fail);
+            assert_eq!(decision.basis, VerdictBasis::Carried);
+            assert_eq!(decision.reason, None);
+            assert!(!decision.ran_in_sandbox);
+
+            let status = classify_trunk(&[decision], HostGateStatus::Green);
+            assert_eq!(status.health, TrunkHealth::Broken);
+            assert_eq!(status.host_gate, HostGateStatus::Green);
+        }
+    }
+
+    #[test]
+    fn blocked_local_check_with_carried_pass_respects_checker_edits_and_preserves_reason() {
+        // When change_edits_checker is true, a prior Pass must never carry forward,
+        // and the specific Step 2 guard reason must be preserved.
+        let edited_checker_blocked = judge_check(&CheckJudgmentInput {
+            evaluated: Some(EvaluationRun {
+                passed: true,
+                used_trusted_tool: true,
+                ran_in_sandbox: false,
+                ..EvaluationRun::default()
+            }),
+            previous_verdict: Some(CheckVerdict::Pass),
+            declares_inputs: true,
+            inputs_unchanged: true,
+            change_edits_checker: true,
+            ..empty_input()
+        });
+        assert_eq!(edited_checker_blocked.verdict, CheckVerdict::NotEvaluated);
+        assert_eq!(edited_checker_blocked.basis, VerdictBasis::NotEvaluated);
+        assert_eq!(
+            edited_checker_blocked.reason,
+            Some(NotEvaluatedReason::CheckerModifiedByChange)
+        );
+        assert!(!edited_checker_blocked.ran_in_sandbox);
+
+        // Even without local evaluation, change_edits_checker prevents carrying Pass.
+        let edited_checker_no_eval = judge_check(&CheckJudgmentInput {
+            previous_verdict: Some(CheckVerdict::Pass),
+            declares_inputs: true,
+            inputs_unchanged: true,
+            change_edits_checker: true,
+            ..empty_input()
+        });
+        assert_eq!(edited_checker_no_eval.verdict, CheckVerdict::NotEvaluated);
+        assert_eq!(edited_checker_no_eval.basis, VerdictBasis::NotEvaluated);
+        assert_eq!(
+            edited_checker_no_eval.reason,
+            Some(NotEvaluatedReason::Absent)
+        );
+        assert!(!edited_checker_no_eval.ran_in_sandbox);
+
+        // When inputs changed and a sandboxed local check hit a resource limit,
+        // keep the specific guard reason and ran_in_sandbox rather than InputsChanged.
+        for (eval, expected_reason) in [
+            (
+                EvaluationRun {
+                    passed: true,
+                    hit_disk_limit: true,
+                    ran_in_sandbox: true,
+                    ..EvaluationRun::default()
+                },
+                NotEvaluatedReason::DiskLimit,
+            ),
+            (
+                EvaluationRun {
+                    passed: true,
+                    hit_process_limit: true,
+                    ran_in_sandbox: true,
+                    ..EvaluationRun::default()
+                },
+                NotEvaluatedReason::ProcessLimit,
+            ),
+            (
+                EvaluationRun {
+                    passed: true,
+                    used_trusted_tool: true,
+                    hit_timeout: true,
+                    ran_in_sandbox: false,
+                    ..EvaluationRun::default()
+                },
+                NotEvaluatedReason::TimedOut,
+            ),
+        ] {
+            let decision = judge_check(&CheckJudgmentInput {
+                evaluated: Some(eval),
+                previous_verdict: Some(CheckVerdict::Pass),
+                declares_inputs: true,
+                inputs_unchanged: false,
+                ..empty_input()
+            });
+            assert_eq!(decision.verdict, CheckVerdict::NotEvaluated);
+            assert_eq!(decision.basis, VerdictBasis::NotEvaluated);
+            assert_eq!(decision.reason, Some(expected_reason));
+            assert_eq!(decision.ran_in_sandbox, eval.ran_in_sandbox);
+        }
+
+        // When inputs are declared and unchanged and checker is not edited,
+        // a blocked local evaluation falls through to the carried Pass.
+        let carried_pass = judge_check(&CheckJudgmentInput {
+            evaluated: Some(EvaluationRun {
+                passed: true,
+                used_trusted_tool: true,
+                hit_timeout: true,
+                ..EvaluationRun::default()
+            }),
+            previous_verdict: Some(CheckVerdict::Pass),
+            declares_inputs: true,
+            inputs_unchanged: true,
+            change_edits_checker: false,
+            ..empty_input()
+        });
+        assert_eq!(carried_pass.verdict, CheckVerdict::Pass);
+        assert_eq!(carried_pass.basis, VerdictBasis::Carried);
+        assert_eq!(carried_pass.reason, None);
+        assert!(!carried_pass.ran_in_sandbox);
     }
 }
