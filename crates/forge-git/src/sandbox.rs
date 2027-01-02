@@ -304,8 +304,31 @@ pub fn run_check_in_sandbox_with_status(
     scratch: ScratchMode,
 ) -> (CandidateCheckOutcome, Option<u8>) {
     let mut status = None;
-    let result = run_check(config, check, tool, tree, scratch, &mut status);
+    let result = run_check(config, check, tool, tree, scratch, &mut status, None);
     (result, status)
+}
+
+/// Retain the process status and bounded stdout (up to 4096 bytes) for
+/// structured probe protocols. Limits and failed cleanup leave both unknown.
+pub fn run_check_in_sandbox_with_output(
+    config: &SandboxConfig,
+    check: &TrunkCheckCommand,
+    tool: &Path,
+    tree: &Path,
+    scratch: ScratchMode,
+) -> (CandidateCheckOutcome, Option<u8>, Option<String>) {
+    let mut status = None;
+    let mut stdout = None;
+    let result = run_check(
+        config,
+        check,
+        tool,
+        tree,
+        scratch,
+        &mut status,
+        Some(&mut stdout),
+    );
+    (result, status, stdout)
 }
 
 fn run_check(
@@ -315,6 +338,7 @@ fn run_check(
     tree: &Path,
     scratch: ScratchMode,
     status: &mut Option<u8>,
+    mut stdout: Option<&mut Option<String>>,
 ) -> CandidateCheckOutcome {
     let unavailable = |diagnostic: &str| {
         outcome(
@@ -363,9 +387,12 @@ fn run_check(
         return unavailable("container creation returned no container ID");
     }
 
-    let result = run_created_container(&engine, id, check, status);
+    let result = run_created_container(&engine, id, check, status, stdout.as_deref_mut());
     if engine.control(&["rm", "-f", id]).is_none() {
         *status = None;
+        if let Some(captured) = stdout {
+            *captured = None;
+        }
         return outcome(
             check,
             CheckVerdict::NotEvaluated,
@@ -384,6 +411,7 @@ fn run_created_container(
     id: &str,
     check: &TrunkCheckCommand,
     status: &mut Option<u8>,
+    stdout: Option<&mut Option<String>>,
 ) -> CandidateCheckOutcome {
     let started = Instant::now();
     let not_evaluated = |reason, ran_in_sandbox| {
@@ -395,38 +423,65 @@ fn run_created_container(
             None,
         )
     };
-    match run_cli(engine.command().args(["start", id]), check.timeout) {
-        Err(CliError::Timeout) => return not_evaluated(NotEvaluatedReason::TimedOut, false),
-        Err(CliError::Failed | CliError::Exit(_)) => {
-            return not_evaluated(NotEvaluatedReason::SandboxUnavailable, false);
+    let mut attached_output = None;
+    if let Some(captured) = stdout {
+        match run_cli(
+            engine.command().args(["start", "--attach", id]),
+            check.timeout,
+        ) {
+            Err(CliError::Timeout) => return not_evaluated(NotEvaluatedReason::TimedOut, true),
+            Err(CliError::Failed) => {
+                return not_evaluated(NotEvaluatedReason::SandboxUnavailable, false);
+            }
+            Err(CliError::Exit(_)) => {}
+            Ok(output) => attached_output = Some((captured, output)),
         }
-        Ok(_) => {}
-    }
-    match run_cli(
-        engine.command().args(["wait", id]),
-        check.timeout.saturating_sub(started.elapsed()),
-    ) {
-        Err(CliError::Timeout) => return not_evaluated(NotEvaluatedReason::TimedOut, true),
-        Err(CliError::Failed | CliError::Exit(_)) => {
-            return not_evaluated(NotEvaluatedReason::SandboxUnavailable, true);
+    } else {
+        match run_cli(engine.command().args(["start", id]), check.timeout) {
+            Err(CliError::Timeout) => return not_evaluated(NotEvaluatedReason::TimedOut, false),
+            Err(CliError::Failed | CliError::Exit(_)) => {
+                return not_evaluated(NotEvaluatedReason::SandboxUnavailable, false);
+            }
+            Ok(_) => {}
         }
-        Ok(_) => {}
+        match run_cli(
+            engine.command().args(["wait", id]),
+            check.timeout.saturating_sub(started.elapsed()),
+        ) {
+            Err(CliError::Timeout) => return not_evaluated(NotEvaluatedReason::TimedOut, true),
+            Err(CliError::Failed | CliError::Exit(_)) => {
+                return not_evaluated(NotEvaluatedReason::SandboxUnavailable, true);
+            }
+            Ok(_) => {}
+        }
     }
     let Some(state) = engine.control(&[
         "inspect",
         "--format",
-        "{{.State.ExitCode}} {{.State.OOMKilled}}",
+        "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}",
         id,
     ]) else {
         return not_evaluated(NotEvaluatedReason::SandboxUnavailable, true);
     };
-    match state.split_once(' ') {
-        Some((_, "true")) => not_evaluated(NotEvaluatedReason::MemoryLimit, true),
-        Some(("0", "false")) => {
+    let mut fields = state.split_whitespace();
+    let (Some(container_status), Some(code), Some(oom), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return not_evaluated(NotEvaluatedReason::SandboxUnavailable, true);
+    };
+    if matches!(container_status, "created" | "configured") {
+        return not_evaluated(NotEvaluatedReason::SandboxUnavailable, false);
+    }
+    match (code, oom) {
+        (_, "true") => not_evaluated(NotEvaluatedReason::MemoryLimit, true),
+        ("0", "false") => {
             *status = Some(0);
+            if let Some((captured, output)) = attached_output {
+                *captured = Some(output);
+            }
             outcome(check, CheckVerdict::Pass, None, true, None)
         }
-        Some((code, "false")) if code.parse::<u8>().is_ok() => {
+        (code, "false") if code.parse::<u8>().is_ok() => {
             *status = code.parse().ok();
             outcome(
                 check,
@@ -666,5 +721,52 @@ mod tests {
             }
         }
         assert_eq!(probe_sandbox_runtime(SandboxRuntime::Disabled), None);
+    }
+
+    #[test]
+    fn run_check_in_sandbox_with_output_reports_disabled_runtime() {
+        let cmd = TrunkCheckCommand {
+            spec: CandidateCheckSpec {
+                name: String::from("probe"),
+                class: CheckClass::WholeTree,
+                fast: false,
+                requires_sandbox: true,
+            },
+            program: String::from("/bin/sh"),
+            args: vec![String::from("-c"), String::from("echo 0")],
+            checker_paths: vec![],
+            timeout: Duration::from_secs(5),
+            sandbox: None,
+        };
+        let config = SandboxConfig {
+            runtime: SandboxRuntime::Disabled,
+            image: String::from("unused"),
+            limits: SandboxLimits {
+                memory_bytes: 123,
+                disk_bytes: 456,
+                processes: 7,
+            },
+        };
+        let (result, status, stdout) = run_check_in_sandbox_with_output(
+            &config,
+            &cmd,
+            Path::new("."),
+            Path::new("."),
+            ScratchMode::DataOnly,
+        );
+        assert_eq!(result.verdict, CheckVerdict::NotEvaluated);
+        assert_eq!(result.reason, Some(NotEvaluatedReason::SandboxUnavailable));
+        assert_eq!(status, None);
+        assert_eq!(stdout, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cli_bounds_stdout_to_4096_bytes() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "head -c 8192 /dev/zero | tr '\\0' 'a'"]);
+        let output = run_cli(&mut cmd, Duration::from_secs(5)).unwrap();
+        assert_eq!(output.len(), 4096);
+        assert!(output.bytes().all(|b| b == b'a'));
     }
 }
