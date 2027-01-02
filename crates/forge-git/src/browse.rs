@@ -11,6 +11,10 @@ use std::time::{Duration, Instant};
 
 use crate::{GitError, safe_git_command, validate_safe_rev};
 
+const DERIVED_CONFIG_PATH: &[u8] = b".supremal.json";
+
+pub type DerivedPathsResult = Result<Vec<Vec<u8>>, GitError>;
+
 #[derive(Clone, Copy, Debug)]
 pub struct BrowseLimits {
     pub max_bytes: usize,
@@ -97,18 +101,31 @@ impl RepositoryReader {
         };
         let rev = format!("{revision}^{{commit}}");
         let (bytes, truncated) = reader.run(
-            &strings(&["rev-parse", "--verify", "--end-of-options", &rev]),
-            128,
+            &strings(&[
+                "rev-parse",
+                "--show-prefix",
+                "--verify",
+                "--end-of-options",
+                &rev,
+            ]),
+            64 * 1024 + 128,
         )?;
-        let oid = std::str::from_utf8(&bytes).unwrap_or_default().trim();
-        if truncated || !is_oid(oid) {
+        if truncated {
+            return Err(invalid("repository prefix exceeds the size limit"));
+        }
+        let body = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+        let body = body.strip_suffix(b"\r").unwrap_or(body);
+        let Some(split) = body.iter().rposition(|byte| *byte == b'\n') else {
+            return Err(invalid("Git did not return a complete commit ID"));
+        };
+        let prefix = &body[..split];
+        let oid = std::str::from_utf8(&body[split + 1..])
+            .unwrap_or_default()
+            .trim();
+        if !is_oid(oid) {
             return Err(invalid("Git did not return a complete commit ID"));
         }
         reader.revision = oid.to_owned();
-        let (prefix, cut) = reader.run(&strings(&["rev-parse", "--show-prefix"]), 64 * 1024)?;
-        if cut {
-            return Err(invalid("repository prefix exceeds the size limit"));
-        }
         for _ in prefix.iter().filter(|byte| **byte == b'/') {
             if !reader.repo.pop() {
                 return Err(invalid("invalid repository prefix"));
@@ -123,7 +140,33 @@ impl RepositoryReader {
 
     /// Read only declarative rules at this pinned commit; never run a generator.
     pub fn derived_paths(&self) -> Result<Vec<Vec<u8>>, GitError> {
-        let Some(entry) = self.find_entry(b".supremal.json")? else {
+        let entry = self.find_entry(DERIVED_CONFIG_PATH)?;
+        self.read_derived_paths(entry.as_ref())
+    }
+
+    /// Reuse an already-fetched root tree page to resolve derived paths without an extra `ls-tree`.
+    pub fn derived_paths_for_tree(
+        &self,
+        path: &[u8],
+        page: &BrowsePage<TreeEntry>,
+    ) -> Result<Vec<Vec<u8>>, GitError> {
+        if path.is_empty() {
+            if let Some(entry) = page
+                .items
+                .iter()
+                .find(|entry| entry.path == DERIVED_CONFIG_PATH)
+            {
+                return self.read_derived_paths(Some(entry));
+            }
+            if !page.truncated {
+                return Ok(Vec::new());
+            }
+        }
+        self.derived_paths()
+    }
+
+    fn read_derived_paths(&self, entry: Option<&TreeEntry>) -> Result<Vec<Vec<u8>>, GitError> {
+        let Some(entry) = entry else {
             return Ok(Vec::new());
         };
         if entry.kind != "blob" {
@@ -173,6 +216,38 @@ impl RepositoryReader {
 
     pub fn file(&self, path: &[u8]) -> Result<BlobView, GitError> {
         let entry = self.entry(path)?;
+        self.read_blob(entry)
+    }
+
+    /// Read a file and resolve `.supremal.json` in a single `ls-tree` lookup.
+    pub fn file_with_derived_paths(
+        &self,
+        path: &[u8],
+    ) -> Result<(BlobView, DerivedPathsResult), GitError> {
+        let config_is_ancestor = path.starts_with(b".supremal.json/");
+        let entries = if path == DERIVED_CONFIG_PATH || config_is_ancestor {
+            self.find_entries(&[path])?
+        } else {
+            self.find_entries(&[path, DERIVED_CONFIG_PATH])?
+        };
+        let entry = entries
+            .iter()
+            .find(|entry| entry.path == path)
+            .cloned()
+            .ok_or_else(|| invalid("path not found in the pinned revision"))?;
+        let blob = self.read_blob(entry)?;
+        let derived = if config_is_ancestor {
+            Err(invalid("derived configuration is not a file"))
+        } else {
+            let config_entry = entries
+                .iter()
+                .find(|entry| entry.path == DERIVED_CONFIG_PATH);
+            self.read_derived_paths(config_entry)
+        };
+        Ok((blob, derived))
+    }
+
+    fn read_blob(&self, entry: TreeEntry) -> Result<BlobView, GitError> {
         if entry.kind != "blob" {
             return Err(invalid("requested path is not a file or symlink"));
         }
@@ -197,14 +272,31 @@ impl RepositoryReader {
         path: Option<&[u8]>,
         skip: usize,
     ) -> Result<BrowsePage<HistoryEntry>, GitError> {
-        // Git's --skip can omit the rename event that --follow needs. Walk
-        // through preceding records, then page the resulting pinned history.
-        let count = self
-            .limits
-            .max_items
-            .checked_add(skip)
-            .and_then(|n| n.checked_add(1))
-            .ok_or_else(|| invalid("history offset is too large"))?;
+        // Git's --skip can omit the rename event that --follow needs. Delegate
+        // skipping to Git when unfiltered, and walk preceding records in Rust
+        // when --follow is active.
+        let (count, rust_skip, git_skip) = if path.is_some() {
+            let count = self
+                .limits
+                .max_items
+                .checked_add(skip)
+                .and_then(|n| n.checked_add(1))
+                .ok_or_else(|| invalid("history offset is too large"))?;
+            (count, skip, None)
+        } else {
+            let skip_i32 =
+                i32::try_from(skip).map_err(|_| invalid("history offset is too large"))?;
+            let count = self
+                .limits
+                .max_items
+                .checked_add(1)
+                .ok_or_else(|| invalid("history offset is too large"))?;
+            (
+                count,
+                0,
+                (skip_i32 > 0).then(|| format!("--skip={skip_i32}")),
+            )
+        };
         let limit = format!("-n{count}");
         let mut args = strings(&[
             "log",
@@ -213,9 +305,12 @@ impl RepositoryReader {
             "-z",
             "--format=%H%x00%ct%x00%an%x00%s",
             &limit,
-            &self.revision,
-            "--",
         ]);
+        if let Some(skip_arg) = &git_skip {
+            args.push(OsString::from(skip_arg));
+        }
+        args.push(OsString::from(&self.revision));
+        args.push(OsString::from("--"));
         if let Some(path) = path {
             validate_path(path)?;
             args.insert(1, OsString::from("--follow"));
@@ -236,7 +331,7 @@ impl RepositoryReader {
             if !is_oid(&commit) {
                 return Err(invalid("invalid Git history record"));
             }
-            if index < skip {
+            if index < rust_skip {
                 continue;
             }
             entries.push(HistoryEntry {
@@ -262,16 +357,6 @@ impl RepositoryReader {
         if start == 0 {
             return Err(invalid("blame line numbers start at one"));
         }
-        // Git rejects -L 1,+N on an empty file. It is nevertheless a complete
-        // blame result; inspect the pinned tree, never the working copy.
-        let entry = self.entry(path)?;
-        if entry.kind == "blob" && entry.size == Some(0) && start == 1 {
-            return Ok(BrowsePage {
-                revision: self.revision.clone(),
-                items: Vec::new(),
-                truncated: false,
-            });
-        }
         let range = format!("{start},+{}", self.limits.max_items + 1);
         let mut args = strings(&[
             "blame",
@@ -286,7 +371,25 @@ impl RepositoryReader {
             "--",
         ]);
         args.push(os_path(path)?);
-        let (bytes, cut) = self.run(&args, self.limits.max_bytes)?;
+        let (bytes, cut) = match self.run(&args, self.limits.max_bytes) {
+            Ok(output) => output,
+            Err(error) if start == 1 && matches!(error, GitError::InvalidArg(_)) => {
+                // Git rejects -L 1,+N on an empty file. Only pay for an ls-tree
+                // lookup on this error path to distinguish an empty blob.
+                if let Ok(entry) = self.entry(path)
+                    && entry.kind == "blob"
+                    && entry.size == Some(0)
+                {
+                    return Ok(BrowsePage {
+                        revision: self.revision.clone(),
+                        items: Vec::new(),
+                        truncated: false,
+                    });
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         let mut header = None;
         let (mut author, mut summary) = (String::new(), String::new());
         let mut lines = Vec::new();
@@ -399,7 +502,13 @@ impl RepositoryReader {
     }
 
     fn find_entry(&self, path: &[u8]) -> Result<Option<TreeEntry>, GitError> {
-        validate_path(path)?;
+        Ok(self
+            .find_entries(&[path])?
+            .into_iter()
+            .find(|entry| entry.path == path))
+    }
+
+    fn find_entries(&self, paths: &[&[u8]]) -> Result<Vec<TreeEntry>, GitError> {
         let mut args = strings(&[
             "ls-tree",
             "--full-tree",
@@ -408,14 +517,15 @@ impl RepositoryReader {
             &self.revision,
             "--",
         ]);
-        args.push(os_path(path)?);
+        for path in paths {
+            validate_path(path)?;
+            args.push(os_path(path)?);
+        }
         let (bytes, cut) = self.run(&args, 64 * 1024)?;
         if cut {
             return Err(invalid("repository path entry exceeds the size limit"));
         }
-        Ok(parse_tree(&bytes, false)?
-            .into_iter()
-            .find(|entry| entry.path == path))
+        parse_tree(&bytes, false)
     }
 
     fn run(&self, args: &[OsString], cap: usize) -> Result<(Vec<u8>, bool), GitError> {
@@ -476,50 +586,50 @@ fn capture(
         let _ = child.wait();
         return Err(error.into());
     }
-    let mut captured = None;
-    loop {
-        if captured.is_none()
-            && let Ok(result) = rx.try_recv()
-        {
-            let mut bytes = match result {
-                Ok(bytes) => bytes,
-                Err(error) => {
+    let mut bytes = match rx.recv_timeout(remaining()) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(error)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error.into());
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(timeout().into());
+        }
+    };
+    if bytes.len() > cap {
+        let _ = child.kill();
+        let _ = child.wait();
+        bytes.truncate(cap);
+        return Ok((bytes, true));
+    }
+    let mut delay = Duration::from_micros(50);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let left = remaining();
+                if left.is_zero() {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(error.into());
+                    return Err(timeout().into());
                 }
-            };
-            if bytes.len() > cap {
+                thread::park_timeout(left.min(delay));
+                delay = (delay * 2).min(Duration::from_millis(2));
+            }
+            Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                bytes.truncate(cap);
-                return Ok((bytes, true));
-            }
-            captured = Some(bytes);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut bytes = match captured {
-                    Some(bytes) => bytes,
-                    None => rx.recv_timeout(remaining()).map_err(|_| timeout())??,
-                };
-                let truncated = bytes.len() > cap;
-                bytes.truncate(cap);
-                if !status.success() && !truncated {
-                    return Err(invalid("Git could not read the requested revision or path"));
-                }
-                return Ok((bytes, truncated));
-            }
-            Ok(None) if !remaining().is_zero() => {
-                thread::park_timeout(remaining().min(Duration::from_millis(2)))
-            }
-            result => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(result.err().unwrap_or_else(timeout).into());
+                return Err(error.into());
             }
         }
+    };
+    if !status.success() {
+        return Err(invalid("Git could not read the requested revision or path"));
     }
+    Ok((bytes, false))
 }
 
 fn parse_tree(bytes: &[u8], truncated: bool) -> Result<Vec<TreeEntry>, GitError> {
@@ -641,6 +751,15 @@ mod tests {
         );
         assert!(
             matches!(result, Err(GitError::Io(error)) if error.kind() == io::ErrorKind::TimedOut)
+        );
+        let closed_stdout = capture(
+            shell("exec >/dev/null; exec /bin/sleep 5"),
+            128,
+            Instant::now(),
+            Duration::from_millis(40),
+        );
+        assert!(
+            matches!(closed_stdout, Err(GitError::Io(error)) if error.kind() == io::ErrorKind::TimedOut)
         );
         let (bytes, cut) = capture(
             shell("printf abc"),
