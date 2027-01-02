@@ -41,6 +41,23 @@ const EXIT_INCOMPLETE: u8 = 2;
 const EXIT_USAGE: u8 = 64;
 const EXIT_UNREADABLE: u8 = 74;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MirrorRefreshMetadata {
+    pub(crate) last_refreshed_at_ms: Option<u64>,
+    pub(crate) refresh_age_ms: Option<u64>,
+}
+
+impl MirrorRefreshMetadata {
+    pub(crate) fn from_mirror(mirror: &forge_git::ManagedMirror) -> Self {
+        Self {
+            last_refreshed_at_ms: mirror.last_refreshed_at_ms(),
+            refresh_age_ms: mirror
+                .refresh_age()
+                .map(|age| u64::try_from(age.as_millis()).unwrap_or(u64::MAX)),
+        }
+    }
+}
+
 fn main() -> ExitCode {
     const NAME: &str = env!("CARGO_BIN_NAME");
     const VERSION: &str = env!("CARGO_PKG_VERSION");

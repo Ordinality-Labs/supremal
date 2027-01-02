@@ -6,15 +6,24 @@ use forge_core::diff::{
     DiffLimits, DiffLine, DiffLineKind, DiffMode, FileChangeKind, FileDiff, FileKind, ImageBlob,
     ReviewDiff, to_split_rows,
 };
+use forge_git::ManagedMirror;
 use forge_git::diff::{compare_revisions, compare_since_last_review, read_derived_config};
 use serde_json::{Value, json};
 
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json, redact_secrets};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE, MirrorRefreshMetadata, emit_json, redact_secrets};
 
-const USAGE: &str = "Usage: sup diff --repo <PATH> --base <REV> --head <REV> [--since-base <REV> --since-head <REV>] [--mode unified|split] [--json]";
+const USAGE: &str = "Usage: sup diff (--repo <PATH> | --data-dir <DIR> --mirror-id <ID>) --base <REV> --head <REV> [--since-base <REV> --since-head <REV>] [--mode unified|split] [--json]";
+
+enum RepoSource<'a> {
+    Path(&'a Path),
+    ManagedMirror {
+        data_dir: &'a Path,
+        mirror_id: &'a str,
+    },
+}
 
 struct Options<'a> {
-    repo: &'a Path,
+    source: RepoSource<'a>,
     base: &'a str,
     head: &'a str,
     since: Option<(&'a str, &'a str)>,
@@ -23,8 +32,16 @@ struct Options<'a> {
 
 impl<'a> Options<'a> {
     fn parse(args: &'a [String]) -> Option<Self> {
-        let (mut repo, mut base, mut head, mut since_base, mut since_head, mut mode) =
-            (None, None, None, None, None, None);
+        let (
+            mut repo,
+            mut data_dir,
+            mut mirror_id,
+            mut base,
+            mut head,
+            mut since_base,
+            mut since_head,
+            mut mode,
+        ) = (None, None, None, None, None, None, None, None);
         let mut json = false;
         let mut args = args.iter().map(String::as_str);
         while let Some(arg) = args.next() {
@@ -34,6 +51,8 @@ impl<'a> Options<'a> {
                     continue;
                 }
                 "--repo" => &mut repo,
+                "--data-dir" => &mut data_dir,
+                "--mirror-id" => &mut mirror_id,
                 "--base" => &mut base,
                 "--head" => &mut head,
                 "--since-base" => &mut since_base,
@@ -48,8 +67,16 @@ impl<'a> Options<'a> {
                 return None;
             }
         }
+        let source = match (repo, data_dir, mirror_id) {
+            (Some(repo), None, None) => RepoSource::Path(Path::new(repo)),
+            (None, Some(data_dir), Some(mirror_id)) => RepoSource::ManagedMirror {
+                data_dir: Path::new(data_dir),
+                mirror_id,
+            },
+            _ => return None,
+        };
         Some(Self {
-            repo: Path::new(repo?),
+            source,
             base: base?,
             head: head?,
             since: match (since_base, since_head) {
@@ -71,11 +98,29 @@ pub fn run(args: &[String]) -> ExitCode {
     let Some(options) = Options::parse(args) else {
         return failure(json, EXIT_USAGE, USAGE);
     };
+    let (mirror, mirror_meta) = match options.source {
+        RepoSource::Path(_) => (None, None),
+        RepoSource::ManagedMirror {
+            data_dir,
+            mirror_id,
+        } => match ManagedMirror::open_existing(data_dir, mirror_id) {
+            Ok(mirror) => {
+                let meta = MirrorRefreshMetadata::from_mirror(&mirror);
+                (Some(mirror), Some(meta))
+            }
+            Err(error) => return failure(json, EXIT_FAILED, &error.to_string()),
+        },
+    };
+    let repo_path = match (&options.source, &mirror) {
+        (RepoSource::Path(path), None) => *path,
+        (_, Some(mirror)) => mirror.mirror_dir(),
+        _ => unreachable!("validated source"),
+    };
     let limits = DiffLimits::default();
     let result =
-        read_derived_config(options.repo, options.base).and_then(|derived| match options.since {
+        read_derived_config(repo_path, options.base).and_then(|derived| match options.since {
             Some((old_base, old_head)) => compare_since_last_review(
-                options.repo,
+                repo_path,
                 old_base,
                 old_head,
                 options.base,
@@ -85,7 +130,7 @@ pub fn run(args: &[String]) -> ExitCode {
                 &[],
             ),
             None => compare_revisions(
-                options.repo,
+                repo_path,
                 options.base,
                 options.head,
                 &derived,
@@ -101,10 +146,10 @@ pub fn run(args: &[String]) -> ExitCode {
         emit_json(
             "diff",
             true,
-            &review_json(&review, options.mode).to_string(),
+            &review_json(&review, options.mode, mirror_meta).to_string(),
         );
     } else {
-        print_summary(&review);
+        print_summary(&review, mirror_meta);
     }
     ExitCode::from(EXIT_OK)
 }
@@ -133,8 +178,12 @@ fn derived_name(rule: DerivedRuleKind) -> &'static str {
     }
 }
 
-fn review_json(review: &ReviewDiff, mode: DiffMode) -> Value {
-    json!({
+fn review_json(
+    review: &ReviewDiff,
+    mode: DiffMode,
+    mirror_meta: Option<MirrorRefreshMetadata>,
+) -> Value {
+    let mut value = json!({
         "mode": mode_name(mode),
         "base_rev": review.base_rev,
         "head_rev": review.head_rev,
@@ -145,7 +194,12 @@ fn review_json(review: &ReviewDiff, mode: DiffMode) -> Value {
         "total_deletions": review.total_deletions,
         "files": review.files.iter().map(|file| file_json(file, mode)).collect::<Vec<_>>(),
         "comments": [],
-    })
+    });
+    if let Some(meta) = mirror_meta {
+        value["mirror_last_refreshed_at_ms"] = json!(meta.last_refreshed_at_ms);
+        value["mirror_refresh_age_ms"] = json!(meta.refresh_age_ms);
+    }
+    value
 }
 
 fn file_json(file: &FileDiff, mode: DiffMode) -> Value {
@@ -218,7 +272,17 @@ fn image_json(blob: &ImageBlob) -> Value {
     json!({ "mime": blob.mime, "byte_size": blob.byte_size, "data_base64": blob.data_base64, "truncated": blob.truncated })
 }
 
-fn print_summary(review: &ReviewDiff) {
+fn print_summary(review: &ReviewDiff, mirror_meta: Option<MirrorRefreshMetadata>) {
+    if let Some(meta) = mirror_meta {
+        match (meta.last_refreshed_at_ms, meta.refresh_age_ms) {
+            (Some(last_refreshed_at_ms), Some(refresh_age_ms)) => {
+                println!(
+                    "Mirror last refreshed: {last_refreshed_at_ms} ms (age: {refresh_age_ms} ms)"
+                );
+            }
+            _ => println!("Mirror last refreshed: unknown (age: unknown)"),
+        }
+    }
     if review.files.is_empty() && review.trunk_changes_removed {
         println!("Nothing changed since last review");
         return;
