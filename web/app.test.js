@@ -397,6 +397,11 @@ function keyboardFixture(t, views = { landing, trunk }, { onLine = true, localSt
     status.selector = ".view-status";
     content.selector = ".content";
     panel.children.push(status, content);
+    if (view === "repositories") {
+      const repoResult = new Element("", panel);
+      repoResult.selector = ".repo-result";
+      panel.children.push(repoResult);
+    }
     if (view === "reviews") {
       content.ownerDocument = dom;
       content.append = (...children) => content.children.push(...children);
@@ -409,7 +414,13 @@ function keyboardFixture(t, views = { landing, trunk }, { onLine = true, localSt
           heading.isConnected = false;
           elements.delete(heading.id);
         }
-        content.children = Array.from(html.matchAll(/<h2 id="([^"]+)"/g), ([, id]) => new Element(id, content));
+        const headings = Array.from(html.matchAll(/<h2 id="([^"]+)"/g), ([, id]) => new Element(id, content));
+        const times = Array.from(html.matchAll(/<time\b/g), () => {
+          const time = new Element("", content);
+          time.selector = "time";
+          return time;
+        });
+        content.children = [...headings, ...times];
       },
     });
     tab.setAttribute("aria-controls", panel.id);
@@ -429,10 +440,15 @@ function keyboardFixture(t, views = { landing, trunk }, { onLine = true, localSt
   const fetch = async url => {
     calls.push(url);
     if (throwError) throw new Error("connection refused");
-    const key = url.startsWith("/api/repos?") ? "repositories" : url.split("/").at(-1);
+    const key = url.startsWith("/api/repos?") ? "repositories" : Object.hasOwn(views, url) ? url : url.split("/").at(-1);
     return { ok: !fail, json: async () => structuredClone(views[key] ?? null) };
   };
-  for (const [key, value] of Object.entries({ document, window, location, history, navigator: { onLine }, fetch, localStorage })) {
+  class FormData {
+    constructor(form) {
+      return new Map(form?.fields ?? []);
+    }
+  }
+  for (const [key, value] of Object.entries({ document, window, location, history, navigator: { onLine }, fetch, localStorage, FormData })) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value, configurable: true });
     t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key]);
@@ -673,6 +689,132 @@ test("UTC toggle persists across reloads, handles storage errors, and emits view
     assert.equal(get("utc-toggle").getAttribute("aria-pressed"), "true");
     assert.equal(get("live-announcer").textContent, "UTC time shown.");
   }
+});
+
+test("Repositories routes recovery deadlines through formatAge and escapes bidi in action aria-labels", () => {
+  const base = Date.UTC(2027, 0, 1, 12, 0, 0);
+  const future = base + 3 * 86400_000;
+  const repo = {
+    id: "r1", owner: "local", name: "demo\u202E", state: "deleted",
+    visibility: "private", description: "", size_bytes: 12, purge_after_ms: future,
+  };
+
+  const localHtml = renderRepositories({ actor: "local", items: [repo] }, base, { showUtc: false });
+  assert.match(localHtml, /Recoverable until <time datetime="2027-01-04T12:00:00\.000Z" title="2027-01-04T12:00:00\.000Z \(UTC\)">In 3d · /);
+  assert.match(localHtml, /class="sr-only"> local time; 2027-01-04T12:00:00\.000Z \(UTC\)<\/span><\/time>/);
+  assert.doesNotMatch(localHtml, /class="utc"/);
+  const ariaLabel = localHtml.match(/aria-label="([^"]+)"/)[1];
+  assert.equal(ariaLabel, "Restore local/demo[Bidirectional control character U+202E (RLO)]");
+  assert.doesNotMatch(ariaLabel, /\u202E/);
+
+  const utcHtml = renderRepositories({ actor: "local", items: [repo] }, base, { showUtc: true });
+  assert.match(utcHtml, /class="utc" aria-hidden="true"> · 2027-01-04T12:00:00\.000Z \(UTC\)<\/span><\/time>/);
+
+  const outOfRange = renderRepositories({ actor: "local", items: [{ ...repo, purge_after_ms: 9e15 }] }, base, { showUtc: true });
+  assert.match(outOfRange, /<p>Recoverable until Time unknown<\/p>/);
+  assert.doesNotMatch(outOfRange, /<time\b/);
+
+  for (const missing of [null, undefined]) {
+    const noDeadline = renderRepositories({ actor: "local", items: [{ ...repo, purge_after_ms: missing }] }, base, { showUtc: true });
+    assert.doesNotMatch(noDeadline, /Recoverable until/);
+  }
+});
+
+test("UTC toggle is view-aware on Repositories depending on rendered recovery deadlines", async t => {
+  const future = Date.now() + 5 * 86400_000;
+  const activeRepo = { id: "a1", owner: "local", name: "active", state: "active", visibility: "private", description: "", size_bytes: 10 };
+  const badDeadlineRepo = { ...activeRepo, id: "a2", name: "bad", state: "deleted", purge_after_ms: 9e15 };
+  const deletedRepo = { ...activeRepo, id: "a3", name: "gone", state: "deleted", purge_after_ms: future };
+
+  const views = {
+    landing,
+    trunk,
+    repositories: { data: { actor: "local", items: [activeRepo] } },
+  };
+  const { get, key, settle } = keyboardFixture(t, views);
+  const live = get("live-announcer");
+  const panel = get("repositories-panel");
+  await settle();
+
+  key(get("landing-tab"), "4");
+  await settle();
+  assert.doesNotMatch(panel.querySelector(".content").innerHTML, /<time\b/);
+  key(get("repositories-tab"), "u");
+  assert.equal(live.textContent, "UTC time enabled for views with timestamps.");
+  key(get("repositories-tab"), "u");
+  assert.equal(live.textContent, "UTC time disabled for views with timestamps.");
+
+  views.repositories = { data: { actor: "local", items: [badDeadlineRepo] } };
+  key(get("repositories-tab"), "r");
+  await settle();
+  assert.match(panel.querySelector(".content").innerHTML, /Recoverable until Time unknown/);
+  assert.doesNotMatch(panel.querySelector(".content").innerHTML, /<time\b/);
+  key(get("repositories-tab"), "u");
+  assert.equal(live.textContent, "UTC time enabled for views with timestamps.");
+  key(get("repositories-tab"), "u");
+  assert.equal(live.textContent, "UTC time disabled for views with timestamps.");
+
+  views.repositories = { data: { actor: "local", items: [deletedRepo] } };
+  key(get("repositories-tab"), "r");
+  await settle();
+  assert.match(panel.querySelector(".content").innerHTML, /<time\b/);
+  assert.doesNotMatch(panel.querySelector(".content").innerHTML, /class="utc"/);
+  key(get("repositories-tab"), "u");
+  assert.equal(live.textContent, "UTC time shown.");
+  assert.match(panel.querySelector(".content").innerHTML, /class="utc"/);
+  key(get("repositories-tab"), "u");
+  assert.equal(live.textContent, "UTC time hidden.");
+  assert.doesNotMatch(panel.querySelector(".content").innerHTML, /class="utc"/);
+});
+
+test("Repositories lookup isolates bidi controls in .repo-result and plainText-escapes error and update messages", async t => {
+  const foundRepo = {
+    id: "r1", owner: "local", name: "target", state: "active", visibility: "public",
+    description: "Notes <img src=x>\u202E", size_bytes: 7,
+  };
+  const emptyDescRepo = { ...foundRepo, name: "clean", description: "" };
+  const views = {
+    landing,
+    trunk,
+    repositories: { data: { actor: "local", items: [] } },
+    "/api/repos/local/old": { data: { repo: foundRepo, redirected_from: "local/old\u200F" } },
+    "/api/repos/local/clean": { data: { repo: emptyDescRepo } },
+    "/api/repos/local/missing": { error: { message: "Not found: local/bad\u202E" } },
+    "/api/repos": { data: { ...foundRepo, name: "created\u2066" } },
+  };
+  const { get, key, rejectNext, recover, settle } = keyboardFixture(t, views);
+  const panel = get("repositories-panel");
+  const result = panel.querySelector(".repo-result");
+  await settle();
+  key(get("landing-tab"), "4");
+  await settle();
+
+  const submit = (action, fields) => {
+    const form = { dataset: { repoAction: action }, fields, reset() {} };
+    panel.dispatch("submit", { target: form });
+  };
+
+  submit("show", [["address", "local/old"]]);
+  await settle();
+  assert.match(result.innerHTML, /^Found <bdi dir="auto">local\/target<\/bdi> \(Public, Active\)\. <bdi dir="auto">Notes &lt;img src=x&gt;<span class="bidi-mark"[^>]*><span aria-hidden="true">U\+202E<\/span>/);
+  assert.match(result.innerHTML, /Redirected from <bdi dir="auto">local\/old<span class="bidi-mark"[^>]*><span aria-hidden="true">U\+200F<\/span>/);
+  assert.doesNotMatch(result.innerHTML, /<img|[\u202E\u200F]/);
+
+  submit("show", [["address", "local/clean"]]);
+  await settle();
+  assert.equal(result.innerHTML, 'Found <bdi dir="auto">local/clean</bdi> (Public, Active).');
+
+  rejectNext();
+  submit("show", [["address", "local/missing"]]);
+  await settle();
+  assert.equal(result.textContent, "Not found: local/bad[Bidirectional control character U+202E (RLO)]");
+  assert.doesNotMatch(result.textContent, /\u202E/);
+
+  recover();
+  submit("create", [["name", "created"], ["description", ""]]);
+  await settle();
+  assert.equal(result.textContent, "Repository updated: local/created[Bidirectional control character U+2066 (LRI)].");
+  assert.doesNotMatch(result.textContent, /\u2066/);
 });
 
 test("refresh preserves the Reviews workspace when the comparison has not changed", async t => {
@@ -1002,6 +1144,88 @@ test("Reviews routes old-side comments inline on renamed files, follow-up rename
   assert.deepEqual(withClass(fileSection, "review-comment").map(el => el.textContent), [
     "old line 3 · Fallback: falls back to old_path",
   ]);
+});
+
+test("Reviews lazily indexes comment anchors without reading hunks of uncommented files", () => {
+  const trackedFile = (path, lines, extra = {}) => {
+    let reads = 0;
+    const hunks = [{ header: "@@ -3 +5 @@", lines }];
+    const file = { path, file_kind: "text", ...extra };
+    Object.defineProperty(file, "hunks", {
+      enumerable: true,
+      get() {
+        reads += 1;
+        return hunks;
+      },
+    });
+    return { file, reads: () => reads };
+  };
+
+  // Pure zero-comment diff: unselected files never read hunks.
+  const emptySelected = trackedFile("selected.rs", movedLines);
+  const emptySkipped = trackedFile("unselected.rs", movedLines);
+  const root = dom.createElement("main");
+  renderReviews(root, comparison([emptySelected.file, emptySkipped.file]));
+  assert.equal(emptySelected.reads(), 1);
+  assert.equal(emptySkipped.reads(), 0);
+
+  // Outdated and incomplete current comments: unselected files still never read hunks.
+  const zeroSelected = trackedFile("selected.rs", movedLines);
+  const zeroSkipped = trackedFile("unselected.rs", movedLines);
+  renderReviews(root, comparison([zeroSelected.file, zeroSkipped.file], {
+    comments: [
+      { author: "Old", body: "stale", placement: { kind: "outdated", original_path: "unselected.rs", original_line: 3, reason: "shifted" } },
+      { author: "Incomplete", body: "missing line", placement: { kind: "current", path: "unselected.rs", side: "new" } },
+      { author: "Bad side", body: "invalid side", placement: { kind: "current", path: "unselected.rs", side: "both", line: 5 } },
+    ],
+  }));
+  assert.equal(zeroSelected.reads(), 1);
+  assert.equal(zeroSkipped.reads(), 0);
+
+  // Sparse comments: only commented paths are indexed once; duplicate paths merge anchors; missing/binary/image paths cache empty sets.
+  const first = trackedFile("first.rs", movedLines);
+  const untouched = trackedFile("untouched.rs", movedLines);
+  const commentedA = trackedFile("dup.rs", [{ kind: "removed", old_line: 10, text: "removed" }]);
+  const commentedB = trackedFile("dup.rs", [{ kind: "added", new_line: 20, text: "added" }]);
+  const binary = trackedFile("blob.bin", movedLines, { file_kind: "binary", byte_size: 8 });
+  const image = trackedFile("shot.png", movedLines, { file_kind: "image", byte_size: 16 });
+  renderReviews(root, comparison([first.file, untouched.file, commentedA.file, commentedB.file, binary.file, image.file], {
+    comments: [
+      { author: "A", body: "on first dup entry", placement: { kind: "current", path: "dup.rs", side: "old", line: 10 } },
+      { author: "B", body: "on second dup entry", placement: { kind: "current", path: "dup.rs", side: "new", line: 20 } },
+      { author: "C", body: "outside dup hunks", placement: { kind: "current", path: "dup.rs", side: "new", line: 99 } },
+      { author: "D", body: "missing once", placement: { kind: "current", path: "absent.rs", side: "new", line: 1 } },
+      { author: "E", body: "missing twice", placement: { kind: "current", path: "absent.rs", side: "new", line: 2 } },
+      { author: "F", body: "binary once", placement: { kind: "current", path: "blob.bin", side: "new", line: 1 } },
+      { author: "G", body: "binary twice", placement: { kind: "current", path: "blob.bin", side: "new", line: 2 } },
+      { author: "H", body: "image once", placement: { kind: "current", path: "shot.png", side: "new", line: 1 } },
+      { author: "I", body: "image twice", placement: { kind: "current", path: "shot.png", side: "new", line: 2 } },
+    ],
+  }));
+  assert.equal(first.reads(), 1);
+  assert.equal(untouched.reads(), 0);
+  assert.equal(commentedA.reads(), 1);
+  assert.equal(commentedB.reads(), 1);
+  assert.equal(binary.reads(), 0);
+  assert.equal(image.reads(), 0);
+
+  const unshownSection = nodes(root, el => el.tagName === "section" && el.attributes.get("aria-labelledby") === "unshownComments-heading")[0];
+  assert.deepEqual(withClass(unshownSection, "review-comment").map(el => el.textContent), [
+    "C: outside dup hunks",
+    "D: missing once",
+    "E: missing twice",
+    "F: binary once",
+    "G: binary twice",
+    "H: image once",
+    "I: image twice",
+  ]);
+
+  selectFile(root, 2);
+  const fileSection = nodes(root, el => el.tagName === "section" && el.attributes.get("aria-labelledby") === "reviewFile-heading")[0];
+  assert.deepEqual(withClass(fileSection, "review-comment").map(el => el.textContent), ["old line 10 · A: on first dup entry"]);
+
+  selectFile(root, 3);
+  assert.deepEqual(withClass(fileSection, "review-comment").map(el => el.textContent), ["new line 20 · B: on second dup entry"]);
 });
 
 test("Reviews renders allowed raster data and plain fallbacks without accepting remote or SVG sources", () => {
