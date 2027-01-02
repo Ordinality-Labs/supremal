@@ -18,12 +18,9 @@ fn wrap(root: &Path, expected: u8, signature: &str, program: &str, args: &[&str]
         .env("TMPDIR", root)
         .env("ACCESS_TOKEN", "ambient-value-must-be-replaced");
     if cfg!(windows) {
-        // Prevent MSYS2/Cygwin sh.exe from brace-globbing unquoted Windows
-        // argv items (such as `{tree}/src/main.rs` or `--tool={tool}`) or
-        // rewriting POSIX-looking arguments when spawning Windows executables.
-        cmd.env("MSYS", "noglob")
-            .env("CYGWIN", "noglob")
-            .env("MSYS_NO_PATHCONV", "1")
+        // Prevent MSYS2 sh.exe from rewriting POSIX-looking arguments when
+        // spawning Windows executables without breaking `\"` argv unescaping.
+        cmd.env("MSYS_NO_PATHCONV", "1")
             .env("MSYS2_ARG_CONV_EXCL", "*");
     }
     cmd.output().unwrap()
@@ -175,20 +172,18 @@ sys.exit(1)
 #[test]
 fn wrapper_passes_tree_and_tool_literals_in_recorded_command_unchanged() {
     let scratch = Scratch::new().unwrap();
-    let python = if cfg!(windows) { "python" } else { "python3" };
-    let script = r#"
-import sys
-assert sys.argv[1] == "{tree}/src/main.rs", sys.argv
-assert sys.argv[2] == "--tool={tool}", sys.argv
-print("literal-args-ok")
-sys.exit(1)
-"#;
     let output = wrap(
         &scratch.0,
         1,
         "literal-args-ok",
-        python,
-        &["-c", script, "{tree}/src/main.rs", "--tool={tool}"],
+        "sh",
+        &[
+            "-c",
+            "test \"$1\" = '{tree}/src/main.rs' && test \"$2\" = '--tool={tool}' && printf 'literal-args-ok\\n'; exit 1",
+            "_",
+            "{tree}/src/main.rs",
+            "--tool={tool}",
+        ],
     );
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
