@@ -131,6 +131,10 @@ impl RateBudgetKey {
             account: account.into(),
         }
     }
+
+    pub fn for_account(account: &AccountId) -> Self {
+        Self::new(account.provider(), account.instance(), account.user_id())
+    }
 }
 
 /// Portable snapshot of [`RateBudget`] state for persistence across restarts.
@@ -285,6 +289,31 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + (doe as i64) - 719_468
+}
+
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
+}
+
+/// Format a Unix epoch timestamp in seconds as UTC RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_rfc3339_from_epoch_secs(epoch_secs: i64) -> String {
+    let days = epoch_secs.div_euclid(86_400);
+    let secs_of_day = epoch_secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 /// Enforces Supremal's default 1,000 points/hour polling budget with priority
@@ -520,7 +549,7 @@ impl RateBudget {
         }
     }
 
-    fn maybe_reset_window(&mut self, now_ms: i64) {
+    pub(crate) fn maybe_reset_window(&mut self, now_ms: i64) {
         let expired = match self.reset_at_ms {
             Some(reset_at_ms) => now_ms >= reset_at_ms,
             None => now_ms.saturating_sub(self.window_start_ms) >= LOCAL_WINDOW_MS,
@@ -574,6 +603,12 @@ impl RateBudget {
         self.spent = self.spent.saturating_add(snapshot.cost);
         self.last_remaining = Some(snapshot.remaining);
         self.remote_limit = Some(snapshot.limit);
+    }
+
+    /// Record local spend when a response did not include remote rate-limit headers.
+    pub fn record_local_spend(&mut self, cost: u32, now_ms: i64) {
+        self.maybe_reset_window(now_ms);
+        self.spent = self.spent.saturating_add(cost);
     }
 
     /// Record a terminal remote rate-limit response (when no full `rateLimit`

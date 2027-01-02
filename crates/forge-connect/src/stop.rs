@@ -1,5 +1,6 @@
 //! Latch the local stop before doing any provider reads.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -49,14 +50,20 @@ impl StopActionOutcome {
     }
 }
 
+/// Maximum concurrent provider read-back workers during an emergency stop so
+/// stop bursts stay bounded within shared GitHub rate limits.
+const MAX_STOP_READ_BACK_WORKERS: usize = 3;
+
 pub fn stop_all_automation(
     path: &Path,
     now_ms: i64,
     reason: &str,
 ) -> Result<StopReport, StoreError> {
     let profile = Profile::from_database(path);
+    let transports: Arc<Mutex<HashMap<AccountId, Arc<GhCliActionTransport>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     stop_with_reader(path, now_ms, reason, move |preview| {
-        read_configured_effect(preview, profile.as_ref())
+        read_configured_effect(preview, profile.as_ref(), &transports)
     })
 }
 
@@ -91,12 +98,28 @@ fn observed_effect(applied: bool) -> Result<ReadBack, TransportError> {
 fn read_configured_effect(
     preview: &ActionPreview,
     profile: Option<&Profile>,
+    transports: &Mutex<HashMap<AccountId, Arc<GhCliActionTransport>>>,
 ) -> Result<ReadBack, TransportError> {
     match preview.action_kind {
         ActionKind::AddLabel => {
             let account = AccountId::parse(&preview.account).ok_or_else(unknown)?;
             let profile = profile.ok_or_else(unknown)?.clone();
-            GhCliActionTransport::new(GhCliTransport::new(profile, account)?)
+            let transport = {
+                let mut map = transports
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(existing) = map.get(&account) {
+                    existing.clone()
+                } else {
+                    let created = Arc::new(GhCliActionTransport::new(GhCliTransport::new(
+                        profile,
+                        account.clone(),
+                    )?));
+                    map.insert(account, created.clone());
+                    created
+                }
+            };
+            transport
                 .read_effect_applied(preview)
                 .and_then(observed_effect)
         }
@@ -208,7 +231,7 @@ fn stop_with_reader(
             outcome,
         });
     }
-    let worker_count = pending.len().min(10);
+    let worker_count = pending.len().min(MAX_STOP_READ_BACK_WORKERS);
     let pending = Arc::new(Mutex::new(pending.into_iter()));
     let read_effect = Arc::new(read_effect);
     let (send, receive) = mpsc::channel();
@@ -330,5 +353,193 @@ mod tests {
         );
         assert!(read_queue_effect(ActionKind::PauseQueue, "ours", HostPause::Open).is_err());
         assert!(read_queue_effect(ActionKind::PauseQueue, "someone else's", owned()).is_err());
+    }
+
+    fn insert_sending_label_action(store: &mut SqliteStore, i: usize) {
+        use forge_store::{NewAction, NewActionLogEntry};
+
+        let id = format!("act-{i}");
+        let idem = format!("idem-{i}");
+        let payload = serde_json::json!({
+            "kind": "add_label",
+            "repository": "org/repo",
+            "subject": format!("pull/{i}"),
+            "expected_revision": "sha",
+            "effect": "ready",
+            "cost": "no monetary cost"
+        })
+        .to_string();
+        store
+            .record_action_with_log(
+                &NewAction {
+                    id: id.clone(),
+                    idempotency_key: idem.clone(),
+                    action_class: "A1".to_owned(),
+                    state: "sending".to_owned(),
+                    actor: "operator".to_owned(),
+                    account: "github:github.com:1".to_owned(),
+                    grant_id: None,
+                    payload: payload.clone(),
+                    outcome: None,
+                    created_at_ms: 100,
+                    updated_at_ms: 100,
+                },
+                &NewActionLogEntry {
+                    action_id: id,
+                    idempotency_key: idem,
+                    event_kind: "sending".to_owned(),
+                    state: "sending".to_owned(),
+                    initiator: "operator".to_owned(),
+                    agent: None,
+                    executor: "supremal".to_owned(),
+                    account: "github:github.com:1".to_owned(),
+                    grant_id: None,
+                    detail: payload,
+                    created_at_ms: 100,
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn stop_read_back_bounds_concurrent_workers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = std::env::temp_dir().join(format!("sup-stop-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("store.db");
+        let mut store = SqliteStore::open(&path).unwrap();
+        for i in 1..=8 {
+            insert_sending_label_action(&mut store, i);
+        }
+        drop(store);
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let active_c = active.clone();
+        let max_seen_c = max_seen.clone();
+
+        let report = stop_with_read_back(&path, 200, "cap test", move |_| {
+            let current = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+            max_seen_c.fetch_max(current, Ordering::SeqCst);
+            std::thread::park_timeout(Duration::from_millis(25));
+            active_c.fetch_sub(1, Ordering::SeqCst);
+            Ok(true)
+        })
+        .unwrap();
+
+        assert_eq!(report.actions.len(), 8);
+        assert!(
+            max_seen.load(Ordering::SeqCst) <= MAX_STOP_READ_BACK_WORKERS,
+            "expected at most {} concurrent workers, saw {}",
+            MAX_STOP_READ_BACK_WORKERS,
+            max_seen.load(Ordering::SeqCst)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_shared_transport_stops_on_429_and_persists_rate_budget() {
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::credentials::CredentialStore;
+
+        #[derive(Default)]
+        struct MemCreds(Mutex<BTreeMap<String, String>>);
+        impl CredentialStore for MemCreds {
+            fn get(&self, key: &str) -> Result<String, TransportError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .get(key)
+                    .cloned()
+                    .ok_or_else(|| TransportError::Failed("missing test cred".into()))
+            }
+            fn set(&self, key: &str, token: &str) -> Result<(), TransportError> {
+                self.0.lock().unwrap().insert(key.into(), token.into());
+                Ok(())
+            }
+            fn delete(&self, key: &str) -> Result<(), TransportError> {
+                self.0.lock().unwrap().remove(key);
+                Ok(())
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("sup-stop-429-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let profile = Profile::new(&root, "work").unwrap();
+        let account = AccountId::new("github", "github.com", "1").unwrap();
+        let mut store = SqliteStore::open(profile.database()).unwrap();
+        let key = store.prepare_account_credential(&account).unwrap();
+        store.activate_account(&account).unwrap();
+        store.bind_repository("org/repo", &account).unwrap();
+        for i in 1..=5 {
+            insert_sending_label_action(&mut store, i);
+        }
+        drop(store);
+
+        let log_file = root.join("gh.log");
+        let executable = root.join("fake-gh");
+        std::fs::write(
+            &executable,
+            format!(
+                r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> '{}'
+case "$4" in
+  user)
+    printf '{{"id":1,"login":"octo"}}'
+    exit 0
+    ;;
+  repos/org/repo/issues/*/labels*)
+    printf 'HTTP/2.0 429 Too Many Requests\r\nRetry-After: 120\r\n\r\n{{"message":"rate limit"}}'
+    printf 'gh: Too Many Requests (HTTP 429)\n' >&2
+    exit 1
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let credentials = Arc::new(MemCreds::default());
+        let tok = format!("fixture-stop-{}", std::process::id());
+        credentials.set(&key, &tok).unwrap();
+
+        let shared = Arc::new(GhCliActionTransport::new(
+            GhCliTransport::new(profile.clone(), account.clone())
+                .unwrap()
+                .with_test_backend(executable, credentials),
+        ));
+        let shared_c = shared.clone();
+
+        let report = stop_with_read_back(&profile.database(), 200, "429 test", move |preview| {
+            shared_c.read_effect_applied(preview)
+        })
+        .unwrap();
+
+        assert_eq!(report.actions.len(), 5);
+        assert!(
+            report
+                .actions
+                .iter()
+                .all(|a| a.outcome == StopActionOutcome::Unknown)
+        );
+        let persisted = SqliteStore::open_readonly(profile.database())
+            .unwrap()
+            .load_rate_budget("github", "github.com", "1")
+            .unwrap()
+            .expect("stop persisted rate budget");
+        assert_eq!(persisted.last_remaining, Some(0));
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

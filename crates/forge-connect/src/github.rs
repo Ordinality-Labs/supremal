@@ -2,8 +2,8 @@
 //!
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use forge_core::account::AccountId;
@@ -23,9 +23,11 @@ use crate::contract::{
 };
 use crate::credentials::{CredentialStore, SystemSecretStore, transport_error};
 use crate::model::{
-    CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
-    RequestPriority, RevisionRecord, TransportError, TrunkTip,
+    CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateBudgetKey,
+    RateBudgetState, RateBudgetStore, RateLimitSnapshot, RequestPriority, RevisionRecord,
+    TransportError, TrunkTip, format_rfc3339_from_epoch_secs,
 };
+use crate::rate_budget_store::SqliteRateBudgetStore;
 
 /// Resolve a GitHub `pull_request` test merge from the run's checkout
 /// SHA and its original event, not the check suite SHA or the current merge ref.
@@ -296,6 +298,9 @@ pub struct GhCliTransport {
     account: AccountId,
     executable: PathBuf,
     credentials: Arc<dyn CredentialStore>,
+    budget: Mutex<Option<RateBudget>>,
+    #[cfg(test)]
+    clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
 }
 
 impl GhCliTransport {
@@ -317,11 +322,230 @@ impl GhCliTransport {
             account,
             executable: "gh".into(),
             credentials: Arc::new(SystemSecretStore::new().map_err(transport_error)?),
+            budget: Mutex::new(None),
+            #[cfg(test)]
+            clock: None,
         })
     }
 
     pub(crate) fn account(&self) -> &AccountId {
         &self.account
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_test_backend(
+        mut self,
+        executable: PathBuf,
+        credentials: Arc<dyn CredentialStore>,
+    ) -> Self {
+        self.executable = executable;
+        self.credentials = credentials;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    fn now_ms(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(ref clock) = self.clock {
+            return clock();
+        }
+        current_time_ms()
+    }
+
+    fn budget_key(&self) -> RateBudgetKey {
+        RateBudgetKey::for_account(&self.account)
+    }
+
+    fn load_disk_budget(&self, key: &RateBudgetKey, now_ms: i64) -> Option<RateBudget> {
+        let store = SqliteRateBudgetStore::new(self.profile.database());
+        match store.load_budget(key) {
+            Ok(Some(state)) => {
+                let mut budget = RateBudget::from_state(state);
+                budget.maybe_reset_window(now_ms);
+                Some(budget)
+            }
+            Ok(None) | Err(_) => None,
+        }
+    }
+
+    fn check_rest_budget(
+        &self,
+        priority: RequestPriority,
+        now_ms: i64,
+    ) -> Result<(), TransportError> {
+        let key = self.budget_key();
+        let mut guard = self
+            .budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let disk = self.load_disk_budget(&key, now_ms);
+        let mut budget = merge_rate_budgets(guard.take(), disk, now_ms);
+        let allowed = budget.can_spend_for(1, priority, now_ms);
+        *guard = Some(budget);
+        if !allowed {
+            return Err(TransportError::Failed(
+                "GitHub REST rate budget exhausted".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn record_rest_budget(&self, headers: &RestRateHeaders, rate_limited: bool, now_ms: i64) {
+        let key = self.budget_key();
+        let mut guard = self
+            .budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let disk = self.load_disk_budget(&key, now_ms);
+        let mut budget = merge_rate_budgets(guard.take(), disk, now_ms);
+
+        if rate_limited {
+            let reset_at = rate_limit_reset_at(headers, now_ms);
+            budget.record_remote_exhausted(0, Some(&reset_at), now_ms);
+        } else if let Some(remaining) = headers.remaining {
+            let snapshot = RateLimitSnapshot {
+                cost: 1,
+                remaining,
+                limit: headers
+                    .limit
+                    .unwrap_or_else(|| budget.remote_limit().unwrap_or(5_000)),
+                reset_at: headers.reset_epoch_secs.map(format_rfc3339_from_epoch_secs),
+            };
+            budget.record(&snapshot, now_ms);
+        } else {
+            budget.record_local_spend(1, now_ms);
+        }
+
+        // Best-effort persistence: never panic or abort on read-only/busy SQLite.
+        let mut store = SqliteRateBudgetStore::new(self.profile.database());
+        let _ = budget.persist(&mut store, &key, now_ms);
+        *guard = Some(budget);
+    }
+
+    fn rest_command(
+        &self,
+        method: &str,
+        endpoint: &str,
+        extra_args: &[&str],
+    ) -> Result<Command, TransportError> {
+        let mut args = vec!["api", "--hostname", self.account.instance(), endpoint, "-i"];
+        if !method.eq_ignore_ascii_case("GET") {
+            args.push("--method");
+            args.push(method);
+        }
+        args.extend_from_slice(extra_args);
+        let mut command = self.command(&args)?;
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        Ok(command)
+    }
+
+    fn finish_rest_response(
+        &self,
+        status: ExitStatus,
+        stdout: &[u8],
+        stderr: &[u8],
+        parse_json: bool,
+        failure_message: &str,
+    ) -> Result<Value, TransportError> {
+        let now_ms = self.now_ms();
+        let (headers, body) = parse_http_response(stdout);
+        let stderr_text = String::from_utf8_lossy(stderr);
+        let body_text = String::from_utf8_lossy(body);
+        let rate_limited = is_rate_limit_response(&headers, &body_text, &stderr_text);
+
+        self.record_rest_budget(&headers, rate_limited, now_ms);
+
+        if rate_limited {
+            return Err(TransportError::Failed(
+                "GitHub REST rate limit exceeded".into(),
+            ));
+        }
+
+        if !status.success() {
+            if is_offline_message(&stderr_text) {
+                return Err(TransportError::Offline(
+                    "gh could not connect to GitHub".into(),
+                ));
+            }
+            return Err(TransportError::Failed(failure_message.to_owned()));
+        }
+
+        if !parse_json {
+            return Ok(Value::Null);
+        }
+
+        serde_json::from_slice(body)
+            .map_err(|_| TransportError::Failed("invalid JSON from gh api".into()))
+    }
+
+    pub(crate) fn rest_request(
+        &self,
+        method: &str,
+        endpoint: &str,
+        extra_args: &[&str],
+        priority: RequestPriority,
+    ) -> Result<Value, TransportError> {
+        let now_ms = self.now_ms();
+        self.check_rest_budget(priority, now_ms)?;
+        let mut command = self.rest_command(method, endpoint, extra_args)?;
+        let output = self.run_read(&mut command, None)?;
+        self.finish_rest_response(
+            output.status,
+            &output.stdout,
+            &output.stderr,
+            true,
+            "gh api request failed",
+        )
+    }
+
+    pub(crate) fn rest_request_dispatched(
+        &self,
+        method: &str,
+        endpoint: &str,
+        extra_args: &[&str],
+        priority: RequestPriority,
+        dispatch: Dispatch<'_>,
+    ) -> Result<Value, TransportError> {
+        let now_ms = self.now_ms();
+        self.check_rest_budget(priority, now_ms)?;
+        let mut command = self.rest_command(method, endpoint, extra_args)?;
+        let child = dispatch.start(|| {
+            command
+                .spawn()
+                .map_err(|error| TransportError::Offline(format!("could not invoke gh: {error}")))
+        })?;
+        let (status, stdout, stderr) = dispatch.wait_for_child_with_stderr(child)?;
+        self.finish_rest_response(status, &stdout, &stderr, true, "gh api request failed")
+    }
+
+    fn rest_request_dispatched_status(
+        &self,
+        method: &str,
+        endpoint: &str,
+        extra_args: &[&str],
+        priority: RequestPriority,
+        dispatch: Dispatch<'_>,
+        failure_message: &str,
+    ) -> Result<(), TransportError> {
+        let now_ms = self.now_ms();
+        self.check_rest_budget(priority, now_ms)?;
+        let mut command = self.rest_command(method, endpoint, extra_args)?;
+        let child = dispatch.start(|| {
+            command
+                .spawn()
+                .map_err(|error| TransportError::Offline(format!("could not invoke gh: {error}")))
+        })?;
+        let (status, stdout, stderr) = dispatch.wait_for_child_with_stderr(child)?;
+        self.finish_rest_response(status, &stdout, &stderr, false, failure_message)?;
+        Ok(())
     }
 
     pub(crate) fn command(&self, args: &[&str]) -> Result<Command, TransportError> {
@@ -517,17 +741,15 @@ impl GhCliTransport {
         Ok(())
     }
 
-    fn api(&self, endpoint: &str) -> Result<Value, TransportError> {
-        let mut command =
-            self.command(&["api", "--hostname", self.account.instance(), endpoint])?;
-        command.stdin(Stdio::null()).stderr(Stdio::piped());
-        parse_api_response(self.run_read(&mut command, None)?)
-    }
-
     pub fn read_repository(&self, repository: &str) -> Result<Value, TransportError> {
         self.require_repository(repository)?;
         self.verify_login()?;
-        let value = self.api(&format!("repos/{repository}"))?;
+        let value = self.rest_request(
+            "GET",
+            &format!("repos/{repository}"),
+            &[],
+            RequestPriority::Foreground,
+        )?;
         self.require_repository(repository)?;
         Ok(value)
     }
@@ -589,6 +811,188 @@ fn account_store_error(error: StoreError) -> TransportError {
 
 fn valid_token(token: &str) -> bool {
     !token.is_empty() && token.len() < 8192 && token.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+#[allow(clippy::disallowed_methods)]
+fn current_time_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct RestRateHeaders {
+    pub(crate) status: Option<u16>,
+    pub(crate) remaining: Option<u32>,
+    pub(crate) limit: Option<u32>,
+    pub(crate) reset_epoch_secs: Option<i64>,
+    pub(crate) retry_after_secs: Option<i64>,
+}
+
+fn find_header_end(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if i + 3 < bytes.len() && &bytes[i..i + 4] == b"\r\n\r\n" {
+            return Some((i, 4));
+        }
+        if &bytes[i..i + 2] == b"\n\n" {
+            return Some((i, 2));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parse `gh api -i` stdout into HTTP status/rate-limit headers and body bytes.
+///
+/// Handles multiple HTTP header blocks (such as `100 Continue` or redirects)
+/// and falls back cleanly to raw body bytes when no `HTTP/` header block is
+/// present.
+pub(crate) fn parse_http_response(stdout: &[u8]) -> (RestRateHeaders, &[u8]) {
+    let mut rest = stdout;
+    let mut headers = RestRateHeaders::default();
+
+    while rest.starts_with(b"HTTP/") {
+        let (header_bytes, next_rest) = match find_header_end(rest) {
+            Some((end, sep_len)) => (&rest[..end], &rest[end + sep_len..]),
+            None => (rest, &[][..]),
+        };
+
+        let mut block = RestRateHeaders::default();
+        let header_str = String::from_utf8_lossy(header_bytes);
+        let mut lines = header_str.lines();
+        if let Some(status_line) = lines.next() {
+            block.status = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse::<u16>().ok());
+        }
+        for line in lines {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            let key = name.trim();
+            let val = value.trim();
+            if key.eq_ignore_ascii_case("x-ratelimit-remaining") {
+                block.remaining = val.parse::<u32>().ok();
+            } else if key.eq_ignore_ascii_case("x-ratelimit-limit") {
+                block.limit = val.parse::<u32>().ok();
+            } else if key.eq_ignore_ascii_case("x-ratelimit-reset") {
+                block.reset_epoch_secs = val.parse::<i64>().ok();
+            } else if key.eq_ignore_ascii_case("retry-after") {
+                block.retry_after_secs = val.parse::<i64>().ok().filter(|secs| *secs >= 0);
+            }
+        }
+
+        headers = block;
+        rest = next_rest;
+
+        // Only continue parsing another header block if this was an
+        // informational (1xx) or redirect (3xx) response followed by another
+        // HTTP status line.
+        let is_intermediate = headers
+            .status
+            .is_some_and(|code| (100..200).contains(&code) || (300..400).contains(&code));
+        if !is_intermediate {
+            break;
+        }
+    }
+
+    (headers, rest)
+}
+
+fn is_rate_limit_response(headers: &RestRateHeaders, body: &str, stderr: &str) -> bool {
+    if headers.status == Some(429) {
+        return true;
+    }
+    let body_lower = body.to_ascii_lowercase();
+    let stderr_lower = stderr.to_ascii_lowercase();
+    let mentions_rate_limit = body_lower.contains("rate limit")
+        || body_lower.contains("abuse detection")
+        || stderr_lower.contains("rate limit")
+        || stderr_lower.contains("abuse detection")
+        || stderr_lower.contains("too many requests");
+
+    if headers.status == Some(403) {
+        return headers.remaining == Some(0)
+            || headers.retry_after_secs.is_some()
+            || mentions_rate_limit;
+    }
+
+    if headers.status.is_none() {
+        return stderr_lower.contains("http 429")
+            || stderr_lower.contains("429 too many requests")
+            || ((stderr_lower.contains("http 403") || stderr_lower.contains("403 forbidden"))
+                && mentions_rate_limit);
+    }
+
+    false
+}
+
+fn rate_limit_reset_at(headers: &RestRateHeaders, now_ms: i64) -> String {
+    let now_secs = now_ms.div_euclid(1_000);
+    let from_retry_after = headers
+        .retry_after_secs
+        .map(|secs| now_secs.saturating_add(secs.max(1)));
+    let from_reset = headers.reset_epoch_secs.filter(|secs| *secs > now_secs);
+    let reset_secs = match (from_retry_after, from_reset) {
+        (Some(a), Some(b)) => a.max(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => now_secs.saturating_add(60),
+    };
+    format_rfc3339_from_epoch_secs(reset_secs)
+}
+
+fn merge_rate_budgets(
+    in_mem: Option<RateBudget>,
+    disk: Option<RateBudget>,
+    now_ms: i64,
+) -> RateBudget {
+    let mut in_mem = in_mem.map(|mut b| {
+        b.maybe_reset_window(now_ms);
+        b
+    });
+    let mut disk = disk.map(|mut b| {
+        b.maybe_reset_window(now_ms);
+        b
+    });
+    match (in_mem.take(), disk.take()) {
+        (None, None) => RateBudget::default_at(now_ms),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (Some(a), Some(b)) => {
+            let last_remaining = match (a.last_remaining(), b.last_remaining()) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (x, y) => x.or(y),
+            };
+            let (reset_at_ms, reset_at_raw) = match (a.reset_at_ms(), b.reset_at_ms()) {
+                (Some(x), Some(y)) if y >= x => (Some(y), b.reset_at_raw().map(str::to_owned)),
+                (Some(x), Some(_)) => (Some(x), a.reset_at_raw().map(str::to_owned)),
+                (Some(x), None) => (Some(x), a.reset_at_raw().map(str::to_owned)),
+                (None, Some(y)) => (Some(y), b.reset_at_raw().map(str::to_owned)),
+                (None, None) => (
+                    None,
+                    b.reset_at_raw()
+                        .or_else(|| a.reset_at_raw())
+                        .map(str::to_owned),
+                ),
+            };
+            let mut merged = RateBudget::from_state(RateBudgetState {
+                hourly_limit: a.hourly_limit().min(b.hourly_limit()),
+                window_start_ms: a.window_start_ms().max(b.window_start_ms()),
+                spent: a.spent().max(b.spent()),
+                last_remaining,
+                remote_limit: b.remote_limit().or_else(|| a.remote_limit()),
+                reset_at_ms,
+                reset_at_raw,
+            });
+            merged.maybe_reset_window(now_ms);
+            merged
+        }
+    }
 }
 
 fn parse_api_response(output: std::process::Output) -> Result<Value, TransportError> {
@@ -659,33 +1063,16 @@ impl GitHubPrLabelTransport for GhCliTransport {
     ) -> Result<(), TransportError> {
         self.require_repository(repository)?;
         self.verify_login()?;
-        let mut command = self.command(&[])?;
-        command
-            .args([
-                "api",
-                "--hostname",
-                self.account.instance(),
-                "--method",
-                "POST",
-                &format!("repos/{repository}/issues/{pull_request}/labels"),
-                "--raw-field",
-                &format!("labels[]={label}"),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let child = dispatch.start(|| {
-            command.spawn().map_err(|_| {
-                TransportError::Offline("could not invoke gh for the repair label".to_owned())
-            })
-        })?;
-        let (status, _) = dispatch.wait_for_child(child)?;
-        if !status.success() {
-            return Err(TransportError::Failed(
-                "GitHub did not confirm the repair label".to_owned(),
-            ));
-        }
-        Ok(())
+        let endpoint = format!("repos/{repository}/issues/{pull_request}/labels");
+        let label_arg = format!("labels[]={label}");
+        self.rest_request_dispatched_status(
+            "POST",
+            &endpoint,
+            &["--raw-field", &label_arg],
+            RequestPriority::Background,
+            dispatch,
+            "GitHub did not confirm the repair label",
+        )
     }
 }
 
@@ -2711,6 +3098,227 @@ esac
             with_offline_fallback(outcome, Some((Vec::new(), 400)), 1_000).kind(),
             "denied"
         );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parse_http_response_handles_headers_intermediate_blocks_and_raw_json() {
+        let raw = b"HTTP/2.0 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 4912\r\nX-RateLimit-Reset: 1700003600\r\n\r\n{\"ok\":true}";
+        let (headers, body) = parse_http_response(raw);
+        assert_eq!(headers.status, Some(200));
+        assert_eq!(headers.limit, Some(5000));
+        assert_eq!(headers.remaining, Some(4912));
+        assert_eq!(headers.reset_epoch_secs, Some(1_700_003_600));
+        assert_eq!(headers.retry_after_secs, None);
+        assert_eq!(body, b"{\"ok\":true}");
+
+        let multi = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/2 429 Too Many Requests\r\nRetry-After: 45\r\nx-ratelimit-remaining: 0\r\n\r\n{\"message\":\"secondary rate limit\"}";
+        let (headers, body) = parse_http_response(multi);
+        assert_eq!(headers.status, Some(429));
+        assert_eq!(headers.retry_after_secs, Some(45));
+        assert_eq!(headers.remaining, Some(0));
+        assert!(is_rate_limit_response(
+            &headers,
+            &String::from_utf8_lossy(body),
+            ""
+        ));
+
+        let plain = b"{\"plain\":1}";
+        let (headers, body) = parse_http_response(plain);
+        assert_eq!(headers, RestRateHeaders::default());
+        assert_eq!(body, plain);
+
+        let formatted = format_rfc3339_from_epoch_secs(1_700_003_600);
+        assert_eq!(
+            crate::model::parse_rfc3339_ms(&formatted),
+            Some(1_700_003_600_000)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rest_helper_tracks_headers_enforces_403_429_backoff_and_persists_across_transports() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        let root = std::env::temp_dir().join(format!("sup-gh-rest-budget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let log_file = root.join("gh.log");
+        let mode_file = root.join("mode");
+        let executable = root.join("fake-gh");
+        fs::write(&mode_file, "ok").unwrap();
+        fs::write(
+            &executable,
+            format!(
+                r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> '{}'
+case "$4" in
+  user)
+    printf '{{"id":1,"login":"octo"}}'
+    exit 0
+    ;;
+  repos/org/one*)
+    mode="$(cat '{}')"
+    case "$mode" in
+      ok)
+        printf 'HTTP/2.0 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 4990\r\nX-RateLimit-Reset: 1700003600\r\n\r\n{{"full_name":"org/one"}}'
+        exit 0
+        ;;
+      low_bg)
+        printf 'HTTP/2.0 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 400\r\nX-RateLimit-Reset: 1700003600\r\n\r\n{{"full_name":"org/one"}}'
+        exit 0
+        ;;
+      403_rl)
+        printf 'HTTP/2.0 403 Forbidden\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1700000120\r\n\r\n{{"message":"API rate limit exceeded"}}'
+        printf 'gh: API rate limit exceeded (HTTP 403)\n' >&2
+        exit 1
+        ;;
+      429_rl)
+        printf 'HTTP/2.0 429 Too Many Requests\r\nRetry-After: 90\r\nX-RateLimit-Remaining: 4800\r\n\r\n{{"message":"You have exceeded a secondary rate limit"}}'
+        printf 'gh: Too Many Requests (HTTP 429)\n' >&2
+        exit 1
+        ;;
+      *)
+        exit 1
+        ;;
+    esac
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+                log_file.display(),
+                mode_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let profile = Profile::new(&root, "work").unwrap();
+        let account = AccountId::new("github", "github.com", "1").unwrap();
+        let mut store = SqliteStore::open(profile.database()).unwrap();
+        let key = store.prepare_account_credential(&account).unwrap();
+        store.activate_account(&account).unwrap();
+        store.bind_repository("org/one", &account).unwrap();
+
+        let credentials = Arc::new(MemoryCredentials::default());
+        let tok = format!("fixture-rest-{}", std::process::id());
+        credentials.set(&key, &tok).unwrap();
+
+        let clock_ms = Arc::new(AtomicI64::new(1_700_000_000_000));
+        let make_transport = || {
+            let clock = clock_ms.clone();
+            GhCliTransport::new(profile.clone(), account.clone())
+                .unwrap()
+                .with_test_backend(executable.clone(), credentials.clone())
+                .with_clock(Arc::new(move || clock.load(Ordering::SeqCst)))
+        };
+
+        // 1. Foreground read_repository passes -i and persists X-RateLimit-* to SQLite.
+        let t1 = make_transport();
+        let repo = t1.read_repository("org/one").unwrap();
+        assert_eq!(repo["full_name"], "org/one");
+        let persisted = store
+            .load_rate_budget("github", "github.com", "1")
+            .unwrap()
+            .expect("budget row persisted");
+        assert_eq!(persisted.spent, 1);
+        assert_eq!(persisted.last_remaining, Some(4990));
+        assert_eq!(persisted.remote_limit, Some(5000));
+        assert_eq!(persisted.reset_at_ms, Some(1_700_003_600_000));
+        let logged = fs::read_to_string(&log_file).unwrap();
+        assert!(
+            logged.contains("repos/org/one -i"),
+            "expected -i flag: {logged}"
+        );
+
+        // 2. Background GitHubPrLabelTransport::add_label is blocked when remote
+        //    remaining drops below DEFAULT_BACKGROUND_REMOTE_FLOOR (500), while
+        //    foreground read_repository still proceeds.
+        fs::write(&mode_file, "low_bg").unwrap();
+        assert_eq!(
+            t1.read_repository("org/one").unwrap()["full_name"],
+            "org/one"
+        );
+        let mut t2 = make_transport();
+        fs::write(&log_file, "").unwrap();
+        let generation = store.automation_generation().unwrap();
+        let err = t2
+            .add_label(
+                "org/one",
+                7,
+                "supremal:trunk-fix",
+                Dispatch::new(&store, generation),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("rate budget exhausted"),
+            "expected budget exhaustion for background label write, got: {err}"
+        );
+        // Should not have invoked gh for the label endpoint (only verify_login's `user` call).
+        let after_bg = fs::read_to_string(&log_file).unwrap();
+        assert!(
+            !after_bg.contains("issues/7/labels"),
+            "background label write should be gated before spawning gh: {after_bg}"
+        );
+
+        // 3. HTTP 403 rate limit records remote exhaustion and blocks a fresh transport
+        //    until reset_at passes.
+        fs::write(&mode_file, "403_rl").unwrap();
+        let err = t1.read_repository("org/one").unwrap_err();
+        assert!(err.to_string().contains("rate limit exceeded"));
+        let persisted = store
+            .load_rate_budget("github", "github.com", "1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.last_remaining, Some(0));
+        assert_eq!(persisted.reset_at_ms, Some(1_700_000_120_000));
+
+        // Fresh transport (simulating another process) sees exhausted state and blocks.
+        let t3 = make_transport();
+        fs::write(&log_file, "").unwrap();
+        let blocked = t3.read_repository("org/one").unwrap_err();
+        assert!(blocked.to_string().contains("rate budget exhausted"));
+        assert!(
+            !fs::read_to_string(&log_file)
+                .unwrap()
+                .contains("repos/org/one")
+        );
+
+        // Advance past reset_at (1_700_000_120s) -> request succeeds again.
+        clock_ms.store(1_700_000_121_000, Ordering::SeqCst);
+        fs::write(&mode_file, "ok").unwrap();
+        assert_eq!(
+            t3.read_repository("org/one").unwrap()["full_name"],
+            "org/one"
+        );
+
+        // 4. HTTP 429 with Retry-After: 90 records remote exhaustion and blocks until +90s.
+        fs::write(&mode_file, "429_rl").unwrap();
+        let err = t3.read_repository("org/one").unwrap_err();
+        assert!(err.to_string().contains("rate limit exceeded"));
+        let persisted = store
+            .load_rate_budget("github", "github.com", "1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.last_remaining, Some(0));
+        assert_eq!(persisted.reset_at_ms, Some(1_700_000_211_000));
+
+        let blocked = t3.read_repository("org/one").unwrap_err();
+        assert!(blocked.to_string().contains("rate budget exhausted"));
+
+        // Advance past Retry-After -> resumes cleanly.
+        clock_ms.store(1_700_000_212_000, Ordering::SeqCst);
+        fs::write(&mode_file, "ok").unwrap();
+        assert_eq!(
+            t3.read_repository("org/one").unwrap()["full_name"],
+            "org/one"
+        );
+
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }

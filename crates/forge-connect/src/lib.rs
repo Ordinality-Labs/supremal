@@ -16,6 +16,7 @@ pub mod gitlab;
 pub mod mergify;
 pub mod model;
 pub mod queue_control;
+pub mod rate_budget_store;
 pub mod review;
 pub mod runner_report;
 pub mod stop;
@@ -56,5 +57,6 @@ pub use model::{
     GraphQlTransport, OPEN_CHANGES_POLL_INTERVAL_MS, ProposalRecord, REMOTE_LOW_THRESHOLD,
     RateBudget, RateBudgetKey, RateBudgetState, RateBudgetStore, RateLimitSnapshot,
     RequestPriority, RevisionRecord, TRUNK_POLL_INTERVAL_MS, TransportError, TrunkTip,
-    merge_revisions, parse_rfc3339_ms,
+    format_rfc3339_from_epoch_secs, merge_revisions, parse_rfc3339_ms,
 };
+pub use rate_budget_store::SqliteRateBudgetStore;

@@ -49,15 +49,32 @@ impl<'a> Dispatch<'a> {
     #[allow(clippy::disallowed_methods)]
     pub(crate) fn wait_for_child(
         &self,
-        mut child: Child,
+        child: Child,
     ) -> Result<(ExitStatus, Vec<u8>), TransportError> {
+        let (status, stdout, _) = self.wait_for_child_with_stderr(child)?;
+        Ok((status, stdout))
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn wait_for_child_with_stderr(
+        &self,
+        mut child: Child,
+    ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), TransportError> {
         let error = || TransportError::Failed("dispatched request outcome unconfirmed".to_owned());
         let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
         std::thread::scope(|scope| {
-            let read = scope.spawn(move || {
+            let read_stdout = scope.spawn(move || {
                 let mut bytes = Vec::new();
                 if let Some(mut stdout) = stdout {
                     stdout.read_to_end(&mut bytes)?;
+                }
+                Ok::<_, std::io::Error>(bytes)
+            });
+            let read_stderr = scope.spawn(move || {
+                let mut bytes = Vec::new();
+                if let Some(mut stderr) = stderr {
+                    stderr.read_to_end(&mut bytes)?;
                 }
                 Ok::<_, std::io::Error>(bytes)
             });
@@ -76,8 +93,15 @@ impl<'a> Dispatch<'a> {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }?;
-            let bytes = read.join().map_err(|_| error())?.map_err(|_| error())?;
-            Ok((status, bytes))
+            let stdout_bytes = read_stdout
+                .join()
+                .map_err(|_| error())?
+                .map_err(|_| error())?;
+            let stderr_bytes = read_stderr
+                .join()
+                .map_err(|_| error())?
+                .map_err(|_| error())?;
+            Ok((status, stdout_bytes, stderr_bytes))
         })
     }
 }

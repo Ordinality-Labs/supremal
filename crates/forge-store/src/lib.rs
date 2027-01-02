@@ -812,6 +812,32 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Load a persisted rate-budget record at `path` using a read-only handle.
+    pub fn load_rate_budget_at_path(
+        path: impl AsRef<Path>,
+        provider: &str,
+        instance: &str,
+        account: &str,
+    ) -> Result<Option<RateBudgetRecord>, StoreError> {
+        Self::open_readonly(path)?.load_rate_budget(provider, instance, account)
+    }
+
+    /// Upsert a rate-budget record at `path` using a transactional SQLite
+    /// connection so CLI, server, and stop processes can share quota updates
+    /// even while a single-writer lock is held.
+    pub fn upsert_rate_budget_at_path(
+        path: impl AsRef<Path>,
+        record: &RateBudgetRecord,
+    ) -> Result<(), StoreError> {
+        let path = path.as_ref();
+        let mut store = Self {
+            conn: Self::open_transactional(path)?,
+            path: path.to_path_buf(),
+            _writer_lock: None,
+        };
+        store.upsert_rate_budget(record)
+    }
+
     /// List all persisted per-account rate-budget records ordered by account identity.
     pub fn list_rate_budgets(&self) -> Result<Vec<RateBudgetRecord>, StoreError> {
         let mut stmt = self.conn.prepare(
