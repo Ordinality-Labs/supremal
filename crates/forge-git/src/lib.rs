@@ -654,8 +654,8 @@ fn null_device() -> &'static str {
 }
 
 /// Build a hardened `git` command with hooks, filters, external diff tools,
-/// fsmonitor, and submodule recursion disabled, and credentials stripped unless
-/// `allow_credentials` is true.
+/// fsmonitor, symbolic links, and submodule recursion disabled, and credentials
+/// stripped unless `allow_credentials` is true.
 pub fn safe_git_command(
     cwd: Option<&Path>,
     args: &[&str],
@@ -671,8 +671,8 @@ pub fn safe_git_command(
 }
 
 /// Build a hardened `git` command with hooks, filters, external diff tools,
-/// fsmonitor, submodule recursion, and global/system Git config disabled, while
-/// applying scoped authentication according to `auth`.
+/// fsmonitor, symbolic links, submodule recursion, and global/system Git config
+/// disabled, while applying scoped authentication according to `auth`.
 pub fn safe_git_command_with_auth(
     cwd: Option<&Path>,
     args: &[&str],
@@ -696,6 +696,8 @@ pub fn safe_git_command_with_auth(
         "core.autocrlf=false",
         "-c",
         "core.longpaths=true",
+        "-c",
+        "core.symlinks=false",
         "-c",
         "diff.external=",
         "-c",

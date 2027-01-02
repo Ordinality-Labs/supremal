@@ -875,3 +875,128 @@ fn preserves_non_ascii_and_edge_whitespace_conflict_paths_and_clean_merges() {
     assert_eq!(fs::read_dir(mirror.scratch_dir()).unwrap().count(), 0);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn rehearse_next_batch_materializes_symlinks_as_regular_files() {
+    let root = temp_dir("symlink-materialization");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    // External sentinel file outside the repository and mirror storage.
+    let sentinel = root.join("outside-sentinel.txt");
+    let sentinel_body = "OUTSIDE_SENTINEL_CONTENT_DO_NOT_READ\n";
+    fs::write(&sentinel, sentinel_body).unwrap();
+    let sentinel_target = sentinel.to_string_lossy().replace('\\', "/");
+
+    git_ok(&source, &["init", "-b", "main"]);
+    git_ok(&source, &["config", "user.name", "Test"]);
+    git_ok(&source, &["config", "user.email", "test@example.invalid"]);
+
+    fs::create_dir_all(source.join("scripts")).unwrap();
+    fs::write(
+        source.join("scripts").join("check_no_symlink.py"),
+        r#"import os, pathlib, sys
+tree = pathlib.Path(sys.argv[1])
+expected_target = sys.argv[2]
+link_path = tree / "nested" / "escape-link.txt"
+if not link_path.exists():
+    print(f"expected materialized entry at {link_path}", file=sys.stderr)
+    sys.exit(1)
+if os.path.islink(link_path) or link_path.is_symlink():
+    print(f"entry materialized as live symlink: {link_path}", file=sys.stderr)
+    sys.exit(1)
+if not link_path.is_file():
+    print(f"entry is not a regular file: {link_path}", file=sys.stderr)
+    sys.exit(1)
+content = link_path.read_text(encoding="utf-8")
+if content != expected_target:
+    print(f"expected target path text {expected_target!r}, got {content!r}", file=sys.stderr)
+    sys.exit(1)
+"#,
+    )
+    .unwrap();
+    fs::write(source.join("README.md"), "base\n").unwrap();
+    git_ok(&source, &["add", "."]);
+    git_ok(
+        &source,
+        &["commit", "-m", "initial trunk with symlink checker"],
+    );
+    let trunk = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Commit a mode 120000 Git symlink blob pointing to the external sentinel file
+    // via hash-object + update-index so the test works identically on all platforms.
+    git_ok(&source, &["checkout", "-b", "pr-symlink", &trunk]);
+    let mut hash_cmd = Command::new("git")
+        .current_dir(&source)
+        .args(["hash-object", "-w", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    hash_cmd
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(sentinel_target.as_bytes())
+        .unwrap();
+    let hash_out = hash_cmd.wait_with_output().unwrap();
+    assert!(
+        hash_out.status.success(),
+        "git hash-object failed: {}",
+        String::from_utf8_lossy(&hash_out.stderr)
+    );
+    let blob_oid = String::from_utf8_lossy(&hash_out.stdout).trim().to_owned();
+    let cacheinfo = format!("120000,{blob_oid},nested/escape-link.txt");
+    git_ok(
+        &source,
+        &["update-index", "--add", "--cacheinfo", &cacheinfo],
+    );
+    git_ok(&source, &["commit", "-m", "add mode 120000 symlink blob"]);
+    let pr_symlink = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "symlink-guard", &source).unwrap();
+    let checks = vec![TrunkCheckCommand {
+        spec: CandidateCheckSpec {
+            name: String::from("verify-regular-file"),
+            class: CheckClass::WholeTree,
+            fast: true,
+            requires_sandbox: false,
+        },
+        program: String::from(python_exe()),
+        args: vec![
+            String::from("{tool}/scripts/check_no_symlink.py"),
+            String::from("{tree}"),
+            sentinel_target,
+        ],
+        checker_paths: vec![String::from("scripts/check_no_symlink.py")],
+        timeout: Duration::from_secs(15),
+        sandbox: None,
+    }];
+
+    let report = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[QueuedHead {
+                change_id: 42,
+                revision: pr_symlink,
+            }],
+            &checks,
+        )
+        .unwrap();
+
+    assert!(!report.is_flagged(), "unexpected report: {report:?}");
+    assert!(report.complete);
+    assert_eq!(report.steps.len(), 1);
+    assert_eq!(
+        report.steps[0].status,
+        CandidateStatus::CleanTextMergeAndChecksPassed
+    );
+    assert_eq!(report.steps[0].checks[0].verdict, CheckVerdict::Pass);
+    assert_eq!(fs::read_dir(mirror.scratch_dir()).unwrap().count(), 0);
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -1398,6 +1398,7 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
     assert!(!anon_args.contains(&"credential.helper=!gh auth git-credential".to_owned()));
     assert!(anon_args.contains(&"core.fsmonitor=false".to_owned()));
     assert!(anon_args.contains(&"core.alternateRefsCommand=".to_owned()));
+    assert!(anon_args.contains(&"core.symlinks=false".to_owned()));
     assert!(anon_args.contains(&"submodule.recurse=false".to_owned()));
     let anon_envs = env_map(&anon);
     assert_eq!(
@@ -1419,6 +1420,7 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
     let inherit_args = args_of(&inherit);
     assert!(inherit_args.contains(&"credential.helper=".to_owned()));
     assert!(!inherit_args.contains(&"credential.helper=!gh auth git-credential".to_owned()));
+    assert!(inherit_args.contains(&"core.symlinks=false".to_owned()));
     let inherit_envs = env_map(&inherit);
     assert!(!inherit_envs.contains_key("GH_TOKEN"));
     assert!(!inherit_envs.contains_key("GITHUB_TOKEN"));
@@ -1441,6 +1443,7 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
         .expect("gh credential helper must be configured");
     assert!(reset_pos < gh_pos);
     assert!(gh_default_args.contains(&"filter.lfs.clean=".to_owned()));
+    assert!(gh_default_args.contains(&"core.symlinks=false".to_owned()));
     assert!(gh_default_args.contains(&"submodule.recurse=false".to_owned()));
     let gh_default_envs = env_map(&gh_default);
     assert_eq!(

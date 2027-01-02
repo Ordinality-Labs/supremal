@@ -481,6 +481,32 @@ fn materialize_tree(
         });
     }
 
+    ensure_no_symlinks(dest_dir)?;
+
+    Ok(())
+}
+
+fn ensure_no_symlinks(dest_dir: &Path) -> Result<(), GitError> {
+    let mut stack = vec![dest_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            let file_type = meta.file_type();
+            if file_type.is_symlink() {
+                let rel = path.strip_prefix(dest_dir).unwrap_or(&path);
+                let rel_display = rel.display().to_string();
+                remove_dir_force(dest_dir)?;
+                return Err(GitError::InvalidArg(format!(
+                    "materialized tree contains symbolic link: {rel_display}"
+                )));
+            }
+            if file_type.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -700,4 +726,70 @@ fn matches_any_checker_path(changed: &str, checker_paths: &[String]) -> bool {
             changed == pattern
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_guard_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "supremal-symlink-guard-{label}-{}-{}",
+            std::process::id(),
+            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn ensure_no_symlinks_accepts_nested_regular_files() {
+        let dest = temp_guard_dir("regular");
+        let nested = dest.join("a").join("b").join("c");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("file.txt"), "plain content\n").unwrap();
+
+        ensure_no_symlinks(&dest).unwrap();
+        assert!(dest.exists());
+
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_no_symlinks_rejects_nested_symlink_and_removes_dest_dir() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_guard_dir("reject");
+        let outside = root.join("outside.txt");
+        fs::write(&outside, "outside content\n").unwrap();
+
+        let dest = root.join("tree");
+        let nested = dest.join("nested").join("dir");
+        fs::create_dir_all(&nested).unwrap();
+        let link = nested.join("escape.txt");
+        symlink(&outside, &link).unwrap();
+
+        let err = ensure_no_symlinks(&dest).unwrap_err();
+        match err {
+            GitError::InvalidArg(msg) => {
+                assert!(
+                    msg.contains("nested/dir/escape.txt"),
+                    "expected offending relative path in error, got: {msg}"
+                );
+            }
+            other => panic!("expected GitError::InvalidArg, got {other:?}"),
+        }
+        assert!(
+            !dest.exists(),
+            "dest_dir must be removed when a symlink is detected"
+        );
+        assert!(
+            outside.exists(),
+            "external symlink target must remain intact"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
