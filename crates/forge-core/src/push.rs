@@ -1,4 +1,4 @@
-//! Policy and reconciliation for hosted Git pushes.
+//! Ref publication and reconciliation for hosted Git pushes.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -36,72 +36,6 @@ pub fn publication(updates: &[RefUpdate], git: &Refs) -> Publication {
 impl RefUpdate {
     pub fn matches(&self, refs: &Refs) -> bool {
         refs.get(&self.name) == self.expected.as_ref()
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PushAccess {
-    pub actor: String,
-    pub can_write: bool,
-    pub can_update_protected_refs: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PushPolicy {
-    pub protected_refs: Vec<String>,
-    pub max_pack_bytes: u64,
-    pub max_object_bytes: u64,
-    /// Nonempty literal patterns matched against incoming object data.
-    pub secret_patterns: Vec<Vec<u8>>,
-    pub require_signed_commits: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PolicyDenial {
-    ProtectedRef,
-    PackTooLarge,
-    ObjectTooLarge,
-    Secret,
-    SignatureRequired,
-}
-
-impl PushPolicy {
-    pub fn check_refs(
-        &self,
-        access: &PushAccess,
-        updates: &[RefUpdate],
-    ) -> Result<(), PolicyDenial> {
-        if !access.can_update_protected_refs
-            && updates
-                .iter()
-                .any(|update| self.protected_refs.contains(&update.name))
-        {
-            return Err(PolicyDenial::ProtectedRef);
-        }
-        Ok(())
-    }
-
-    pub fn check_pack_size(&self, bytes: u64) -> Result<(), PolicyDenial> {
-        if bytes > self.max_pack_bytes {
-            return Err(PolicyDenial::PackTooLarge);
-        }
-        Ok(())
-    }
-
-    pub fn check_object_size(&self, bytes: u64) -> Result<(), PolicyDenial> {
-        if bytes > self.max_object_bytes {
-            return Err(PolicyDenial::ObjectTooLarge);
-        }
-        Ok(())
-    }
-
-    pub fn check_content(&self, bytes: &[u8]) -> Result<(), PolicyDenial> {
-        if self.secret_patterns.iter().any(|pattern| {
-            !pattern.is_empty() && bytes.windows(pattern.len()).any(|window| window == pattern)
-        }) {
-            return Err(PolicyDenial::Secret);
-        }
-        Ok(())
     }
 }
 

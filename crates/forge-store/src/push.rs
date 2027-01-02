@@ -1,6 +1,6 @@
 //! Durable publication for exclusively Supremal-managed, reftable-backed repositories.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -9,8 +9,11 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use forge_core::push::{
-    PolicyDenial, Publication, PushAccess, PushPolicy, RefUpdate, Refs, publication, reconcile_refs,
+use forge_core::push::{Publication, RefUpdate, Refs, publication, reconcile_refs};
+use forge_core::write_policy::{
+    ActorRole, AuditOutcome, OverrideRequest, PolicyAuditEvent, PolicyDecision, PolicyRefusal,
+    RefUpdate as PolicyRefUpdate, SecretScanResult, WritePath, WritePolicy, evaluate_write,
+    scan_blob_for_secrets,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -26,6 +29,8 @@ pub struct PushRequest<'a> {
     pub pack: &'a [u8],
     /// All updates are atomic unless the caller opts out.
     pub atomic: bool,
+    /// Optional owner override request for overridable write-policy rules.
+    pub override_request: Option<OverrideRequest<'a>>,
 }
 
 impl<'a> PushRequest<'a> {
@@ -35,13 +40,80 @@ impl<'a> PushRequest<'a> {
             updates,
             pack,
             atomic: true,
+            override_request: None,
+        }
+    }
+
+    pub fn with_override(mut self, override_request: OverrideRequest<'a>) -> Self {
+        self.override_request = Some(override_request);
+        self
+    }
+}
+
+/// Authenticated actor and repository role resolved by a [`PushAuthorizer`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PushActor {
+    pub actor: String,
+    pub role: ActorRole,
+}
+
+pub trait PushAuthorizer {
+    /// Resolve a transport credential into an authenticated actor and repository role.
+    fn authorize(&self, repository: &str, credential: &str) -> Option<PushActor>;
+}
+
+/// Owned copy of [`PolicyRefusal`] surfaced on policy-rejected pushes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OwnedPolicyRefusal {
+    pub rule: String,
+    pub reason: String,
+    pub next_step: String,
+    pub overridable: bool,
+}
+
+impl From<PolicyRefusal<'_>> for OwnedPolicyRefusal {
+    fn from(refusal: PolicyRefusal<'_>) -> Self {
+        Self {
+            rule: refusal.rule.to_owned(),
+            reason: refusal.reason.to_owned(),
+            next_step: refusal.next_step.to_owned(),
+            overridable: refusal.overridable,
         }
     }
 }
 
-pub trait PushAuthorizer {
-    /// Resolve a transport credential into an authenticated actor and current repository rights.
-    fn authorize(&self, repository: &str, credential: &str) -> Option<PushAccess>;
+impl fmt::Display for OwnedPolicyRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "refused by rule '{}': {} (next step: {})",
+            self.rule, self.reason, self.next_step
+        )
+    }
+}
+
+/// Owned copy of [`PolicyAuditEvent`] surfaced for every evaluated ref update.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OwnedPolicyAuditEvent {
+    pub write_path: WritePath,
+    pub actor: String,
+    pub ref_name: String,
+    pub outcome: AuditOutcome,
+    pub rule: String,
+    pub detail: String,
+}
+
+impl From<PolicyAuditEvent<'_>> for OwnedPolicyAuditEvent {
+    fn from(event: PolicyAuditEvent<'_>) -> Self {
+        Self {
+            write_path: event.write_path,
+            actor: event.actor.to_owned(),
+            ref_name: event.ref_name.to_owned(),
+            outcome: event.outcome,
+            rule: event.rule.to_owned(),
+            detail: event.detail.to_owned(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -51,12 +123,17 @@ pub struct PushReceipt {
     pub conflicts: Vec<String>,
     /// Refs are already committed. Restart repair will restore the record.
     pub record_pending: bool,
+    /// Policy audit events emitted for every evaluated ref update in this push.
+    pub audit_events: Vec<OwnedPolicyAuditEvent>,
 }
 
 #[derive(Debug)]
 pub enum PushError {
     Unauthorized,
-    Policy(PolicyDenial),
+    Policy {
+        refusal: OwnedPolicyRefusal,
+        audit_events: Vec<OwnedPolicyAuditEvent>,
+    },
     RefConflict(Vec<String>),
     Storage(StoreError),
     /// The transaction may already be visible; do not report a rejection.
@@ -67,7 +144,7 @@ impl fmt::Display for PushError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unauthorized => f.write_str("push is not authorized"),
-            Self::Policy(reason) => write!(f, "push denied by policy: {reason:?}"),
+            Self::Policy { refusal, .. } => write!(f, "push denied by policy: {refusal}"),
             Self::RefConflict(refs) => write!(f, "ref conflict: {}", refs.join(", ")),
             Self::Storage(error) => error.fmt(f),
             Self::PublicationUncertain(error) => {
@@ -78,12 +155,6 @@ impl fmt::Display for PushError {
 }
 
 impl std::error::Error for PushError {}
-
-impl From<PolicyDenial> for PushError {
-    fn from(error: PolicyDenial) -> Self {
-        Self::Policy(error)
-    }
-}
 
 impl From<StoreError> for PushError {
     fn from(error: StoreError) -> Self {
@@ -166,7 +237,7 @@ impl PushRepository {
     pub fn push(
         &self,
         authorizer: &impl PushAuthorizer,
-        policy: &PushPolicy,
+        policy: &WritePolicy<'_>,
         request: PushRequest<'_>,
     ) -> Result<PushReceipt, PushError> {
         self.push_with_checkpoints(authorizer, policy, request, |_| Ok(()))
@@ -175,14 +246,14 @@ impl PushRepository {
     pub fn push_with_checkpoints(
         &self,
         authorizer: &impl PushAuthorizer,
-        policy: &PushPolicy,
+        policy: &WritePolicy<'_>,
         request: PushRequest<'_>,
         mut point: impl FnMut(PushCheckpoint) -> io::Result<()>,
     ) -> Result<PushReceipt, PushError> {
         use PushCheckpoint::*;
-        let access = authorizer
+        let actor = authorizer
             .authorize(&self.name, request.credential)
-            .filter(|access| access.can_write && !access.actor.is_empty())
+            .filter(|actor| !actor.actor.is_empty())
             .ok_or(PushError::Unauthorized)?;
         point(Authenticated)?;
         let _lock = lock_repository(&self.root)?;
@@ -192,6 +263,11 @@ impl PushRepository {
             .map_err(|_| backend("push database lock poisoned"))?;
         let refs = self.repair_locked(&mut db)?;
         validate_updates(request.updates)?;
+
+        // Fast-reject read-only actors and oversized packs before invoking `git index-pack`
+        // so large or unauthorized payloads do not exhaust disk or CPU during quarantine.
+        let pack_bytes = request.pack.len() as u64;
+        precheck_push_before_quarantine(&actor, policy, &request, pack_bytes)?;
 
         point(CreateQuarantine)?;
         let quarantine = Quarantine::new(&self.root.join("objects"))?;
@@ -211,7 +287,6 @@ impl PushRepository {
                 .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate);
             command
         };
-        policy.check_pack_size(request.pack.len() as u64)?;
         let mut pack = Pack::default();
         if !request.pack.is_empty() {
             point(ReceivePack)?;
@@ -235,59 +310,6 @@ impl PushRepository {
         }
         point(Quarantined)?;
 
-        policy.check_refs(&access, request.updates)?;
-        let mut signature_verified = BTreeSet::new();
-        if let Some(index) = pack.files.last() {
-            let output = checked(
-                isolated(&["verify-pack", "-v", "--"])
-                    .arg(quarantine.0.join("pack").join(index))
-                    .output()?,
-            )?;
-            let mut packed_objects = BTreeSet::new();
-            for line in output_str(&output)?.lines() {
-                if let Some(oid) = line.split_ascii_whitespace().next()
-                    && check_id(oid).is_ok()
-                {
-                    packed_objects.insert(oid);
-                }
-            }
-            let input = packed_objects
-                .iter()
-                .map(|oid| format!("{oid}\n"))
-                .collect::<String>();
-            let existing = run_input(
-                self.git.command(&["cat-file", "--batch-check"]),
-                input.as_bytes(),
-            )?;
-            let mut missing = String::new();
-            for line in output_str(&existing)?.lines() {
-                if let Some(oid) = line.strip_suffix(" missing") {
-                    missing.push_str(oid);
-                    missing.push('\n');
-                }
-            }
-            let metadata = run_input(isolated(&["cat-file", "--batch-check"]), missing.as_bytes())?;
-            for line in output_str(&metadata)?.lines() {
-                let mut fields = line.split_ascii_whitespace();
-                let (Some(oid), Some(kind), Some(size)) =
-                    (fields.next(), fields.next(), fields.next())
-                else {
-                    return Err(backend("invalid object metadata from Git").into());
-                };
-                let size = size
-                    .parse()
-                    .map_err(|_| backend("invalid object size from Git"))?;
-                policy.check_object_size(size)?;
-                if !policy.secret_patterns.is_empty() {
-                    let bytes = checked(isolated(&["cat-file", kind, oid]).output()?)?;
-                    policy.check_content(&bytes)?;
-                }
-                if policy.require_signed_commits && kind == "commit" {
-                    verify_commit(&isolated, oid)?;
-                    signature_verified.insert(oid.to_owned());
-                }
-            }
-        }
         let (conflicts, updates): (Vec<_>, Vec<_>) = request
             .updates
             .iter()
@@ -303,29 +325,77 @@ impl PushRepository {
         for update in &updates {
             self.git.check_ref(&update.name)?;
         }
+
+        let needs_secret_scan = policy.scan_secrets_globally
+            || updates.iter().any(|update| {
+                policy
+                    .rules
+                    .iter()
+                    .find(|rule| rule.matches(&update.name))
+                    .is_some_and(|rule| rule.scan_secrets)
+            });
+
+        let inspection = inspect_quarantined_pack(
+            &self.git,
+            &isolated,
+            &quarantine.0,
+            &pack,
+            needs_secret_scan,
+        );
+
         let targets = updates
             .iter()
             .filter_map(|update| update.new.as_deref())
             .collect::<Vec<_>>();
-        if !targets.is_empty() {
+        if !targets.is_empty() && inspection.evaluation_error.is_none() {
             let mut walk = isolated(&[
                 "rev-list",
                 "--objects",
                 "--missing=error",
                 "--no-object-names",
             ]);
-            let reachable = checked(walk.args(&targets).args(["--not", "--all"]).output()?)?;
-            if policy.require_signed_commits {
-                for oid in output_str(&reachable)?.lines() {
-                    check_id(oid)?;
-                    if signature_verified.contains(oid) {
-                        continue;
-                    }
-                    let kind = checked(isolated(&["cat-file", "-t", oid]).output()?)?;
-                    if output_str(&kind)?.trim_end() == "commit" {
-                        verify_commit(&isolated, oid)?;
-                    }
-                }
+            checked(walk.args(&targets).args(["--not", "--all"]).output()?)?;
+        }
+
+        let mut audit_events = Vec::with_capacity(updates.len());
+        let mut signature_cache: BTreeMap<String, Option<bool>> = BTreeMap::new();
+        for update in &updates {
+            let matched_rule = policy.rules.iter().find(|rule| rule.matches(&update.name));
+            let (is_force_push, force_error) = check_force_push(&isolated, update);
+            let signatures_valid = if matched_rule.is_some_and(|rule| rule.require_signature) {
+                verify_update_signatures(&isolated, update, &mut signature_cache)
+            } else {
+                None
+            };
+            let eval_error = inspection
+                .evaluation_error
+                .as_deref()
+                .or(force_error.as_deref());
+            let policy_update = PolicyRefUpdate {
+                ref_name: &update.name,
+                old_oid: update.expected.as_deref(),
+                new_oid: update.new.as_deref(),
+                is_force_push,
+                push_bytes: Some(pack_bytes),
+                max_blob_bytes: inspection.max_blob_bytes,
+                signatures_valid,
+                secret_scan: inspection.secret_scan,
+                evaluation_error: eval_error,
+            };
+            let (decision, audit) = evaluate_write(
+                WritePath::GitPush,
+                &actor.actor,
+                actor.role,
+                policy,
+                &policy_update,
+                request.override_request,
+            );
+            audit_events.push(audit.into());
+            if let PolicyDecision::Refuse(refusal) = decision {
+                return Err(PushError::Policy {
+                    refusal: refusal.into(),
+                    audit_events,
+                });
             }
         }
         point(PolicyChecked)?;
@@ -338,7 +408,7 @@ impl PushRepository {
         let id = insert_intent(
             &mut db,
             &self.name,
-            &access.actor,
+            &actor.actor,
             &updates,
             transaction.child.id(),
         )?;
@@ -417,6 +487,7 @@ impl PushRepository {
             updated: updates.into_iter().map(|update| update.name).collect(),
             conflicts,
             record_pending,
+            audit_events,
         })
     }
 
@@ -491,15 +562,290 @@ impl PushRepository {
     }
 }
 
-fn verify_commit(isolated: &impl Fn(&[&str]) -> Command, oid: &str) -> Result<(), PushError> {
-    if !isolated(&["verify-commit", "--raw", oid])
-        .output()?
-        .status
-        .success()
-    {
-        return Err(PolicyDenial::SignatureRequired.into());
+struct PackInspection {
+    max_blob_bytes: Option<u64>,
+    secret_scan: SecretScanResult<'static>,
+    evaluation_error: Option<String>,
+}
+
+fn precheck_push_before_quarantine(
+    actor: &PushActor,
+    policy: &WritePolicy<'_>,
+    request: &PushRequest<'_>,
+    pack_bytes: u64,
+) -> Result<(), PushError> {
+    let mut audit_events = Vec::new();
+    for update in request.updates {
+        let matched_rule = policy.rules.iter().find(|rule| rule.matches(&update.name));
+        let limit = matched_rule
+            .and_then(|rule| rule.max_push_bytes)
+            .or(policy.default_max_push_bytes);
+        let exceeds_pack_limit = limit.is_some_and(|max| pack_bytes > max);
+        if actor.role != ActorRole::Reader && !exceeds_pack_limit {
+            continue;
+        }
+        let policy_update = PolicyRefUpdate {
+            ref_name: &update.name,
+            old_oid: update.expected.as_deref(),
+            new_oid: update.new.as_deref(),
+            is_force_push: false,
+            push_bytes: Some(pack_bytes),
+            max_blob_bytes: Some(0),
+            signatures_valid: Some(true),
+            secret_scan: SecretScanResult::Clean,
+            evaluation_error: None,
+        };
+        let (decision, audit) = evaluate_write(
+            WritePath::GitPush,
+            &actor.actor,
+            actor.role,
+            policy,
+            &policy_update,
+            request.override_request,
+        );
+        audit_events.push(audit.into());
+        if let PolicyDecision::Refuse(refusal) = decision {
+            return Err(PushError::Policy {
+                refusal: refusal.into(),
+                audit_events,
+            });
+        }
     }
     Ok(())
+}
+
+fn inspect_quarantined_pack(
+    git: &BareGitDataStore,
+    isolated: &impl Fn(&[&str]) -> Command,
+    quarantine_dir: &Path,
+    pack: &Pack,
+    scan_secrets: bool,
+) -> PackInspection {
+    let Some(index) = pack.files.last() else {
+        return PackInspection {
+            max_blob_bytes: Some(0),
+            secret_scan: SecretScanResult::Clean,
+            evaluation_error: None,
+        };
+    };
+
+    let output = match isolated(&["verify-pack", "-v", "--"])
+        .arg(quarantine_dir.join("pack").join(index))
+        .output()
+        .map_err(StoreError::from)
+        .and_then(checked)
+    {
+        Ok(output) => output,
+        Err(error) => {
+            return PackInspection {
+                max_blob_bytes: None,
+                secret_scan: SecretScanResult::Unavailable,
+                evaluation_error: Some(format!("pack inspection failed: {error}")),
+            };
+        }
+    };
+    let output_text = match output_str(&output) {
+        Ok(text) => text,
+        Err(error) => {
+            return PackInspection {
+                max_blob_bytes: None,
+                secret_scan: SecretScanResult::Unavailable,
+                evaluation_error: Some(format!("pack inspection output invalid: {error}")),
+            };
+        }
+    };
+
+    let mut packed_objects = BTreeSet::new();
+    for line in output_text.lines() {
+        if let Some(oid) = line.split_ascii_whitespace().next()
+            && check_id(oid).is_ok()
+        {
+            packed_objects.insert(oid);
+        }
+    }
+    let input = packed_objects
+        .iter()
+        .map(|oid| format!("{oid}\n"))
+        .collect::<String>();
+    let existing = match run_input(
+        git.command(&["cat-file", "--batch-check"]),
+        input.as_bytes(),
+    ) {
+        Ok(existing) => existing,
+        Err(error) => {
+            return PackInspection {
+                max_blob_bytes: None,
+                secret_scan: SecretScanResult::Unavailable,
+                evaluation_error: Some(format!("object existence check failed: {error}")),
+            };
+        }
+    };
+    let existing_text = match output_str(&existing) {
+        Ok(text) => text,
+        Err(error) => {
+            return PackInspection {
+                max_blob_bytes: None,
+                secret_scan: SecretScanResult::Unavailable,
+                evaluation_error: Some(format!("object existence output invalid: {error}")),
+            };
+        }
+    };
+    let mut missing = String::new();
+    for line in existing_text.lines() {
+        if let Some(oid) = line.strip_suffix(" missing") {
+            missing.push_str(oid);
+            missing.push('\n');
+        }
+    }
+    if missing.is_empty() {
+        return PackInspection {
+            max_blob_bytes: Some(0),
+            secret_scan: SecretScanResult::Clean,
+            evaluation_error: None,
+        };
+    }
+
+    let metadata = match run_input(isolated(&["cat-file", "--batch-check"]), missing.as_bytes()) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            return PackInspection {
+                max_blob_bytes: None,
+                secret_scan: SecretScanResult::Unavailable,
+                evaluation_error: Some(format!(
+                    "quarantined object metadata check failed: {error}"
+                )),
+            };
+        }
+    };
+    let metadata_text = match output_str(&metadata) {
+        Ok(text) => text,
+        Err(error) => {
+            return PackInspection {
+                max_blob_bytes: None,
+                secret_scan: SecretScanResult::Unavailable,
+                evaluation_error: Some(format!("quarantined object metadata invalid: {error}")),
+            };
+        }
+    };
+
+    let mut max_blob_bytes = 0u64;
+    let mut secret_scan = SecretScanResult::Clean;
+    for line in metadata_text.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let (Some(oid), Some(kind), Some(size)) = (fields.next(), fields.next(), fields.next())
+        else {
+            return PackInspection {
+                max_blob_bytes: None,
+                secret_scan: SecretScanResult::Unavailable,
+                evaluation_error: Some("invalid object metadata from Git".to_owned()),
+            };
+        };
+        let Ok(size) = size.parse::<u64>() else {
+            return PackInspection {
+                max_blob_bytes: None,
+                secret_scan: SecretScanResult::Unavailable,
+                evaluation_error: Some("invalid object size from Git".to_owned()),
+            };
+        };
+        if kind == "blob" {
+            max_blob_bytes = max_blob_bytes.max(size);
+            if scan_secrets && secret_scan == SecretScanResult::Clean {
+                match isolated(&["cat-file", "blob", oid])
+                    .output()
+                    .map_err(StoreError::from)
+                    .and_then(checked)
+                {
+                    Ok(bytes) => {
+                        secret_scan = scan_blob_for_secrets(&bytes);
+                    }
+                    Err(_) => {
+                        secret_scan = SecretScanResult::Unavailable;
+                    }
+                }
+            }
+        }
+    }
+
+    PackInspection {
+        max_blob_bytes: Some(max_blob_bytes),
+        secret_scan,
+        evaluation_error: None,
+    }
+}
+
+fn check_force_push(
+    isolated: &impl Fn(&[&str]) -> Command,
+    update: &RefUpdate,
+) -> (bool, Option<String>) {
+    let (Some(old), Some(new)) = (update.expected.as_deref(), update.new.as_deref()) else {
+        return (false, None);
+    };
+    match isolated(&["merge-base", "--is-ancestor", old, new]).output() {
+        Ok(output) if output.status.success() => (false, None),
+        Ok(output) if output.status.code() == Some(1) => (true, None),
+        Ok(output) => (
+            false,
+            Some(format!(
+                "force-push ancestry check exited with status {}",
+                output.status
+            )),
+        ),
+        Err(error) => (
+            false,
+            Some(format!("force-push ancestry check failed: {error}")),
+        ),
+    }
+}
+
+fn verify_update_signatures(
+    isolated: &impl Fn(&[&str]) -> Command,
+    update: &RefUpdate,
+    cache: &mut BTreeMap<String, Option<bool>>,
+) -> Option<bool> {
+    let Some(new_oid) = update.new.as_deref() else {
+        return Some(true);
+    };
+    let output = isolated(&["rev-list", new_oid, "--not", "--all"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let commits = std::str::from_utf8(&output.stdout).ok()?;
+    let mut all_valid = true;
+    for oid in commits.lines() {
+        if check_id(oid).is_err() {
+            return None;
+        }
+        let verified = if let Some(&cached) = cache.get(oid) {
+            cached
+        } else {
+            let result = verify_commit_signature(isolated, oid);
+            cache.insert(oid.to_owned(), result);
+            result
+        };
+        match verified {
+            Some(true) => {}
+            Some(false) => all_valid = false,
+            None => return None,
+        }
+    }
+    Some(all_valid)
+}
+
+fn verify_commit_signature(isolated: &impl Fn(&[&str]) -> Command, oid: &str) -> Option<bool> {
+    let output = isolated(&["verify-commit", "--raw", oid]).output().ok()?;
+    if output.status.success() {
+        return Some(true);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("fatal:")
+        || stderr.contains("cannot exec")
+        || stderr.contains("error: cannot run")
+    {
+        return None;
+    }
+    Some(false)
 }
 
 fn validate_updates(updates: &[RefUpdate]) -> Result<(), StoreError> {

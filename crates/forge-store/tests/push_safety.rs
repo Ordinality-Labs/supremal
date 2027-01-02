@@ -5,10 +5,13 @@ use std::process::{Command, Stdio};
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use forge_core::push::{
-    PolicyDenial, Publication, PushAccess, PushPolicy, RefUpdate, Refs, publication, reconcile_refs,
+use forge_core::push::{Publication, RefUpdate, Refs, publication, reconcile_refs};
+use forge_core::write_policy::{
+    ActorRole, AuditOutcome, OverrideRequest, RefProtectionRule, WritePath, WritePolicy,
 };
-use forge_store::push::{PushAuthorizer, PushCheckpoint, PushError, PushRepository, PushRequest};
+use forge_store::push::{
+    PushActor, PushAuthorizer, PushCheckpoint, PushError, PushRepository, PushRequest,
+};
 use forge_store::roles::{GitDataStore, GitObjectKind};
 use forge_store::{BareGitDataStore, StoreError};
 use rusqlite::Connection;
@@ -19,23 +22,39 @@ const OTHER: &str = "refs/heads/other";
 struct Access;
 
 impl PushAuthorizer for Access {
-    fn authorize(&self, repository: &str, credential: &str) -> Option<PushAccess> {
-        (repository == "repo" && credential == "allowed").then(|| PushAccess {
-            actor: "test-actor".into(),
-            can_write: true,
-            can_update_protected_refs: false,
+    fn authorize(&self, repository: &str, credential: &str) -> Option<PushActor> {
+        if repository != "repo" {
+            return None;
+        }
+        let (actor, role) = match credential {
+            "allowed" => ("test-actor", ActorRole::Contributor),
+            "reader" => ("read-only-actor", ActorRole::Reader),
+            "maintainer" => ("maintainer-actor", ActorRole::Maintainer),
+            "owner" => ("owner-actor", ActorRole::Owner),
+            _ => return None,
+        };
+        Some(PushActor {
+            actor: actor.into(),
+            role,
         })
     }
 }
 
-fn policy() -> PushPolicy {
-    PushPolicy {
-        protected_refs: Vec::new(),
-        max_pack_bytes: 64 * 1024,
-        max_object_bytes: 64 * 1024,
-        secret_patterns: Vec::new(),
-        require_signed_commits: false,
+fn policy() -> WritePolicy<'static> {
+    WritePolicy {
+        rules: &[],
+        default_max_push_bytes: Some(64 * 1024),
+        default_max_blob_bytes: Some(64 * 1024),
+        scan_secrets_globally: false,
+        allow_owner_override: true,
     }
+}
+
+/// Build a synthetic GitHub-style token dynamically so source scanners do not flag test fixtures.
+fn synthetic_secret() -> String {
+    let mut token = String::from("ghp_");
+    token.push_str("0123456789abcdef");
+    token
 }
 
 struct Fixture {
@@ -214,6 +233,12 @@ fn publishes_and_deletes_refs_with_durable_records_and_outbox() {
     assert_eq!(receipt.updated, [MAIN, OTHER]);
     assert!(receipt.conflicts.is_empty());
     assert!(!receipt.record_pending);
+    assert_eq!(receipt.audit_events.len(), 2);
+    assert!(receipt.audit_events.iter().all(|event| {
+        event.write_path == WritePath::GitPush
+            && event.actor == "test-actor"
+            && event.outcome == AuditOutcome::Allowed
+    }));
     assert_eq!(
         fixture.git.read_ref(MAIN).unwrap(),
         Some(fixture.next.clone())
@@ -263,46 +288,74 @@ fn rejects_bad_auth_bad_packs_policy_and_stale_updates_without_leaks() {
             .is_err()
     );
     fixture.assert_unpublished();
-    for (p, denial) in [
+    const PROTECT_MAIN: [RefProtectionRule<'static>; 1] = [RefProtectionRule {
+        name: "protect-main",
+        pattern: MAIN,
+        allow_direct_push: false,
+        allow_force_push: false,
+        allow_delete: false,
+        require_signature: false,
+        max_push_bytes: None,
+        max_blob_bytes: None,
+        scan_secrets: false,
+    }];
+    const REQUIRE_SIG_ALL: [RefProtectionRule<'static>; 1] = [RefProtectionRule {
+        name: "require-signed",
+        pattern: "refs/heads/*",
+        allow_direct_push: true,
+        allow_force_push: true,
+        allow_delete: true,
+        require_signature: true,
+        max_push_bytes: None,
+        max_blob_bytes: None,
+        scan_secrets: false,
+    }];
+    for (p, expected_rule) in [
         (
-            PushPolicy {
-                protected_refs: vec![MAIN.into()],
+            WritePolicy {
+                rules: &PROTECT_MAIN,
                 ..policy()
             },
-            PolicyDenial::ProtectedRef,
+            "protect-main",
         ),
         (
-            PushPolicy {
-                max_pack_bytes: 1,
+            WritePolicy {
+                default_max_push_bytes: Some(1),
                 ..policy()
             },
-            PolicyDenial::PackTooLarge,
+            "max-push-bytes",
         ),
         (
-            PushPolicy {
-                max_object_bytes: 1,
+            WritePolicy {
+                default_max_blob_bytes: Some(1),
                 ..policy()
             },
-            PolicyDenial::ObjectTooLarge,
+            "max-blob-bytes",
         ),
         (
-            PushPolicy {
-                secret_patterns: vec![b"example-pattern".to_vec()],
+            WritePolicy {
+                rules: &REQUIRE_SIG_ALL,
                 ..policy()
             },
-            PolicyDenial::Secret,
-        ),
-        (
-            PushPolicy {
-                require_signed_commits: true,
-                ..policy()
-            },
-            PolicyDenial::SignatureRequired,
+            "required-signature",
         ),
     ] {
-        assert!(
-            matches!(fixture.repo.push(&Access, &p, request("allowed")), Err(PushError::Policy(actual)) if actual == denial)
-        );
+        let Err(PushError::Policy {
+            refusal,
+            audit_events,
+        }) = fixture.repo.push(&Access, &p, request("allowed"))
+        else {
+            panic!("expected policy refusal for rule {expected_rule}");
+        };
+        assert_eq!(refusal.rule, expected_rule);
+        assert!(!refusal.reason.is_empty());
+        assert!(!refusal.next_step.is_empty());
+        assert!(audit_events.iter().any(|event| {
+            event.write_path == WritePath::GitPush
+                && event.actor == "test-actor"
+                && event.outcome == AuditOutcome::Refused
+                && event.rule == expected_rule
+        }));
         fixture.assert_unpublished();
     }
     let stale = [change(MAIN, None, Some(&fixture.next)), updates[1].clone()];
@@ -452,20 +505,39 @@ fn signed_push_rejects_stored_unsigned_commits_even_if_they_are_in_the_pack() {
     writeln!(child.stdin.take().unwrap(), "{stored}").unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
-    let policy = PushPolicy {
-        require_signed_commits: true,
+    const SIGNED_HEADS: [RefProtectionRule<'static>; 1] = [RefProtectionRule {
+        name: "signed-heads",
+        pattern: "refs/heads/*",
+        allow_direct_push: true,
+        allow_force_push: true,
+        allow_delete: true,
+        require_signature: true,
+        max_push_bytes: None,
+        max_blob_bytes: None,
+        scan_secrets: false,
+    }];
+    let policy = WritePolicy {
+        rules: &SIGNED_HEADS,
         ..policy()
     };
     let updates = [change(OTHER, None, Some(&stored))];
     for pack in [&[][..], output.stdout.as_slice()] {
-        assert!(matches!(
-            fixture.repo.push(
-                &Access,
-                &policy,
-                PushRequest::new("allowed", &updates, pack)
-            ),
-            Err(PushError::Policy(PolicyDenial::SignatureRequired))
-        ));
+        let Err(PushError::Policy {
+            refusal,
+            audit_events,
+        }) = fixture.repo.push(
+            &Access,
+            &policy,
+            PushRequest::new("allowed", &updates, pack),
+        )
+        else {
+            panic!("expected required-signature policy refusal");
+        };
+        assert_eq!(refusal.rule, "required-signature");
+        assert!(refusal.overridable);
+        assert_eq!(audit_events.len(), 1);
+        assert_eq!(audit_events[0].outcome, AuditOutcome::Refused);
+        assert_eq!(audit_events[0].rule, "required-signature");
         assert!(fixture.git.read_ref(OTHER).unwrap().is_none());
     }
     fixture.assert_consistent(1, 0);
@@ -481,7 +553,7 @@ fn thin_push_can_remove_a_pattern_from_an_existing_delta_base() {
         .map(|i| format!("line {i:04}: enough data for delta reuse\n"))
         .collect();
     let mut dirty = clean.clone();
-    dirty.insert_str(clean.len() / 2, "example-pattern");
+    dirty.insert_str(clean.len() / 2, &synthetic_secret());
     let tree_with_blob = |git: &BareGitDataStore, content: &str| {
         let blob = git
             .write_object(GitObjectKind::Blob, content.as_bytes())
@@ -527,11 +599,11 @@ fn thin_push_can_remove_a_pattern_from_an_existing_delta_base() {
         pack.len() < 2048,
         "expected the clean blob to be delta-compressed"
     );
-    let policy = PushPolicy {
-        secret_patterns: vec![b"example-pattern".to_vec()],
+    let policy = WritePolicy {
+        scan_secrets_globally: true,
         ..policy()
     };
-    fixture
+    let receipt = fixture
         .repo
         .push(
             &Access,
@@ -539,6 +611,8 @@ fn thin_push_can_remove_a_pattern_from_an_existing_delta_base() {
             PushRequest::new("allowed", &[change(MAIN, Some(&base), Some(&new))], &pack),
         )
         .unwrap();
+    assert_eq!(receipt.audit_events.len(), 1);
+    assert_eq!(receipt.audit_events[0].outcome, AuditOutcome::Allowed);
     let promoted = fs::read_dir(dir.join("objects/pack"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -851,4 +925,473 @@ fn ten_thousand_randomized_restart_states() {
         assert_eq!(accepted, stop >= 11);
     }
     assert!(stops.into_iter().all(|count| count > 0));
+}
+
+fn pack_single_commit(
+    src_dir: &Path,
+    src: &BareGitDataStore,
+    blob_content: &[u8],
+    parent: Option<&str>,
+    message: &str,
+) -> (String, Vec<u8>) {
+    let blob = src.write_object(GitObjectKind::Blob, blob_content).unwrap();
+    let mut entry = b"100644 file.txt\0".to_vec();
+    for i in (0..blob.len()).step_by(2) {
+        entry.push(u8::from_str_radix(&blob[i..i + 2], 16).unwrap());
+    }
+    let tree = src.write_object(GitObjectKind::Tree, &entry).unwrap();
+    let mut data = String::from_utf8(commit_data(&tree, message)).unwrap();
+    if let Some(parent) = parent {
+        data = data.replacen('\n', &format!("\nparent {parent}\n"), 1);
+    }
+    let commit = src
+        .write_object(GitObjectKind::Commit, data.as_bytes())
+        .unwrap();
+    let mut child = command(src_dir, &["pack-objects", "--stdout"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{commit}\n{tree}\n{blob}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    (commit, output.stdout)
+}
+
+#[test]
+fn write_policy_prefix_globs_block_direct_force_and_delete_pushes() {
+    let fixture = Fixture::new();
+    let src_dir = fixture.root.join("source.git");
+    let src = BareGitDataStore::open(&src_dir).unwrap();
+    let release_ref = "refs/heads/release/1.0";
+
+    // Seed release/1.0 with an initial commit.
+    let (base_oid, base_pack) = pack_single_commit(&src_dir, &src, b"v1", None, "release base");
+    let seed_receipt = fixture
+        .repo
+        .push(
+            &Access,
+            &policy(),
+            PushRequest::new(
+                "allowed",
+                &[change(release_ref, None, Some(&base_oid))],
+                &base_pack,
+            ),
+        )
+        .unwrap();
+    assert_eq!(seed_receipt.audit_events.len(), 1);
+    assert_eq!(seed_receipt.audit_events[0].outcome, AuditOutcome::Allowed);
+
+    // Fast-forward child of base_oid, plus an unrelated commit for force-push testing.
+    let (ff_oid, ff_pack) =
+        pack_single_commit(&src_dir, &src, b"v1.1", Some(&base_oid), "release ff");
+    let (diverged_oid, diverged_pack) =
+        pack_single_commit(&src_dir, &src, b"v1-alt", None, "release diverged");
+
+    // 1. Prefix rule blocking direct pushes refuses fast-forward push.
+    const NO_DIRECT_RELEASE: [RefProtectionRule<'static>; 1] = [RefProtectionRule {
+        name: "protect-release-direct",
+        pattern: "refs/heads/release/*",
+        allow_direct_push: false,
+        allow_force_push: false,
+        allow_delete: false,
+        require_signature: false,
+        max_push_bytes: None,
+        max_blob_bytes: None,
+        scan_secrets: false,
+    }];
+    let direct_policy = WritePolicy {
+        rules: &NO_DIRECT_RELEASE,
+        ..policy()
+    };
+    let Err(PushError::Policy {
+        refusal,
+        audit_events,
+    }) = fixture.repo.push(
+        &Access,
+        &direct_policy,
+        PushRequest::new(
+            "allowed",
+            &[change(release_ref, Some(&base_oid), Some(&ff_oid))],
+            &ff_pack,
+        ),
+    )
+    else {
+        panic!("expected direct push refusal on release/*");
+    };
+    assert_eq!(refusal.rule, "protect-release-direct");
+    assert!(refusal.reason.contains("direct updates"));
+    assert!(refusal.overridable);
+    assert_eq!(audit_events.len(), 1);
+    assert_eq!(audit_events[0].write_path, WritePath::GitPush);
+    assert_eq!(audit_events[0].ref_name, release_ref);
+    assert_eq!(audit_events[0].outcome, AuditOutcome::Refused);
+    assert_eq!(
+        fixture.git.read_ref(release_ref).unwrap(),
+        Some(base_oid.clone())
+    );
+
+    // 2. Prefix rule allowing direct pushes but blocking force-push and delete.
+    const NO_FORCE_OR_DELETE_RELEASE: [RefProtectionRule<'static>; 1] = [RefProtectionRule {
+        name: "protect-release-history",
+        pattern: "refs/heads/release/*",
+        allow_direct_push: true,
+        allow_force_push: false,
+        allow_delete: false,
+        require_signature: false,
+        max_push_bytes: None,
+        max_blob_bytes: None,
+        scan_secrets: false,
+    }];
+    let history_policy = WritePolicy {
+        rules: &NO_FORCE_OR_DELETE_RELEASE,
+        ..policy()
+    };
+
+    // Force push is refused.
+    let Err(PushError::Policy {
+        refusal,
+        audit_events,
+    }) = fixture.repo.push(
+        &Access,
+        &history_policy,
+        PushRequest::new(
+            "allowed",
+            &[change(release_ref, Some(&base_oid), Some(&diverged_oid))],
+            &diverged_pack,
+        ),
+    )
+    else {
+        panic!("expected force-push refusal on release/*");
+    };
+    assert_eq!(refusal.rule, "protect-release-history");
+    assert!(refusal.reason.contains("force-pushing"));
+    assert_eq!(audit_events[0].outcome, AuditOutcome::Refused);
+
+    // Delete is refused.
+    let Err(PushError::Policy {
+        refusal,
+        audit_events,
+    }) = fixture.repo.push(
+        &Access,
+        &history_policy,
+        PushRequest::new(
+            "allowed",
+            &[change(release_ref, Some(&base_oid), None)],
+            &[],
+        ),
+    )
+    else {
+        panic!("expected delete refusal on release/*");
+    };
+    assert_eq!(refusal.rule, "protect-release-history");
+    assert!(refusal.reason.contains("deleting"));
+    assert_eq!(audit_events[0].outcome, AuditOutcome::Refused);
+
+    // Fast-forward direct push succeeds and emits Allowed audit event.
+    let receipt = fixture
+        .repo
+        .push(
+            &Access,
+            &history_policy,
+            PushRequest::new(
+                "allowed",
+                &[change(release_ref, Some(&base_oid), Some(&ff_oid))],
+                &ff_pack,
+            ),
+        )
+        .unwrap();
+    assert_eq!(receipt.updated, [release_ref]);
+    assert_eq!(receipt.audit_events.len(), 1);
+    assert_eq!(receipt.audit_events[0].outcome, AuditOutcome::Allowed);
+    assert_eq!(fixture.git.read_ref(release_ref).unwrap(), Some(ff_oid));
+}
+
+#[test]
+fn write_policy_rejects_secrets_via_scan_blob_for_secrets() {
+    let fixture = Fixture::new();
+    let src_dir = fixture.root.join("source.git");
+    let src = BareGitDataStore::open(&src_dir).unwrap();
+    let secret_payload = format!("token = {}\n", synthetic_secret());
+    let (commit_oid, pack) = pack_single_commit(
+        &src_dir,
+        &src,
+        secret_payload.as_bytes(),
+        None,
+        "add leaked credential",
+    );
+    let scan_policy = WritePolicy {
+        scan_secrets_globally: true,
+        ..policy()
+    };
+    let Err(PushError::Policy {
+        refusal,
+        audit_events,
+    }) = fixture.repo.push(
+        &Access,
+        &scan_policy,
+        PushRequest::new("allowed", &[change(OTHER, None, Some(&commit_oid))], &pack),
+    )
+    else {
+        panic!("expected secret-scan policy refusal");
+    };
+    assert_eq!(refusal.rule, "secret-github-token");
+    assert!(refusal.overridable);
+    assert_eq!(audit_events.len(), 1);
+    assert_eq!(audit_events[0].write_path, WritePath::GitPush);
+    assert_eq!(audit_events[0].outcome, AuditOutcome::Refused);
+    assert_eq!(audit_events[0].rule, "secret-github-token");
+    fixture.assert_unpublished();
+}
+
+#[test]
+fn write_policy_owner_override_requires_reason_and_emits_overridden_audit() {
+    let fixture = Fixture::new();
+    const PROTECT_RELEASE: [RefProtectionRule<'static>; 1] = [RefProtectionRule {
+        name: "protect-release",
+        pattern: "refs/heads/release/*",
+        allow_direct_push: false,
+        allow_force_push: false,
+        allow_delete: false,
+        require_signature: false,
+        max_push_bytes: None,
+        max_blob_bytes: None,
+        scan_secrets: false,
+    }];
+    let release_policy = WritePolicy {
+        rules: &PROTECT_RELEASE,
+        allow_owner_override: true,
+        ..policy()
+    };
+    let release_ref = "refs/heads/release/2.0";
+    let updates = [change(release_ref, None, Some(&fixture.next))];
+
+    // Read-only actor is refused before quarantine with write-permission.
+    let mut quarantine_created = false;
+    let Err(PushError::Policy {
+        refusal,
+        audit_events,
+    }) = fixture.repo.push_with_checkpoints(
+        &Access,
+        &release_policy,
+        PushRequest::new("reader", &updates, &fixture.pack),
+        |at| {
+            if at == PushCheckpoint::CreateQuarantine {
+                quarantine_created = true;
+            }
+            Ok(())
+        },
+    )
+    else {
+        panic!("expected read-only actor refusal");
+    };
+    assert!(!quarantine_created);
+    assert_eq!(refusal.rule, "write-permission");
+    assert!(!refusal.overridable);
+    assert_eq!(audit_events[0].outcome, AuditOutcome::Refused);
+    assert_eq!(audit_events[0].actor, "read-only-actor");
+    fixture.assert_unpublished();
+
+    // Non-owner cannot override even with a reason.
+    let Err(PushError::Policy { refusal, .. }) = fixture.repo.push(
+        &Access,
+        &release_policy,
+        PushRequest::new("maintainer", &updates, &fixture.pack).with_override(OverrideRequest {
+            reason: "not an owner",
+        }),
+    ) else {
+        panic!("expected maintainer override refusal");
+    };
+    assert_eq!(refusal.rule, "protect-release");
+    fixture.assert_unpublished();
+
+    // Owner with empty/whitespace reason is refused with override-reason-required.
+    let Err(PushError::Policy {
+        refusal,
+        audit_events,
+    }) = fixture.repo.push(
+        &Access,
+        &release_policy,
+        PushRequest::new("owner", &updates, &fixture.pack)
+            .with_override(OverrideRequest { reason: "   " }),
+    )
+    else {
+        panic!("expected empty override reason refusal");
+    };
+    assert_eq!(refusal.rule, "override-reason-required");
+    assert!(!refusal.overridable);
+    assert_eq!(audit_events[0].outcome, AuditOutcome::Refused);
+    assert_eq!(audit_events[0].rule, "override-reason-required");
+    fixture.assert_unpublished();
+
+    // Owner with a non-empty reason succeeds and records AuditOutcome::Overridden.
+    let receipt = fixture
+        .repo
+        .push(
+            &Access,
+            &release_policy,
+            PushRequest::new("owner", &updates, &fixture.pack).with_override(OverrideRequest {
+                reason: "  emergency hotfix  ",
+            }),
+        )
+        .unwrap();
+    assert_eq!(receipt.updated, [release_ref]);
+    assert_eq!(receipt.audit_events.len(), 1);
+    assert_eq!(receipt.audit_events[0].write_path, WritePath::GitPush);
+    assert_eq!(receipt.audit_events[0].actor, "owner-actor");
+    assert_eq!(receipt.audit_events[0].ref_name, release_ref);
+    assert_eq!(receipt.audit_events[0].outcome, AuditOutcome::Overridden);
+    assert_eq!(receipt.audit_events[0].rule, "protect-release");
+    assert_eq!(receipt.audit_events[0].detail, "emergency hotfix");
+    assert_eq!(
+        fixture.git.read_ref(release_ref).unwrap(),
+        Some(fixture.next.clone())
+    );
+}
+
+#[test]
+fn write_policy_fast_rejects_oversized_pack_before_index_pack() {
+    let fixture = Fixture::new();
+    let tight_policy = WritePolicy {
+        default_max_push_bytes: Some(1),
+        ..policy()
+    };
+    let mut receive_pack_reached = false;
+    let Err(PushError::Policy {
+        refusal,
+        audit_events,
+    }) = fixture.repo.push_with_checkpoints(
+        &Access,
+        &tight_policy,
+        PushRequest::new("allowed", &fixture.updates(), &fixture.pack),
+        |at| {
+            if at == PushCheckpoint::ReceivePack {
+                receive_pack_reached = true;
+            }
+            Ok(())
+        },
+    )
+    else {
+        panic!("expected max-push-bytes refusal");
+    };
+    assert!(
+        !receive_pack_reached,
+        "oversized pack must be rejected before index-pack"
+    );
+    assert_eq!(refusal.rule, "max-push-bytes");
+    assert!(refusal.overridable);
+    assert_eq!(audit_events[0].outcome, AuditOutcome::Refused);
+    assert_eq!(audit_events[0].rule, "max-push-bytes");
+    fixture.assert_unpublished();
+}
+
+#[test]
+fn write_policy_fails_closed_when_signature_verifier_or_pack_inspection_fails() {
+    let fixture = Fixture::new();
+    let repo_dir = fixture.root.join("repo.git");
+    let src_dir = fixture.root.join("source.git");
+    let src = BareGitDataStore::open(&src_dir).unwrap();
+
+    // Part 1: Signature verifier cannot execute -> fail closed (non-overridable even for owner).
+    let tree = src.write_object(GitObjectKind::Tree, b"").unwrap();
+    let signed_commit_bytes = format!(
+        "tree {tree}\nauthor Sup Test <test@example.test> 1700000000 +0000\ncommitter Sup Test <test@example.test> 1700000000 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n fake-signature-body\n -----END PGP SIGNATURE-----\n\nsigned commit\n"
+    );
+    let signed_oid = src
+        .write_object(GitObjectKind::Commit, signed_commit_bytes.as_bytes())
+        .unwrap();
+    let mut child = command(&src_dir, &["pack-objects", "--stdout"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{signed_oid}\n{tree}").unwrap();
+    let pack = child.wait_with_output().unwrap().stdout;
+
+    assert!(
+        command(
+            &repo_dir,
+            &["config", "gpg.program", "/nonexistent-gpg-verifier"]
+        )
+        .status()
+        .unwrap()
+        .success()
+    );
+    const REQUIRE_SIG: [RefProtectionRule<'static>; 1] = [RefProtectionRule {
+        name: "signed-other",
+        pattern: OTHER,
+        allow_direct_push: true,
+        allow_force_push: true,
+        allow_delete: true,
+        require_signature: true,
+        max_push_bytes: None,
+        max_blob_bytes: None,
+        scan_secrets: false,
+    }];
+    let sig_policy = WritePolicy {
+        rules: &REQUIRE_SIG,
+        allow_owner_override: true,
+        ..policy()
+    };
+    let Err(PushError::Policy {
+        refusal,
+        audit_events,
+    }) = fixture.repo.push(
+        &Access,
+        &sig_policy,
+        PushRequest::new("owner", &[change(OTHER, None, Some(&signed_oid))], &pack).with_override(
+            OverrideRequest {
+                reason: "attempt owner bypass when verifier is broken",
+            },
+        ),
+    )
+    else {
+        panic!("expected fail-closed required-signature refusal");
+    };
+    assert_eq!(refusal.rule, "required-signature");
+    assert!(!refusal.overridable);
+    assert_eq!(audit_events[0].outcome, AuditOutcome::Refused);
+    fixture.assert_unpublished();
+
+    // Part 2: Pack inspection fails after quarantine -> fail closed (non-overridable even for owner).
+    let objects_dir = repo_dir.join("objects");
+    let Err(PushError::Policy {
+        refusal,
+        audit_events,
+    }) = fixture.repo.push_with_checkpoints(
+        &Access,
+        &policy(),
+        PushRequest::new("owner", &fixture.updates(), &fixture.pack).with_override(
+            OverrideRequest {
+                reason: "attempt owner bypass when pack inspection fails",
+            },
+        ),
+        |at| {
+            if at == PushCheckpoint::Quarantined {
+                // Corrupt/remove the quarantined .idx so verify-pack fails during inspection.
+                for entry in fs::read_dir(&objects_dir)? {
+                    let path = entry?.path();
+                    if path
+                        .file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with("incoming-"))
+                    {
+                        for pack_file in fs::read_dir(path.join("pack"))? {
+                            let pack_path = pack_file?.path();
+                            if pack_path.extension().is_some_and(|ext| ext == "idx") {
+                                fs::remove_file(pack_path)?;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    )
+    else {
+        panic!("expected fail-closed policy-evaluation refusal");
+    };
+    assert_eq!(refusal.rule, "policy-evaluation");
+    assert!(!refusal.overridable);
+    assert_eq!(audit_events[0].outcome, AuditOutcome::Refused);
+    fixture.assert_unpublished();
 }
