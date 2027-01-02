@@ -249,6 +249,87 @@ fn repository_routes_use_web_session_and_origin_checks() {
 }
 
 #[test]
+fn web_server_uses_configured_actor_for_private_repos_and_role_controls() {
+    let directory = std::env::temp_dir().join(format!("sup-web-actor-{}", std::process::id()));
+    let database = directory.join("supremal.db");
+    let mut store = forge_store::SqliteStore::open(&database).unwrap();
+    let repo = store
+        .create_hosted_repo(
+            "alice",
+            forge_store::hosted_repo::NewHostedRepo {
+                owner: "alice",
+                name: "PrivateApp",
+                visibility: forge_core::hosted_repo::RepoVisibility::Private,
+                description: "initial",
+            },
+            Default::default(),
+            crate::claims::now_ms(),
+        )
+        .unwrap();
+    store
+        .upsert_hosted_repo_member(
+            "alice",
+            "alice",
+            "PrivateApp",
+            "carol",
+            forge_core::write_policy::ActorRole::Maintainer,
+            crate::claims::now_ms(),
+        )
+        .unwrap();
+    drop(store);
+
+    let carol_server =
+        WebServer::bind_with_repositories_and_actor(0, &Views::default(), &database, "carol")
+            .unwrap();
+    assert_eq!(carol_server.actor(), "carol");
+    let carol_auth = format!(
+        "Cookie: {}={}\r\n",
+        carol_server.state.session_cookie_name,
+        carol_server.session_token()
+    );
+    let list = request(&carol_server, "/api/repos", &carol_auth);
+    assert!(list.starts_with("HTTP/1.1 200 OK\r\n"));
+    let (_, body) = list.split_once("\r\n\r\n").unwrap();
+    let payload: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(payload["data"]["actor"], "carol");
+    assert_eq!(payload["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(payload["data"]["items"][0]["role"], "maintainer");
+
+    let patch_desc = r#"{"description":"updated by maintainer"}"#;
+    let patch_headers = format!(
+        "{carol_auth}Content-Type: application/json\r\nContent-Length: {}\r\n",
+        patch_desc.len()
+    );
+    assert!(
+        web_request(
+            &carol_server,
+            "PATCH",
+            &format!("/api/repos/alice/PrivateApp?expected_id={}", repo.id.0),
+            &patch_headers,
+            patch_desc,
+        )
+        .starts_with("HTTP/1.1 200")
+    );
+
+    let patch_vis = r#"{"visibility":"public"}"#;
+    let vis_headers = format!(
+        "{carol_auth}Content-Type: application/json\r\nContent-Length: {}\r\n",
+        patch_vis.len()
+    );
+    assert!(
+        web_request(
+            &carol_server,
+            "PATCH",
+            &format!("/api/repos/alice/PrivateApp?expected_id={}", repo.id.0),
+            &vis_headers,
+            patch_vis,
+        )
+        .starts_with("HTTP/1.1 403")
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn session_url_bootstraps_a_private_cookie_for_one_launch() {
     let server = WebServer::bind(0, &Views::default()).unwrap();
     let other = WebServer::bind(0, &Views::default()).unwrap();

@@ -24,7 +24,15 @@
     },
     "/v1/repos/{owner}/{name}": {
       "get": { "operationId": "showHostedRepository", "description": "Resolves redirects. Private and missing repositories return the same 404.", "parameters": [{ "$ref": "#/components/parameters/RepoOwner" }, { "$ref": "#/components/parameters/RepoName" }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } },
+      "patch": { "operationId": "updateHostedRepositorySettings", "description": "Updates repository description (maintainer or owner) and visibility (owner only). Supports expected_id.", "parameters": [{ "$ref": "#/components/parameters/RepoOwner" }, { "$ref": "#/components/parameters/RepoName" }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } },
       "delete": { "operationId": "deleteHostedRepository", "description": "Soft-deletes a repository with a 30-day recovery window.", "parameters": [{ "$ref": "#/components/parameters/RepoOwner" }, { "$ref": "#/components/parameters/RepoName" }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
+    "/v1/repos/{owner}/{name}/members": {
+      "get": { "operationId": "listHostedRepositoryMembers", "description": "Lists explicit collaborators on a repository accessible to the caller.", "parameters": [{ "$ref": "#/components/parameters/RepoOwner" }, { "$ref": "#/components/parameters/RepoName" }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } },
+      "post": { "operationId": "upsertHostedRepositoryMember", "description": "Adds or updates a collaborator role (owner only). JSON: actor, role.", "parameters": [{ "$ref": "#/components/parameters/RepoOwner" }, { "$ref": "#/components/parameters/RepoName" }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
+    },
+    "/v1/repos/{owner}/{name}/members/{member}": {
+      "delete": { "operationId": "removeHostedRepositoryMember", "description": "Removes a collaborator from a repository (owner only).", "parameters": [{ "$ref": "#/components/parameters/RepoOwner" }, { "$ref": "#/components/parameters/RepoName" }, { "in": "path", "name": "member", "required": true, "schema": { "type": "string" } }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
     },
     "/v1/repos/{owner}/{name}/rename": {
       "post": { "operationId": "renameHostedRepository", "description": "JSON: new_name (required). Leaves a redirect at the previous name.", "parameters": [{ "$ref": "#/components/parameters/RepoOwner" }, { "$ref": "#/components/parameters/RepoName" }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }

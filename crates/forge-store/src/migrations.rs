@@ -9,8 +9,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = HOSTED_REPO_MEMBERS_SCHEMA_VERSION;
 
+pub const HOSTED_REPO_MEMBERS_SCHEMA_VERSION: u32 = 25;
 pub(crate) const CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
@@ -714,6 +715,25 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             tx.commit()
         }
         CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION => migrate_claim_targets(conn),
+        HOSTED_REPO_MEMBERS_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS hosted_repo_members (
+                    repo_id TEXT NOT NULL REFERENCES hosted_repos(id) ON DELETE CASCADE,
+                    actor TEXT NOT NULL,
+                    actor_canonical TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK (role IN ('reader', 'contributor', 'maintainer', 'owner')),
+                    added_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (repo_id, actor_canonical)
+                );
+                CREATE INDEX IF NOT EXISTS hosted_repo_members_actor
+                    ON hosted_repo_members (actor_canonical, repo_id);
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (25);
+                PRAGMA user_version = 25;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -1358,6 +1378,43 @@ mod tests {
             .unwrap();
         assert_eq!(rows, vec![("inc-42".into(), 2), ("inc-99".into(), 1)]);
         drop(stmt);
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_five_adds_hosted_repo_members_and_preserves_single_owner_access() {
+        let db = crate::tests::temp_db("migration-hosted-repo-members");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO hosted_repos (id, owner, owner_canonical, name, canonical_name,
+                visibility, state, description, size_bytes, created_at_ms, updated_at_ms)
+             VALUES ('00000000000000000000000000000001', 'Alice', 'alice', 'Legacy', 'legacy',
+                'private', 'active', 'existing repo', 0, 10, 10)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db, CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION).exists());
+        let lookup = store.get_hosted_repo("alice", "Alice", "Legacy").unwrap();
+        assert_eq!(lookup.repo.description, "existing repo");
+        assert!(
+            store
+                .list_hosted_repo_members("alice", "Alice", "Legacy")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.get_hosted_repo("bob", "Alice", "Legacy").is_err());
         drop(store);
         crate::tests::cleanup(&db);
     }

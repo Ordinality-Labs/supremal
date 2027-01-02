@@ -3,6 +3,7 @@ use std::io::BufReader;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use forge_core::hosted_repo::validate_owner;
 use forge_server::web::{Views, WebServer};
 use forge_store::SqliteStore;
 use serde_json::{Value, json};
@@ -11,7 +12,7 @@ use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAG
 
 pub(super) fn run(args: &[String]) -> ExitCode {
     let mut args = args.iter();
-    let (mut port, mut input, mut store, mut json) = (None, None, None, false);
+    let (mut port, mut input, mut store, mut actor, mut json) = (None, None, None, None, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--port" if port.is_none() => {
@@ -35,9 +36,22 @@ pub(super) fn run(args: &[String]) -> ExitCode {
                     return usage();
                 }
             }
+            "--actor" if actor.is_none() => {
+                actor = args
+                    .next()
+                    .filter(|value| !value.starts_with('-'))
+                    .map(String::as_str);
+                if actor.is_none() {
+                    return usage();
+                }
+            }
             "--json" if !json => json = true,
             _ => return usage(),
         }
+    }
+    let actor = actor.unwrap_or("local");
+    if validate_owner(actor).is_err() {
+        return usage();
     }
     let views = if let Some(path) = input {
         let Ok(file) = File::open(path) else {
@@ -63,7 +77,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
     let store = store
         .or_else(SqliteStore::configured_path)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
-    match WebServer::bind_with_repositories(port.unwrap_or(0), &views, &store) {
+    match WebServer::bind_with_repositories_and_actor(port.unwrap_or(0), &views, &store, actor) {
         Ok(server) => {
             println!("Supremal is listening at {}", server.url());
             if let Err(error) = server.serve() {
@@ -80,7 +94,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("Usage: sup ui [--port PORT] [--input FILE] [--store PATH] [--json]");
+    eprintln!("Usage: sup ui [--port PORT] [--input FILE] [--store PATH] [--actor NAME] [--json]");
     ExitCode::from(EXIT_USAGE)
 }
 

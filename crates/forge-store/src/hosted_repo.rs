@@ -7,10 +7,13 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_core::hosted_repo::{
-    HostedRepo, HostedRepoId, RECOVERY_WINDOW_MS, RepoLimits, RepoLookup, RepoRuleError, RepoState,
-    RepoVisibility, can_access, canonical_key, check_repo_count_limit, check_repo_size_limit,
-    validate_owner, validate_repo_name,
+    HostedRepo, HostedRepoId, HostedRepoMember, RECOVERY_WINDOW_MS, RepoLimits, RepoLookup,
+    RepoRuleError, RepoState, RepoVisibility, can_access_with_role, can_archive,
+    can_change_visibility, can_edit_description, can_manage_members, can_owner_manage,
+    canonical_key, check_repo_count_limit, check_repo_size_limit, effective_role, validate_owner,
+    validate_repo_name,
 };
+use forge_core::write_policy::ActorRole;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::{BareGitDataStore, SqliteStore, StoreError};
@@ -18,6 +21,7 @@ use crate::{BareGitDataStore, SqliteStore, StoreError};
 #[derive(Debug)]
 pub enum HostedRepoError {
     NotFound,
+    Forbidden,
     NameTaken,
     InvalidState,
     RecoveryExpired,
@@ -33,6 +37,7 @@ impl fmt::Display for HostedRepoError {
             Self::Store(err) => err.fmt(f),
             error => f.write_str(match error {
                 Self::NotFound => "repository not found",
+                Self::Forbidden => "insufficient repository permissions",
                 Self::NameTaken => "repository name is already in use",
                 Self::InvalidState => "repository is not in the required state",
                 Self::RecoveryExpired => "repository recovery period has expired",
@@ -72,6 +77,12 @@ pub struct NewHostedRepo<'a> {
     pub name: &'a str,
     pub visibility: RepoVisibility,
     pub description: &'a str,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HostedRepoSettingsUpdate<'a> {
+    pub description: Option<&'a str>,
+    pub visibility: Option<RepoVisibility>,
 }
 
 pub enum RestoreTarget<'a> {
@@ -153,35 +164,220 @@ impl SqliteStore {
     pub fn get_hosted_repo(&self, actor: &str, owner: &str, name: &str) -> Result<RepoLookup> {
         validate_owner(owner)?;
         validate_repo_name(name)?;
-        self.lookup_hosted_repo(owner, name)?
-            .filter(|lookup| can_access(&lookup.repo, actor))
-            .ok_or(HostedRepoError::NotFound)
+        let Some(lookup) = self.lookup_hosted_repo(owner, name)? else {
+            return Err(HostedRepoError::NotFound);
+        };
+        if self.can_access_hosted_repo(&lookup.repo, actor)? {
+            Ok(lookup)
+        } else {
+            Err(HostedRepoError::NotFound)
+        }
     }
 
     pub fn get_hosted_repo_by_id(&self, actor: &str, id: &HostedRepoId) -> Result<HostedRepo> {
         if self.schema_version()? < crate::migrations::HOSTED_REPOS_SCHEMA_VERSION {
             return Err(HostedRepoError::NotFound);
         }
-        self.conn.query_row(
-            &format!("SELECT {COLUMNS} FROM hosted_repos r WHERE id = ?1 AND state IN ('active', 'archived')"),
-            [&id.0],
-            read_repo,
-        ).optional()?.filter(|repo| can_access(repo, actor)).ok_or(HostedRepoError::NotFound)
+        let Some(repo) = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {COLUMNS} FROM hosted_repos r WHERE id = ?1 AND state IN ('active', 'archived')"
+                ),
+                [&id.0],
+                read_repo,
+            )
+            .optional()?
+        else {
+            return Err(HostedRepoError::NotFound);
+        };
+        if self.can_access_hosted_repo(&repo, actor)? {
+            Ok(repo)
+        } else {
+            Err(HostedRepoError::NotFound)
+        }
+    }
+
+    pub fn effective_hosted_repo_role(
+        &self,
+        repo: &HostedRepo,
+        actor: &str,
+    ) -> Result<Option<ActorRole>> {
+        let member_role = self.member_role(&repo.id, actor)?;
+        Ok(effective_role(repo, actor, member_role))
     }
 
     pub fn list_hosted_repos(&self, actor: &str, include_deleted: bool) -> Result<Vec<HostedRepo>> {
-        if self.schema_version()? < crate::migrations::HOSTED_REPOS_SCHEMA_VERSION {
+        let version = self.schema_version()?;
+        if version < crate::migrations::HOSTED_REPOS_SCHEMA_VERSION {
             return Ok(Vec::new());
         }
-        let mut query = self.conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM hosted_repos r
-             WHERE (state IN ('active', 'archived') AND (visibility = 'public' OR owner_canonical = ?1))
-                OR (?2 AND state = 'deleted' AND owner_canonical = ?1)
-             ORDER BY owner_canonical, canonical_name, created_at_ms, id"
-        ))?;
+        let sql = if version >= crate::migrations::HOSTED_REPO_MEMBERS_SCHEMA_VERSION {
+            format!(
+                "SELECT {COLUMNS} FROM hosted_repos r
+                 WHERE (
+                     r.state IN ('active', 'archived')
+                     AND (
+                         r.visibility = 'public'
+                         OR r.owner_canonical = ?1
+                         OR EXISTS (
+                             SELECT 1 FROM hosted_repo_members m
+                             WHERE m.repo_id = r.id AND m.actor_canonical = ?1
+                         )
+                     )
+                 ) OR (
+                     ?2 AND r.state = 'deleted'
+                     AND (
+                         r.owner_canonical = ?1
+                         OR EXISTS (
+                             SELECT 1 FROM hosted_repo_members m
+                             WHERE m.repo_id = r.id AND m.actor_canonical = ?1 AND m.role = 'owner'
+                         )
+                     )
+                 )
+                 ORDER BY r.owner_canonical, r.canonical_name, r.created_at_ms, r.id"
+            )
+        } else {
+            format!(
+                "SELECT {COLUMNS} FROM hosted_repos r
+                 WHERE (state IN ('active', 'archived') AND (visibility = 'public' OR owner_canonical = ?1))
+                    OR (?2 AND state = 'deleted' AND owner_canonical = ?1)
+                 ORDER BY owner_canonical, canonical_name, created_at_ms, id"
+            )
+        };
+        let mut query = self.conn.prepare(&sql)?;
         Ok(query
             .query_map(params![canonical_key(actor), include_deleted], read_repo)?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn update_hosted_repo_settings(
+        &mut self,
+        actor: &str,
+        owner: &str,
+        name: &str,
+        update: HostedRepoSettingsUpdate<'_>,
+        now: i64,
+    ) -> Result<HostedRepo> {
+        self.require_hosted_writer()?;
+        validate_owner(owner)?;
+        validate_repo_name(name)?;
+        let Some(lookup) = self.lookup_hosted_repo(owner, name)? else {
+            if let Some(repo) = self.lookup_non_active_hosted_repo(owner, name)? {
+                let role = self.effective_hosted_repo_role(&repo, actor)?;
+                let allowed = if update.visibility.is_some() {
+                    can_change_visibility(role)
+                } else {
+                    can_edit_description(role)
+                };
+                if allowed {
+                    return Err(HostedRepoError::InvalidState);
+                }
+            }
+            return Err(HostedRepoError::NotFound);
+        };
+        let repo = lookup.repo;
+        let role = self.effective_hosted_repo_role(&repo, actor)?;
+        if role.is_none() {
+            return Err(HostedRepoError::NotFound);
+        }
+        if update.visibility.is_some() && !can_change_visibility(role) {
+            return Err(HostedRepoError::Forbidden);
+        }
+        if !can_edit_description(role) {
+            return Err(HostedRepoError::Forbidden);
+        }
+        let next_description = update.description.unwrap_or(&repo.description);
+        let next_visibility = update.visibility.unwrap_or(repo.visibility);
+        self.conn.execute(
+            "UPDATE hosted_repos SET description = ?2, visibility = ?3, updated_at_ms = ?4 WHERE id = ?1",
+            params![repo.id.0, next_description, next_visibility.as_str(), now],
+        )?;
+        self.get_hosted_repo_by_id(actor, &repo.id)
+    }
+
+    pub fn list_hosted_repo_members(
+        &self,
+        actor: &str,
+        owner: &str,
+        name: &str,
+    ) -> Result<Vec<HostedRepoMember>> {
+        let lookup = self.get_hosted_repo(actor, owner, name)?;
+        if self.schema_version()? < crate::migrations::HOSTED_REPO_MEMBERS_SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT repo_id, actor, role, added_at_ms, updated_at_ms
+             FROM hosted_repo_members
+             WHERE repo_id = ?1
+             ORDER BY actor_canonical",
+        )?;
+        Ok(stmt
+            .query_map([&lookup.repo.id.0], read_member)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn upsert_hosted_repo_member(
+        &mut self,
+        actor: &str,
+        owner: &str,
+        name: &str,
+        member_actor: &str,
+        role: ActorRole,
+        now: i64,
+    ) -> Result<HostedRepoMember> {
+        self.require_hosted_writer()?;
+        validate_owner(owner)?;
+        validate_repo_name(name)?;
+        validate_owner(member_actor)?;
+        let repo = self.owner_repo_for_mutation(actor, owner, name)?;
+        if member_actor.eq_ignore_ascii_case(&repo.owner) && role != ActorRole::Owner {
+            return Err(HostedRepoError::Forbidden);
+        }
+        let member_key = canonical_key(member_actor);
+        self.conn.execute(
+            "INSERT INTO hosted_repo_members (repo_id, actor, actor_canonical, role, added_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(repo_id, actor_canonical) DO UPDATE SET
+                actor = excluded.actor,
+                role = excluded.role,
+                updated_at_ms = excluded.updated_at_ms",
+            params![repo.id.0, member_actor, member_key, role.as_str(), now],
+        )?;
+        self.conn
+            .query_row(
+                "SELECT repo_id, actor, role, added_at_ms, updated_at_ms
+                 FROM hosted_repo_members
+                 WHERE repo_id = ?1 AND actor_canonical = ?2",
+                params![repo.id.0, member_key],
+                read_member,
+            )
+            .map_err(HostedRepoError::from)
+    }
+
+    pub fn remove_hosted_repo_member(
+        &mut self,
+        actor: &str,
+        owner: &str,
+        name: &str,
+        member_actor: &str,
+    ) -> Result<()> {
+        self.require_hosted_writer()?;
+        validate_owner(owner)?;
+        validate_repo_name(name)?;
+        validate_owner(member_actor)?;
+        let repo = self.owner_repo_for_mutation(actor, owner, name)?;
+        if member_actor.eq_ignore_ascii_case(&repo.owner) {
+            return Err(HostedRepoError::Forbidden);
+        }
+        let removed = self.conn.execute(
+            "DELETE FROM hosted_repo_members WHERE repo_id = ?1 AND actor_canonical = ?2",
+            params![repo.id.0, canonical_key(member_actor)],
+        )?;
+        if removed == 0 {
+            return Err(HostedRepoError::NotFound);
+        }
+        Ok(())
     }
 
     pub fn rename_hosted_repo(
@@ -270,26 +466,39 @@ impl SqliteStore {
     ) -> Result<HostedRepo> {
         self.require_hosted_writer()?;
         let repo = match target {
-            RestoreTarget::Id(id) => self
-                .read_deleted_repo(id)?
-                .filter(|repo| repo.owner.eq_ignore_ascii_case(actor))
-                .ok_or(HostedRepoError::NotFound)?,
-            RestoreTarget::Name { owner, name } => {
-                if !owner.eq_ignore_ascii_case(actor) {
+            RestoreTarget::Id(id) => {
+                let Some(repo) = self.read_deleted_repo(id)? else {
+                    return Err(HostedRepoError::NotFound);
+                };
+                if !can_owner_manage(self.effective_hosted_repo_role(&repo, actor)?) {
                     return Err(HostedRepoError::NotFound);
                 }
+                repo
+            }
+            RestoreTarget::Name { owner, name } => {
                 validate_owner(owner)?;
                 validate_repo_name(name)?;
                 let mut stmt = self.conn.prepare(&format!(
                     "SELECT {COLUMNS} FROM hosted_repos r WHERE state = 'deleted'
-                     AND owner_canonical = ?1 AND canonical_name = ?2 LIMIT 2"
+                     AND owner_canonical = ?1 AND canonical_name = ?2"
                 ))?;
-                let mut rows = stmt.query(params![canonical_key(owner), canonical_key(name)])?;
-                let repo = read_repo(rows.next()?.ok_or(HostedRepoError::NotFound)?)?;
-                if rows.next()?.is_some() {
-                    return Err(HostedRepoError::AmbiguousDeletedName);
+                let candidates: Vec<HostedRepo> = stmt
+                    .query_map(
+                        params![canonical_key(owner), canonical_key(name)],
+                        read_repo,
+                    )?
+                    .collect::<rusqlite::Result<_>>()?;
+                let mut owned = Vec::new();
+                for candidate in candidates {
+                    if can_owner_manage(self.effective_hosted_repo_role(&candidate, actor)?) {
+                        owned.push(candidate);
+                    }
                 }
-                repo
+                match owned.len() {
+                    0 => return Err(HostedRepoError::NotFound),
+                    1 => owned.into_iter().next().unwrap(),
+                    _ => return Err(HostedRepoError::AmbiguousDeletedName),
+                }
             }
         };
         if repo.purge_after_ms.is_none_or(|deadline| now > deadline) {
@@ -429,10 +638,76 @@ impl SqliteStore {
     }
 
     fn owned_hosted_repo(&self, actor: &str, owner: &str, name: &str) -> Result<HostedRepo> {
-        if !actor.eq_ignore_ascii_case(owner) {
+        let lookup = self.get_hosted_repo(actor, owner, name)?;
+        let role = self.effective_hosted_repo_role(&lookup.repo, actor)?;
+        if !can_owner_manage(role) {
+            return Err(HostedRepoError::Forbidden);
+        }
+        Ok(lookup.repo)
+    }
+
+    fn owner_repo_for_mutation(&self, actor: &str, owner: &str, name: &str) -> Result<HostedRepo> {
+        let Some(lookup) = self.lookup_hosted_repo(owner, name)? else {
+            if let Some(repo) = self.lookup_non_active_hosted_repo(owner, name)?
+                && can_manage_members(self.effective_hosted_repo_role(&repo, actor)?)
+            {
+                return Err(HostedRepoError::InvalidState);
+            }
+            return Err(HostedRepoError::NotFound);
+        };
+        let role = self.effective_hosted_repo_role(&lookup.repo, actor)?;
+        if role.is_none() {
             return Err(HostedRepoError::NotFound);
         }
-        Ok(self.get_hosted_repo(actor, owner, name)?.repo)
+        if !can_manage_members(role) {
+            return Err(HostedRepoError::Forbidden);
+        }
+        Ok(lookup.repo)
+    }
+
+    fn lookup_non_active_hosted_repo(&self, owner: &str, name: &str) -> Result<Option<HostedRepo>> {
+        if self.schema_version()? < crate::migrations::HOSTED_REPOS_SCHEMA_VERSION {
+            return Ok(None);
+        }
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {COLUMNS} FROM hosted_repos r
+                     WHERE r.owner_canonical = ?1 AND r.canonical_name = ?2
+                       AND r.state IN ('creating', 'deleting', 'deleted', 'purging')
+                     ORDER BY r.updated_at_ms DESC
+                     LIMIT 1"
+                ),
+                params![canonical_key(owner), canonical_key(name)],
+                read_repo,
+            )
+            .optional()?)
+    }
+
+    fn member_role(&self, repo_id: &HostedRepoId, actor: &str) -> Result<Option<ActorRole>> {
+        if self.schema_version()? < crate::migrations::HOSTED_REPO_MEMBERS_SCHEMA_VERSION {
+            return Ok(None);
+        }
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT role FROM hosted_repo_members WHERE repo_id = ?1 AND actor_canonical = ?2",
+                params![repo_id.0, canonical_key(actor)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(value) => ActorRole::parse(&value)
+                .map(Some)
+                .ok_or_else(|| rusqlite::Error::InvalidQuery.into()),
+            None => Ok(None),
+        }
+    }
+
+    fn can_access_hosted_repo(&self, repo: &HostedRepo, actor: &str) -> Result<bool> {
+        let member_role = self.member_role(&repo.id, actor)?;
+        Ok(can_access_with_role(repo, actor, member_role))
     }
 
     fn set_hosted_archive(
@@ -444,7 +719,12 @@ impl SqliteStore {
         archive: bool,
     ) -> Result<HostedRepo> {
         self.require_hosted_writer()?;
-        let repo = self.owned_hosted_repo(actor, owner, name)?;
+        let lookup = self.get_hosted_repo(actor, owner, name)?;
+        let role = self.effective_hosted_repo_role(&lookup.repo, actor)?;
+        if !can_archive(role) {
+            return Err(HostedRepoError::Forbidden);
+        }
+        let repo = lookup.repo;
         let (expected, next) = if archive {
             (RepoState::Active, RepoState::Archived)
         } else {
@@ -707,6 +987,17 @@ fn remove_redirect(conn: &Connection, owner: &str, key: &str) -> rusqlite::Resul
         [owner, key],
     )?;
     Ok(())
+}
+
+fn read_member(row: &Row<'_>) -> rusqlite::Result<HostedRepoMember> {
+    let role = ActorRole::parse(row.get_ref(2)?.as_str()?).ok_or(rusqlite::Error::InvalidQuery)?;
+    Ok(HostedRepoMember {
+        repo_id: HostedRepoId(row.get(0)?),
+        actor: row.get(1)?,
+        role,
+        added_at_ms: row.get(3)?,
+        updated_at_ms: row.get(4)?,
+    })
 }
 
 fn read_repo(row: &Row<'_>) -> rusqlite::Result<HostedRepo> {
@@ -1118,6 +1409,236 @@ mod tests {
                 .size_bytes,
             repo.size_bytes + 5
         );
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn settings_updates_and_role_based_collaborators() {
+        let db = temp_db("hosted-settings-members");
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
+        let limits = RepoLimits::default();
+        let repo = create(&mut store, "Alpha", limits).unwrap();
+
+        // Owner updates description and visibility
+        let updated = store
+            .update_hosted_repo_settings(
+                "Alice",
+                "Alice",
+                "Alpha",
+                HostedRepoSettingsUpdate {
+                    description: Some("Updated docs"),
+                    visibility: Some(RepoVisibility::Public),
+                },
+                20,
+            )
+            .unwrap();
+        assert_eq!(updated.description, "Updated docs");
+        assert_eq!(updated.visibility, RepoVisibility::Public);
+
+        // Toggle back to private
+        let private = store
+            .update_hosted_repo_settings(
+                "Alice",
+                "Alice",
+                "Alpha",
+                HostedRepoSettingsUpdate {
+                    description: None,
+                    visibility: Some(RepoVisibility::Private),
+                },
+                25,
+            )
+            .unwrap();
+        assert_eq!(private.visibility, RepoVisibility::Private);
+        assert_eq!(private.description, "Updated docs");
+
+        // Outsider cannot see or mutate private repo (NotFound)
+        assert!(matches!(
+            store.get_hosted_repo("Bob", "Alice", "Alpha"),
+            Err(HostedRepoError::NotFound)
+        ));
+        assert!(matches!(
+            store.update_hosted_repo_settings(
+                "Bob",
+                "Alice",
+                "Alpha",
+                HostedRepoSettingsUpdate {
+                    description: Some("nope"),
+                    visibility: None,
+                },
+                30,
+            ),
+            Err(HostedRepoError::NotFound)
+        ));
+
+        // Add Bob as Reader, Carol as Maintainer, Dave as Owner
+        let bob = store
+            .upsert_hosted_repo_member("Alice", "Alice", "Alpha", "Bob", ActorRole::Reader, 30)
+            .unwrap();
+        assert_eq!(bob.role, ActorRole::Reader);
+        store
+            .upsert_hosted_repo_member(
+                "Alice",
+                "Alice",
+                "Alpha",
+                "Carol",
+                ActorRole::Maintainer,
+                31,
+            )
+            .unwrap();
+        store
+            .upsert_hosted_repo_member("Alice", "Alice", "Alpha", "Dave", ActorRole::Owner, 32)
+            .unwrap();
+
+        // Primary owner cannot be demoted or removed
+        assert!(matches!(
+            store.upsert_hosted_repo_member(
+                "Dave",
+                "Alice",
+                "Alpha",
+                "alice",
+                ActorRole::Maintainer,
+                33
+            ),
+            Err(HostedRepoError::Forbidden)
+        ));
+        assert!(matches!(
+            store.remove_hosted_repo_member("Dave", "Alice", "Alpha", "alice"),
+            Err(HostedRepoError::Forbidden)
+        ));
+
+        // Reader can read and list, cannot mutate
+        assert_eq!(
+            store
+                .get_hosted_repo("Bob", "Alice", "Alpha")
+                .unwrap()
+                .repo
+                .id,
+            repo.id
+        );
+        assert_eq!(store.list_hosted_repos("Bob", false).unwrap().len(), 1);
+        assert!(matches!(
+            store.update_hosted_repo_settings(
+                "Bob",
+                "Alice",
+                "Alpha",
+                HostedRepoSettingsUpdate {
+                    description: Some("blocked"),
+                    visibility: None,
+                },
+                35,
+            ),
+            Err(HostedRepoError::Forbidden)
+        ));
+        assert!(matches!(
+            store.archive_hosted_repo("Bob", "Alice", "Alpha", 35),
+            Err(HostedRepoError::Forbidden)
+        ));
+
+        // Maintainer can update description and archive/unarchive, cannot change visibility/delete/manage members
+        let maintained = store
+            .update_hosted_repo_settings(
+                "Carol",
+                "Alice",
+                "Alpha",
+                HostedRepoSettingsUpdate {
+                    description: Some("Maintainer note"),
+                    visibility: None,
+                },
+                40,
+            )
+            .unwrap();
+        assert_eq!(maintained.description, "Maintainer note");
+        assert!(matches!(
+            store.update_hosted_repo_settings(
+                "Carol",
+                "Alice",
+                "Alpha",
+                HostedRepoSettingsUpdate {
+                    description: None,
+                    visibility: Some(RepoVisibility::Public),
+                },
+                41,
+            ),
+            Err(HostedRepoError::Forbidden)
+        ));
+        assert!(matches!(
+            store.upsert_hosted_repo_member(
+                "Carol",
+                "Alice",
+                "Alpha",
+                "Eve",
+                ActorRole::Reader,
+                42
+            ),
+            Err(HostedRepoError::Forbidden)
+        ));
+        assert!(matches!(
+            store.delete_hosted_repo("Carol", "Alice", "Alpha", 42),
+            Err(HostedRepoError::Forbidden)
+        ));
+        assert_eq!(
+            store
+                .archive_hosted_repo("Carol", "Alice", "Alpha", 43)
+                .unwrap()
+                .state,
+            RepoState::Archived
+        );
+        assert_eq!(
+            store
+                .unarchive_hosted_repo("Carol", "Alice", "Alpha", 44)
+                .unwrap()
+                .state,
+            RepoState::Active
+        );
+
+        // Removing Bob revokes private read access
+        store
+            .remove_hosted_repo_member("Alice", "Alice", "Alpha", "Bob")
+            .unwrap();
+        assert!(matches!(
+            store.get_hosted_repo("Bob", "Alice", "Alpha"),
+            Err(HostedRepoError::NotFound)
+        ));
+        assert!(store.list_hosted_repos("Bob", false).unwrap().is_empty());
+
+        // Deleted repo rejects settings updates with InvalidState for Owner/Maintainer
+        store
+            .delete_hosted_repo("Dave", "Alice", "Alpha", 50)
+            .unwrap();
+        assert!(matches!(
+            store.update_hosted_repo_settings(
+                "Alice",
+                "Alice",
+                "Alpha",
+                HostedRepoSettingsUpdate {
+                    description: Some("after delete"),
+                    visibility: None,
+                },
+                51,
+            ),
+            Err(HostedRepoError::InvalidState)
+        ));
+        // Explicit Owner collaborator can list and restore deleted repo
+        assert_eq!(store.list_hosted_repos("Dave", true).unwrap().len(), 1);
+        assert!(store.list_hosted_repos("Carol", true).unwrap().is_empty());
+        assert_eq!(
+            store
+                .restore_hosted_repo(
+                    "Dave",
+                    RestoreTarget::Name {
+                        owner: "Alice",
+                        name: "Alpha"
+                    },
+                    None,
+                    limits,
+                    55
+                )
+                .unwrap()
+                .state,
+            RepoState::Active
+        );
+
         drop(store);
         cleanup(&db);
     }

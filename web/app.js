@@ -616,6 +616,18 @@ function windowRows(parent, rows, mode) {
 }
 
 const REPO_STATES = { active: "repoStateActive", archived: "repoStateArchived", deleted: "repoStateDeleted" };
+const REPO_ROLES = [
+  ["reader", "repoRoleReader"],
+  ["contributor", "repoRoleContributor"],
+  ["maintainer", "repoRoleMaintainer"],
+  ["owner", "repoRoleOwner"],
+];
+
+function effectiveRepoRole(repo, actor) {
+  if (repo.role) return repo.role;
+  if (actor && repo.owner.toLowerCase() === actor.toLowerCase()) return "owner";
+  return "reader";
+}
 
 function repoSettings(repo) {
   return {
@@ -640,14 +652,40 @@ function renderRepositories(data) {
     const field = (prefix, key, required) => `<label for="${prefix}-${id}">${t(key)}</label>
       <input id="${prefix}-${id}" name="new_name" maxlength="100"${required ? " required" : ""}>`;
     const deleted = repo.state === "deleted";
-    const own = repo.owner.toLowerCase() === data.actor.toLowerCase();
+    const role = effectiveRepoRole(repo, data.actor);
+    const isOwner = role === "owner";
+    const isMaintainer = role === "maintainer" || isOwner;
     const deadline = deleted && Number.isFinite(repo.purge_after_ms)
       ? `<p>${escapeHtml(t("repoRecoverUntil", { date: LOCAL_TIME.format(repo.purge_after_ms) }))}</p>` : "";
-    const actions = !own ? "" : deleted
-      ? form("restore", "repoRestore", field("restore-name", "repoRestoreName", false))
-      : form("rename", "repoRename", field("rename-name", "repoNewName", true)) +
-        (repo.state === "archived" ? form("unarchive", "repoUnarchive") : form("archive", "repoArchive")) +
-        form("delete", "repoDelete");
+    const visibilityField = isOwner
+      ? `<label for="edit-visibility-${id}">${t("repoVisibility")}</label>
+        <select id="edit-visibility-${id}" name="visibility">
+          <option value="private"${repo.visibility === "private" ? " selected" : ""}>${t("repoVisibilityPrivate")}</option>
+          <option value="public"${repo.visibility === "public" ? " selected" : ""}>${t("repoVisibilityPublic")}</option>
+        </select>`
+      : "";
+    const editFields = `<label for="edit-description-${id}">${t("repoDescription")}</label>
+      <input id="edit-description-${id}" name="description" maxlength="1000" value="${escapeHtml(repo.description ?? "")}">${visibilityField}`;
+    const roleOptions = REPO_ROLES.map(([value, key]) => `<option value="${value}">${t(key)}</option>`).join("");
+    const memberAddFields = `<label for="member-add-actor-${id}">${t("repoMemberActor")}</label>
+      <input id="member-add-actor-${id}" name="member" maxlength="100" required>
+      <label for="member-add-role-${id}">${t("repoMemberRole")}</label>
+      <select id="member-add-role-${id}" name="role">${roleOptions}</select>`;
+    const memberRemoveFields = `<label for="member-remove-actor-${id}">${t("repoMemberActor")}</label>
+      <input id="member-remove-actor-${id}" name="member" maxlength="100" required>`;
+    const actions = deleted
+      ? (isOwner ? form("restore", "repoRestore", field("restore-name", "repoRestoreName", false)) : "")
+      : !isMaintainer
+        ? ""
+        : form("edit", "repoSaveSettings", editFields) +
+          (repo.state === "archived" ? form("unarchive", "repoUnarchive") : form("archive", "repoArchive")) +
+          (isOwner
+            ? form("rename", "repoRename", field("rename-name", "repoNewName", true)) +
+              form("member-add", "repoMemberAdd", memberAddFields) +
+              form("member-remove", "repoMemberRemove", memberRemoveFields) +
+              form("member-list", "repoMemberList") +
+              form("delete", "repoDelete")
+            : "");
     return `<li><h2>${name}</h2><p>${escapeHtml(t("repoSettings", settings))}</p>
       ${repo.description ? `<p>${safeText(repo.description)}</p>` : ""}${deadline}${actions}</li>`;
   }).join("")}</ul>`;
@@ -664,6 +702,21 @@ function repositoryRequest(action, fields, repo) {
   }
   const target = path(repo.owner, repo.name);
   const expected = `?expected_id=${encodeURIComponent(repo.id)}`;
+  if (action === "edit") {
+    const body = { description: fields.get("description") ?? "" };
+    if (fields.has("visibility")) body.visibility = fields.get("visibility");
+    return [target + expected, "PATCH", body];
+  }
+  if (action === "member-list") return [`${target}/members`, "GET"];
+  if (action === "member-add") {
+    const actor = fields.get("member")?.trim();
+    const role = fields.get("role")?.trim();
+    return actor && role ? [`${target}/members${expected}`, "POST", { actor, role }] : null;
+  }
+  if (action === "member-remove") {
+    const actor = fields.get("member")?.trim();
+    return actor ? [`${target}/members/${encodeURIComponent(actor)}${expected}`, "DELETE"] : null;
+  }
   if (action === "delete") return [target + expected, "DELETE"];
   const name = fields.get("new_name");
   if (action === "restore") return [`${base}/id/${encodeURIComponent(repo.id)}/restore`, "POST", name ? { new_name: name } : {}];
@@ -801,7 +854,10 @@ function start() {
       if (repositoryRequestPending) return;
       const result = panel.querySelector(".repo-result");
       const request = repositoryRequest(action, new FormData(form), form.dataset);
-      if (!request) { result.textContent = t("repoInvalidAddress"); return; }
+      if (!request) {
+        result.textContent = t(action.startsWith("member-") ? "repoInvalidMember" : "repoInvalidAddress");
+        return;
+      }
       const [url, method, payload] = request;
       if (action === "delete" && !window.confirm(t("repoConfirmDelete", { repo: `${form.dataset.owner}/${form.dataset.name}` }))) return;
       repositoryRequestPending = true;
@@ -821,6 +877,17 @@ function start() {
           const found = t("repoFound", repoSettings(value.data.repo));
           result.textContent = value.data.redirected_from
             ? `${found} ${t("repoRedirected", { name: value.data.redirected_from })}` : found;
+        } else if (action === "member-list") {
+          const members = value.data.items ?? [];
+          result.textContent = members.length
+            ? t("repoMembersFound", { members: members.map(item => `${item.actor} (${item.role})`).join(", ") })
+            : t("repoMembersEmpty");
+        } else if (action === "member-add") {
+          form.reset();
+          result.textContent = t("repoMemberSaved", { actor: value.data.actor, role: value.data.role });
+        } else if (action === "member-remove") {
+          form.reset();
+          result.textContent = t("repoMemberRemoved", { actor: value.data.actor });
         } else {
           form.reset();
           await pending.get(repoIndex);

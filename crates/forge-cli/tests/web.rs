@@ -68,11 +68,15 @@ fn ui_rejects_invalid_ports_and_reports_unreadable_snapshots() {
         &["--port"][..],
         &["--port", "65536"],
         &["--port", "1", "--port", "2"],
+        &["--actor"][..],
+        &["--actor", "../bad"],
     ] {
         let output = ui(args);
         assert_eq!(output.status.code(), Some(64));
         assert!(String::from_utf8_lossy(&output.stderr).contains("Usage: sup ui"));
     }
+    let ok_actor = ui(&["--actor", "alice", "--json"]);
+    assert!(ok_actor.status.success());
     let output = ui(&["--input", "does-not-exist.json", "--json"]);
     assert_eq!(output.status.code(), Some(74));
     let view: Value = serde_json::from_slice(&output.stdout).unwrap();

@@ -68,3 +68,121 @@ fn repository_commands_share_lifecycle_output_and_limits() {
     assert!(store.run(&["delete", "local/Three"]).0);
     assert!(store.run(&["restore", "local/Three"]).0);
 }
+
+#[test]
+fn edit_and_member_subcommands_enforce_roles_and_update_settings() {
+    let store =
+        Store(std::env::temp_dir().join(format!("sup-repo-cli-members-{}", std::process::id())));
+    let (ok, repo) = store.run(&[
+        "create",
+        "alice/Service",
+        "--actor",
+        "alice",
+        "--description",
+        "Initial",
+    ]);
+    assert!(ok, "{repo}");
+    assert_eq!(repo["visibility"], "private");
+    assert_eq!(repo["role"], "owner");
+
+    // Edit description and visibility as owner
+    let (ok, edited) = store.run(&[
+        "edit",
+        "alice/Service",
+        "--actor",
+        "alice",
+        "--description",
+        "Updated",
+        "--public",
+    ]);
+    assert!(ok, "{edited}");
+    assert_eq!(edited["description"], "Updated");
+    assert_eq!(edited["visibility"], "public");
+
+    let (ok, private) = store.run(&["edit", "alice/Service", "--actor", "alice", "--private"]);
+    assert!(ok, "{private}");
+    assert_eq!(private["visibility"], "private");
+
+    // Add bob as reader and carol as maintainer
+    let (ok, bob) = store.run(&[
+        "member",
+        "add",
+        "alice/Service",
+        "bob",
+        "--role",
+        "reader",
+        "--actor",
+        "alice",
+    ]);
+    assert!(ok, "{bob}");
+    assert_eq!(bob["actor"], "bob");
+    assert_eq!(bob["role"], "reader");
+
+    let (ok, carol) = store.run(&[
+        "member",
+        "add",
+        "alice/Service",
+        "carol",
+        "maintainer",
+        "--actor",
+        "alice",
+    ]);
+    assert!(ok, "{carol}");
+    assert_eq!(carol["role"], "maintainer");
+
+    let (ok, members) = store.run(&["member", "list", "alice/Service", "--actor", "bob"]);
+    assert!(ok, "{members}");
+    assert_eq!(members.as_array().unwrap().len(), 2);
+
+    // Reader sees repo but cannot edit
+    let (ok, shown) = store.run(&["show", "alice/Service", "--actor", "bob"]);
+    assert!(ok, "{shown}");
+    assert_eq!(shown["repo"]["role"], "reader");
+    assert!(
+        !store
+            .run(&[
+                "edit",
+                "alice/Service",
+                "--actor",
+                "bob",
+                "--description",
+                "blocked",
+            ])
+            .0
+    );
+
+    // Maintainer can edit description and archive, but cannot change visibility
+    let (ok, maintained) = store.run(&[
+        "edit",
+        "alice/Service",
+        "--actor",
+        "carol",
+        "--description",
+        "Maintained",
+    ]);
+    assert!(ok, "{maintained}");
+    assert_eq!(maintained["description"], "Maintained");
+    assert!(
+        !store
+            .run(&["edit", "alice/Service", "--actor", "carol", "--public"])
+            .0
+    );
+    assert!(
+        store
+            .run(&["archive", "alice/Service", "--actor", "carol"])
+            .0
+    );
+
+    // Remove bob revokes access
+    let (ok, removed) = store.run(&[
+        "member",
+        "remove",
+        "alice/Service",
+        "bob",
+        "--actor",
+        "alice",
+    ]);
+    assert!(ok, "{removed}");
+    assert_eq!(removed["removed"], true);
+    assert!(!store.run(&["show", "alice/Service", "--actor", "bob"]).0);
+}

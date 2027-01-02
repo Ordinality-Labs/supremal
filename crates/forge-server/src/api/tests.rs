@@ -275,6 +275,7 @@ fn openapi_matches_served_spec_and_every_dispatched_operation() {
                 .replace("{change}", "pr-42")
                 .replace("{owner}", "local")
                 .replace("{name}", "missing")
+                .replace("{member}", "bob")
                 .replace("{id}", "00000000000000000000000000000000");
             let path = if path.ends_with("/events") {
                 format!("{path}?once=1")
@@ -290,7 +291,13 @@ fn openapi_matches_served_spec_and_every_dispatched_operation() {
                 match (method.as_str(), path.as_str()) {
                     ("post", "/api/v1/actions") | ("delete", "/api/v1/reviews/drafts") => 400,
                     ("post", "/api/v1/reviews/drafts") => 415,
-                    ("post", "/v1/repos" | "/v1/repos/local/missing/rename") => 415,
+                    (
+                        "post",
+                        "/v1/repos"
+                        | "/v1/repos/local/missing/rename"
+                        | "/v1/repos/local/missing/members",
+                    )
+                    | ("patch", "/v1/repos/local/missing") => 415,
                     (_, path) if path.starts_with("/v1/repos/") => 404,
                     _ => 200,
                 },
@@ -414,7 +421,60 @@ fn hosted_repository_lifecycle_and_private_lookup() {
         call("POST", "/v1/repos/local/Beta/restore", "alice", None).0,
         200
     );
+    let repo_id = created["data"]["id"].as_str().unwrap().to_owned();
+    let (status, edited) = call(
+        "PATCH",
+        &format!("/v1/repos/local/Beta?expected_id={repo_id}"),
+        "alice",
+        Some(json!({"description": "Shared service", "visibility": "public"})),
+    );
+    assert_eq!(status, 200, "{edited}");
+    assert_eq!(edited["data"]["description"], "Shared service");
+    assert_eq!(edited["data"]["visibility"], "public");
+    assert_eq!(edited["data"]["role"], "owner");
+    assert_eq!(
+        call(
+            "PATCH",
+            "/v1/repos/local/Beta?expected_id=00000000000000000000000000000000",
+            "alice",
+            Some(json!({"description": "stale"})),
+        )
+        .0,
+        404
+    );
+    let (status, added) = call(
+        "POST",
+        &format!("/v1/repos/local/Beta/members?expected_id={repo_id}"),
+        "alice",
+        Some(json!({"actor": "bob", "role": "maintainer"})),
+    );
+    assert_eq!(status, 200, "{added}");
+    assert_eq!(added["data"]["actor"], "bob");
+    assert_eq!(added["data"]["role"], "maintainer");
+    let (status, members) = call("GET", "/v1/repos/local/Beta/members", "alice", None);
+    assert_eq!(status, 200, "{members}");
+    assert_eq!(members["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        call(
+            "DELETE",
+            &format!("/v1/repos/local/Beta/members/bob?expected_id={repo_id}"),
+            "alice",
+            None,
+        )
+        .0,
+        200
+    );
     assert_eq!(call("DELETE", "/v1/repos/local/Beta", "alice", None).0, 200);
+    assert_eq!(
+        call(
+            "PATCH",
+            "/v1/repos/local/Beta",
+            "alice",
+            Some(json!({"description": "deleted"})),
+        )
+        .0,
+        409
+    );
     let path = format!(
         "/v1/repos/id/{}/restore",
         created["data"]["id"].as_str().unwrap()

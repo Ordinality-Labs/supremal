@@ -25,8 +25,18 @@ test("Repositories shows visibility, lifecycle controls, empty state, and safe d
   assert.match(html, /&lt;img/);
   assert.doesNotMatch(html, /<img/);
   assert.match(html, /<label for="rename-name-a1">New name/);
-  for (const action of ["rename", "archive", "delete"]) assert.match(html, new RegExp(`data-repo-action="${action}"`));
+  for (const action of ["edit", "rename", "archive", "delete", "member-add", "member-remove", "member-list"]) {
+    assert.match(html, new RegExp(`data-repo-action="${action}"`));
+  }
+  assert.match(html, /name="visibility"/);
   assert.doesNotMatch(render({ ...repo, visibility: "public" }, "other"), /data-repo-action/);
+  const maintainerHtml = render({ ...repo, owner: "Alice", role: "maintainer" }, "carol");
+  assert.match(maintainerHtml, /data-repo-action="edit"/);
+  assert.match(maintainerHtml, /data-repo-action="archive"/);
+  assert.doesNotMatch(maintainerHtml, /name="visibility"/);
+  assert.doesNotMatch(maintainerHtml, /data-repo-action="(rename|delete|member-add|member-remove)"/);
+  const readerHtml = render({ ...repo, owner: "Alice", role: "reader" }, "bob");
+  assert.doesNotMatch(readerHtml, /data-repo-action/);
   assert.match(render({ ...repo, state: "archived" }), /data-repo-action="unarchive"/);
   const deleted = render({ ...repo, state: "deleted", purge_after_ms: now });
   assert.match(deleted, /Recoverable until.*data-repo-action="restore"/s);
@@ -43,6 +53,12 @@ test("Repository controls issue the corresponding local API requests", () => {
   assert.equal(call("create", [["public", "on"]])[2].visibility, "public");
   assert.deepEqual(call("show", [["address", "local/old"]]), ["/api/repos/local/old", "GET"]);
   assert.equal(call("show", [["address", "bad"]]), null);
+  assert.deepEqual(call("edit", [["description", "updated"], ["visibility", "public"]]), ["/api/repos/local/one?expected_id=a1", "PATCH", { description: "updated", visibility: "public" }]);
+  assert.deepEqual(call("edit", [["description", "maintainer note"]]), ["/api/repos/local/one?expected_id=a1", "PATCH", { description: "maintainer note" }]);
+  assert.deepEqual(call("member-list"), ["/api/repos/local/one/members", "GET"]);
+  assert.deepEqual(call("member-add", [["member", "carol"], ["role", "maintainer"]]), ["/api/repos/local/one/members?expected_id=a1", "POST", { actor: "carol", role: "maintainer" }]);
+  assert.equal(call("member-add", [["member", " "], ["role", "reader"]]), null);
+  assert.deepEqual(call("member-remove", [["member", "carol"]]), ["/api/repos/local/one/members/carol?expected_id=a1", "DELETE"]);
   assert.deepEqual(call("rename", [["new_name", "two"]]), ["/api/repos/local/one/rename?expected_id=a1", "POST", { new_name: "two" }]);
   for (const action of ["archive", "unarchive"]) assert.deepEqual(call(action), [`/api/repos/local/one/${action}?expected_id=a1`, "POST", undefined]);
   assert.deepEqual(call("delete"), ["/api/repos/local/one?expected_id=a1", "DELETE"]);

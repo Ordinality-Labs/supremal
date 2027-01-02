@@ -268,6 +268,7 @@ struct State {
     session_token: String,
     session_cookie_name: String,
     database: Option<PathBuf>,
+    actor: String,
     landing: String,
     trunk: String,
     diff: String,
@@ -277,14 +278,34 @@ struct State {
 
 impl WebServer {
     pub fn bind(port: u16, views: &Views) -> io::Result<Self> {
-        Self::start(port, views, None)
+        Self::start(port, views, None, "local".to_owned())
     }
 
     pub fn bind_with_repositories(port: u16, views: &Views, database: &Path) -> io::Result<Self> {
-        Self::start(port, views, Some(database.to_owned()))
+        Self::bind_with_repositories_and_actor(port, views, database, "local")
     }
 
-    fn start(port: u16, views: &Views, database: Option<PathBuf>) -> io::Result<Self> {
+    pub fn bind_with_repositories_and_actor(
+        port: u16,
+        views: &Views,
+        database: &Path,
+        actor: impl Into<String>,
+    ) -> io::Result<Self> {
+        let actor = actor.into();
+        let actor = if actor.trim().is_empty() {
+            "local".to_owned()
+        } else {
+            actor
+        };
+        Self::start(port, views, Some(database.to_owned()), actor)
+    }
+
+    fn start(
+        port: u16,
+        views: &Views,
+        database: Option<PathBuf>,
+        actor: String,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         let address = listener.local_addr()?;
         let host = address.to_string();
@@ -299,6 +320,7 @@ impl WebServer {
             session_token,
             session_cookie_name,
             database,
+            actor,
             landing: payload["landing"].to_string(),
             trunk: payload["trunk"].to_string(),
             diff: payload["diff"].to_string(),
@@ -306,6 +328,10 @@ impl WebServer {
             stop: AtomicBool::new(false),
         });
         Ok(Self { listener, state })
+    }
+
+    pub fn actor(&self) -> &str {
+        &self.state.actor
     }
 
     pub fn session_token(&self) -> &str {
@@ -391,7 +417,7 @@ impl State {
                             hosted_repo::reply(
                                 route,
                                 db,
-                                "local",
+                                &self.actor,
                                 &request,
                                 Query::parse(query)?,
                                 || request.body(&mut stream, buffered),

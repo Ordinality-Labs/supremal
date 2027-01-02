@@ -38,6 +38,31 @@ pub enum ActorRole {
     Owner,
 }
 
+impl ActorRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reader => "reader",
+            Self::Contributor => "contributor",
+            Self::Maintainer => "maintainer",
+            Self::Owner => "owner",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("reader") {
+            Some(Self::Reader)
+        } else if value.eq_ignore_ascii_case("contributor") {
+            Some(Self::Contributor)
+        } else if value.eq_ignore_ascii_case("maintainer") {
+            Some(Self::Maintainer)
+        } else if value.eq_ignore_ascii_case("owner") {
+            Some(Self::Owner)
+        } else {
+            None
+        }
+    }
+}
+
 /// Result of scanning pushed objects/blobs for secrets before publication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SecretScanResult<'a> {
