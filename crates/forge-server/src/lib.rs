@@ -3,10 +3,12 @@
 pub mod api;
 pub mod claims;
 pub mod git_http;
+pub mod git_ssh;
 pub mod hosted_repo;
 pub mod mcp;
 pub mod packet;
 pub mod service;
+pub mod ssh_keys;
 pub mod views;
 pub mod web;
 pub mod why;

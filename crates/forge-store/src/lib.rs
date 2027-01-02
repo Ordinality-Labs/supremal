@@ -14,6 +14,7 @@ pub mod error;
 pub mod export;
 mod filesystem;
 mod git_data;
+pub mod git_ssh;
 pub mod hosted_repo;
 pub mod migrations;
 pub mod mirror;

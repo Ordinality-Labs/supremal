@@ -9,8 +9,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = SSH_SCHEMA_VERSION;
 
+pub const SSH_SCHEMA_VERSION: u32 = 25;
 pub(crate) const CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
@@ -714,6 +715,61 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             tx.commit()
         }
         CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION => migrate_claim_targets(conn),
+        SSH_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS ssh_keys (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    owner TEXT NOT NULL,
+                    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('person', 'machine')),
+                    title TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL UNIQUE,
+                    public_key TEXT NOT NULL,
+                    allowed_action TEXT NOT NULL CHECK (allowed_action IN ('read', 'write')),
+                    created_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER,
+                    revoked_at_ms INTEGER,
+                    last_used_at_ms INTEGER,
+                    rotated_from_id TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_ssh_keys_owner
+                    ON ssh_keys (owner, owner_kind);
+                CREATE TABLE IF NOT EXISTS ssh_key_repos (
+                    key_id TEXT NOT NULL REFERENCES ssh_keys(id) ON DELETE CASCADE,
+                    repo TEXT NOT NULL,
+                    PRIMARY KEY (key_id, repo)
+                );
+                CREATE INDEX IF NOT EXISTS idx_ssh_key_repos_repo
+                    ON ssh_key_repos (repo, key_id);
+                CREATE TABLE IF NOT EXISTS ssh_host_keys (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    fingerprint TEXT NOT NULL UNIQUE,
+                    algorithm TEXT NOT NULL,
+                    key_path TEXT NOT NULL,
+                    active_from_ms INTEGER NOT NULL,
+                    retire_after_ms INTEGER,
+                    created_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS ssh_audit_events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp_ms INTEGER NOT NULL,
+                    remote_addr TEXT,
+                    key_id TEXT,
+                    actor TEXT,
+                    repo TEXT,
+                    action TEXT CHECK (action IS NULL OR action IN ('read', 'write')),
+                    allowed INTEGER NOT NULL CHECK (allowed IN (0, 1)),
+                    refusal TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_ssh_audit_events_time
+                    ON ssh_audit_events (timestamp_ms DESC, seq DESC);
+                CREATE INDEX IF NOT EXISTS idx_ssh_audit_events_key
+                    ON ssh_audit_events (key_id, seq DESC);
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (25);
+                PRAGMA user_version = 25;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -1359,6 +1415,43 @@ mod tests {
         assert_eq!(rows, vec![("inc-42".into(), 2), ("inc-99".into(), 1)]);
         drop(stmt);
         drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_five_adds_ssh_tables_and_backs_up_v24() {
+        let db = crate::tests::temp_db("migration-ssh");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        drop(conn);
+
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db, CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION).exists());
+        let backup = Connection::open(backup_path_for(
+            &db,
+            CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION,
+        ))
+        .unwrap();
+        assert_eq!(
+            read_user_version(&backup).unwrap(),
+            CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION
+        );
+        assert!(
+            store
+                .list_ssh_keys(None, None, None, true)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.list_ssh_host_keys().unwrap().is_empty());
+        assert!(store.list_ssh_audit_events(10).unwrap().is_empty());
+        drop((store, backup));
         crate::tests::cleanup(&db);
     }
 }

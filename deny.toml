@@ -15,6 +15,26 @@ allow = ["Apache-2.0", "MIT"]
 name = "unicode-ident"
 allow = ["Unicode-3.0"]
 
+[[licenses.exceptions]]
+name = "curve25519-dalek"
+allow = ["BSD-3-Clause"]
+
+[[licenses.exceptions]]
+name = "ed25519-dalek"
+allow = ["BSD-3-Clause"]
+
+[[licenses.exceptions]]
+name = "subtle"
+allow = ["BSD-3-Clause"]
+
+[[licenses.exceptions]]
+name = "ring"
+allow = ["ISC"]
+
+[[licenses.exceptions]]
+name = "untrusted"
+allow = ["ISC"]
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

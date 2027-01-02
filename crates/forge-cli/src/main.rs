@@ -26,6 +26,7 @@ mod routing;
 mod runner;
 mod runner_report;
 mod serve;
+mod ssh_key;
 mod stop;
 mod suggest;
 mod web;
@@ -72,6 +73,7 @@ fn main() -> ExitCode {
         "reviews" => return review::run(&args[1..]),
         "route-sim" => return routing::run(&args[1..]),
         "runner" => return runner::run(&args[1..]),
+        "ssh-key" => return ssh_key::run(&args[1..]),
         _ => {}
     }
 

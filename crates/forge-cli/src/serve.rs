@@ -10,8 +10,9 @@ use forge_server::api::{ActionIdentity, Server};
 use forge_server::git_http::{
     GitHttpConfig, GitHttpServer, GitTokenStore, TlsConfig, jsonl_access_log, jsonl_access_writer,
 };
+use forge_server::git_ssh::{GitSshConfig, GitSshServer};
 use forge_store::SqliteStore;
-use serde_json::json;
+use serde_json::{Map, Value, json};
 
 use crate::{DEFAULT_STORE_PATH, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
@@ -106,27 +107,36 @@ pub fn run(args: &[String]) -> ExitCode {
 fn run_git(args: &[String]) -> ExitCode {
     let Some(options) = git_options(args) else {
         eprintln!(
-            "Usage: sup serve --git --repos-dir PATH [--bind ADDR] [--tls-cert PATH --tls-key PATH] [--access-log PATH] [--token-file PATH] [--max-concurrent-per-user N] [--transfer-timeout-secs N] [--max-memory-mb N] [--json]"
+            "Usage: sup serve --git --repos-dir PATH [--bind ADDR] [--ssh-bind ADDR] [--db PATH] [--ssh-host-key PATH]... [--tls-cert PATH --tls-key PATH] [--access-log PATH] [--token-file PATH] [--max-concurrent-per-user N] [--transfer-timeout-secs N] [--max-memory-mb N] [--json]"
         );
         return ExitCode::from(EXIT_USAGE);
     };
     let json = options.json;
     let https = options.tls.is_some();
-    let result = options.start().and_then(|server| {
-        let address = server.local_addr();
-        let scheme = if https { "https" } else { "http" };
+    let result = options.start().and_then(|servers| {
+        let mut payload = Map::new();
+        if let Some(http) = &servers.http {
+            let address = http.local_addr();
+            let scheme = if https { "https" } else { "http" };
+            payload.insert("address".into(), Value::String(address.to_string()));
+            payload.insert("url".into(), Value::String(format!("{scheme}://{address}")));
+            if !json {
+                println!("Supremal Git: {scheme}://{address}");
+            }
+        }
+        if let Some(ssh) = &servers.ssh {
+            let address = ssh.local_addr();
+            payload.insert("ssh_address".into(), Value::String(address.to_string()));
+            payload.insert("ssh_url".into(), Value::String(format!("ssh://{address}")));
+            if !json {
+                println!("Supremal Git SSH: ssh://{address}");
+            }
+        }
         if json {
-            emit_json(
-                "serve",
-                true,
-                &json!({"address": address.to_string(), "url": format!("{scheme}://{address}")})
-                    .to_string(),
-            );
-        } else {
-            println!("Supremal Git: {scheme}://{address}");
+            emit_json("serve", true, &Value::Object(payload).to_string());
         }
         io::stdout().flush()?;
-        server.wait()
+        servers.wait()
     });
     if let Err(error) = result {
         if json {
@@ -143,8 +153,36 @@ fn run_git(args: &[String]) -> ExitCode {
     ExitCode::from(EXIT_OK)
 }
 
+struct RunningGitServers {
+    http: Option<GitHttpServer>,
+    ssh: Option<GitSshServer>,
+}
+
+impl RunningGitServers {
+    fn wait(self) -> io::Result<()> {
+        match (self.http, self.ssh) {
+            (Some(http), None) => http.wait(),
+            (None, Some(ssh)) => ssh.wait(),
+            (Some(http), Some(ssh)) => {
+                let ssh_thread = std::thread::Builder::new()
+                    .name("sup-git-ssh-wait".into())
+                    .spawn(move || ssh.wait())?;
+                let http_res = http.wait();
+                let ssh_res = ssh_thread
+                    .join()
+                    .map_err(|_| io::Error::other("Git SSH waiter thread panicked"))?;
+                http_res.and(ssh_res)
+            }
+            (None, None) => Ok(()),
+        }
+    }
+}
+
 struct GitOptions<'a> {
-    bind: SocketAddr,
+    bind: Option<SocketAddr>,
+    ssh_bind: Option<SocketAddr>,
+    db: Option<&'a str>,
+    ssh_host_keys: Vec<&'a str>,
     root: &'a str,
     tls: Option<(&'a str, &'a str)>,
     access_log: Option<&'a str>,
@@ -154,39 +192,73 @@ struct GitOptions<'a> {
 }
 
 impl GitOptions<'_> {
-    fn start(self) -> io::Result<GitHttpServer> {
-        let tls = self
-            .tls
-            .map(|(cert, key)| TlsConfig::from_pem(cert, key))
-            .transpose()?;
-        let tokens = self
-            .tokens
-            .map(GitTokenStore::from_file)
-            .transpose()?
-            .unwrap_or_default();
+    fn start(self) -> io::Result<RunningGitServers> {
         let access_log = self
             .access_log
             .map(jsonl_access_log)
             .transpose()?
             .unwrap_or_else(|| jsonl_access_writer(io::stderr()));
-        GitHttpServer::bind(GitHttpConfig {
-            bind: self.bind,
-            repos_root: self.root.into(),
-            tls,
-            limits: self.limits,
-            tokens: Arc::new(tokens),
-            access_log: Some(access_log),
-        })
+        let http = if let Some(bind) = self.bind {
+            let tls = self
+                .tls
+                .map(|(cert, key)| TlsConfig::from_pem(cert, key))
+                .transpose()?;
+            let tokens = self
+                .tokens
+                .map(GitTokenStore::from_file)
+                .transpose()?
+                .unwrap_or_default();
+            Some(GitHttpServer::bind(GitHttpConfig {
+                bind,
+                repos_root: self.root.into(),
+                tls,
+                limits: self.limits,
+                tokens: Arc::new(tokens),
+                access_log: Some(Arc::clone(&access_log)),
+            })?)
+        } else {
+            None
+        };
+        let ssh = if let Some(ssh_bind) = self.ssh_bind {
+            let db_path = self
+                .db
+                .map(PathBuf::from)
+                .or_else(SqliteStore::configured_path)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
+            let host_key_paths = self.ssh_host_keys.into_iter().map(PathBuf::from).collect();
+            Some(GitSshServer::bind(GitSshConfig {
+                bind: ssh_bind,
+                repos_root: self.root.into(),
+                db_path,
+                host_key_paths,
+                limits: self.limits,
+                access_log: Some(access_log),
+                clock: None,
+            })?)
+        } else {
+            None
+        };
+        Ok(RunningGitServers { http, ssh })
     }
 }
 
 fn git_options(args: &[String]) -> Option<GitOptions<'_>> {
     let mut values = HashMap::new();
+    let mut ssh_host_keys = Vec::new();
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
+        if arg == "--ssh-host-key" {
+            let value = args
+                .next()
+                .filter(|value| !value.trim().is_empty() && !value.starts_with("--"))?;
+            ssh_host_keys.push(value);
+            continue;
+        }
         let value = match arg {
             "--git" | "--json" => "",
             "--bind"
+            | "--ssh-bind"
+            | "--db"
             | "--repos-dir"
             | "--tls-cert"
             | "--tls-key"
@@ -219,8 +291,26 @@ fn git_options(args: &[String]) -> Option<GitOptions<'_>> {
     if let Some(value) = value("--max-memory-mb") {
         limits.max_memory_bytes = scaled(value, 1024 * 1024)?;
     }
+    let ssh_bind = value("--ssh-bind")
+        .map(str::parse::<SocketAddr>)
+        .transpose()
+        .ok()?;
+    let bind = match value("--bind") {
+        Some(raw) => Some(raw.parse().ok()?),
+        None if ssh_bind.is_some() => None,
+        None => Some("127.0.0.1:0".parse().ok()?),
+    };
+    if bind.is_none() && (tls.is_some() || value("--token-file").is_some()) {
+        return None;
+    }
+    if ssh_bind.is_none() && (value("--db").is_some() || !ssh_host_keys.is_empty()) {
+        return None;
+    }
     Some(GitOptions {
-        bind: value("--bind").unwrap_or("127.0.0.1:0").parse().ok()?,
+        bind,
+        ssh_bind,
+        db: value("--db"),
+        ssh_host_keys,
         root: value("--repos-dir")?,
         tls,
         access_log: value("--access-log"),

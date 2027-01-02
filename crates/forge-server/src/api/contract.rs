@@ -26,10 +26,14 @@ pub(super) enum Route<'a> {
     Events,
     OpenApi,
     Repos(crate::hosted_repo::Route<'a>),
+    SshKeys(crate::ssh_keys::Route<'a>),
 }
 
 pub(super) fn route<'a>(method: &str, path: &'a str) -> Result<Route<'a>> {
     use Route::*;
+    if let Some(route) = crate::ssh_keys::route(method, path) {
+        return route.map(SshKeys);
+    }
     if let Some(route) = crate::hosted_repo::route(method, path) {
         return route.map(Repos);
     }
