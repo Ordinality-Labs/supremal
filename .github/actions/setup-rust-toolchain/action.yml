@@ -1,0 +1,53 @@
+name: Setup Rust toolchain
+description: Restore or install the pinned Rust toolchain from rust-toolchain.toml with GitHub Actions cache.
+
+inputs:
+  targets:
+    description: Optional space-separated rustup targets to install for the pinned toolchain.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve rustup toolchain path
+      id: resolve
+      shell: bash
+      run: |
+        set -euo pipefail
+        channel="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*["'\'']([^"'\'']+)["'\''].*/\1/p' rust-toolchain.toml | head -n 1 | tr -d '\r')"
+        if [[ -z "$channel" ]]; then
+          echo "::error::Failed to parse channel from rust-toolchain.toml" >&2
+          exit 1
+        fi
+        rustup_home="$(rustup show home | tr -d '\r')"
+        rustup_home="${rustup_home//\\//}"
+        rustup_home="${rustup_home%/}"
+        if [[ -z "$rustup_home" ]]; then
+          echo "::error::Failed to resolve rustup home directory" >&2
+          exit 1
+        fi
+        echo "channel=${channel}" >> "$GITHUB_OUTPUT"
+        echo "toolchain_path=${rustup_home}/toolchains/${channel}-*" >> "$GITHUB_OUTPUT"
+
+    - name: Cache pinned Rust toolchain
+      id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.resolve.outputs.toolchain_path }}
+        key: rust-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ inputs.targets || 'default' }}
+        restore-keys: |
+          rust-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+
+    - name: Install pinned Rust toolchain
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        TARGETS: ${{ inputs.targets }}
+      run: |
+        set -euo pipefail
+        rustup show active-toolchain
+        read -ra target_list <<< "$TARGETS"
+        if [[ ${#target_list[@]} -gt 0 ]]; then
+          rustup target add "${target_list[@]}"
+        fi
