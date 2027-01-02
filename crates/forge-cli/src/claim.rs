@@ -14,6 +14,8 @@ use serde_json::{Map, Value};
 
 use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
+const MCP_USAGE_HINT: &str = "Usage: sup mcp [--events <path>] | sup mcp (--actor <name> | --human <name>) [--store <path>] [--events <path>]";
+
 pub fn run(command: &str, args: &[String]) -> ExitCode {
     let json = args.iter().any(|arg| arg == "--json");
     let result = parse_and_run(command, args);
@@ -22,8 +24,12 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
         Ok(None) => return ExitCode::from(EXIT_OK),
         Err(error) => {
             let exit = match error {
-                claims::RequestError::Usage => EXIT_USAGE,
-                claims::RequestError::Store => EXIT_UNREADABLE,
+                claims::RequestError::Usage | claims::RequestError::UsageDetail { .. } => {
+                    EXIT_USAGE
+                }
+                claims::RequestError::Store | claims::RequestError::StoreDetail { .. } => {
+                    EXIT_UNREADABLE
+                }
                 claims::RequestError::Claim(_) => EXIT_FAILED,
             };
             (exit, error.data())
@@ -41,6 +47,8 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
 
 fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims::RequestError> {
     use claims::RequestError::{Store, Usage};
+    let mcp_usage =
+        |message: String| claims::RequestError::usage_detail(message, Some(MCP_USAGE_HINT));
     let mut store = None;
     let mut events = None;
     let mut actor = None;
@@ -53,14 +61,20 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
                 events = Some(
                     args.next()
                         .filter(|path| !path.is_empty() && !path.starts_with("--"))
-                        .ok_or(Usage)?,
+                        .ok_or_else(|| mcp_usage("missing value for --events".to_owned()))?,
                 );
             }
             "--store" if store.is_none() => {
                 store = Some(
                     args.next()
                         .filter(|path| !path.is_empty() && !path.starts_with("--"))
-                        .ok_or(Usage)?
+                        .ok_or_else(|| {
+                            if command == "mcp" {
+                                mcp_usage("missing value for --store".to_owned())
+                            } else {
+                                Usage
+                            }
+                        })?
                         .as_str(),
                 );
             }
@@ -75,10 +89,21 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
                 let name = args
                     .next()
                     .filter(|name| !name.starts_with("--"))
-                    .ok_or(Usage)?;
+                    .ok_or_else(|| {
+                        if command == "mcp" {
+                            mcp_usage(format!("missing value for {arg}"))
+                        } else {
+                            Usage
+                        }
+                    })?;
                 actor = Some(Actor { name, role });
             }
             flag => {
+                if command == "mcp" {
+                    return Err(mcp_usage(format!(
+                        "unexpected or duplicate argument: {flag}"
+                    )));
+                }
                 let key = flag.strip_prefix("--").ok_or(Usage)?.replace('-', "_");
                 let (_, ty) = claims::arguments(command)
                     .iter()
@@ -98,27 +123,65 @@ fn parse_and_run(command: &str, args: &[String]) -> Result<Option<Value>, claims
     }
     if command == "mcp" {
         if let Some(actor) = actor {
-            let store =
-                SqliteStore::open_claims(store.unwrap_or(DEFAULT_STORE_PATH)).map_err(|_| Store)?;
+            let store_path = Path::new(store.unwrap_or(DEFAULT_STORE_PATH));
+            let store = SqliteStore::open_claims(store_path).map_err(|err| {
+                claims::RequestError::store_detail(
+                    Some(store_path),
+                    err,
+                    Some("Verify that the --store path is readable, writable, and uses a compatible Supremal SQLite schema."),
+                )
+            })?;
             let session = ClaimSession::new(store, actor);
             let mut session = if let Some(path) = events {
-                session.with_why_replay(WhyReplay::load(Path::new(path)).map_err(|_| Store)?)
+                let events_path = Path::new(path);
+                let replay = WhyReplay::load(events_path).map_err(|err| {
+                    claims::RequestError::store_detail(
+                        Some(events_path),
+                        err,
+                        Some("Verify that the --events file exists, is readable, and contains valid JSONL events."),
+                    )
+                })?;
+                session.with_why_replay(replay)
             } else {
                 session
             };
             session
                 .serve_stdio(io::stdin().lock(), io::stdout().lock())
-                .map_err(|_| Store)?;
+                .map_err(|err| {
+                    claims::RequestError::store_detail(
+                        None,
+                        err,
+                        Some("Ensure stdin and stdout remain open for JSON-RPC stdio framing."),
+                    )
+                })?;
             return Ok(None);
         }
         if store.is_some() {
-            return Err(Usage);
+            return Err(mcp_usage(
+                "--store requires --actor <name> or --human <name>".to_owned(),
+            ));
         }
         let replay = events
-            .map(|path| WhyReplay::load(Path::new(path)).map_err(|_| Store))
+            .map(|path| {
+                let events_path = Path::new(path);
+                WhyReplay::load(events_path).map_err(|err| {
+                    claims::RequestError::store_detail(
+                        Some(events_path),
+                        err,
+                        Some("Verify that the --events file exists, is readable, and contains valid JSONL events."),
+                    )
+                })
+            })
             .transpose()?;
-        serve_stdio_with_replay(io::stdin().lock(), io::stdout().lock(), replay.as_ref())
-            .map_err(|_| Store)?;
+        serve_stdio_with_replay(io::stdin().lock(), io::stdout().lock(), replay.as_ref()).map_err(
+            |err| {
+                claims::RequestError::store_detail(
+                    None,
+                    err,
+                    Some("Ensure stdin and stdout remain open for JSON-RPC stdio framing."),
+                )
+            },
+        )?;
         return Ok(None);
     }
     let actor = if command == "claims" {

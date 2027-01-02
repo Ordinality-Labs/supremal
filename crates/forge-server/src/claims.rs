@@ -1,7 +1,11 @@
+use std::fmt::Display;
+use std::path::Path;
+
 use forge_core::action::ActorRole;
 use forge_core::claim::{Actor, Claim, Delegation, Scope, Work};
+use forge_core::packet::redact_secrets;
 use forge_store::claim::{ClaimError, ClaimStore, DelegationRecord};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 pub const TOOLS: &[(&str, &str)] = &[
     ("claim", "Reserve delegated work"),
@@ -53,8 +57,17 @@ pub fn now_ms() -> i64 {
 #[derive(Debug)]
 pub enum RequestError {
     Usage,
+    UsageDetail {
+        message: String,
+        hint: Option<String>,
+    },
     Claim(ClaimError),
     Store,
+    StoreDetail {
+        path: Option<String>,
+        cause: String,
+        hint: Option<String>,
+    },
 }
 
 impl From<ClaimError> for RequestError {
@@ -64,14 +77,52 @@ impl From<ClaimError> for RequestError {
 }
 
 impl RequestError {
+    pub fn usage_detail(message: impl Into<String>, hint: Option<&str>) -> Self {
+        Self::UsageDetail {
+            message: message.into(),
+            hint: hint.map(str::to_owned),
+        }
+    }
+
+    pub fn store_detail(path: Option<&Path>, cause: impl Display, hint: Option<&str>) -> Self {
+        Self::StoreDetail {
+            path: path.map(|p| p.display().to_string()),
+            cause: cause.to_string(),
+            hint: hint.map(str::to_owned),
+        }
+    }
+
     pub fn data(&self) -> Value {
         match self {
             Self::Usage => json!({"reason_code":"invalid_arguments"}),
+            Self::UsageDetail { message, hint } => {
+                let mut map = Map::new();
+                map.insert("reason_code".into(), json!("invalid_arguments"));
+                map.insert("message".into(), json!(redact_secrets(message)));
+                if let Some(hint) = hint {
+                    map.insert("hint".into(), json!(redact_secrets(hint)));
+                }
+                Value::Object(map)
+            }
             Self::Claim(ClaimError::Refused(reason)) => json!({
                 "reason_code":reason.code(),
                 "decision_required":reason.decision_required()
             }),
-            Self::Claim(ClaimError::Store(_)) | Self::Store => json!({"reason_code":"store_error"}),
+            Self::Claim(ClaimError::Store(_)) | Self::Store => {
+                json!({"reason_code":"store_error"})
+            }
+            Self::StoreDetail { path, cause, hint } => {
+                let mut map = Map::new();
+                map.insert("reason_code".into(), json!("store_error"));
+                if let Some(path) = path {
+                    map.insert("path".into(), json!(redact_secrets(path)));
+                }
+                map.insert("cause".into(), json!(redact_secrets(cause)));
+                if let Some(hint) = hint {
+                    map.insert("hint".into(), json!(redact_secrets(hint)));
+                }
+                Value::Object(map)
+            }
         }
     }
 }

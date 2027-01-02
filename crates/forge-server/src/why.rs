@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::mcp::{MAX_TEXT_BYTES, SCHEMA, bound_text};
 
-pub use replay::WhyReplay;
+pub use replay::{TrunkReplayState, WhyReplay};
 
 const HOST: &str = "https://github.com/Ordinality-Labs/ordinality";
 
@@ -50,7 +50,7 @@ fn untrusted(source: &str, text: &str) -> Value {
     json!({"trust":"untrusted","source":source,"truncated":value.truncated,"text":value.text})
 }
 
-fn step_name(step: NextStep) -> &'static str {
+pub(crate) fn step_name(step: NextStep) -> &'static str {
     match step {
         NextStep::Wait => "wait",
         NextStep::Repair => "repair",

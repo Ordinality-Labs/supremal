@@ -7,7 +7,7 @@ use forge_core::claim::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use crate::{SqliteStore, StoreError, automation::is_stopped};
+use crate::{DerivedRecord, RecordKind, SqliteStore, StoreError, automation::is_stopped};
 
 pub struct ClaimStore(Connection, PathBuf);
 
@@ -285,6 +285,34 @@ impl ClaimStore {
         Ok(stmt
             .query_map([now_ms], read_claim)?
             .collect::<Result<_, _>>()?)
+    }
+
+    pub fn observation_count(&self) -> Result<i64, StoreError> {
+        let count: i64 = self
+            .0
+            .query_row("SELECT COUNT(*) FROM observations", [], |row| row.get(0))?;
+        Ok(count)
+    }
+
+    pub fn list_view_records(&self, kind: RecordKind) -> Result<Vec<DerivedRecord>, StoreError> {
+        if kind == RecordKind::Claim && is_stopped(&self.0, &self.1)? {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT id, source_seq, payload FROM {} ORDER BY id ASC",
+            kind.table_name()
+        );
+        let mut stmt = self.0.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok(DerivedRecord {
+                kind,
+                id: row.get(0)?,
+                source_seq: row.get(1)?,
+                payload: row.get(2)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
     }
 }
 

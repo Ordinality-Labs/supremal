@@ -4,6 +4,7 @@
 //! Every piece of repository, PR, branch, or log text is explicitly tagged as
 //! untrusted and kept separate from Supremal's own answer.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
 
@@ -14,12 +15,13 @@ use forge_core::rehearsal::{
     DEFAULT_TIMEOUT_SECS, DerivedFileRuleEntry, RehearsalChange, RehearsalConfig, RehearsalStatus,
     UnrehearsedReason, advise_rehearsal,
 };
+use forge_store::RecordKind;
 use forge_store::claim::ClaimStore;
 use serde_json::{Value, json};
 
 use crate::claims;
-use crate::packet::{MCP_INPUT_SCHEMA, mcp_packet_json, mcp_tool_name};
-use crate::why::{WhyReplay, render_change_json, unknown};
+use crate::packet::{MCP_INPUT_SCHEMA, mcp_packet_json};
+use crate::why::{WhyReplay, render_change_json, step_name, unknown};
 
 pub const SCHEMA: &str = "ordinality.forge.v1";
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -80,67 +82,272 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
 /// Handle a single JSON-RPC 2.0 request line with optional `WhyReplay` data and
 /// return the response line, or `None` for notifications that require no response.
 pub fn handle_jsonrpc_line_with_replay(line: &str, replay: Option<&WhyReplay>) -> Option<String> {
+    handle_jsonrpc_request(line, replay, None)
+}
+
+fn jsonrpc_result(id: &Value, result: &Value) -> String {
+    format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#)
+}
+
+fn jsonrpc_error(id: &Value, code: i64, message: &str) -> String {
+    let message = Value::from(message);
+    format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":{code},"message":{message}}}}}"#)
+}
+
+fn read_only_tools_schema() -> Vec<Value> {
+    let packet_schema: Value =
+        serde_json::from_str(MCP_INPUT_SCHEMA).expect("MCP_INPUT_SCHEMA is valid JSON");
+    vec![
+        json!({
+            "name": "forge_trunk",
+            "description": "Read-only: report whether the trunk is working, broken, or unknown.",
+            "inputSchema": {"type": "object", "properties": {}}
+        }),
+        json!({
+            "name": "forge_next",
+            "description": "Read-only: return the next step for open changes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 1}
+                }
+            }
+        }),
+        json!({
+            "name": "forge_why",
+            "description": "Read-only: explain why one change has not landed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"change": {"type": "string"}},
+                "required": ["change"]
+            }
+        }),
+        json!({
+            "name": "forge_packet",
+            "description": "Read-only: return exact repair work for a change or incident.",
+            "inputSchema": packet_schema
+        }),
+        json!({
+            "name": "forge_rehearse",
+            "description": "Read-only A0: advise deterministic conflict-graph landing order, derived-file rules, and combining suggestions with untrusted IDs and paths isolated.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "changes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["id"],
+                            "properties": {
+                                "id": {"type": "string"},
+                                "agent": {"type": "string"},
+                                "diff_size": {"type": "integer", "minimum": 0},
+                                "changed_lines": {"type": "integer", "minimum": 0},
+                                "rehearsal": {
+                                    "type": "object",
+                                    "properties": {
+                                        "state": {
+                                            "type": "string",
+                                            "enum": ["rehearsed", "unrehearsed", "not_rehearsed"]
+                                        },
+                                        "kind": {
+                                            "type": "string",
+                                            "enum": ["trunk_conflict", "head_limit_reached", "timeout", "other"]
+                                        },
+                                        "paths": {
+                                            "type": "array",
+                                            "items": {"type": "string"}
+                                        },
+                                        "limit": {"type": "integer", "minimum": 0},
+                                        "limit_secs": {"type": "integer", "minimum": 0},
+                                        "reason": {"type": "string"}
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "conflicts": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["change_a", "change_b"],
+                            "properties": {
+                                "change_a": {"type": "string"},
+                                "change_b": {"type": "string"},
+                                "paths": {
+                                    "type": "array",
+                                    "items": {"type": "string"}
+                                },
+                                "derived_rule": {"type": "string"},
+                                "whole_tree_check": {"type": "string"},
+                                "check": {"type": "string"}
+                            }
+                        }
+                    },
+                    "derived_files": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["path", "rule"],
+                            "properties": {
+                                "path": {"type": "string"},
+                                "rule": {"type": "string"}
+                            }
+                        }
+                    },
+                    "small_change_threshold": {"type": "integer", "minimum": 0}
+                }
+            }
+        }),
+    ]
+}
+
+fn handle_jsonrpc_request(
+    line: &str,
+    replay: Option<&WhyReplay>,
+    claim_session: Option<(&mut ClaimStore, Actor<'_>)>,
+) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    let id = extract_json_id(trimmed).unwrap_or_else(|| "null".to_owned());
-    let method = extract_json_string(trimmed, "method").unwrap_or_default();
+    let Ok(request) = serde_json::from_str::<Value>(trimmed) else {
+        return Some(jsonrpc_error(&Value::Null, -32700, "parse error"));
+    };
+    let Some(obj) = request.as_object() else {
+        return Some(jsonrpc_error(&Value::Null, -32600, "invalid request"));
+    };
+    // JSON-RPC 2.0 notifications omit `id` and must receive no response.
+    let id = obj.get("id")?;
+    let method = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
 
-    let response = match method.as_str() {
-        "initialize" => format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"{MCP_PROTOCOL_VERSION}","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"sup","version":"0.1.0"}}}}}}"#
+    let response = match method {
+        "initialize" => jsonrpc_result(
+            id,
+            &json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "sup", "version": "0.1.0"}
+            }),
         ),
-        "notifications/initialized" => return None,
-        "ping" => format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#),
-        "tools/list" => format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"forge_trunk","description":"Read-only: report whether the trunk is working, broken, or unknown.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_next","description":"Read-only: return the next step for open changes.","inputSchema":{{"type":"object","properties":{{}}}}}},{{"name":"forge_why","description":"Read-only: explain why one change has not landed.","inputSchema":{{"type":"object","properties":{{"change":{{"type":"string"}}}},"required":["change"]}}}},{{"name":"forge_packet","description":"Read-only: return exact repair work for a change or incident.","inputSchema":{MCP_INPUT_SCHEMA}}},{{"name":"forge_rehearse","description":"Read-only A0: advise deterministic conflict-graph landing order, derived-file rules, and combining suggestions with untrusted IDs and paths isolated.","inputSchema":{{"type":"object","properties":{{"changes":{{"type":"array"}},"conflicts":{{"type":"array"}},"derived_files":{{"type":"array"}},"small_change_threshold":{{"type":"integer"}}}}}}}}]}}}}"#
-        ),
-        "tools/call" => {
-            let name = mcp_tool_name(trimmed).unwrap_or_default();
-            match dispatch_with_replay(&name, trimmed, replay) {
-                Ok(envelope_json) => format!(
-                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"text","text":"{}"}}],"isError":false}}}}"#,
-                    json_escape(&envelope_json),
-                ),
-                Err(msg) => format!(
-                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"text","text":"{}"}}],"isError":true}}}}"#,
-                    json_escape(&msg),
-                ),
+        "ping" => jsonrpc_result(id, &json!({})),
+        "tools/list" => {
+            let mut tools = read_only_tools_schema();
+            if claim_session.is_some() {
+                tools.extend(claims::TOOLS.iter().map(|(command, description)| {
+                    let properties = claims::arguments(command);
+                    let types: serde_json::Map<_, _> = properties
+                        .iter()
+                        .map(|(key, ty)| ((*key).to_owned(), json!({"type": ty})))
+                        .collect();
+                    json!({
+                        "name": format!("forge_{command}"),
+                        "description": description,
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": types,
+                            "additionalProperties": false,
+                            "required": properties.iter().map(|(key, _)| *key).collect::<Vec<_>>()
+                        }
+                    })
+                }));
             }
+            jsonrpc_result(id, &json!({"tools": tools}))
         }
-        _ => format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32601,"message":"method not found: {}"}}}}"#,
-            json_escape(&method),
-        ),
+        "tools/call" => {
+            let params = &request["params"];
+            let name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let (text, is_error) = match claim_session {
+                Some((store, actor)) => {
+                    if let Some((command, _)) = claims::TOOLS
+                        .iter()
+                        .find(|(command, _)| name.strip_prefix("forge_") == Some(*command))
+                    {
+                        let empty = json!({});
+                        let args = params.get("arguments").unwrap_or(&empty);
+                        let result = claims::dispatch(store, actor, command, args, claims::now_ms);
+                        let (ok, data) = match result {
+                            Ok(data) => (true, data),
+                            Err(error) => (false, error.data()),
+                        };
+                        let envelope =
+                            json!({"schema": SCHEMA, "command": command, "ok": ok, "data": data});
+                        (envelope.to_string(), !ok)
+                    } else {
+                        match dispatch_with_context(name, trimmed, replay, Some(&*store)) {
+                            Ok(data) => (data, false),
+                            Err(error) => (error, true),
+                        }
+                    }
+                }
+                None => match dispatch_with_context(name, trimmed, replay, None) {
+                    Ok(data) => (data, false),
+                    Err(error) => (error, true),
+                },
+            };
+            let text_json = Value::from(text);
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"text","text":{text_json}}}],"isError":{is_error}}}}}"#
+            )
+        }
+        _ => jsonrpc_error(id, -32601, &format!("method not found: {method}")),
     };
     Some(response)
 }
 
 /// Dispatch one read-only MCP tool call and return its `ordinality.forge.v1` JSON.
 pub fn dispatch_tool(name: &str, request_json: &str) -> Result<String, String> {
-    dispatch_with_replay(name, request_json, None)
+    dispatch_with_context(name, request_json, None, None)
 }
 
+#[cfg(test)]
 fn dispatch_with_replay(
     name: &str,
     request_json: &str,
     replay: Option<&WhyReplay>,
 ) -> Result<String, String> {
+    dispatch_with_context(name, request_json, replay, None)
+}
+
+fn dispatch_with_context(
+    name: &str,
+    request_json: &str,
+    replay: Option<&WhyReplay>,
+    store: Option<&ClaimStore>,
+) -> Result<String, String> {
     match name {
-        "forge_trunk" => Ok(format!(
-            r#"{{"schema":"{SCHEMA}","command":"trunk","ok":true,"data":{{"health":"unknown","host_gate":"unknown","checks":[],"reason":"no_observations"}}}}"#
-        )),
-        "forge_next" => Ok(format!(
-            r#"{{"schema":"{SCHEMA}","command":"next","ok":true,"data":{{"items":[],"total":0,"shown":0,"partial":false}}}}"#
-        )),
+        "forge_trunk" => dispatch_trunk(replay, store),
+        "forge_next" => dispatch_next(request_json, replay, store),
         "forge_why" => {
             let request = serde_json::from_str::<Value>(request_json).unwrap_or_default();
-            let change = request["params"]["arguments"]["change"]
-                .as_str()
-                .or_else(|| request["change"].as_str())
-                .unwrap_or_default();
+            let args = request
+                .get("params")
+                .and_then(|params| params.get("arguments"))
+                .unwrap_or(&request);
+            let Some(change) = args
+                .get("change")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|change| !change.is_empty())
+            else {
+                return Err(json!({
+                    "schema": SCHEMA,
+                    "command": "why",
+                    "ok": false,
+                    "data": {
+                        "reason_code": "invalid_arguments",
+                        "message": "missing or blank required argument: change",
+                    }
+                })
+                .to_string());
+            };
             let explanation =
                 replay.map_or_else(|| unknown(change), |replay| replay.explain(change));
             Ok(render_change_json(&explanation))
@@ -167,6 +374,409 @@ fn dispatch_with_replay(
         })
         .to_string()),
     }
+}
+
+fn store_tool_error(command: &str, err: impl std::fmt::Display) -> String {
+    json!({
+        "schema": SCHEMA,
+        "command": command,
+        "ok": false,
+        "data": {
+            "reason_code": "store_error",
+            "cause": redact_secrets(&err.to_string()),
+        }
+    })
+    .to_string()
+}
+
+fn normalize_check_verdict(payload: &Value) -> &'static str {
+    let raw = payload
+        .get("verdict")
+        .or_else(|| payload.get("conclusion"))
+        .or_else(|| payload.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match raw.to_ascii_lowercase().as_str() {
+        "pass" | "passed" | "success" => "pass",
+        "fail" | "failed" | "failure" | "timed_out" | "error" => "fail",
+        _ => "not_evaluated",
+    }
+}
+
+fn incident_is_open(payload: &Value) -> bool {
+    let status_closed = payload
+        .get("status")
+        .or_else(|| payload.get("state"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "closed" | "resolved"));
+    let resolved = payload
+        .get("resolved_at_ms")
+        .is_some_and(|value| !value.is_null());
+    !status_closed && !resolved
+}
+
+fn dispatch_trunk(
+    replay: Option<&WhyReplay>,
+    store: Option<&ClaimStore>,
+) -> Result<String, String> {
+    if let Some(trunk) = replay.and_then(WhyReplay::trunk_state) {
+        let (health, reason, checks) = match trunk.ratchet_broken {
+            Some(true) => (
+                "broken",
+                "ratchet_broken",
+                vec![json!({
+                    "name": "file_size_ratchet",
+                    "verdict": "fail",
+                    "basis": "observed",
+                    "ratchet_files": trunk
+                        .ratchet_files
+                        .iter()
+                        .map(|path| untrusted_value("file_path", path))
+                        .collect::<Vec<_>>(),
+                })],
+            ),
+            Some(false) => (
+                "working",
+                "observed_on_trunk",
+                vec![json!({
+                    "name": "file_size_ratchet",
+                    "verdict": "pass",
+                    "basis": "observed",
+                })],
+            ),
+            None => ("unknown", "no_check_verdicts", Vec::new()),
+        };
+        return Ok(json!({
+            "schema": SCHEMA,
+            "command": "trunk",
+            "ok": true,
+            "data": {
+                "health": health,
+                "host_gate": "unknown",
+                "checks": checks,
+                "reason": reason,
+                "source": "replay",
+                "observed_at_ms": trunk.observed_at_ms,
+                "revision": trunk.revision.as_deref().map(|oid| untrusted_value("revision_oid", oid)),
+                "landing_pr": trunk.landing_pr,
+                "open_incident": trunk.ratchet_broken == Some(true),
+            }
+        })
+        .to_string());
+    }
+
+    let mut store_has_observations = false;
+    if let Some(store) = store {
+        let verdicts = store
+            .list_view_records(RecordKind::Verdict)
+            .map_err(|err| store_tool_error("trunk", err))?;
+        let checks_view = store
+            .list_view_records(RecordKind::Check)
+            .map_err(|err| store_tool_error("trunk", err))?;
+        let incidents = store
+            .list_view_records(RecordKind::Incident)
+            .map_err(|err| store_tool_error("trunk", err))?;
+        let landings = store
+            .list_view_records(RecordKind::Landing)
+            .map_err(|err| store_tool_error("trunk", err))?;
+        let obs_count = store
+            .observation_count()
+            .map_err(|err| store_tool_error("trunk", err))?;
+
+        let check_records = if !verdicts.is_empty() {
+            &verdicts
+        } else {
+            &checks_view
+        };
+
+        let mut checks = Vec::with_capacity(check_records.len());
+        let mut any_pass = false;
+        let mut any_fail = false;
+        let mut host_gate = "unknown".to_owned();
+        for record in check_records {
+            let payload: Value = serde_json::from_str(&record.payload).unwrap_or_default();
+            let name = payload
+                .get("name")
+                .or_else(|| payload.get("check"))
+                .and_then(Value::as_str)
+                .unwrap_or(&record.id);
+            let verdict = normalize_check_verdict(&payload);
+            let basis = payload
+                .get("basis")
+                .and_then(Value::as_str)
+                .unwrap_or("observed");
+            if let Some(gate) = payload.get("host_gate").and_then(Value::as_str) {
+                host_gate = gate.to_owned();
+            }
+            any_pass |= verdict == "pass";
+            any_fail |= verdict == "fail";
+            checks.push(json!({
+                "name": untrusted_value("check_name", name),
+                "verdict": verdict,
+                "basis": basis,
+            }));
+        }
+
+        let open_incidents = incidents
+            .iter()
+            .filter(|record| {
+                let payload: Value = serde_json::from_str(&record.payload).unwrap_or_default();
+                incident_is_open(&payload)
+            })
+            .count();
+
+        store_has_observations =
+            obs_count > 0 || !checks.is_empty() || !incidents.is_empty() || !landings.is_empty();
+
+        if !checks.is_empty() || open_incidents > 0 {
+            let (health, reason) = if any_fail || open_incidents > 0 {
+                (
+                    "broken",
+                    if open_incidents > 0 {
+                        "open_incident"
+                    } else {
+                        "check_failed"
+                    },
+                )
+            } else if any_pass {
+                ("working", "observed_on_trunk")
+            } else {
+                ("unknown", "no_check_verdicts")
+            };
+            return Ok(json!({
+                "schema": SCHEMA,
+                "command": "trunk",
+                "ok": true,
+                "data": {
+                    "health": health,
+                    "host_gate": host_gate,
+                    "checks": checks,
+                    "open_incidents": open_incidents,
+                    "reason": reason,
+                    "source": "store",
+                }
+            })
+            .to_string());
+        }
+    }
+
+    let replay_has_observations = replay.is_some_and(WhyReplay::has_observations);
+    if replay_has_observations || store_has_observations {
+        let source = if replay_has_observations {
+            "replay"
+        } else {
+            "store"
+        };
+        return Ok(json!({
+            "schema": SCHEMA,
+            "command": "trunk",
+            "ok": true,
+            "data": {
+                "health": "unknown",
+                "host_gate": "unknown",
+                "checks": [],
+                "reason": "no_trunk_observations",
+                "source": source,
+            }
+        })
+        .to_string());
+    }
+
+    Ok(json!({
+        "schema": SCHEMA,
+        "command": "trunk",
+        "ok": true,
+        "data": {
+            "health": "unknown",
+            "host_gate": "unknown",
+            "checks": [],
+            "reason": "no_observations",
+        }
+    })
+    .to_string())
+}
+
+fn step_priority(step: &str) -> u8 {
+    match step {
+        "decide" => 0,
+        "repair" => 1,
+        "wait" => 2,
+        _ => 3,
+    }
+}
+
+fn dispatch_next(
+    request_json: &str,
+    replay: Option<&WhyReplay>,
+    store: Option<&ClaimStore>,
+) -> Result<String, String> {
+    let request = serde_json::from_str::<Value>(request_json).unwrap_or_default();
+    let args = request
+        .get("params")
+        .and_then(|params| params.get("arguments"))
+        .unwrap_or(&request);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n > 0);
+
+    let mut items: Vec<(u8, String, Value)> = Vec::new();
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(replay) = replay {
+        for change in replay.open_changes() {
+            let step = step_name(change.step);
+            let key = change.change_id.clone();
+            seen_ids.insert(key.clone());
+            items.push((
+                step_priority(step),
+                key,
+                json!({
+                    "change_id": untrusted_value("change_id", &change.change_id),
+                    "step": step,
+                    "reason_code": change.reason_code,
+                    "reason_text": change.reason_text,
+                    "summary": change.summary,
+                    "do_not_push": change.do_not_push,
+                    "evidence_age_ms": change.evidence_age_ms,
+                    "current_revision": change.current_revision.as_deref().map(|oid| untrusted_value("revision_oid", oid)),
+                    "source": "replay",
+                }),
+            ));
+        }
+    }
+
+    let mut store_has_observations = false;
+    if let Some(store) = store {
+        let changes = store
+            .list_view_records(RecordKind::Change)
+            .map_err(|err| store_tool_error("next", err))?;
+        let landings = store
+            .list_view_records(RecordKind::Landing)
+            .map_err(|err| store_tool_error("next", err))?;
+        let obs_count = store
+            .observation_count()
+            .map_err(|err| store_tool_error("next", err))?;
+
+        store_has_observations = obs_count > 0 || !changes.is_empty() || !landings.is_empty();
+
+        let landed_ids: BTreeSet<String> = landings
+            .iter()
+            .map(|record| {
+                let payload: Value = serde_json::from_str(&record.payload).unwrap_or_default();
+                payload
+                    .get("change_id")
+                    .or_else(|| payload.get("change"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&record.id)
+                    .to_owned()
+            })
+            .collect();
+
+        for record in changes {
+            let payload: Value = serde_json::from_str(&record.payload).unwrap_or_default();
+            let status_closed = payload
+                .get("status")
+                .or_else(|| payload.get("state"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| {
+                    matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "landed" | "merged" | "closed"
+                    )
+                });
+            let landed = payload
+                .get("landed_ms")
+                .is_some_and(|value| !value.is_null());
+            let change_id = payload
+                .get("change_id")
+                .or_else(|| payload.get("change"))
+                .and_then(Value::as_str)
+                .unwrap_or(&record.id);
+            if status_closed
+                || landed
+                || landed_ids.contains(change_id)
+                || seen_ids.contains(change_id)
+            {
+                continue;
+            }
+            seen_ids.insert(change_id.to_owned());
+            let step = match payload.get("step").and_then(Value::as_str) {
+                Some("decide") => "decide",
+                Some("repair") => "repair",
+                Some("wait") => "wait",
+                _ => "unknown",
+            };
+            let reason_code = payload
+                .get("reason_code")
+                .and_then(Value::as_str)
+                .unwrap_or("data_missing_or_stale");
+            let do_not_push = payload
+                .get("do_not_push")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut item = serde_json::Map::new();
+            item.insert("change_id".into(), untrusted_value("change_id", change_id));
+            item.insert("step".into(), json!(step));
+            item.insert("reason_code".into(), json!(reason_code));
+            item.insert("do_not_push".into(), json!(do_not_push));
+            if let Some(title) = payload.get("title").and_then(Value::as_str) {
+                item.insert("title".into(), untrusted_value("change_title", title));
+            }
+            if let Some(summary) = payload.get("summary").and_then(Value::as_str) {
+                item.insert("summary".into(), untrusted_value("change_summary", summary));
+            }
+            if let Some(rev) = payload
+                .get("current_revision")
+                .or_else(|| payload.get("revision"))
+                .and_then(Value::as_str)
+            {
+                item.insert(
+                    "current_revision".into(),
+                    untrusted_value("revision_oid", rev),
+                );
+            }
+            item.insert("source".into(), json!("store"));
+            items.push((
+                step_priority(step),
+                change_id.to_owned(),
+                Value::Object(item),
+            ));
+        }
+    }
+
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let total = items.len();
+    let shown = limit.map_or(total, |limit| total.min(limit));
+    let partial = shown < total;
+    let rendered: Vec<Value> = items.into_iter().take(shown).map(|(_, _, v)| v).collect();
+
+    let mut data = serde_json::Map::new();
+    data.insert("items".into(), Value::Array(rendered));
+    data.insert("total".into(), json!(total));
+    data.insert("shown".into(), json!(shown));
+    data.insert("partial".into(), json!(partial));
+    if total == 0 {
+        let has_observations =
+            replay.is_some_and(WhyReplay::has_observations) || store_has_observations;
+        data.insert(
+            "reason".into(),
+            json!(if has_observations {
+                "no_open_changes"
+            } else {
+                "no_observations"
+            }),
+        );
+    }
+
+    Ok(json!({
+        "schema": SCHEMA,
+        "command": "next",
+        "ok": !partial,
+        "data": Value::Object(data),
+    })
+    .to_string())
 }
 
 /// Run the MCP server loop over standard input/output lines.
@@ -209,83 +819,11 @@ impl<'a> ClaimSession<'a> {
     }
 
     pub fn handle_jsonrpc_line(&mut self, line: &str) -> Option<String> {
-        let Ok(request) = serde_json::from_str::<Value>(line) else {
-            return (!line.trim().is_empty()).then(|| {
-                json!({
-                    "jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}
-                })
-                .to_string()
-            });
-        };
-        let id = request.get("id");
-        match request.get("method").and_then(Value::as_str) {
-            Some("tools/list") => {
-                id?;
-                let legacy = handle_jsonrpc_line(line)?;
-                let mut response: Value = serde_json::from_str(&legacy).ok()?;
-                response["id"] = id?.clone();
-                let tools = response["result"]["tools"].as_array_mut()?;
-                tools.extend(claims::TOOLS.iter().map(|(command, description)| {
-                    let properties = claims::arguments(command);
-                    let types: serde_json::Map<_, _> = properties
-                        .iter()
-                        .map(|(key, ty)| ((*key).to_owned(), json!({"type":ty})))
-                        .collect();
-                    json!({
-                        "name":format!("forge_{command}"), "description":description,
-                        "inputSchema":{
-                            "type":"object","properties":types,"additionalProperties":false,
-                            "required":properties.iter().map(|(key, _)| *key).collect::<Vec<_>>()
-                        }
-                    })
-                }));
-                Some(response.to_string())
-            }
-            Some("tools/call") => {
-                let id = id?;
-                let params = &request["params"];
-                let name = params["name"].as_str().unwrap_or_default();
-                let result = if let Some((command, _)) = claims::TOOLS
-                    .iter()
-                    .find(|(command, _)| name.strip_prefix("forge_") == Some(*command))
-                {
-                    let empty = json!({});
-                    let args = params.get("arguments").unwrap_or(&empty);
-                    let result = claims::dispatch(
-                        &mut self.store,
-                        self.actor,
-                        command,
-                        args,
-                        claims::now_ms,
-                    );
-                    let (ok, data) = match result {
-                        Ok(data) => (true, data),
-                        Err(error) => (false, error.data()),
-                    };
-                    let envelope = json!({"schema":SCHEMA,"command":command,"ok":ok,"data":data});
-                    (envelope.to_string(), !ok)
-                } else {
-                    match dispatch_with_replay(name, line, self.why_replay.as_ref()) {
-                        Ok(data) => (data, false),
-                        Err(error) => (error, true),
-                    }
-                };
-                Some(
-                    json!({
-                        "jsonrpc":"2.0","id":id,
-                        "result":{"content":[{"type":"text","text":result.0}],"isError":result.1}
-                    })
-                    .to_string(),
-                )
-            }
-            _ => {
-                id?;
-                let legacy = handle_jsonrpc_line(line)?;
-                let mut response: Value = serde_json::from_str(&legacy).ok()?;
-                response["id"] = id?.clone();
-                Some(response.to_string())
-            }
-        }
+        handle_jsonrpc_request(
+            line,
+            self.why_replay.as_ref(),
+            Some((&mut self.store, self.actor)),
+        )
     }
 
     pub fn serve_stdio<R: BufRead, W: Write>(
@@ -552,22 +1090,6 @@ pub(crate) fn json_escape(input: &str) -> String {
     out
 }
 
-fn extract_json_string(json: &str, key: &str) -> Option<String> {
-    let needle = format!(r#""{key}""#);
-    let mut search = json;
-    while let Some(pos) = search.find(&needle) {
-        let after_key = search[pos + needle.len()..].trim_start();
-        if let Some(after_colon) = after_key.strip_prefix(':') {
-            let val = after_colon.trim_start();
-            if let Some(rest) = val.strip_prefix('"') {
-                return parse_json_str_body(rest);
-            }
-        }
-        search = &search[pos + needle.len()..];
-    }
-    None
-}
-
 pub(crate) fn parse_json_str_body(rest: &str) -> Option<String> {
     let mut out = String::new();
     let mut chars = rest.chars();
@@ -610,21 +1132,6 @@ fn parse_hex_quad(chars: &mut std::str::Chars<'_>) -> Option<u32> {
         scalar = (scalar << 4) | chars.next()?.to_digit(16)?;
     }
     Some(scalar)
-}
-
-fn extract_json_id(json: &str) -> Option<String> {
-    let needle = r#""id""#;
-    let pos = json.find(needle)?;
-    let after_colon = json[pos + needle.len()..].trim_start().strip_prefix(':')?;
-    let val = after_colon.trim_start();
-    if let Some(rest) = val.strip_prefix('"') {
-        let body = parse_json_str_body(rest)?;
-        return Some(format!(r#""{}""#, json_escape(&body)));
-    }
-    let end = val
-        .find(|c: char| !c.is_ascii_digit() && c != '-')
-        .unwrap_or(val.len());
-    (end > 0).then(|| val[..end].to_owned())
 }
 
 #[cfg(test)]
@@ -1055,5 +1562,286 @@ mod tests {
         assert!(packet.contains(r#""revision":null"#));
         assert!(packet.contains(r#""source":"change_id","truncated":true,"text":"pr-""#));
         assert!(!packet.contains("BAD"));
+    }
+
+    #[test]
+    fn malformed_json_returns_parse_error_and_notifications_without_id_return_none() {
+        let parse_err = handle_jsonrpc_line("{not valid json").unwrap();
+        let parsed: Value = serde_json::from_str(&parse_err).unwrap();
+        assert_eq!(parsed["jsonrpc"], "2.0");
+        assert_eq!(parsed["id"], Value::Null);
+        assert_eq!(parsed["error"]["code"], -32700);
+
+        let non_object = handle_jsonrpc_line("[1, 2, 3]").unwrap();
+        let non_object_val: Value = serde_json::from_str(&non_object).unwrap();
+        assert_eq!(non_object_val["id"], Value::Null);
+        assert_eq!(non_object_val["error"]["code"], -32600);
+
+        assert!(
+            handle_jsonrpc_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                .is_none()
+        );
+        assert!(
+            handle_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#
+            )
+            .is_none()
+        );
+        assert!(handle_jsonrpc_line(r#"{"jsonrpc":"2.0","method":"custom/notify"}"#).is_none());
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = dir.path().join("session-framing.db");
+        let store = forge_store::SqliteStore::open_claims(&db).unwrap();
+        let mut session = ClaimSession::new(
+            store,
+            Actor {
+                name: "bot",
+                role: forge_core::action::ActorRole::Agent,
+            },
+        );
+        let session_parse_err = session.handle_jsonrpc_line("{bad").unwrap();
+        let session_parsed: Value = serde_json::from_str(&session_parse_err).unwrap();
+        assert_eq!(session_parsed["id"], Value::Null);
+        assert_eq!(session_parsed["error"]["code"], -32700);
+        assert!(
+            session
+                .handle_jsonrpc_line(r#"{"jsonrpc":"2.0","method":"notifications/cancelled"}"#)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn forge_why_rejects_missing_or_blank_change_arguments() {
+        for args in [json!({}), json!({"change": "   "}), json!({"change": 42})] {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {"name": "forge_why", "arguments": args}
+            });
+            let raw = handle_jsonrpc_line(&req.to_string()).unwrap();
+            let rpc: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(rpc["result"]["isError"], true);
+            let envelope: Value =
+                serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(envelope["schema"], SCHEMA);
+            assert_eq!(envelope["command"], "why");
+            assert_eq!(envelope["ok"], false);
+            assert_eq!(envelope["data"]["reason_code"], "invalid_arguments");
+        }
+    }
+
+    #[test]
+    fn tools_list_publishes_full_forge_rehearse_item_schemas() {
+        let raw = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).unwrap();
+        let resp: Value = serde_json::from_str(&raw).unwrap();
+        let rehearse = resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "forge_rehearse")
+            .unwrap();
+        let props = &rehearse["inputSchema"]["properties"];
+
+        let changes_items = &props["changes"]["items"];
+        assert_eq!(changes_items["type"], "object");
+        assert_eq!(changes_items["required"], json!(["id"]));
+        assert_eq!(changes_items["properties"]["id"]["type"], "string");
+        assert_eq!(changes_items["properties"]["agent"]["type"], "string");
+        assert_eq!(changes_items["properties"]["diff_size"]["type"], "integer");
+        assert_eq!(
+            changes_items["properties"]["changed_lines"]["type"],
+            "integer"
+        );
+        assert_eq!(
+            changes_items["properties"]["rehearsal"]["properties"]["state"]["enum"],
+            json!(["rehearsed", "unrehearsed", "not_rehearsed"])
+        );
+        assert_eq!(
+            changes_items["properties"]["rehearsal"]["properties"]["kind"]["enum"],
+            json!(["trunk_conflict", "head_limit_reached", "timeout", "other"])
+        );
+
+        let conflicts_items = &props["conflicts"]["items"];
+        assert_eq!(conflicts_items["type"], "object");
+        assert_eq!(conflicts_items["required"], json!(["change_a", "change_b"]));
+        assert_eq!(conflicts_items["properties"]["paths"]["type"], "array");
+        assert_eq!(
+            conflicts_items["properties"]["derived_rule"]["type"],
+            "string"
+        );
+        assert_eq!(
+            conflicts_items["properties"]["whole_tree_check"]["type"],
+            "string"
+        );
+        assert_eq!(conflicts_items["properties"]["check"]["type"], "string");
+
+        let derived_items = &props["derived_files"]["items"];
+        assert_eq!(derived_items["type"], "object");
+        assert_eq!(derived_items["required"], json!(["path", "rule"]));
+        assert_eq!(derived_items["properties"]["path"]["type"], "string");
+        assert_eq!(derived_items["properties"]["rule"]["type"], "string");
+    }
+
+    #[test]
+    fn forge_trunk_and_forge_next_use_replay_events_and_store_views() {
+        // 1. Default empty state returns no_observations.
+        let empty_trunk: Value =
+            serde_json::from_str(&dispatch_tool("forge_trunk", "{}").unwrap()).unwrap();
+        assert_eq!(empty_trunk["ok"], true);
+        assert_eq!(empty_trunk["data"]["reason"], "no_observations");
+        let empty_next: Value =
+            serde_json::from_str(&dispatch_tool("forge_next", "{}").unwrap()).unwrap();
+        assert_eq!(empty_next["ok"], true);
+        assert_eq!(empty_next["data"]["reason"], "no_observations");
+
+        // 2. WhyReplay with broken trunk, one open change, and one landed change.
+        let seeded = concat!("ghp_", "mockReplayPathToken123456");
+        let events = format!(
+            concat!(
+                r#"{{"kind":"main","timestamp_ms":1000,"sequence":0,"oid":"abc123","landing_pr":10,"ratchet_broken":true,"ratchet_files":["src/{seeded}.rs"]}}"#,
+                "\n",
+                r#"{{"kind":"pr_opened","number":42,"timestamp_ms":2000,"sequence":1}}"#,
+                "\n",
+                r#"{{"kind":"revision","number":42,"timestamp_ms":2000,"sequence":2,"oid":"rev42","index":0}}"#,
+                "\n",
+                r#"{{"kind":"pr_review","number":42,"index":0,"timestamp_ms":2500,"sequence":3,"review_required":true}}"#,
+                "\n",
+                r#"{{"kind":"pr_opened","number":99,"timestamp_ms":1500,"sequence":4}}"#,
+                "\n",
+                r#"{{"kind":"pr_landed","number":99,"timestamp_ms":2600,"sequence":5}}"#,
+                "\n",
+            ),
+            seeded = seeded,
+        );
+        let replay = WhyReplay::read(std::io::Cursor::new(events)).unwrap();
+
+        let trunk_raw = dispatch_with_replay("forge_trunk", "{}", Some(&replay)).unwrap();
+        assert!(!trunk_raw.contains(seeded));
+        let trunk: Value = serde_json::from_str(&trunk_raw).unwrap();
+        assert_eq!(trunk["ok"], true);
+        assert_eq!(trunk["data"]["health"], "broken");
+        assert_eq!(trunk["data"]["reason"], "ratchet_broken");
+        assert_eq!(trunk["data"]["source"], "replay");
+        assert_eq!(trunk["data"]["open_incident"], true);
+        assert_eq!(trunk["data"]["revision"]["trust"], "untrusted");
+        assert_eq!(trunk["data"]["revision"]["text"], "abc123");
+        assert_eq!(
+            trunk["data"]["checks"][0]["ratchet_files"][0]["text"],
+            "src/[REDACTED].rs"
+        );
+
+        let next_raw = dispatch_with_replay("forge_next", "{}", Some(&replay)).unwrap();
+        let next: Value = serde_json::from_str(&next_raw).unwrap();
+        assert_eq!(next["ok"], true);
+        assert_eq!(next["data"]["total"], 1);
+        assert_eq!(next["data"]["shown"], 1);
+        assert_eq!(next["data"]["items"][0]["change_id"]["text"], "#42");
+        assert_eq!(next["data"]["items"][0]["source"], "replay");
+        assert!(next["data"].get("reason").is_none());
+
+        // 3. Replay with working trunk and only landed changes reports no_open_changes.
+        let landed_only = WhyReplay::read(std::io::Cursor::new(concat!(
+            r#"{"kind":"main","timestamp_ms":1000,"sequence":0,"oid":"def456","ratchet_broken":false}"#,
+            "\n",
+            r#"{"kind":"pr_landed","number":77,"timestamp_ms":2000,"sequence":1}"#,
+            "\n",
+        )))
+        .unwrap();
+        let working_trunk: Value = serde_json::from_str(
+            &dispatch_with_replay("forge_trunk", "{}", Some(&landed_only)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(working_trunk["data"]["health"], "working");
+        assert_eq!(working_trunk["data"]["reason"], "observed_on_trunk");
+        let no_open: Value = serde_json::from_str(
+            &dispatch_with_replay("forge_next", "{}", Some(&landed_only)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(no_open["ok"], true);
+        assert_eq!(no_open["data"]["total"], 0);
+        assert_eq!(no_open["data"]["reason"], "no_open_changes");
+
+        // 4. ClaimSession backed by SQLite store derived views.
+        use forge_store::roles::RecordsStore as _;
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = dir.path().join("views.db");
+        let mut sqlite = forge_store::SqliteStore::open(&db).unwrap();
+        let seq = sqlite
+            .append_observation(&forge_store::ObservationInput {
+                provider: "github".into(),
+                instance: "github.com".into(),
+                account: "acct".into(),
+                native_id: "obs-1".into(),
+                observed_at_ms: 1000,
+                occurred_at_ms: 1000,
+                payload_digest: forge_store::sha256_hex(b"{}"),
+                payload: "{}".into(),
+            })
+            .unwrap()
+            .unwrap();
+        sqlite
+            .upsert_view(&forge_store::DerivedRecord {
+                kind: RecordKind::Verdict,
+                id: "check-linux".into(),
+                source_seq: seq,
+                payload: r#"{"name":"check (linux)","verdict":"pass","basis":"observed"}"#.into(),
+            })
+            .unwrap();
+        sqlite
+            .upsert_view(&forge_store::DerivedRecord {
+                kind: RecordKind::Change,
+                id: "pr-501".into(),
+                source_seq: seq,
+                payload: r#"{"change_id":"pr-501","step":"repair","reason_code":"own_check_failed","title":"Fix parser"}"#.into(),
+            })
+            .unwrap();
+        sqlite
+            .upsert_view(&forge_store::DerivedRecord {
+                kind: RecordKind::Change,
+                id: "pr-502".into(),
+                source_seq: seq,
+                payload: r#"{"change_id":"pr-502","status":"landed"}"#.into(),
+            })
+            .unwrap();
+        drop(sqlite);
+
+        let claim_store = forge_store::SqliteStore::open_claims(&db).unwrap();
+        let mut session = ClaimSession::new(
+            claim_store,
+            Actor {
+                name: "bot",
+                role: forge_core::action::ActorRole::Agent,
+            },
+        );
+        let call = |session: &mut ClaimSession<'_>, id: u64, name: &str| -> Value {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": {}}
+            });
+            let raw = session.handle_jsonrpc_line(&req.to_string()).unwrap();
+            let rpc: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(rpc["result"]["isError"], false);
+            serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let store_trunk = call(&mut session, 1, "forge_trunk");
+        assert_eq!(store_trunk["data"]["health"], "working");
+        assert_eq!(store_trunk["data"]["source"], "store");
+        assert_eq!(
+            store_trunk["data"]["checks"][0]["name"]["text"],
+            "check (linux)"
+        );
+
+        let store_next = call(&mut session, 2, "forge_next");
+        assert_eq!(store_next["data"]["total"], 1);
+        assert_eq!(
+            store_next["data"]["items"][0]["change_id"]["text"],
+            "pr-501"
+        );
+        assert_eq!(store_next["data"]["items"][0]["step"], "repair");
+        assert_eq!(store_next["data"]["items"][0]["source"], "store");
     }
 }

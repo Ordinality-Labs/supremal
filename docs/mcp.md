@@ -25,7 +25,7 @@ Add the following stdio server entry to your agent's MCP config (e.g., Claude Co
 }
 ```
 
-To replay recorded events for `forge_why` while staying in read-only mode, pass `--events <path>`:
+To replay recorded events for `forge_trunk`, `forge_next`, and `forge_why` while staying in read-only mode, pass `--events <path>`:
 
 ```json
 {
@@ -37,6 +37,13 @@ To replay recorded events for `forge_why` while staying in read-only mode, pass 
   }
 }
 ```
+
+## Data sources for `forge_trunk` and `forge_next`
+
+- When `--events <path>` is loaded, `forge_trunk` reads the latest trunk (`main`) event from `WhyReplay` and `forge_next` evaluates open (unlanded) changes from `WhyReplay`.
+- In actor-bound mode (`--actor` or `--human`), `forge_trunk` and `forge_next` also read derived views (`view_verdicts`, `view_checks`, `view_incidents`, `view_changes`, and `view_landings`) from the opened SQLite store when replay data does not already supply trunk state or additional open changes.
+- `forge_trunk` and `forge_next` return `ok: true` with `"reason": "no_observations"` only when neither replay data nor store records contain observations. When observations exist without trunk verdicts or without open changes, they report `"no_trunk_observations"` or `"no_open_changes"` instead.
+- `forge_why` requires a non-blank `change` string and returns `isError: true` with `"reason_code": "invalid_arguments"` when `change` is missing or blank.
 
 ## Actor-bound claim mode (opt-in)
 
@@ -53,7 +60,11 @@ To enable claim tools (`forge_claim`, `forge_heartbeat`, `forge_release`, `forge
 }
 ```
 
-Passing `--store <path>` without `--actor` or `--human` is rejected with exit code 64.
+## Startup errors
+
+- Invalid flag combinations (such as passing `--store <path>` without `--actor` or `--human`, or omitting a required flag value) exit with code `64` and print a structured JSON error to stderr containing `reason_code: "invalid_arguments"`, `message`, and a usage `hint`.
+- Unreadable or invalid `--events` files, inaccessible or incompatible `--store` databases, and stdio I/O errors exit with code `74` and print a structured JSON error to stderr containing `reason_code: "store_error"`, the failing `path` (when applicable), the sanitized `cause`, and a `hint`.
+- All startup error paths, causes, and messages are scrubbed through `redact_secrets` before output.
 
 ## Security notes
 

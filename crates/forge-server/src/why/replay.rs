@@ -111,6 +111,16 @@ fn field<T: DeserializeOwned>(
     serde_json::from_value(record.remove(name).unwrap_or_default())
 }
 
+/// Latest trunk observation extracted from a [`WhyReplay`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrunkReplayState {
+    pub observed_at_ms: u64,
+    pub revision: Option<String>,
+    pub landing_pr: Option<u64>,
+    pub ratchet_broken: Option<bool>,
+    pub ratchet_files: Vec<String>,
+}
+
 /// Indexed, immutable replay. The last record is the replay clock, not wall time.
 pub struct WhyReplay {
     events: Vec<Event>,
@@ -120,6 +130,29 @@ pub struct WhyReplay {
 }
 
 impl WhyReplay {
+    pub fn has_observations(&self) -> bool {
+        !self.events.is_empty()
+    }
+
+    pub fn trunk_state(&self) -> Option<TrunkReplayState> {
+        let latest = &self.events[*self.trunk.last()?];
+        Some(TrunkReplayState {
+            observed_at_ms: latest.timestamp_ms,
+            revision: latest.oid.clone(),
+            landing_pr: latest.landing_pr,
+            ratchet_broken: latest.ratchet_broken,
+            ratchet_files: latest.ratchet_files.clone(),
+        })
+    }
+
+    pub fn open_changes(&self) -> Vec<ChangeExplanation> {
+        self.changes
+            .keys()
+            .map(|number| self.explain(&format!("#{number}")))
+            .filter(|explanation| explanation.landed_ms.is_none())
+            .collect()
+    }
+
     pub fn load(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
         if path.extension().is_some_and(|ext| ext == "gz") {

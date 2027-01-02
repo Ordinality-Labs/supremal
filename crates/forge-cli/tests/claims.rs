@@ -391,6 +391,204 @@ fn sup_mcp_store_without_actor_exits_with_usage_error() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(64), "{out:?}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("invalid_arguments"), "{stderr}");
+    assert!(stderr.contains("--actor"), "{stderr}");
+    assert!(stderr.contains("--human"), "{stderr}");
+    assert!(stderr.contains("Usage: sup mcp"), "{stderr}");
     assert!(!dir.0.join("claims.db").exists());
     assert!(!dir.0.join(".supremal").exists());
+}
+
+#[test]
+fn sup_mcp_readonly_framing_queries_and_why_validation() {
+    let dir = TestStore::new("mcp-readonly-e2e");
+    let events_path = dir.0.join("events.jsonl");
+    std::fs::write(
+        &events_path,
+        concat!(
+            r#"{"kind":"main","timestamp_ms":1000,"sequence":0,"oid":"trunk1","ratchet_broken":true,"ratchet_files":["scripts/baseline.json"]}"#,
+            "\n",
+            r#"{"kind":"pr_opened","number":42,"timestamp_ms":2000,"sequence":1}"#,
+            "\n",
+            r#"{"kind":"revision","number":42,"timestamp_ms":2000,"sequence":2,"oid":"rev42","index":0}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_STORE_PATH")
+        .args(["mcp", "--events", events_path.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = proc.stdin.take().unwrap();
+    writeln!(stdin, "{{malformed json").unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}})
+    )
+    .unwrap();
+    for request in [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"forge_trunk","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"forge_next","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"forge_why","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"forge_why","arguments":{"change":"   "}}}),
+    ] {
+        writeln!(stdin, "{request}").unwrap();
+    }
+    drop(stdin);
+
+    let out = proc.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    // 1 parse error + 5 responses; notification produced no output.
+    assert_eq!(lines.len(), 6, "{lines:?}");
+    assert_eq!(lines[0]["id"], Value::Null);
+    assert_eq!(lines[0]["error"]["code"], -32700);
+
+    let rehearse = lines[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "forge_rehearse")
+        .unwrap();
+    assert_eq!(
+        rehearse["inputSchema"]["properties"]["changes"]["items"]["required"],
+        json!(["id"])
+    );
+    assert_eq!(
+        rehearse["inputSchema"]["properties"]["conflicts"]["items"]["required"],
+        json!(["change_a", "change_b"])
+    );
+    assert_eq!(
+        rehearse["inputSchema"]["properties"]["derived_files"]["items"]["required"],
+        json!(["path", "rule"])
+    );
+
+    let trunk_env: Value =
+        serde_json::from_str(lines[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(trunk_env["data"]["health"], "broken");
+    assert_eq!(trunk_env["data"]["source"], "replay");
+
+    let next_env: Value =
+        serde_json::from_str(lines[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(next_env["data"]["total"], 1);
+    assert_eq!(next_env["data"]["items"][0]["change_id"]["text"], "#42");
+
+    for idx in [4, 5] {
+        assert_eq!(lines[idx]["result"]["isError"], true);
+        let why_env: Value =
+            serde_json::from_str(lines[idx]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(why_env["ok"], false);
+        assert_eq!(why_env["data"]["reason_code"], "invalid_arguments");
+    }
+    assert!(!dir.0.join(".supremal").exists());
+}
+
+#[test]
+fn sup_mcp_actor_session_queries_sqlite_store_views_and_redacts_startup_errors() {
+    use forge_store::roles::RecordsStore as _;
+    let dir = TestStore::new("mcp-store-views");
+    let db_path = dir.0.join("views.db");
+    let mut sqlite = forge_store::SqliteStore::open(&db_path).unwrap();
+    let seq = sqlite
+        .append_observation(&forge_store::ObservationInput {
+            provider: "github".into(),
+            instance: "github.com".into(),
+            account: "acct".into(),
+            native_id: "obs-1".into(),
+            observed_at_ms: 1000,
+            occurred_at_ms: 1000,
+            payload_digest: forge_store::sha256_hex(b"{}"),
+            payload: "{}".into(),
+        })
+        .unwrap()
+        .unwrap();
+    sqlite
+        .upsert_view(&forge_store::DerivedRecord {
+            kind: forge_store::RecordKind::Incident,
+            id: "inc-1".into(),
+            source_seq: seq,
+            payload: r#"{"id":"inc-1","status":"open"}"#.into(),
+        })
+        .unwrap();
+    sqlite
+        .upsert_view(&forge_store::DerivedRecord {
+            kind: forge_store::RecordKind::Change,
+            id: "pr-77".into(),
+            source_seq: seq,
+            payload: r#"{"change_id":"pr-77","step":"wait","reason_code":"open_incident","do_not_push":true}"#.into(),
+        })
+        .unwrap();
+    drop(sqlite);
+
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .args([
+            "mcp",
+            "--actor",
+            "bot",
+            "--store",
+            db_path.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = proc.stdin.take().unwrap();
+    for request in [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"forge_trunk","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"forge_next","arguments":{}}}),
+    ] {
+        writeln!(stdin, "{request}").unwrap();
+    }
+    drop(stdin);
+    let out = proc.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    let trunk_env: Value =
+        serde_json::from_str(lines[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(trunk_env["data"]["health"], "broken");
+    assert_eq!(trunk_env["data"]["reason"], "open_incident");
+    assert_eq!(trunk_env["data"]["source"], "store");
+
+    let next_env: Value =
+        serde_json::from_str(lines[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(next_env["data"]["total"], 1);
+    assert_eq!(next_env["data"]["items"][0]["change_id"]["text"], "pr-77");
+    assert_eq!(next_env["data"]["items"][0]["do_not_push"], true);
+    assert_eq!(next_env["data"]["items"][0]["source"], "store");
+
+    // Missing --events file exits 74 with path, cause, hint, and redacts credentials.
+    let seeded = concat!("ghp_", "mockStartupErrorToken987654");
+    let bad_path = format!("missing-{seeded}.jsonl");
+    let missing = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_STORE_PATH")
+        .args(["mcp", "--events", &bad_path])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(74), "{missing:?}");
+    let stderr = String::from_utf8(missing.stderr).unwrap();
+    assert!(stderr.contains("store_error"), "{stderr}");
+    assert!(stderr.contains("missing-[REDACTED].jsonl"), "{stderr}");
+    assert!(!stderr.contains(seeded), "{stderr}");
+    assert!(stderr.contains("\"cause\""), "{stderr}");
+    assert!(stderr.contains("\"hint\""), "{stderr}");
 }
