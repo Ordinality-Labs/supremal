@@ -578,16 +578,10 @@ pub fn to_trunk_check_command(check: &TrunkCheckConfig) -> Option<TrunkCheckComm
     let mut args: Vec<String> = rest.to_vec();
 
     if let Some(subject) = &check.subject {
-        let mut substituted_placeholder = false;
         for arg in &mut args {
             if arg.contains("{subject}") {
                 *arg = arg.replace("{subject}", subject);
-                substituted_placeholder = true;
             }
-        }
-        let already_has_tree = args.iter().any(|arg| arg.contains("{tree}"));
-        if !substituted_placeholder && !already_has_tree {
-            args.push(subject.clone());
         }
     }
 

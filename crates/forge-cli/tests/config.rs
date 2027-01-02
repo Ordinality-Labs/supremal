@@ -213,7 +213,7 @@ fn config_validate_exits_0_on_valid_config_and_matches_schema() {
         "trunk_checks": [
             {
                 "name": "file-size-ratchet",
-                "run": ["python3", "{tool}/scripts/check-file-size-ratchet.py", "--check-slack"],
+                "run": ["python3", "{tool}/scripts/check-file-size-ratchet.py", "--check-slack", "--root", "{subject}"],
                 "subject": "{tree}",
                 "class": "whole-tree",
                 "checker_paths": ["scripts/check-file-size-ratchet.py"],
@@ -298,6 +298,50 @@ fn config_validate_exits_1_on_unknown_keys_and_unsafe_commands() {
     assert!(paths.contains(&"unknown_top"), "paths: {paths:?}");
     assert!(paths.contains(&"trunk_checks[0].run"), "paths: {paths:?}");
     assert!(paths.contains(&"policy.batch_size_min"), "paths: {paths:?}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn config_validate_exits_1_when_subject_lacks_explicit_placeholder() {
+    let dir = temp_dir("missing-subject-placeholder");
+    let config_path = dir.join(".supremal.json");
+    let invalid = json!({
+        "schema_version": 1,
+        "trunk_checks": [
+            {
+                "name": "file-size-ratchet",
+                "run": ["python3", "{tool}/scripts/check-file-size-ratchet.py", "--check-slack"],
+                "subject": "{tree}",
+                "class": "whole-tree",
+                "checker_paths": ["scripts/check-file-size-ratchet.py"]
+            }
+        ]
+    });
+    fs::write(&config_path, invalid.to_string()).unwrap();
+
+    let out = run_sup(&[
+        "config",
+        "validate",
+        "--path",
+        config_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let payload: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_matches_config_cli_schema(&payload);
+    assert_eq!(payload["ok"], false);
+    assert_eq!(payload["data"]["valid"], false);
+    let errors = payload["data"]["errors"].as_array().unwrap();
+    assert!(
+        errors.iter().any(|e| {
+            e["path"].as_str() == Some("trunk_checks[0].run")
+                && e["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("{subject}"))
+        }),
+        "errors: {errors:?}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

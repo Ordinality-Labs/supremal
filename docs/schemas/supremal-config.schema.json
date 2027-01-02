@@ -105,12 +105,12 @@
         },
         "run": {
           "$ref": "#/$defs/safe_command",
-          "description": "Shell-free command referencing a trusted-trunk executable or script under `{tool}/`."
+          "description": "Shell-free command referencing a trusted-trunk executable or script under `{tool}/`. Must include an explicit `{subject}` placeholder whenever `subject` is set."
         },
         "subject": {
           "type": "string",
           "pattern": "^\\{tree\\}(/.*)?$",
-          "description": "Candidate tree target passed as data (`{tree}` or `{tree}/<subpath>`)."
+          "description": "Candidate tree target substituted for explicit `{subject}` placeholders in `run` (`{tree}` or `{tree}/<subpath>`)."
         },
         "class": {
           "enum": ["local", "composable", "whole-tree", "external"],
@@ -144,7 +144,24 @@
           },
           "description": "Declared repository-relative input paths for `local` or `composable` checks."
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": ["subject"]
+          },
+          "then": {
+            "properties": {
+              "run": {
+                "contains": {
+                  "type": "string",
+                  "pattern": "\\{subject\\}"
+                }
+              }
+            }
+          }
+        }
+      ]
     },
     "policy": {
       "type": "object",
