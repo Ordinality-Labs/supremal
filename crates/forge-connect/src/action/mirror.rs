@@ -133,6 +133,22 @@ impl MirrorActionTransport {
             Err(failed("preview does not match the planned mirror push"))
         }
     }
+
+    fn validate_target_and_desired(&self, preview: &ActionPreview) -> Result<(), TransportError> {
+        let expected_subject = format!("mirror:{}", redact_secrets(self.plan.remote()));
+        if preview.is_complete()
+            && preview.action_kind == ActionKind::PushMirror
+            && preview.action_class == ActionKind::PushMirror.class()
+            && preview.account == self.account
+            && preview.target.repository == self.repo_id
+            && preview.target.subject == expected_subject
+            && parse_effect_desired_digest(&preview.effect) == Some(self.desired_digest().as_str())
+        {
+            Ok(())
+        } else {
+            Err(failed("preview does not match the planned mirror push"))
+        }
+    }
 }
 
 impl ActionTransport for MirrorActionTransport {
@@ -147,7 +163,7 @@ impl ActionTransport for MirrorActionTransport {
     }
 
     fn read_effect_applied(&self, preview: &ActionPreview) -> Result<bool, TransportError> {
-        self.validate_preview(preview)?;
+        self.validate_target_and_desired(preview)?;
         let actual = read_outgoing_remote_refs(&self.local_path, self.plan.remote())
             .map_err(|error| TransportError::Failed(error.reason))?;
         let live_digest = refs_digest(&actual);
@@ -170,38 +186,45 @@ impl ActionTransport for MirrorActionTransport {
         self.validate_preview(preview)?;
         let _lock = lock_outgoing_mirror(&self.local_path)
             .map_err(|error| TransportError::Failed(error.reason))?;
-        if self.plan.is_noop() {
-            dispatch.start(|| Ok(()))?;
-            return Ok("mirror already up to date (0 refs updated)".to_owned());
-        }
-        for batch in [self.plan.unblock_refs(), self.plan.remaining_refs()] {
-            if batch.is_empty() {
-                continue;
+        let batch = match (
+            self.plan.unblock_refs().is_empty(),
+            self.plan.remaining_refs().is_empty(),
+        ) {
+            (true, true) => {
+                dispatch.start(|| Ok(()))?;
+                return Ok("mirror already up to date (0 refs updated)".to_owned());
             }
-            let mut command = build_push_command(
-                &self.local_path,
-                self.plan.remote(),
-                self.plan.actual_refs(),
-                self.plan.desired_refs(),
-                batch,
-            );
-            command
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            let child = dispatch.start(|| {
-                command.spawn().map_err(|error| {
-                    TransportError::Failed(redact_secrets(&format!(
-                        "could not run mirror push: {error}"
-                    )))
-                })
-            })?;
-            let (status, _) = dispatch.wait_for_child(child)?;
-            if !status.success() {
-                return Err(TransportError::Failed(format!(
-                    "destination push failed ({status})"
-                )));
+            (false, true) => self.plan.unblock_refs(),
+            (true, false) => self.plan.remaining_refs(),
+            (false, false) => {
+                return Err(failed(
+                    "mirror push plan must be split into single-batch actions before sending",
+                ));
             }
+        };
+        let mut command = build_push_command(
+            &self.local_path,
+            self.plan.remote(),
+            self.plan.actual_refs(),
+            self.plan.desired_refs(),
+            batch,
+        );
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = dispatch.start(|| {
+            command.spawn().map_err(|error| {
+                TransportError::Failed(redact_secrets(&format!(
+                    "could not run mirror push: {error}"
+                )))
+            })
+        })?;
+        let (status, _) = dispatch.wait_for_child(child)?;
+        if !status.success() {
+            return Err(TransportError::Failed(format!(
+                "destination push failed ({status})"
+            )));
         }
         Ok(format!(
             "pushed {} refs to {}",
@@ -217,7 +240,27 @@ fn failed(reason: &str) -> TransportError {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    use forge_git::mirror::{init_bare_mirror, plan_outgoing, sync_outgoing};
+    use forge_store::SqliteStore;
+
     use super::*;
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
     #[test]
     fn parses_desired_digest_from_effect() {
@@ -227,5 +270,127 @@ mod tests {
         assert_eq!(parse_effect_desired_digest(&effect), Some(digest.as_str()));
         assert_eq!(parse_effect_desired_digest("no digest here"), None);
         assert_eq!(parse_effect_desired_digest("refs_sha256=not-hex"), None);
+    }
+
+    #[test]
+    fn send_rejects_unsplit_two_batch_plan_without_pushing() {
+        let root = std::env::temp_dir().join(format!("sup-mirror-unsplit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let local = root.join("local.git");
+        let dest = root.join("dest.git");
+        let work = root.join("work");
+        init_bare_mirror(&local).unwrap();
+        init_bare_mirror(&dest).unwrap();
+        run_git(&root, &["init", "-b", "main", "work"]);
+        run_git(
+            &work,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
+        );
+        run_git(
+            &work,
+            &[
+                "push",
+                local.to_str().unwrap(),
+                "main",
+                "HEAD:refs/heads/topic",
+            ],
+        );
+        let baseline = sync_outgoing(&local, dest.to_str().unwrap(), &Refs::new()).unwrap();
+        let head = baseline.remote_refs["refs/heads/main"].clone();
+        run_git(&local, &["update-ref", "-d", "refs/heads/topic"]);
+        run_git(&local, &["update-ref", "refs/heads/topic/sub", &head]);
+
+        let unsplit = plan_outgoing(&local, dest.to_str().unwrap(), &baseline.remote_refs).unwrap();
+        assert!(!unsplit.unblock_refs().is_empty());
+        assert!(!unsplit.remaining_refs().is_empty());
+
+        let transport = MirrorActionTransport::new(
+            "org/repo",
+            &local,
+            "local:mirror:operator",
+            baseline.remote_refs.clone(),
+            unsplit,
+        );
+        let preview = transport.preview("unsplit-key");
+        let store = SqliteStore::open(root.join("store.db")).unwrap();
+        let generation = store.automation_generation().unwrap();
+        let err = transport
+            .send(&preview, Dispatch::new(&store, generation))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("split into single-batch actions"),
+            "unexpected error: {err}"
+        );
+
+        // Destination must remain untouched.
+        let dest_refs = read_outgoing_remote_refs(&local, dest.to_str().unwrap()).unwrap();
+        assert_eq!(dest_refs, baseline.remote_refs);
+        drop(store);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_effect_applied_confirms_already_landed_replay() {
+        let root = std::env::temp_dir().join(format!("sup-mirror-replay-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let local = root.join("local.git");
+        let dest = root.join("dest.git");
+        let work = root.join("work");
+        init_bare_mirror(&local).unwrap();
+        init_bare_mirror(&dest).unwrap();
+        run_git(&root, &["init", "-b", "main", "work"]);
+        run_git(
+            &work,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
+        );
+        run_git(&work, &["push", local.to_str().unwrap(), "main"]);
+
+        // Capture the pre-push preview before the push lands.
+        let pre_plan = plan_outgoing(&local, dest.to_str().unwrap(), &Refs::new()).unwrap();
+        let pre_transport = MirrorActionTransport::new(
+            "org/repo",
+            &local,
+            "local:mirror:operator",
+            Refs::new(),
+            pre_plan,
+        );
+        let stored_preview = pre_transport.preview("replay-key");
+
+        // Land the push on destination without updating expected refs.
+        run_git(&work, &["push", dest.to_str().unwrap(), "main"]);
+
+        // Live plan now sees 0 updated refs, but read_effect_applied must still confirm the stored preview.
+        let post_plan = plan_outgoing(&local, dest.to_str().unwrap(), &Refs::new()).unwrap();
+        assert!(post_plan.is_noop());
+        let post_transport = MirrorActionTransport::new(
+            "org/repo",
+            &local,
+            "local:mirror:operator",
+            Refs::new(),
+            post_plan,
+        );
+        assert!(post_transport.read_effect_applied(&stored_preview).unwrap());
+
+        let _ = fs::remove_dir_all(root);
     }
 }

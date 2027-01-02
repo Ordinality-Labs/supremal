@@ -665,3 +665,64 @@ fn outgoing_syncs_nested_branch_renames_in_both_directions() {
         assert_eq!(refs(&source), refs(&mirror));
     }
 }
+
+#[test]
+fn outgoing_plan_splits_namespace_conflict_into_two_atomic_batches() {
+    use forge_git::mirror::plan_outgoing;
+
+    let sandbox = Sandbox::new();
+    let (work, source, mirror) = sandbox.repos();
+    let destination = mirror.to_str().unwrap();
+    git(&work, &["commit", "--allow-empty", "-m", "source"]);
+    let commit = git(&work, &["rev-parse", "HEAD"]);
+    git(
+        &work,
+        &[
+            "push",
+            source.to_str().unwrap(),
+            "main",
+            "HEAD:refs/heads/topic",
+        ],
+    );
+    let baseline = sync_outgoing(&source, destination, &Refs::new()).unwrap();
+
+    // No-op plan stays a single batch.
+    let noop_plan = plan_outgoing(&source, destination, &baseline.remote_refs).unwrap();
+    assert!(noop_plan.is_noop());
+    assert_eq!(noop_plan.into_single_batch_plans().len(), 1);
+
+    // Replace refs/heads/topic with refs/heads/topic/child to create a namespace conflict.
+    git(&source, &["update-ref", "-d", "refs/heads/topic"]);
+    git(&source, &["update-ref", "refs/heads/topic/child", &commit]);
+
+    let plan = plan_outgoing(&source, destination, &baseline.remote_refs).unwrap();
+    assert_eq!(plan.unblock_refs(), &["refs/heads/topic".to_owned()]);
+    assert_eq!(
+        plan.remaining_refs(),
+        &["refs/heads/topic/child".to_owned()]
+    );
+
+    let batches = plan.into_single_batch_plans();
+    assert_eq!(batches.len(), 2);
+
+    let batch1 = &batches[0];
+    assert_eq!(batch1.unblock_refs(), &["refs/heads/topic".to_owned()]);
+    assert!(batch1.remaining_refs().is_empty());
+    assert_eq!(batch1.updated_refs(), 1);
+    assert!(batch1.actual_refs().contains_key("refs/heads/topic"));
+    assert!(!batch1.desired_refs().contains_key("refs/heads/topic"));
+    assert_eq!(batch1.desired_refs().get("refs/heads/main"), Some(&commit));
+
+    let batch2 = &batches[1];
+    assert!(batch2.unblock_refs().is_empty());
+    assert_eq!(
+        batch2.remaining_refs(),
+        &["refs/heads/topic/child".to_owned()]
+    );
+    assert_eq!(batch2.updated_refs(), 1);
+    assert_eq!(batch2.actual_refs(), batch1.desired_refs());
+    assert_eq!(
+        batch2.desired_refs().get("refs/heads/topic/child"),
+        Some(&commit)
+    );
+}

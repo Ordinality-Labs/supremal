@@ -3,17 +3,22 @@ use std::process::ExitCode;
 
 use forge_connect::action::{
     ActionConditions, ActionError, ActionPipeline, ActionRequest, MirrorActionTransport,
+    parse_effect_desired_digest,
 };
-use forge_core::action::{ActionActors, ActionClass, ActionDenial, ActionKind, ActionState};
+use forge_core::action::{
+    ActionActors, ActionClass, ActionDenial, ActionKind, ActionPreview, ActionState, ActionTarget,
+};
 use forge_core::mirror::{
-    DEFAULT_RETENTION_SECS, MirrorConfig, MirrorState, PushDecision, RepositoryAuthority,
+    DEFAULT_RETENTION_SECS, MirrorConfig, MirrorState, PushDecision, Refs, RepositoryAuthority,
     mirror_lag,
 };
 use forge_core::packet::redact_secrets;
 use forge_git::mirror as git;
 use forge_server::{claims::now_ms, views};
 use forge_store::mirror::{RepositoryMirror, RetainedCommit, mirror_repository_name};
-use forge_store::{NewAction, NewActionLogEntry, SqliteStore, StorageConfig, StoreError};
+use forge_store::{
+    ActionRecord, NewAction, NewActionLogEntry, SqliteStore, StorageConfig, StoreError,
+};
 use serde_json::{Value, json};
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE};
@@ -359,6 +364,11 @@ fn sync_incoming(
     }
 }
 
+struct OutgoingBatchExecution {
+    action_id: String,
+    updated_refs: usize,
+}
+
 fn sync_outgoing(
     store: &mut SqliteStore,
     mirror: &RepositoryMirror,
@@ -391,6 +401,16 @@ fn sync_outgoing(
         ));
     }
 
+    let (stored_single, stored_unblock, stored_apply) = match options.idempotency_key {
+        Some(key) => (
+            store.get_action_by_idempotency_key(key)?,
+            store.get_action_by_idempotency_key(&format!("{key}:unblock"))?,
+            store.get_action_by_idempotency_key(&format!("{key}:apply"))?,
+        ),
+        None => (None, None, None),
+    };
+    let has_stored = stored_single.is_some() || stored_unblock.is_some() || stored_apply.is_some();
+
     let expected = store.mirror_remote_refs(repo)?;
     let plan = match git::plan_outgoing(path, destination, &expected) {
         Ok(plan) => plan,
@@ -401,22 +421,284 @@ fn sync_outgoing(
             return Ok(Reply::error(EXIT_FAILED, err.reason));
         }
     };
+
+    if !has_stored && plan.is_noop() && plan.conflicts().is_empty() {
+        if expected != *plan.desired_refs() || mirror.state != MirrorState::Active {
+            store.record_mirror_success(
+                repo,
+                time,
+                plan.source_commit_at_ms(),
+                &[],
+                Some(plan.desired_refs()),
+            )?;
+        }
+        return Ok(Reply::ok(
+            format!(
+                "Synced {}: 0 refs updated, 0 retained.",
+                redact_secrets(repo)
+            ),
+            json!({
+                "repo_id": redact_secrets(repo),
+                "updated_refs": 0,
+                "refs_behind": 0,
+                "retained": 0,
+            }),
+        ));
+    }
+
+    let mut total_updated = 0usize;
+    let final_action_id;
+
+    if let Some(ref record) = stored_single {
+        let first_batch = plan
+            .into_single_batch_plans()
+            .into_iter()
+            .next()
+            .expect("single-batch plan list is non-empty");
+        let outcome = match execute_outgoing_batch(
+            store,
+            repo,
+            path,
+            destination,
+            &actors,
+            grant_id.as_deref(),
+            expected,
+            first_batch,
+            options.idempotency_key,
+            options.idempotency_key,
+            Some(record),
+            time,
+        )? {
+            Ok(done) => done,
+            Err(reply) => return Ok(reply),
+        };
+        total_updated = outcome.updated_refs;
+        final_action_id = outcome.action_id;
+    } else if stored_unblock.is_some() || stored_apply.is_some() {
+        let key = options
+            .idempotency_key
+            .expect("child keys require explicit key");
+        let unblock_key = format!("{key}:unblock");
+        let apply_key = format!("{key}:apply");
+        let mut batches = plan.into_single_batch_plans().into_iter();
+        let first = batches.next().expect("plan list is non-empty");
+        if let Some(second) = batches.next() {
+            let batch1 = match execute_outgoing_batch(
+                store,
+                repo,
+                path,
+                destination,
+                &actors,
+                grant_id.as_deref(),
+                expected,
+                first,
+                Some(&unblock_key),
+                options.idempotency_key,
+                stored_unblock.as_ref(),
+                time,
+            )? {
+                Ok(done) => done,
+                Err(reply) => return Ok(reply),
+            };
+            total_updated += batch1.updated_refs;
+            let expected_after_unblock = store.mirror_remote_refs(repo)?;
+            let batch2 = match execute_outgoing_batch(
+                store,
+                repo,
+                path,
+                destination,
+                &actors,
+                grant_id.as_deref(),
+                expected_after_unblock,
+                second,
+                Some(&apply_key),
+                options.idempotency_key,
+                stored_apply.as_ref(),
+                time,
+            )? {
+                Ok(done) => done,
+                Err(reply) => return Ok(reply),
+            };
+            total_updated += batch2.updated_refs;
+            final_action_id = batch2.action_id;
+        } else {
+            let mut current_expected = expected;
+            if let Some(ref unblock_record) = stored_unblock
+                && ActionState::parse(&unblock_record.state) != Some(ActionState::Confirmed)
+            {
+                let read_back_plan = git::OutgoingPlan::for_read_back(
+                    first.remote().to_owned(),
+                    first.actual_refs().clone(),
+                    first.actual_refs().clone(),
+                    first.source_commit_at_ms(),
+                );
+                let batch1 = match execute_outgoing_batch(
+                    store,
+                    repo,
+                    path,
+                    destination,
+                    &actors,
+                    grant_id.as_deref(),
+                    current_expected,
+                    read_back_plan,
+                    Some(&unblock_key),
+                    options.idempotency_key,
+                    Some(unblock_record),
+                    time,
+                )? {
+                    Ok(done) => done,
+                    Err(reply) => return Ok(reply),
+                };
+                total_updated += batch1.updated_refs;
+                current_expected = store.mirror_remote_refs(repo)?;
+            }
+            let batch2 = match execute_outgoing_batch(
+                store,
+                repo,
+                path,
+                destination,
+                &actors,
+                grant_id.as_deref(),
+                current_expected,
+                first,
+                Some(&apply_key),
+                options.idempotency_key,
+                stored_apply.as_ref(),
+                time,
+            )? {
+                Ok(done) => done,
+                Err(reply) => return Ok(reply),
+            };
+            total_updated += batch2.updated_refs;
+            final_action_id = batch2.action_id;
+        }
+    } else {
+        let mut batches = plan.into_single_batch_plans().into_iter();
+        let first = batches.next().expect("plan list is non-empty");
+        if let Some(second) = batches.next() {
+            let unblock_key = options.idempotency_key.map(|k| format!("{k}:unblock"));
+            let apply_key = options.idempotency_key.map(|k| format!("{k}:apply"));
+            let batch1 = match execute_outgoing_batch(
+                store,
+                repo,
+                path,
+                destination,
+                &actors,
+                grant_id.as_deref(),
+                expected,
+                first,
+                unblock_key.as_deref(),
+                options.idempotency_key,
+                None,
+                time,
+            )? {
+                Ok(done) => done,
+                Err(reply) => return Ok(reply),
+            };
+            total_updated += batch1.updated_refs;
+            let expected_after_unblock = store.mirror_remote_refs(repo)?;
+            let batch2 = match execute_outgoing_batch(
+                store,
+                repo,
+                path,
+                destination,
+                &actors,
+                grant_id.as_deref(),
+                expected_after_unblock,
+                second,
+                apply_key.as_deref(),
+                options.idempotency_key,
+                None,
+                time,
+            )? {
+                Ok(done) => done,
+                Err(reply) => return Ok(reply),
+            };
+            total_updated += batch2.updated_refs;
+            final_action_id = batch2.action_id;
+        } else {
+            let outcome = match execute_outgoing_batch(
+                store,
+                repo,
+                path,
+                destination,
+                &actors,
+                grant_id.as_deref(),
+                expected,
+                first,
+                options.idempotency_key,
+                options.idempotency_key,
+                None,
+                time,
+            )? {
+                Ok(done) => done,
+                Err(reply) => return Ok(reply),
+            };
+            total_updated = outcome.updated_refs;
+            final_action_id = outcome.action_id;
+        }
+    }
+
+    Ok(Reply::ok(
+        format!(
+            "Synced {}: {total_updated} refs updated, 0 retained.",
+            redact_secrets(repo)
+        ),
+        json!({
+            "repo_id": redact_secrets(repo),
+            "action_id": final_action_id,
+            "updated_refs": total_updated,
+            "refs_behind": 0,
+            "retained": 0,
+        }),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_outgoing_batch(
+    store: &mut SqliteStore,
+    repo: &str,
+    path: &Path,
+    destination: &str,
+    actors: &ActionActors,
+    grant_id: Option<&str>,
+    expected: Refs,
+    plan: git::OutgoingPlan,
+    explicit_batch_key: Option<&str>,
+    caller_explicit_key: Option<&str>,
+    stored: Option<&ActionRecord>,
+    time: i64,
+) -> Result<Result<OutgoingBatchExecution, Reply>, Box<dyn std::error::Error>> {
     let conflict_detail = plan.conflict_detail();
     let refs_behind = plan.updated_refs();
     let transport = MirrorActionTransport::new(repo, path, &actors.account, expected, plan);
-    let idempotency_key = options.idempotency_key.map_or_else(
-        || transport.default_idempotency_key(actors.requesting_actor(), grant_id.as_deref()),
-        str::to_owned,
-    );
-    let action_id = MirrorActionTransport::action_id_for_key(&idempotency_key);
-    let preview = transport.preview(&idempotency_key);
-    let request = ActionRequest {
-        id: action_id,
-        preview,
-        actors: actors.clone(),
-        grant_id: grant_id.clone(),
-        approval: None,
-    };
+    let desired_digest = transport.desired_digest();
+    let request = stored
+        .and_then(|record| {
+            replay_request_from_record(
+                record,
+                repo,
+                transport.plan().remote(),
+                actors,
+                grant_id,
+                &desired_digest,
+            )
+        })
+        .unwrap_or_else(|| {
+            let idempotency_key = explicit_batch_key.map_or_else(
+                || transport.default_idempotency_key(actors.requesting_actor(), grant_id),
+                str::to_owned,
+            );
+            let action_id = MirrorActionTransport::action_id_for_key(&idempotency_key);
+            let preview = transport.preview(&idempotency_key);
+            ActionRequest {
+                id: action_id,
+                preview,
+                actors: actors.clone(),
+                grant_id: grant_id.map(str::to_owned),
+                approval: None,
+            }
+        });
 
     let execution = ActionPipeline::new(store, &transport).execute(&request, |_| {
         Ok(ActionConditions {
@@ -437,26 +719,16 @@ fn sync_outgoing(
                     &[],
                     Some(&summary.remote_refs),
                 )?;
-                let updated = summary.updated_refs;
-                Ok(Reply::ok(
-                    format!(
-                        "Synced {}: {updated} refs updated, 0 retained.",
-                        redact_secrets(repo)
-                    ),
-                    json!({
-                        "repo_id": redact_secrets(repo),
-                        "action_id": record.id,
-                        "updated_refs": updated,
-                        "refs_behind": 0,
-                        "retained": 0,
-                    }),
-                ))
+                Ok(Ok(OutgoingBatchExecution {
+                    action_id: record.id,
+                    updated_refs: summary.updated_refs,
+                }))
             }
             Some(ActionState::Refused) => {
                 let reason = record
                     .outcome
                     .unwrap_or_else(|| "mirror push refused".to_owned());
-                Ok(Reply::error(EXIT_FAILED, reason))
+                Ok(Err(Reply::error(EXIT_FAILED, reason)))
             }
             Some(ActionState::Superseded) => {
                 let reason = conflict_detail
@@ -466,7 +738,7 @@ fn sync_outgoing(
                 if !store.is_automation_stopped()? {
                     store.record_mirror_stop(repo, time, &reason, Some(refs_behind))?;
                 }
-                Ok(Reply::error(EXIT_FAILED, reason))
+                Ok(Err(Reply::error(EXIT_FAILED, reason)))
             }
             _ => {
                 let reason = record.outcome.unwrap_or_else(|| {
@@ -476,7 +748,7 @@ fn sync_outgoing(
                 if !store.is_automation_stopped()? {
                     store.record_mirror_stop(repo, time, &reason, Some(refs_behind))?;
                 }
-                Ok(Reply::error(EXIT_FAILED, reason))
+                Ok(Err(Reply::error(EXIT_FAILED, reason)))
             }
         },
         Err(ActionError::Store(StoreError::AutomationStopped)) => {
@@ -484,24 +756,78 @@ fn sync_outgoing(
                 store,
                 repo,
                 destination,
-                &actors,
-                grant_id.as_deref(),
-                Some(&idempotency_key),
+                actors,
+                grant_id,
+                caller_explicit_key.or(explicit_batch_key),
                 time,
             )?;
-            Ok(Reply::error(
+            Ok(Err(Reply::error(
                 EXIT_FAILED,
                 ActionDenial::AutomationStopped.reason(),
-            ))
+            )))
         }
         Err(err) => {
             let reason = redact_secrets(&err.to_string());
             if !store.is_automation_stopped()? {
                 store.record_mirror_stop(repo, time, &reason, Some(refs_behind))?;
             }
-            Ok(Reply::error(EXIT_FAILED, reason))
+            Ok(Err(Reply::error(EXIT_FAILED, reason)))
         }
     }
+}
+
+fn replay_request_from_record(
+    stored: &ActionRecord,
+    repo: &str,
+    remote: &str,
+    actors: &ActionActors,
+    grant_id: Option<&str>,
+    expected_desired_digest: &str,
+) -> Option<ActionRequest> {
+    if stored.grant_id.as_deref() != grant_id {
+        return None;
+    }
+    let payload: Value = serde_json::from_str(&stored.payload).ok()?;
+    let expected_subject = format!("mirror:{}", redact_secrets(remote));
+    if payload["kind"].as_str() != Some(ActionKind::PushMirror.as_str())
+        || payload["class"].as_str() != Some(ActionKind::PushMirror.class().as_str())
+        || payload["repository"].as_str() != Some(repo)
+        || payload["subject"].as_str() != Some(expected_subject.as_str())
+        || payload["account"].as_str() != Some(actors.account.as_str())
+        || payload["actor_account"].as_str() != Some(actors.account.as_str())
+        || payload["initiator"].as_str() != Some(actors.initiator.as_str())
+        || payload["agent"].as_str() != actors.agent.as_deref()
+        || payload["executor"].as_str() != Some(actors.executor.as_str())
+        || !payload["approval"].is_null()
+    {
+        return None;
+    }
+    let expected_revision = payload["expected_revision"].as_str()?;
+    let effect = payload["effect"].as_str()?;
+    let cost = payload["cost"].as_str()?;
+    if parse_effect_desired_digest(effect) != Some(expected_desired_digest) {
+        return None;
+    }
+    let request = ActionRequest {
+        id: stored.id.clone(),
+        preview: ActionPreview {
+            account: actors.account.clone(),
+            target: ActionTarget {
+                repository: repo.to_owned(),
+                subject: expected_subject,
+            },
+            expected_revision: expected_revision.to_owned(),
+            effect: effect.to_owned(),
+            cost: cost.to_owned(),
+            action_class: ActionKind::PushMirror.class(),
+            action_kind: ActionKind::PushMirror,
+            idempotency_key: stored.idempotency_key.clone(),
+        },
+        actors: actors.clone(),
+        grant_id: grant_id.map(str::to_owned),
+        approval: None,
+    };
+    request.matches_record(stored).then_some(request)
 }
 
 fn record_stopped_outgoing_sync(
@@ -514,23 +840,26 @@ fn record_stopped_outgoing_sync(
     time: i64,
 ) -> Result<(), StoreError> {
     let redacted_destination = redact_secrets(destination);
-    let idempotency_key = explicit_key.map_or_else(
-        || {
-            let material = format!(
-                "push-mirror-stopped\0{repo}\0{redacted_destination}\0{}\0{}\0{}",
-                actors.account,
-                actors.requesting_actor(),
-                grant_id.unwrap_or("")
-            );
-            format!(
-                "push-mirror-stopped:{}",
-                forge_store::sha256_hex(material.as_bytes())
-            )
-        },
-        str::to_owned,
+    let redacted_explicit_key = explicit_key.map(redact_secrets);
+    let material = format!(
+        "push-mirror-stopped\0{repo}\0{redacted_destination}\0{}\0{}\0{}\0{}",
+        actors.account,
+        actors.requesting_actor(),
+        grant_id.unwrap_or(""),
+        redacted_explicit_key.as_deref().unwrap_or("")
+    );
+    let idempotency_key = format!(
+        "push-mirror-stopped:{}",
+        forge_store::sha256_hex(material.as_bytes())
     );
     let action_id = MirrorActionTransport::action_id_for_key(&idempotency_key);
-    let detail = ActionDenial::AutomationStopped.reason().to_owned();
+    let detail = match redacted_explicit_key.as_deref() {
+        Some(key) => format!(
+            "{} (requested idempotency_key: {key})",
+            ActionDenial::AutomationStopped.reason()
+        ),
+        None => ActionDenial::AutomationStopped.reason().to_owned(),
+    };
     let entry = NewActionLogEntry {
         action_id: action_id.clone(),
         idempotency_key: idempotency_key.clone(),
