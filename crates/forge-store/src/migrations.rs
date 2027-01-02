@@ -9,8 +9,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = MIRROR_SYNC_INTENTS_SCHEMA_VERSION;
 
+pub const MIRROR_SYNC_INTENTS_SCHEMA_VERSION: u32 = 25;
 pub(crate) const CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
@@ -714,6 +715,30 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             tx.commit()
         }
         CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION => migrate_claim_targets(conn),
+        MIRROR_SYNC_INTENTS_SCHEMA_VERSION => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS mirror_pending_outgoing_refs (
+                    repo_id TEXT NOT NULL REFERENCES repository_mirrors(repo_id),
+                    ref_name TEXT NOT NULL,
+                    target_oid TEXT NOT NULL,
+                    PRIMARY KEY (repo_id, ref_name, target_oid)
+                );
+                CREATE TABLE IF NOT EXISTS mirror_pending_retained_commits (
+                    repo_id TEXT NOT NULL REFERENCES repository_mirrors(repo_id),
+                    ref_name TEXT NOT NULL,
+                    old_oid TEXT NOT NULL,
+                    change_kind TEXT NOT NULL,
+                    retention_ref TEXT NOT NULL,
+                    retained_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (repo_id, retention_ref)
+                );
+                INSERT OR IGNORE INTO schema_migrations (version) VALUES (25);
+                PRAGMA user_version = 25;",
+            )?;
+            tx.commit()
+        }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -1358,6 +1383,82 @@ mod tests {
             .unwrap();
         assert_eq!(rows, vec![("inc-42".into(), 2), ("inc-99".into(), 1)]);
         drop(stmt);
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_five_adds_mirror_pending_intent_tables_and_preserves_mirrors() {
+        let db = crate::tests::temp_db("migration-mirror-sync-intents");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO repository_mirrors
+                (repo_id, direction, authority_kind, remote_address, local_path, retention_secs,
+                 state, lag_reason, created_at_ms, updated_at_ms)
+             VALUES
+                ('in-repo', 'incoming', 'remote', 'https://example.invalid/in.git', '/tmp/in.git', 1209600, 'active', NULL, 10, 20),
+                ('out-repo', 'outgoing', 'local', 'https://example.invalid/out.git', '/tmp/out.git', 1209600, 'active', NULL, 10, 20);
+             INSERT INTO mirror_retained_commits
+                (repo_id, ref_name, old_oid, change_kind, retention_ref, retained_at_ms, expires_at_ms)
+             VALUES
+                ('in-repo', 'refs/heads/main', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'force_push', 'refs/supremal/retained/100/0', 10, 100);
+             INSERT INTO mirror_remote_refs (repo_id, ref_name, last_known_oid)
+             VALUES
+                ('out-repo', 'refs/heads/main', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let backup_path = backup_path_for(&db, CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION);
+        assert!(backup_path.exists());
+        let backup = Connection::open(&backup_path).unwrap();
+        assert_eq!(
+            read_user_version(&backup).unwrap(),
+            CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION
+        );
+        drop(backup);
+
+        assert_eq!(store.list_mirrors().unwrap().len(), 2);
+        assert_eq!(
+            store.list_retained_mirror_commits("in-repo").unwrap().len(),
+            1
+        );
+        assert_eq!(
+            store
+                .mirror_remote_refs("out-repo")
+                .unwrap()
+                .get("refs/heads/main")
+                .map(String::as_str),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+
+        store
+            .record_pending_outgoing_refs(
+                "out-repo",
+                &[(
+                    "refs/heads/main".into(),
+                    Some("cccccccccccccccccccccccccccccccccccccccc".into()),
+                )],
+            )
+            .unwrap();
+        assert!(
+            store
+                .pending_outgoing_refs("out-repo")
+                .unwrap()
+                .get("refs/heads/main")
+                .is_some_and(|targets| {
+                    targets.contains(&Some("cccccccccccccccccccccccccccccccccccccccc".into()))
+                })
+        );
         drop(store);
         crate::tests::cleanup(&db);
     }

@@ -1,6 +1,8 @@
 //! Persist direction, sync observations, retention, and outgoing leases.
 
-use forge_core::mirror::{MirrorConfig, MirrorState, Refs, RepositoryAuthority};
+use forge_core::mirror::{
+    MirrorConfig, MirrorState, PendingOutgoingRefs, Refs, RepositoryAuthority,
+};
 use rusqlite::{OptionalExtension, Row, params};
 
 use crate::{SqliteStore, StoreError};
@@ -29,7 +31,7 @@ pub struct RepositoryMirror {
     pub refs_behind: Option<usize>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetainedCommit {
     pub ref_name: String,
     pub old_oid: String,
@@ -137,6 +139,14 @@ impl SqliteStore {
                 insert.execute(params![repo_id, name, oid])?;
             }
         }
+        tx.execute(
+            "DELETE FROM mirror_pending_outgoing_refs WHERE repo_id = ?1",
+            [repo_id],
+        )?;
+        tx.execute(
+            "DELETE FROM mirror_pending_retained_commits WHERE repo_id = ?1",
+            [repo_id],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -170,6 +180,108 @@ impl SqliteStore {
         Ok(statement
             .query_map([repo_id], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<Refs, _>>()?)
+    }
+
+    pub fn record_pending_outgoing_refs(
+        &mut self,
+        repo_id: &str,
+        targets: &[(String, Option<String>)],
+    ) -> Result<(), StoreError> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut insert = tx.prepare(
+                "INSERT OR IGNORE INTO mirror_pending_outgoing_refs (repo_id, ref_name, target_oid)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for (ref_name, target_oid) in targets {
+                insert.execute(params![
+                    repo_id,
+                    ref_name,
+                    target_oid.as_deref().unwrap_or("")
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn pending_outgoing_refs(&self, repo_id: &str) -> Result<PendingOutgoingRefs, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT ref_name, target_oid FROM mirror_pending_outgoing_refs WHERE repo_id = ?1",
+        )?;
+        let mut pending = PendingOutgoingRefs::new();
+        for row in statement.query_map([repo_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (ref_name, target_oid) = row?;
+            let target = if target_oid.is_empty() {
+                None
+            } else {
+                Some(target_oid)
+            };
+            pending.entry(ref_name).or_default().insert(target);
+        }
+        Ok(pending)
+    }
+
+    pub fn record_pending_retained_commits(
+        &mut self,
+        repo_id: &str,
+        retained: &[RetainedCommit],
+    ) -> Result<(), StoreError> {
+        if retained.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO mirror_pending_retained_commits
+                    (repo_id, ref_name, old_oid, change_kind, retention_ref, retained_at_ms, expires_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (repo_id, retention_ref) DO UPDATE SET
+                    ref_name = excluded.ref_name, old_oid = excluded.old_oid, change_kind = excluded.change_kind,
+                    retained_at_ms = excluded.retained_at_ms, expires_at_ms = excluded.expires_at_ms",
+            )?;
+            for commit in retained {
+                insert.execute(params![
+                    repo_id,
+                    commit.ref_name,
+                    commit.old_oid,
+                    commit.change_kind,
+                    commit.retention_ref,
+                    commit.retained_at_ms,
+                    commit.expires_at_ms,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn pending_retained_mirror_commits(
+        &self,
+        repo_id: &str,
+    ) -> Result<Vec<RetainedCommit>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT ref_name, old_oid, change_kind, retention_ref, retained_at_ms, expires_at_ms
+             FROM mirror_pending_retained_commits WHERE repo_id = ?1
+             ORDER BY expires_at_ms, retention_ref",
+        )?;
+        Ok(statement
+            .query_map([repo_id], |row| {
+                Ok(RetainedCommit {
+                    ref_name: row.get(0)?,
+                    old_oid: row.get(1)?,
+                    change_kind: row.get(2)?,
+                    retention_ref: row.get(3)?,
+                    retained_at_ms: row.get(4)?,
+                    expires_at_ms: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn list_retained_mirror_commits(
@@ -371,5 +483,107 @@ mod tests {
             store.get_mirror("a").unwrap().unwrap().state,
             MirrorState::Active
         );
+    }
+
+    #[test]
+    fn persists_pending_intents_across_stops_and_clears_on_success() {
+        let db = crate::tests::temp_db("mirror-pending-intents");
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
+        store
+            .create_mirror(
+                "out",
+                &MirrorConfig::Outgoing {
+                    destination: "remote".into(),
+                },
+                "out.git",
+                10,
+                0,
+            )
+            .unwrap();
+        store
+            .create_mirror(
+                "in",
+                &MirrorConfig::Incoming {
+                    source: "remote".into(),
+                },
+                "in.git",
+                10,
+                0,
+            )
+            .unwrap();
+
+        store
+            .record_pending_outgoing_refs(
+                "out",
+                &[
+                    ("refs/heads/main".into(), Some("commit-b".into())),
+                    ("refs/tags/old".into(), None),
+                ],
+            )
+            .unwrap();
+        store
+            .record_pending_outgoing_refs(
+                "out",
+                &[("refs/heads/main".into(), Some("commit-c".into()))],
+            )
+            .unwrap();
+        store
+            .record_mirror_stop("out", 1, "transient error", Some(1))
+            .unwrap();
+        let pending_out = store.pending_outgoing_refs("out").unwrap();
+        assert_eq!(
+            pending_out.get("refs/heads/main").unwrap().len(),
+            2,
+            "prior pending target must be preserved across retries"
+        );
+        assert!(
+            pending_out
+                .get("refs/heads/main")
+                .unwrap()
+                .contains(&Some("commit-b".into()))
+        );
+        assert!(
+            pending_out
+                .get("refs/heads/main")
+                .unwrap()
+                .contains(&Some("commit-c".into()))
+        );
+        assert!(pending_out.get("refs/tags/old").unwrap().contains(&None));
+
+        let pending_commit = RetainedCommit {
+            ref_name: "refs/heads/main".into(),
+            old_oid: "old-oid".into(),
+            change_kind: "force_push".into(),
+            retention_ref: "refs/supremal/retained/10001/0".into(),
+            retained_at_ms: 1,
+            expires_at_ms: 10_001,
+        };
+        store
+            .record_pending_retained_commits("in", std::slice::from_ref(&pending_commit))
+            .unwrap();
+        store
+            .record_mirror_stop("in", 2, "transient error", Some(1))
+            .unwrap();
+        assert_eq!(
+            store.pending_retained_mirror_commits("in").unwrap(),
+            vec![pending_commit.clone()]
+        );
+
+        let refs = [("refs/heads/main".into(), "commit-c".into())].into();
+        store
+            .record_mirror_success("out", 3, None, &[], Some(&refs))
+            .unwrap();
+        assert!(store.pending_outgoing_refs("out").unwrap().is_empty());
+
+        store
+            .record_mirror_success("in", 4, Some(1), &[pending_commit], None)
+            .unwrap();
+        assert!(
+            store
+                .pending_retained_mirror_commits("in")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.list_retained_mirror_commits("in").unwrap().len(), 1);
     }
 }

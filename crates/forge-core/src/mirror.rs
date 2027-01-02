@@ -76,6 +76,7 @@ pub fn check_push_allowed(config: &MirrorConfig) -> PushDecision<'_> {
 }
 
 pub type Refs = BTreeMap<String, String>;
+pub type PendingOutgoingRefs = BTreeMap<String, BTreeSet<Option<String>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefChangeKind {

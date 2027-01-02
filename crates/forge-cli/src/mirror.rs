@@ -268,10 +268,50 @@ fn sync(
     let path = Path::new(&mirror.local_path);
     let result = match &mirror.config {
         MirrorConfig::Incoming { source } => {
-            git::sync_incoming(path, source, mirror.retention_secs, time)
+            let pending: Vec<git::RetainedCommit> = store
+                .pending_retained_mirror_commits(repo)?
+                .into_iter()
+                .map(|commit| git::RetainedCommit {
+                    ref_name: commit.ref_name,
+                    old_oid: commit.old_oid,
+                    change_kind: commit.change_kind,
+                    retention_ref: commit.retention_ref,
+                    retained_at_ms: commit.retained_at_ms,
+                    expires_at_ms: commit.expires_at_ms,
+                })
+                .collect();
+            git::sync_incoming_with_intent(
+                path,
+                source,
+                mirror.retention_secs,
+                time,
+                &pending,
+                |planned| {
+                    let rows: Vec<RetainedCommit> = planned
+                        .iter()
+                        .map(|commit| RetainedCommit {
+                            ref_name: commit.ref_name.clone(),
+                            old_oid: commit.old_oid.clone(),
+                            change_kind: commit.change_kind.clone(),
+                            retention_ref: commit.retention_ref.clone(),
+                            retained_at_ms: commit.retained_at_ms,
+                            expires_at_ms: commit.expires_at_ms,
+                        })
+                        .collect();
+                    store
+                        .record_pending_retained_commits(repo, &rows)
+                        .map_err(|err| err.to_string())
+                },
+            )
         }
         MirrorConfig::Outgoing { destination } => {
-            git::sync_outgoing(path, destination, &store.mirror_remote_refs(repo)?)
+            let expected = store.mirror_remote_refs(repo)?;
+            let pending = store.pending_outgoing_refs(repo)?;
+            git::sync_outgoing_with_intent(path, destination, &expected, &pending, |planned| {
+                store
+                    .record_pending_outgoing_refs(repo, planned)
+                    .map_err(|err| err.to_string())
+            })
         }
     };
     match result {
@@ -282,7 +322,7 @@ fn sync(
                 .map(|commit| RetainedCommit {
                     ref_name: commit.ref_name,
                     old_oid: commit.old_oid,
-                    change_kind: commit.change_kind.into(),
+                    change_kind: commit.change_kind,
                     retention_ref: commit.retention_ref,
                     retained_at_ms: commit.retained_at_ms,
                     expires_at_ms: commit.expires_at_ms,

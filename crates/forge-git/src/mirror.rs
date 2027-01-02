@@ -3,13 +3,18 @@
 use std::fmt;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
-use std::process::{Output, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use forge_core::mirror::{Refs, differing_refs, incoming_change, outgoing_conflicts};
+use forge_core::mirror::{
+    PendingOutgoingRefs, Refs, differing_refs, incoming_change, outgoing_conflicts,
+};
 use forge_core::packet::redact_secrets;
 
 use crate::{GitError, open_lock_file, safe_git_command};
+
+static HOOK_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const INTERNAL: &str = "refs/supremal";
 const FETCH: &str = "refs/supremal/fetch/";
@@ -62,11 +67,11 @@ impl From<std::io::Error> for MirrorError {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetainedCommit {
     pub ref_name: String,
     pub old_oid: String,
-    pub change_kind: &'static str,
+    pub change_kind: String,
     pub retention_ref: String,
     pub retained_at_ms: i64,
     pub expires_at_ms: i64,
@@ -141,6 +146,94 @@ pub fn protect_incoming(path: &Path, remote: &str) -> Result<(), MirrorError> {
     Ok(())
 }
 
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn fsync_dir(dir: &Path) -> Result<(), std::io::Error> {
+    fs::File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn fsync_dir(_dir: &Path) -> Result<(), std::io::Error> {
+    Ok(())
+}
+
+fn write_hook_atomically(
+    directory: &Path,
+    hook: &Path,
+    contents: &[u8],
+) -> Result<(), MirrorError> {
+    match hook.symlink_metadata() {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            if fs::read(hook)? == contents {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(hook, fs::Permissions::from_mode(0o755))?;
+                }
+                return Ok(());
+            }
+        }
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "pre-receive hook path is not a regular file",
+            )
+            .into());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let (temp_path, mut file) = loop {
+        let seq = HOOK_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = directory.join(format!(".pre-receive.tmp-{}-{seq}", std::process::id()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let mut guard = TempFileGuard::new(temp_path.clone());
+    file.write_all(contents)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o755))?;
+    }
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temp_path, hook)?;
+    guard.disarm();
+    fsync_dir(directory)?;
+    Ok(())
+}
+
 fn install_push_refusal(path: &Path, remote: &str) -> Result<(), MirrorError> {
     let directory = path.join(HOOKS);
     match fs::create_dir(&directory) {
@@ -151,23 +244,7 @@ fn install_push_refusal(path: &Path, remote: &str) -> Result<(), MirrorError> {
         Err(error) => return Err(error.into()),
     }
     let hook = directory.join("pre-receive");
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&hook)
-    {
-        Ok(mut file) => file.write_all(PRE_RECEIVE)?,
-        Err(error)
-            if error.kind() == std::io::ErrorKind::AlreadyExists
-                && hook.symlink_metadata()?.file_type().is_file()
-                && fs::read(&hook)? == PRE_RECEIVE => {}
-        Err(error) => return Err(error.into()),
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
-    }
+    write_hook_atomically(&directory, &hook, PRE_RECEIVE)?;
     checked(
         Some(path),
         &[
@@ -275,10 +352,38 @@ pub fn sync_incoming(
     retention_secs: u64,
     now_ms: i64,
 ) -> Result<SyncSummary, MirrorError> {
+    sync_incoming_with_intent(path, remote, retention_secs, now_ms, &[], |_| Ok(()))
+}
+
+pub fn sync_incoming_with_intent<F>(
+    path: &Path,
+    remote: &str,
+    retention_secs: u64,
+    now_ms: i64,
+    pending_retained: &[RetainedCommit],
+    record_intent: F,
+) -> Result<SyncSummary, MirrorError>
+where
+    F: FnMut(&[RetainedCommit]) -> Result<(), String>,
+{
     let remote = resolve_remote(remote)?;
     ensure_bare(path)?;
     reject_same_repository(path, &remote)?;
     let _lock = lock_mirror(path)?;
+    let promoted = if pending_retained.is_empty() {
+        Vec::new()
+    } else {
+        let existing_retained = local_refs(path, &[RETAINED])?;
+        pending_retained
+            .iter()
+            .filter(|entry| {
+                existing_retained
+                    .get(&entry.retention_ref)
+                    .is_some_and(|oid| oid == &entry.old_oid)
+            })
+            .cloned()
+            .collect()
+    };
     let (mut advertised, head) = remote_refs(path, &remote, &["refs/"], true)?;
     advertised.retain(|name, _| !internal(name));
     let mut before = local_refs(path, &["refs/"])?;
@@ -312,8 +417,28 @@ pub fn sync_incoming(
         .map(|(name, oid)| (format!("refs/{}", &name[FETCH.len()..]), oid.clone()))
         .collect();
     let changes = differing_refs(&before, &after).len();
-    let summary = complete_incoming(path, before, after, staged, retention_secs, now_ms)
-        .map_err(|err| err.behind(changes))?;
+    let mut summary = complete_incoming(
+        path,
+        before,
+        after,
+        staged,
+        retention_secs,
+        now_ms,
+        record_intent,
+    )
+    .map_err(|err| err.behind(changes))?;
+    if !promoted.is_empty() {
+        let mut combined = promoted;
+        for entry in summary.retained {
+            if !combined
+                .iter()
+                .any(|existing| existing.retention_ref == entry.retention_ref)
+            {
+                combined.push(entry);
+            }
+        }
+        summary.retained = combined;
+    }
     if let Some(head) = head.filter(|head| summary.remote_refs.contains_key(head)) {
         checked(Some(path), &["symbolic-ref", "HEAD", &head], false)
             .map_err(|err| err.behind(0))?;
@@ -321,14 +446,18 @@ pub fn sync_incoming(
     Ok(summary)
 }
 
-fn complete_incoming(
+fn complete_incoming<F>(
     path: &Path,
     before: Refs,
     after: Refs,
     staged: Refs,
     retention_secs: u64,
     now_ms: i64,
-) -> Result<SyncSummary, MirrorError> {
+    mut record_intent: F,
+) -> Result<SyncSummary, MirrorError>
+where
+    F: FnMut(&[RetainedCommit]) -> Result<(), String>,
+{
     let changes = differing_refs(&before, &after);
     let expires_at_ms = now_ms
         .saturating_add(i64::try_from(retention_secs.saturating_mul(1_000)).unwrap_or(i64::MAX));
@@ -367,7 +496,7 @@ fn complete_incoming(
             retained.push(RetainedCommit {
                 ref_name: (*name).to_owned(),
                 old_oid: old.to_owned(),
-                change_kind,
+                change_kind: change_kind.to_owned(),
                 retention_ref,
                 retained_at_ms: now_ms,
                 expires_at_ms,
@@ -379,6 +508,9 @@ fn complete_incoming(
         edit_ref(&mut transaction, &name, Some(&oid), None);
     }
     let source_commit_at_ms = latest_commit_time(path, FETCH)?;
+    if !retained.is_empty() {
+        record_intent(&retained).map_err(MirrorError::new)?;
+    }
     // The files ref backend cannot replace a file with a directory in one transaction.
     update_refs(path, &unblock)?;
     update_refs(path, &transaction)?;
@@ -405,6 +537,21 @@ pub fn sync_outgoing(
     remote: &str,
     expected: &Refs,
 ) -> Result<SyncSummary, MirrorError> {
+    sync_outgoing_with_intent(path, remote, expected, &PendingOutgoingRefs::new(), |_| {
+        Ok(())
+    })
+}
+
+pub fn sync_outgoing_with_intent<F>(
+    path: &Path,
+    remote: &str,
+    expected: &Refs,
+    pending: &PendingOutgoingRefs,
+    mut record_intent: F,
+) -> Result<SyncSummary, MirrorError>
+where
+    F: FnMut(&[(String, Option<String>)]) -> Result<(), String>,
+{
     let remote = resolve_remote(remote)?;
     ensure_bare(path)?;
     reject_same_repository(path, &remote)?;
@@ -413,7 +560,10 @@ pub fn sync_outgoing(
     let desired = local_refs(path, &["refs/heads/", "refs/tags/"])?;
     let conflicts: Vec<_> = outgoing_conflicts(expected, &actual)
         .into_iter()
-        .filter(|conflict| conflict.actual != desired.get(conflict.name).map(String::as_str))
+        .filter(|conflict| {
+            conflict.actual != desired.get(conflict.name).map(String::as_str)
+                && !matches_pending_target(pending, conflict.name, conflict.actual)
+        })
         .collect();
     let changes = differing_refs(&actual, &desired);
     if !conflicts.is_empty() {
@@ -435,6 +585,13 @@ pub fn sync_outgoing(
         .behind(changes.len()));
     }
     let source_commit_at_ms = latest_commit_time(path, "refs/")?;
+    if !changes.is_empty() {
+        let planned: Vec<(String, Option<String>)> = changes
+            .iter()
+            .map(|name| ((*name).to_owned(), desired.get(*name).cloned()))
+            .collect();
+        record_intent(&planned).map_err(|err| MirrorError::new(err).behind(changes.len()))?;
+    }
     let (unblock, remaining): (Vec<_>, Vec<_>) = changes
         .iter()
         .copied()
@@ -449,6 +606,12 @@ pub fn sync_outgoing(
         remote_refs: desired,
         source_commit_at_ms,
     })
+}
+
+fn matches_pending_target(pending: &PendingOutgoingRefs, name: &str, actual: Option<&str>) -> bool {
+    pending
+        .get(name)
+        .is_some_and(|targets| targets.iter().any(|target| target.as_deref() == actual))
 }
 
 fn push_refs(
@@ -665,13 +828,25 @@ fn update_refs(path: &Path, edits: &str) -> Result<(), MirrorError> {
     if edits.is_empty() {
         return Ok(());
     }
-    let mut child = safe_git_command(Some(path), &["update-ref", "--stdin"], None, false)
+    let mut child = mirror_git_command(Some(path), &["update-ref", "--stdin"], false)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
-    let written = child.stdin.take().unwrap().write_all(edits.as_bytes());
-    let output = child.wait_with_output()?;
+    let mut stdin = child.stdin.take().unwrap();
+    let (written, output) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            let result = stdin.write_all(edits.as_bytes());
+            drop(stdin);
+            result
+        });
+        let output = child.wait_with_output();
+        let written = writer
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("update-ref stdin writer panicked")));
+        (written, output)
+    });
+    let output = output?;
     if !output.status.success() {
         return Err(command_error("update-ref", &output));
     }
@@ -699,8 +874,164 @@ fn checked(path: Option<&Path>, args: &[&str], network: bool) -> Result<Output, 
     }
 }
 
-fn git(path: Option<&Path>, args: &[&str], network: bool) -> Result<Output, MirrorError> {
-    let mut command = safe_git_command(path, args, None, network);
+fn mirror_git_command(path: Option<&Path>, args: &[&str], network: bool) -> Command {
+    let mut full_args = Vec::with_capacity(args.len() + 4);
+    full_args.extend(["-c", "core.fsync=all", "-c", "core.fsyncMethod=fsync"]);
+    full_args.extend_from_slice(args);
+    let mut command = safe_git_command(path, &full_args, None, network);
     command.env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh");
-    Ok(command.output()?)
+    command
+}
+
+fn git(path: Option<&Path>, args: &[&str], network: bool) -> Result<Output, MirrorError> {
+    Ok(mirror_git_command(path, args, network).output()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sup-mirror-unit-{label}-{}-{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn mirror_git_command_sets_fsync_flags_only_for_mirror_commands() {
+        let mirror_cmd = mirror_git_command(None, &["status"], false);
+        let mirror_args: Vec<String> = mirror_cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let fsync_pos = mirror_args
+            .windows(4)
+            .position(|window| window == ["-c", "core.fsync=all", "-c", "core.fsyncMethod=fsync"])
+            .expect("mirror git command must include -c core.fsync=all -c core.fsyncMethod=fsync");
+        let status_pos = mirror_args
+            .iter()
+            .position(|arg| arg == "status")
+            .expect("subcommand must be present");
+        assert!(fsync_pos < status_pos);
+
+        let generic_cmd = safe_git_command(None, &["status"], None, false);
+        let generic_args: Vec<String> = generic_cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !generic_args.iter().any(|arg| arg.starts_with("core.fsync")),
+            "safe_git_command must not globally force core.fsync"
+        );
+    }
+
+    #[test]
+    fn write_hook_atomically_replaces_partial_file_and_leaves_no_temp_files() {
+        let dir = temp_dir("atomic-hook");
+        let hooks = dir.join(HOOKS);
+        fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-receive");
+
+        // Simulate a partial pre-receive left behind by a prior interrupted write.
+        fs::write(&hook, b"#!/bin/sh\npartial").unwrap();
+        write_hook_atomically(&hooks, &hook, PRE_RECEIVE).unwrap();
+        assert_eq!(fs::read(&hook).unwrap(), PRE_RECEIVE);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&hook).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+
+        // No leftover temp files in hooks directory.
+        let entries: Vec<String> = fs::read_dir(&hooks)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["pre-receive"]);
+
+        // Rejects non-regular file at pre-receive path and leaves no temp files.
+        fs::remove_file(&hook).unwrap();
+        fs::create_dir(&hook).unwrap();
+        assert!(write_hook_atomically(&hooks, &hook, PRE_RECEIVE).is_err());
+        let entries: Vec<String> = fs::read_dir(&hooks)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["pre-receive"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_refs_handles_large_batch_and_stderr_without_deadlocking() {
+        let dir = temp_dir("large-update-refs");
+        let repo = dir.join("bare.git");
+        init_bare_mirror(&repo).unwrap();
+
+        // Create a valid commit object in the bare repository.
+        let tree_out = Command::new("git")
+            .current_dir(&repo)
+            .args(["mktree"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(tree_out.status.success());
+        let tree = String::from_utf8(tree_out.stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+        let commit_out = Command::new("git")
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .args(["commit-tree", &tree, "-m", "root"])
+            .output()
+            .unwrap();
+        assert!(commit_out.status.success());
+        let commit = String::from_utf8(commit_out.stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        // Build >90 KB of ref edits (exceeding standard 64 KB pipe buffer) while keeping
+        // fsync count bounded for CI nextest timeouts.
+        let mut edits = String::new();
+        for index in 0..800 {
+            edit_ref(
+                &mut edits,
+                &format!("refs/heads/batch-pipe-buffer-test-branch-{index:04}"),
+                None,
+                Some(&commit),
+            );
+        }
+        assert!(edits.len() > 80_000);
+        update_refs(&repo, &edits).unwrap();
+        assert_eq!(local_refs(&repo, &["refs/heads/"]).unwrap().len(), 800);
+
+        // Also verify a failing large batch (>200 KB) that produces stderr diagnostics returns an error without deadlocking.
+        let mut bad_edits = String::new();
+        for index in 0..2_500 {
+            edit_ref(
+                &mut bad_edits,
+                &format!("refs/heads/bad-pipe-buffer-test-branch-{index:04}"),
+                Some("0000000000000000000000000000000000000001"),
+                Some(&commit),
+            );
+        }
+        assert!(bad_edits.len() > 200_000);
+        let error = update_refs(&repo, &bad_edits).unwrap_err();
+        assert!(error.reason.contains("git update-ref failed"), "{error}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

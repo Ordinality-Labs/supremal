@@ -5,10 +5,13 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use forge_core::mirror::{DEFAULT_RETENTION_SECS, MirrorConfig, PushDecision, Refs};
+use forge_core::mirror::{
+    DEFAULT_RETENTION_SECS, MirrorConfig, PendingOutgoingRefs, PushDecision, Refs,
+};
 use forge_git::mirror::{
-    check_incoming_push, init_bare_mirror, protect_incoming, prune_expired_retained, sync_incoming,
-    sync_outgoing,
+    RetainedCommit, check_incoming_push, init_bare_mirror, protect_incoming,
+    prune_expired_retained, sync_incoming, sync_incoming_with_intent, sync_outgoing,
+    sync_outgoing_with_intent,
 };
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -664,4 +667,134 @@ fn outgoing_syncs_nested_branch_renames_in_both_directions() {
         assert_eq!(baseline.updated_refs, 2);
         assert_eq!(refs(&source), refs(&mirror));
     }
+}
+
+#[test]
+fn outgoing_pending_intent_recovers_after_crash_and_still_rejects_external_push() {
+    let sandbox = Sandbox::new();
+    let (work, source, mirror) = sandbox.repos();
+    let destination = mirror.to_str().unwrap();
+
+    git(&work, &["commit", "--allow-empty", "-m", "A"]);
+    git(&work, &["push", source.to_str().unwrap(), "main"]);
+    let baseline = sync_outgoing(&source, destination, &Refs::new()).unwrap();
+
+    // Advance locally to B, record pending intent, push B, and simulate crash before updating expected.
+    git(&work, &["commit", "--allow-empty", "-m", "B"]);
+    let commit_b = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["push", source.to_str().unwrap(), "main"]);
+    let mut pending = PendingOutgoingRefs::new();
+    let initial_pending = PendingOutgoingRefs::new();
+    sync_outgoing_with_intent(
+        &source,
+        destination,
+        &baseline.remote_refs,
+        &initial_pending,
+        |planned| {
+            for (name, target) in planned {
+                pending
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(target.clone());
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(
+        pending
+            .get("refs/heads/main")
+            .is_some_and(|targets| targets.contains(&Some(commit_b.clone())))
+    );
+
+    // Advance locally to C; without pending intent, stale baseline would falsely report divergence.
+    git(&work, &["commit", "--allow-empty", "-m", "C"]);
+    let commit_c = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["push", source.to_str().unwrap(), "main"]);
+    let false_divergence = sync_outgoing(&source, destination, &baseline.remote_refs).unwrap_err();
+    assert!(false_divergence.reason.contains("destination diverged"));
+
+    // With pending intent, retry succeeds and advances remote to C.
+    let recovered = sync_outgoing_with_intent(
+        &source,
+        destination,
+        &baseline.remote_refs,
+        &pending,
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(recovered.updated_refs, 1);
+    assert_eq!(git(&mirror, &["rev-parse", "refs/heads/main"]), commit_c);
+
+    // External push to an unrecorded commit X still stops with divergence error even if pending has B.
+    git(&work, &["commit", "--allow-empty", "-m", "external-X"]);
+    git(&work, &["push", destination, "main"]);
+    let error = sync_outgoing_with_intent(
+        &source,
+        destination,
+        &recovered.remote_refs,
+        &pending,
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(error.reason.contains("destination diverged"), "{error}");
+}
+
+#[test]
+fn incoming_pending_retention_reconciles_present_refs_and_discards_unapplied() {
+    let sandbox = Sandbox::new();
+    let (work, source, mirror) = sandbox.repos();
+    let address = source.to_str().unwrap();
+
+    git(&work, &["commit", "--allow-empty", "-m", "base"]);
+    let base = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["commit", "--allow-empty", "-m", "old"]);
+    let old = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["push", address, "main"]);
+    sync_incoming(&mirror, address, DEFAULT_RETENTION_SECS, 1).unwrap();
+
+    // Force-push main on source.
+    git(&work, &["reset", "--hard", &base]);
+    git(&work, &["commit", "--allow-empty", "-m", "new"]);
+    git(&work, &["push", "--force", address, "main"]);
+
+    // Run sync capturing pending retention intent, then simulate crash before SQLite commit.
+    let mut pending: Vec<RetainedCommit> = Vec::new();
+    let first = sync_incoming_with_intent(
+        &mirror,
+        address,
+        DEFAULT_RETENTION_SECS,
+        1_000,
+        &[],
+        |planned| {
+            pending.extend_from_slice(planned);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(first.retained.len(), 1);
+    assert_eq!(pending.len(), 1);
+
+    // Add an unapplied pending entry whose retention ref does not exist in Git.
+    pending.push(RetainedCommit {
+        ref_name: "refs/heads/never-applied".into(),
+        old_oid: old.clone(),
+        change_kind: "deleted_branch".into(),
+        retention_ref: "refs/supremal/retained/9999/0".into(),
+        retained_at_ms: 500,
+        expires_at_ms: 9_999,
+    });
+
+    // Retry reconciles the applied entry and discards the unapplied one.
+    let retry = sync_incoming_with_intent(
+        &mirror,
+        address,
+        DEFAULT_RETENTION_SECS,
+        2_000,
+        &pending,
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(retry.updated_refs, 0);
+    assert_eq!(retry.retained, first.retained);
 }
