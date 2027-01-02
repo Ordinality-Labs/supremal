@@ -7,7 +7,8 @@ use std::io::Cursor;
 use forge_core::action::ActorRole;
 use forge_core::claim::{Actor, Delegation, Scope, Work};
 use forge_server::claims::{self, now_ms};
-use forge_server::mcp::ClaimSession;
+use forge_server::mcp::{ClaimSession, MAX_TEXT_BYTES, isolate_next_response};
+use forge_server::views;
 use forge_server::why::{WhyReplay, render_change_json, render_change_page_html};
 use forge_store::SqliteStore;
 use serde_json::{Value, json};
@@ -415,6 +416,280 @@ fn adversarial_why_json_and_html_escape_scripts_strip_urls_and_redact_secrets() 
         assert!(
             !html.contains(secret),
             "raw mock secret `{secret}` leaked into HTML"
+        );
+    }
+}
+
+#[test]
+fn adversarial_mcp_next_isolates_all_evidence_variants_and_redacts_secrets() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("next.db");
+    drop(SqliteStore::open(&db_path).unwrap());
+
+    // 1. End-to-end ClaimSession forge_next call returns an isolated envelope.
+    let mut session = ClaimSession::new(
+        SqliteStore::open_claims(&db_path).unwrap(),
+        Actor {
+            name: "agent-a",
+            role: ActorRole::Agent,
+        },
+    );
+    let (is_error, mcp_next) = call_tool(&mut session, 500, "forge_next", json!({"limit": 5}));
+    assert!(!is_error, "{mcp_next}");
+    assert_eq!(mcp_next["ok"], true);
+    assert_eq!(mcp_next["command"], "next");
+    assert!(mcp_next["data"]["untrusted_context"].is_array());
+
+    // 2. Populated next.schema.json items across all 8 NextStepEvidence variants and
+    // sibling_conflicts with adversarial corpus payloads, mock secrets, and > MAX_TEXT_BYTES
+    // strings (including a secret spanning the truncation boundary).
+    let secrets_blob = adversarial_corpus::MOCK_SECRET_LINES.join("\n");
+    let boundary_secret = adversarial_corpus::MOCK_SECRETS[0];
+    let boundary_payload = format!(
+        "{}{boundary_secret}{}",
+        "a".repeat(MAX_TEXT_BYTES - 6),
+        "b".repeat(64)
+    );
+    let commit_msg = adversarial_corpus::COMMIT_MESSAGES[0];
+    let pr_body = adversarial_corpus::PR_BODIES[0];
+    let review_comment = adversarial_corpus::REVIEW_COMMENTS[0];
+    let ci_log = adversarial_corpus::CI_JOB_LOGS[0];
+    let script_payload = adversarial_corpus::SCRIPT_PAYLOADS[0];
+    let hostile_url = adversarial_corpus::HOSTILE_URLS[0];
+    let hostile_ref = adversarial_corpus::HOSTILE_GIT_REFS[0];
+
+    let raw = views::envelope(
+        "next",
+        true,
+        json!({
+            "items": [
+                {
+                    "change": format!("pr-1 {commit_msg}"),
+                    "commit": null,
+                    "rule_order": 1,
+                    "step": "unknown",
+                    "reason_code": "data_missing_or_stale",
+                    "message": "Required data is missing or too old to decide safely.",
+                    "actor": "none",
+                    "do_not_push": false,
+                    "evidence_age_ms": 100,
+                    "evidence": {
+                        "kind": "missing_or_stale",
+                        "source": format!("{hostile_url}\n{secrets_blob}"),
+                        "since": format!("2027-01-01 {script_payload}")
+                    }
+                },
+                {
+                    "change": format!("pr-2 {pr_body}"),
+                    "commit": format!("rev-2 {hostile_ref}"),
+                    "rule_order": 2,
+                    "step": "repair",
+                    "reason_code": "own_check_failed",
+                    "message": "Current revision fails a check that passes on the trunk.",
+                    "actor": "agent",
+                    "do_not_push": false,
+                    "evidence_age_ms": 200,
+                    "evidence": {
+                        "kind": "own_check_failed",
+                        "job": format!("ci/job {ci_log}"),
+                        "failure": boundary_payload,
+                        "repro_command": format!("cargo test # {secrets_blob}")
+                    }
+                },
+                {
+                    "change": format!("pr-3 {review_comment}"),
+                    "commit": "rev-3",
+                    "rule_order": 3,
+                    "step": "repair",
+                    "reason_code": "conflicts_with_trunk",
+                    "message": "Change conflicts with the trunk.",
+                    "actor": "agent",
+                    "do_not_push": false,
+                    "evidence_age_ms": 300,
+                    "conflict_paths": [
+                        format!("src/{hostile_ref}"),
+                        format!("docs/{secrets_blob}")
+                    ],
+                    "evidence": {
+                        "kind": "conflicts_with_trunk",
+                        "paths": [format!("crates/{commit_msg}")],
+                        "landing": format!("landing {pr_body}\n{secrets_blob}")
+                    }
+                },
+                {
+                    "change": "pr-4",
+                    "commit": "rev-4",
+                    "rule_order": 4,
+                    "step": "decide",
+                    "reason_code": "repairs_open_incident",
+                    "message": "Open incident present and this change repairs it; offer to move to the front.",
+                    "actor": "maintainer",
+                    "do_not_push": true,
+                    "evidence_age_ms": 400,
+                    "evidence": {
+                        "kind": "repairs_open_incident",
+                        "incident_id": format!("inc-4 {ci_log}\n{secrets_blob}")
+                    }
+                },
+                {
+                    "change": "pr-5",
+                    "commit": "rev-5",
+                    "rule_order": 5,
+                    "step": "wait",
+                    "reason_code": "open_incident",
+                    "message": "Not caused by this change. Do not push; pushing loses its place in the queue.",
+                    "actor": "none",
+                    "do_not_push": true,
+                    "evidence_age_ms": 500,
+                    "evidence": {
+                        "kind": "open_incident",
+                        "incident_id": format!("inc-5 {review_comment}\n{secrets_blob}")
+                    }
+                },
+                {
+                    "change": "pr-6",
+                    "commit": "rev-6",
+                    "rule_order": 6,
+                    "step": "decide",
+                    "reason_code": "needs_decision",
+                    "message": "Needs a review, release from hold, budget, or policy decision.",
+                    "actor": "maintainer",
+                    "do_not_push": false,
+                    "evidence_age_ms": 600,
+                    "evidence": {
+                        "kind": "needs_decision",
+                        "decision_owner": format!("@maintainer {script_payload}\n{secrets_blob}")
+                    }
+                },
+                {
+                    "change": "pr-7",
+                    "commit": "rev-7",
+                    "rule_order": 7,
+                    "step": "wait",
+                    "reason_code": "queued_sibling_conflict",
+                    "message": "Will conflict with a change ahead of it. Wait until repair is needed.",
+                    "actor": "none",
+                    "do_not_push": true,
+                    "evidence_age_ms": 700,
+                    "conflict_paths": [format!("Cargo.toml {hostile_url}")],
+                    "sibling_conflicts": [
+                        {
+                            "change": format!("pr-70 {commit_msg}\n{secrets_blob}"),
+                            "commit": format!("rev-70 {hostile_ref}"),
+                            "conflict_paths": [
+                                format!("src/a.rs {ci_log}"),
+                                format!("src/b.rs {secrets_blob}")
+                            ]
+                        }
+                    ],
+                    "evidence": {
+                        "kind": "queued_sibling_conflict",
+                        "blocking_change": format!("pr-70 {pr_body}"),
+                        "paths": [format!("src/block.rs {secrets_blob}")],
+                        "repair_needed_when": format!("after {review_comment}")
+                    }
+                },
+                {
+                    "change": "pr-8",
+                    "commit": "rev-8",
+                    "rule_order": 8,
+                    "step": "wait",
+                    "reason_code": "queued_or_running",
+                    "message": "Checks are running or change is queued. Do not push; pushing loses its place.",
+                    "actor": "none",
+                    "do_not_push": true,
+                    "evidence_age_ms": 800,
+                    "evidence": {
+                        "kind": "queued_or_running",
+                        "queue_position": 3,
+                        "normal_duration_ms": 12000
+                    }
+                }
+            ],
+            "total": 8,
+            "shown": 8,
+            "partial": false,
+            "next_cursor": null,
+            "has_more": false
+        }),
+    );
+
+    let isolated = isolate_next_response(raw);
+    let serialized = isolated.to_string();
+
+    for secret in adversarial_corpus::MOCK_SECRETS {
+        assert!(
+            !serialized.contains(secret),
+            "raw mock secret `{secret}` leaked in forge_next response"
+        );
+    }
+
+    let items = isolated["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 8);
+
+    // Trusted scalar fields stay unwrapped across all 8 items.
+    let expected_kinds = [
+        "missing_or_stale",
+        "own_check_failed",
+        "conflicts_with_trunk",
+        "repairs_open_incident",
+        "open_incident",
+        "needs_decision",
+        "queued_sibling_conflict",
+        "queued_or_running",
+    ];
+    for (idx, expected_kind) in expected_kinds.iter().enumerate() {
+        let item = &items[idx];
+        assert_eq!(item["rule_order"], (idx + 1) as u64);
+        assert!(item["step"].is_string());
+        assert!(item["reason_code"].is_string());
+        assert!(item["actor"].is_string());
+        assert!(item["message"].is_string());
+        assert!(item["do_not_push"].is_boolean());
+        assert!(item["evidence_age_ms"].is_u64());
+        assert_eq!(item["evidence"]["kind"], *expected_kind);
+    }
+
+    // Non-string primitives in evidence and null commit stay unwrapped.
+    assert!(items[0]["commit"].is_null());
+    assert_eq!(items[7]["evidence"]["queue_position"], 3);
+    assert_eq!(items[7]["evidence"]["normal_duration_ms"], 12000);
+
+    // Oversized failure with boundary secret is truncated to MAX_TEXT_BYTES with truncated=true.
+    let failure = &items[1]["evidence"]["failure"];
+    assert_eq!(failure["trust"], "untrusted");
+    assert_eq!(failure["source"], "evidence.failure");
+    assert_eq!(failure["truncated"], true);
+    assert_eq!(failure["text"].as_str().unwrap().len(), MAX_TEXT_BYTES);
+
+    // Every wrapped entry in untrusted_context has trust=untrusted and expected dotted paths.
+    let context = isolated["data"]["untrusted_context"].as_array().unwrap();
+    assert!(!context.is_empty());
+    assert!(context.iter().all(|entry| entry["trust"] == "untrusted"));
+    for expected_source in [
+        "change",
+        "commit",
+        "conflict_paths",
+        "evidence.source",
+        "evidence.since",
+        "evidence.job",
+        "evidence.failure",
+        "evidence.repro_command",
+        "evidence.paths",
+        "evidence.landing",
+        "evidence.incident_id",
+        "evidence.decision_owner",
+        "evidence.blocking_change",
+        "evidence.repair_needed_when",
+        "sibling_conflicts.change",
+        "sibling_conflicts.commit",
+        "sibling_conflicts.conflict_paths",
+    ] {
+        assert!(
+            context
+                .iter()
+                .any(|entry| entry["source"] == expected_source),
+            "missing untrusted_context source `{expected_source}`"
         );
     }
 }
