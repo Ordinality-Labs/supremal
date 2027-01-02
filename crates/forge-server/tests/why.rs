@@ -338,3 +338,63 @@ fn open_ratchet_broken_incident_is_flagged_even_without_pr_opened() {
     assert_eq!(landed.reason_code, "landed");
     assert!(!landed.do_not_push);
 }
+
+#[test]
+fn open_incident_repair_candidate_surfaces_rule_4_across_outputs() {
+    let events = r#"
+{"kind":"pr_opened","number":42,"timestamp_ms":1000,"sequence":0}
+{"kind":"revision","number":42,"timestamp_ms":1000,"sequence":1,"oid":"old","index":0}
+{"kind":"revision","number":42,"timestamp_ms":2000,"sequence":2,"oid":"head","index":1}
+{"kind":"main","timestamp_ms":3000,"sequence":3,"ratchet_broken":true,"incident_id":"inc-2026-042","ratchet_files":["broken.rs"]}
+{"kind":"pr_action","number":42,"index":1,"timestamp_ms":4000,"sequence":4,"repairs_open_incident":true,"detail":"Matches open incident repair"}
+"#;
+    let change = WhyReplay::read(Cursor::new(events)).unwrap().explain("#42");
+    assert_eq!(change.step, NextStep::Decide);
+    assert_eq!(change.reason_code, "repairs_open_incident");
+    assert!(change.do_not_push);
+    assert!(change.summary.contains("ask a maintainer to decide"));
+
+    let json: Value = serde_json::from_str(&render_change_json(&change)).unwrap();
+    assert_eq!(json["data"]["step"], "decide");
+    assert_eq!(json["data"]["reason_code"], "repairs_open_incident");
+    assert_eq!(json["data"]["do_not_push"], true);
+    assert!(
+        json["data"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("this change repairs it")
+    );
+
+    let text = render_change_text(&change);
+    assert!(text.contains("this change repairs it"));
+    assert!(text.contains("ask a maintainer to decide"));
+
+    let html = render_change_page_html(&change);
+    assert!(html.contains("this change repairs it"));
+    assert!(html.contains("ask a maintainer to decide"));
+
+    let replaced_only = r#"
+{"kind":"pr_opened","number":42,"timestamp_ms":1000,"sequence":0}
+{"kind":"revision","number":42,"timestamp_ms":1000,"sequence":1,"oid":"old","index":0}
+{"kind":"revision","number":42,"timestamp_ms":2000,"sequence":2,"oid":"head","index":1}
+{"kind":"main","timestamp_ms":3000,"sequence":3,"ratchet_broken":true,"incident_id":"inc-2026-042","ratchet_files":["broken.rs"]}
+{"kind":"pr_action","number":42,"index":0,"timestamp_ms":4000,"sequence":4,"repairs_open_incident":true,"detail":"Old revision repair"}
+{"kind":"pr_action","number":42,"timestamp_ms":4500,"sequence":5,"repairs_open_incident":true,"detail":"Unproven revision repair"}
+"#;
+    let fallback = WhyReplay::read(Cursor::new(replaced_only))
+        .unwrap()
+        .explain("#42");
+    assert_eq!(fallback.step, NextStep::Wait);
+    assert_eq!(fallback.reason_code, "open_incident");
+    assert!(fallback.do_not_push);
+
+    let revoked = format!(
+        "{events}{{\"kind\":\"pr_action\",\"number\":42,\"head\":\"head\",\"timestamp_ms\":5000,\"sequence\":5,\"repairs_open_incident\":false,\"detail\":\"Repair revoked\"}}\n"
+    );
+    let revoked_change = WhyReplay::read(Cursor::new(revoked))
+        .unwrap()
+        .explain("#42");
+    assert_eq!(revoked_change.step, NextStep::Wait);
+    assert_eq!(revoked_change.reason_code, "open_incident");
+    assert!(revoked_change.do_not_push);
+}
