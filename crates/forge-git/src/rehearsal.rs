@@ -22,8 +22,8 @@ use crate::config::{
 };
 use crate::sandbox::{SandboxConfig, run_check_in_sandbox};
 use crate::{
-    GitError, ManagedMirror, NEXT_TEMP_ID, ScratchGuard, remove_dir_force, run_git,
-    safe_git_command, validate_safe_rev,
+    GitError, ManagedMirror, NEXT_TEMP_ID, ScratchGuard, is_unrelated_histories, remove_dir_force,
+    run_git, safe_git_command, validate_safe_rev,
 };
 
 /// A queued change head to include in next-batch rehearsal.
@@ -189,6 +189,7 @@ impl ManagedMirror {
                     &self.mirror_dir,
                     &scratch_objects,
                     &mirror_objects,
+                    &trunk_oid,
                     base_commit,
                     &member.revision,
                 ) {
@@ -340,10 +341,11 @@ fn trial_merge_and_commit_in_scratch(
     mirror_dir: &Path,
     scratch_objects: &Path,
     mirror_objects: &Path,
+    attribute_source: &str,
     base: &str,
     head: &str,
 ) -> Result<CandidateMergeOutcome, GitError> {
-    let out = run_git(
+    let mut merge_cmd = safe_git_command(
         Some(mirror_dir),
         &[
             "merge-tree",
@@ -356,7 +358,9 @@ fn trial_merge_and_commit_in_scratch(
         ],
         Some((scratch_objects, mirror_objects)),
         false,
-    )?;
+    );
+    merge_cmd.env("GIT_ATTR_SOURCE", attribute_source);
+    let out = merge_cmd.output()?;
 
     let code = out.status.code().unwrap_or(-1);
     match code {
@@ -418,6 +422,21 @@ fn trial_merge_and_commit_in_scratch(
                 .map(|path| String::from_utf8_lossy(path).into_owned())
                 .collect();
             Ok(CandidateMergeOutcome::Conflict { paths })
+        }
+        128 => {
+            if is_unrelated_histories(
+                mirror_dir,
+                Some((scratch_objects, mirror_objects)),
+                base,
+                head,
+            )? {
+                Ok(CandidateMergeOutcome::Conflict { paths: Vec::new() })
+            } else {
+                Err(GitError::CommandFailed {
+                    args: vec!["merge-tree".to_owned(), base.to_owned(), head.to_owned()],
+                    stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                })
+            }
         }
         _ => Err(GitError::CommandFailed {
             args: vec!["merge-tree".to_owned(), base.to_owned(), head.to_owned()],

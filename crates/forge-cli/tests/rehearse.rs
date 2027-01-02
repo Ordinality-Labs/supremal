@@ -626,16 +626,24 @@ fn discovery_skips_unrelated_local_branches() {
     assert_eq!(data["coverage"]["heads_total"], 1);
     assert_eq!(data["trunk"][0]["right"], "open");
     let data = json(
-        &repo.run("rehearse", &["--head", "orphan", "--json"], 1),
+        &repo.run(
+            "rehearse",
+            &["--head", "orphan", "--head", "open", "--json"],
+            0,
+        ),
         "rehearse",
-        false,
+        true,
     );
-    assert!(
-        data["error"]
-            .as_str()
-            .unwrap()
-            .contains("unrelated histories")
-    );
+    assert_eq!(data["status"], "conflicts");
+    assert_eq!(data["coverage"]["complete"], true);
+    assert_eq!(data["coverage"]["heads_total"], 2);
+    assert_eq!(data["coverage"]["heads_checked"], 2);
+    assert_eq!(data["trunk"][0]["right"], "orphan");
+    assert_eq!(data["trunk"][0]["clean"], false);
+    assert!(data["trunk"][0]["tree_oid"].is_null());
+    assert_eq!(data["trunk"][0]["conflict_paths"], serde_json::json!([]));
+    assert_eq!(data["trunk"][1]["right"], "open");
+    assert_eq!(data["trunk"][1]["clean"], true);
 }
 
 #[test]

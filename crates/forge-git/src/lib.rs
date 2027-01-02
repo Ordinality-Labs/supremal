@@ -351,7 +351,7 @@ impl ManagedMirror {
         };
 
         let objects_dir = self.mirror_dir.join("objects");
-        let out = run_git(
+        let mut merge_cmd = safe_git_command(
             Some(&self.mirror_dir),
             &[
                 "merge-tree",
@@ -364,7 +364,9 @@ impl ManagedMirror {
             ],
             Some((&scratch, &objects_dir)),
             false,
-        )?;
+        );
+        merge_cmd.env("GIT_ATTR_SOURCE", base);
+        let out = merge_cmd.output()?;
 
         match out.status.code() {
             Some(code @ (0 | 1)) => {
@@ -382,6 +384,25 @@ impl ManagedMirror {
                     tree_oid,
                     conflict_paths,
                 })
+            }
+            Some(128) => {
+                if is_unrelated_histories(
+                    &self.mirror_dir,
+                    Some((&scratch, &objects_dir)),
+                    base,
+                    head,
+                )? {
+                    Ok(TrialMergeResult {
+                        clean: false,
+                        tree_oid: None,
+                        conflict_paths: Vec::new(),
+                    })
+                } else {
+                    Err(GitError::CommandFailed {
+                        args: vec!["merge-tree".to_owned(), base.to_owned(), head.to_owned()],
+                        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                    })
+                }
             }
             _ => Err(GitError::CommandFailed {
                 args: vec!["merge-tree".to_owned(), base.to_owned(), head.to_owned()],
@@ -720,6 +741,8 @@ pub fn safe_git_command_with_auth(
 
     cmd.env("GIT_CONFIG_NOSYSTEM", "1");
     cmd.env("GIT_CONFIG_GLOBAL", null_device());
+    cmd.env("GIT_ATTR_NOSYSTEM", "1");
+    cmd.env_remove("GIT_ATTR_SOURCE");
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.env_remove("GIT_DIR");
     cmd.env_remove("GIT_WORK_TREE");
@@ -761,6 +784,21 @@ pub(crate) fn run_git(
     safe_git_command(cwd, args, scratch_objects, allow_credentials)
         .output()
         .map_err(GitError::from)
+}
+
+pub(crate) fn is_unrelated_histories(
+    cwd: &Path,
+    scratch_objects: Option<(&Path, &Path)>,
+    base: &str,
+    head: &str,
+) -> Result<bool, GitError> {
+    let out = run_git(
+        Some(cwd),
+        &["merge-base", base, head],
+        scratch_objects,
+        false,
+    )?;
+    Ok(out.status.code() == Some(1))
 }
 
 fn validate_safe_name(field: &str, value: &str) -> Result<(), GitError> {
