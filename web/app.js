@@ -338,13 +338,23 @@ function renderReviews(root, diff) {
   }
 
   const files = list(diff.files).filter(file => typeof file?.path === "string");
-  const visibleAnchors = new Map();
-  for (const file of files) {
-    const keys = anchorKeys(file);
-    if (!keys.size) continue;
-    const existing = visibleAnchors.get(file.path);
-    if (existing) for (const key of keys) existing.add(key);
-    else visibleAnchors.set(file.path, keys);
+  let filesByPath;
+  let visibleAnchors;
+  function anchorsFor(path) {
+    visibleAnchors ??= new Map();
+    if (visibleAnchors.has(path)) return visibleAnchors.get(path);
+    if (!filesByPath) {
+      filesByPath = new Map();
+      for (const file of files) {
+        const entries = filesByPath.get(file.path);
+        if (entries) entries.push(file);
+        else filesByPath.set(file.path, [file]);
+      }
+    }
+    const keys = new Set();
+    for (const file of filesByPath.get(path) ?? []) anchorKeys(file, keys);
+    visibleAnchors.set(path, keys);
+    return keys;
   }
   const comments = new Map();
   let unshown;
@@ -361,7 +371,7 @@ function renderReviews(root, diff) {
     } else if (placement?.kind === "current") {
       const key = `${placement.side}:${placement.line}`;
       if (typeof placement.path === "string" && (placement.side === "old" || placement.side === "new")
-          && placement.line != null && visibleAnchors.get(placement.path)?.has(key)) {
+          && placement.line != null && anchorsFor(placement.path).has(key)) {
         const byLine = comments.get(placement.path) ?? new Map();
         if (!byLine.has(key)) byLine.set(key, []);
         byLine.get(key).push(comment);
@@ -507,8 +517,7 @@ function splitRows(lines) {
   return rows;
 }
 
-function anchorKeys(file) {
-  const keys = new Set();
+function anchorKeys(file, keys = new Set()) {
   if (file.file_kind === "binary" || file.file_kind === "image") return keys;
   const addLine = line => {
     if (line?.old_line != null) keys.add(`old:${line.old_line}`);
@@ -627,7 +636,7 @@ function repoSettings(repo) {
   };
 }
 
-function renderRepositories(data) {
+function renderRepositories(data, now = Date.now(), { showUtc = false } = {}) {
   if (!data) return "";
   if (!data.items.length) return `<p>${t("repoEmpty")}</p>`;
   return `<ul class="repo-list">${data.items.map(repo => {
@@ -636,13 +645,13 @@ function renderRepositories(data) {
     const id = escapeHtml(repo.id);
     const address = `data-owner="${escapeHtml(repo.owner)}" data-name="${escapeHtml(repo.name)}" data-id="${id}"`;
     const form = (action, key, input = "") => `<form data-repo-action="${action}" ${address}>${input}
-      <button id="repo-${action}-${id}" type="submit" aria-label="${escapeHtml(`${t(key)} ${settings.repo}`)}">${t(key)}</button></form>`;
+      <button id="repo-${action}-${id}" type="submit" aria-label="${escapeHtml(`${t(key)} ${plainText(settings.repo)}`)}">${t(key)}</button></form>`;
     const field = (prefix, key, required) => `<label for="${prefix}-${id}">${t(key)}</label>
       <input id="${prefix}-${id}" name="new_name" maxlength="100"${required ? " required" : ""}>`;
     const deleted = repo.state === "deleted";
     const own = repo.owner.toLowerCase() === data.actor.toLowerCase();
     const deadline = deleted && Number.isFinite(repo.purge_after_ms)
-      ? `<p>${escapeHtml(t("repoRecoverUntil", { date: LOCAL_TIME.format(repo.purge_after_ms) }))}</p>` : "";
+      ? `<p>${t("repoRecoverUntil", { date: formatAge(repo.purge_after_ms, now, { showUtc }) })}</p>` : "";
     const actions = !own ? "" : deleted
       ? form("restore", "repoRestore", field("restore-name", "repoRestoreName", false))
       : form("rename", "repoRename", field("rename-name", "repoNewName", true)) +
@@ -736,7 +745,7 @@ function start() {
         if (focused) (document.getElementById(focused.id) ?? panel).focus();
       }
     } else {
-      const markupView = repositories ? renderRepositories(data) : renderers[active](data, Date.now(), { showUtc });
+      const markupView = repositories ? renderRepositories(data, Date.now(), { showUtc }) : renderers[active](data, Date.now(), { showUtc });
       if (content.innerHTML !== markupView) {
         const focused = content.contains(document.activeElement) ? document.activeElement : null;
         content.innerHTML = markupView;
@@ -814,18 +823,24 @@ function start() {
         const response = await fetch(url, options);
         const value = await response.json();
         if (!response.ok) {
-          result.textContent = value.error?.message ?? t("repoError");
+          result.textContent = plainText(value.error?.message ?? t("repoError"));
           return;
         }
         if (action === "show") {
-          const found = t("repoFound", repoSettings(value.data.repo));
-          result.textContent = value.data.redirected_from
-            ? `${found} ${t("repoRedirected", { name: value.data.redirected_from })}` : found;
+          const settings = repoSettings(value.data.repo);
+          const found = t("repoFound", {
+            repo: safeText(settings.repo),
+            visibility: escapeHtml(settings.visibility),
+            state: escapeHtml(settings.state),
+            description: settings.description ? safeText(settings.description) : "",
+          }).trimEnd();
+          result.innerHTML = value.data.redirected_from
+            ? `${found} ${t("repoRedirected", { name: safeText(value.data.redirected_from) })}` : found;
         } else {
           form.reset();
           await pending.get(repoIndex);
           await load(repoIndex, true);
-          result.textContent = t("repoUpdated", repoSettings(value.data));
+          result.textContent = plainText(t("repoUpdated", repoSettings(value.data)));
         }
       } catch {
         result.textContent = t("repoError");
@@ -874,7 +889,13 @@ function start() {
     } catch {}
     utcButton.setAttribute("aria-pressed", String(showUtc));
     paint();
-    if (tabs[active].dataset.view === "reviews") {
+    const view = tabs[active].dataset.view;
+    const hasTimestamps = view === "reviews"
+      ? false
+      : view === "repositories"
+        ? Boolean(panels[active].querySelector(".content")?.querySelector("time"))
+        : true;
+    if (!hasTimestamps) {
       announce(showUtc ? "utcSavedOn" : "utcSavedOff");
     } else {
       announce(showUtc ? "utcOn" : "utcOff");

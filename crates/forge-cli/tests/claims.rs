@@ -332,6 +332,89 @@ fn sup_mcp_without_actor_runs_read_only_without_creating_sqlite_store() {
 }
 
 #[test]
+fn bare_sup_mcp_validates_forge_next_limit_and_isolates_output() {
+    let dir = TestStore::new("mcp-readonly-next");
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_STORE_PATH")
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = proc.stdin.take().unwrap();
+    let call = |id, name, arguments| {
+        json!({
+            "jsonrpc":"2.0", "id":id, "method":"tools/call",
+            "params":{"name":name,"arguments":arguments}
+        })
+    };
+    for request in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        call(3, "forge_next", json!({})),
+        call(4, "forge_next", json!({"limit": 3})),
+        call(5, "forge_next", json!({"limit": 0})),
+        call(6, "forge_next", json!({"limit": "three"})),
+        call(7, "forge_claim", json!({})),
+    ] {
+        writeln!(stdin, "{request}").unwrap();
+    }
+    drop(stdin);
+    let out = proc.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        !dir.0.join(".supremal").exists(),
+        "read-only sup mcp must not open or create a claims store"
+    );
+
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 7);
+    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "sup");
+
+    let tools = lines[1]["result"]["tools"].as_array().unwrap();
+    let next_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "forge_next")
+        .unwrap();
+    assert_eq!(
+        next_tool["inputSchema"]["properties"]["limit"],
+        json!({"type": "integer", "minimum": 1})
+    );
+
+    for idx in [2, 3] {
+        assert_eq!(lines[idx]["result"]["isError"], false);
+        let envelope: Value =
+            serde_json::from_str(lines[idx]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(envelope["schema"], "ordinality.forge.v1");
+        assert_eq!(envelope["command"], "next");
+        assert_eq!(envelope["ok"], true);
+        assert_eq!(
+            envelope["data"],
+            json!({
+                "items": [],
+                "total": 0,
+                "shown": 0,
+                "partial": false,
+                "next_cursor": null,
+                "has_more": false,
+                "reason": "no_observations",
+                "untrusted_context": []
+            })
+        );
+    }
+
+    assert_eq!(lines[4]["result"]["isError"], true);
+    assert_eq!(lines[5]["result"]["isError"], true);
+    assert_eq!(lines[6]["result"]["isError"], true);
+}
+
+#[test]
 fn sup_mcp_without_actor_supports_events_replay_and_rejects_unreadable_events() {
     let dir = TestStore::new("mcp-readonly-events");
     let events_path = dir.0.join("events.jsonl");
