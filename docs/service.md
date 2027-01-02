@@ -1,11 +1,24 @@
 # Local service and optional login startup (ORD-18)
 
 `sup serve` opens a local-only HTTP API, bound to `127.0.0.1:0` by default
-(pass `--bind [::1]:0` for IPv6). It prints its bound address and a new
-session token on startup; use `--json` to read them programmatically. Treat
-the output as a credential and do not send it to logs or shared files. The
-store defaults to `SUP_STORE_PATH` or `.supremal/supremal.db`; override it
-with `--db PATH`.
+(pass `--bind [::1]:0` for IPv6). On startup it prints its bound address and
+a new session token (use `--json` for machine-readable output) and atomically
+writes an owner-private discovery file (`0600` on Unix; owner-only protected
+ACL on Windows). Treat both stdout and the discovery file as credentials and do
+not send them to logs or shared files. The store defaults to `SUP_STORE_PATH`
+or `.supremal/supremal.db`; override it with `--db PATH`.
+
+The discovery file defaults to `<data-root>/serve.runtime.json` (where
+`<data-root>` is `SUP_DATA_DIR`, the parent directory of `--db`, or
+`.supremal`), and can be overridden with `--runtime-file PATH`. It contains
+JSON metadata with `address`, `url`, `session_token`, `pid`, and
+`started_at_ms`. On startup `sup serve` detects and overwrites stale discovery
+files left by exited processes, while refusing to overwrite a file owned by a
+live process or a symlink. On `SIGINT` or `SIGTERM` (or Windows console control
+events), `sup serve`, `sup serve --git`, and `sup ui` stop accepting new
+connections, drain active requests, Git transfers, and scheduled SQLite backups
+within a bounded shutdown timeout, remove the discovery file, and exit with
+code `0`.
 
 Use `Authorization: Bearer <session token>` and the exact bound address as
 the HTTP Host on every request. Cross-origin requests are not supported.
@@ -33,37 +46,69 @@ The background service design also calls for:
 
 ## Optional start at login
 
-Only use a login launcher if it keeps the startup output private and makes
-it available to your local client. The following examples do not configure
-credential handoff.
+Background launchers should discard stdout (`StandardOutput=null` on Linux) so
+the session token never enters system journals or logs. Local clients read the
+owner-private discovery file written by `sup serve` instead of capturing stdout.
 
 ### Windows (user startup, no admin required)
 
-Register a logon task with `schtasks`:
+Register a logon task with `schtasks` using an explicit `--db` and
+`--runtime-file` under your local user profile:
 
 ```powershell
-schtasks /Create /TN "SupremalService" /SC ONLOGON /TR "sup.exe serve" /RL LIMITED
+schtasks /Create /TN "SupremalService" /SC ONLOGON `
+  /TR "sup.exe serve --db %LOCALAPPDATA%\Supremal\supremal.db --runtime-file %LOCALAPPDATA%\Supremal\serve.runtime.json" `
+  /RL LIMITED
+```
+
+`sup serve` creates `serve.runtime.json` with an owner-only protected DACL
+before writing its contents and moves it atomically into place. A local client
+can discover the running service and read a snapshot of events without
+interactive stdout capture:
+
+```powershell
+$runtime = Get-Content "$env:LOCALAPPDATA\Supremal\serve.runtime.json" | ConvertFrom-Json
+Invoke-WebRequest `
+  -Uri "http://$($runtime.address)/api/v1/events?once=1" `
+  -Headers @{ Authorization = "Bearer $($runtime.session_token)" }
 ```
 
 ### Linux (systemd user unit)
 
 Create `~/.config/systemd/user/supremal.service`:
 
-This example discards the startup address and token instead of writing them
-to the journal. Run `sup serve` interactively if a client needs those values.
+This unit discards stdout so the session token is never written to the systemd
+journal, writes the mode `0600` discovery file under `%t/supremal/` (or
+`%h/.local/share/supremal/serve.runtime.json`), and sends `SIGTERM` for a
+graceful drain and discovery-file cleanup on stop or restart.
 
 ```ini
 [Unit]
 Description=Supremal local service
 
 [Service]
-ExecStart=%h/.local/bin/sup serve
+ExecStart=%h/.local/bin/sup serve --db %h/.local/share/supremal/supremal.db --runtime-file %h/.local/share/supremal/serve.runtime.json
 StandardOutput=null
 StandardError=journal
+KillSignal=SIGTERM
+TimeoutStopSec=15
 Restart=on-failure
 
 [Install]
 WantedBy=default.target
 ```
 
-Then enable with `systemctl --user enable --now supremal.service`.
+Enable and start the service with:
+
+```sh
+systemctl --user enable --now supremal.service
+```
+
+Local clients can then read the private discovery file and query the API:
+
+```sh
+runtime="${HOME}/.local/share/supremal/serve.runtime.json"
+addr="$(jq -r .address "$runtime")"
+token="$(jq -r .session_token "$runtime")"
+curl -fsS -H "Authorization: Bearer ${token}" "http://${addr}/api/v1/events?once=1"
+```

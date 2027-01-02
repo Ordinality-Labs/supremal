@@ -1,13 +1,19 @@
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{self, BufReader, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use forge_server::web::{Views, WebServer};
 use forge_store::SqliteStore;
 use serde_json::{Value, json};
 
+use crate::signals;
 use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+
+const SIGNAL_POLL: Duration = Duration::from_millis(25);
 
 pub(super) fn run(args: &[String]) -> ExitCode {
     let mut args = args.iter();
@@ -63,14 +69,43 @@ pub(super) fn run(args: &[String]) -> ExitCode {
     let store = store
         .or_else(SqliteStore::configured_path)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
+    if let Err(error) = signals::install() {
+        eprintln!("Could not start Supremal UI: {error}");
+        return ExitCode::from(EXIT_FAILED);
+    }
     match WebServer::bind_with_repositories(port.unwrap_or(0), &views, &store) {
         Ok(server) => {
+            let server = Arc::new(server);
             println!("Supremal is listening at {}", server.url());
-            if let Err(error) = server.serve() {
-                eprintln!("Could not serve Supremal UI: {error}");
-                return ExitCode::from(EXIT_FAILED);
+            let _ = io::stdout().flush();
+            let serve_server = Arc::clone(&server);
+            let handle = match thread::Builder::new()
+                .name("sup-ui".into())
+                .spawn(move || serve_server.serve())
+            {
+                Ok(handle) => handle,
+                Err(error) => {
+                    eprintln!("Could not serve Supremal UI: {error}");
+                    return ExitCode::from(EXIT_FAILED);
+                }
+            };
+            while !signals::requested() && !handle.is_finished() {
+                thread::park_timeout(SIGNAL_POLL);
             }
-            ExitCode::from(EXIT_OK)
+            if signals::requested() {
+                server.stop();
+            }
+            match handle.join() {
+                Ok(Ok(())) => ExitCode::from(EXIT_OK),
+                Ok(Err(error)) => {
+                    eprintln!("Could not serve Supremal UI: {error}");
+                    ExitCode::from(EXIT_FAILED)
+                }
+                Err(_) => {
+                    eprintln!("Could not serve Supremal UI: server thread panicked");
+                    ExitCode::from(EXIT_FAILED)
+                }
+            }
         }
         Err(error) => {
             eprintln!("Could not start Supremal UI: {error}");

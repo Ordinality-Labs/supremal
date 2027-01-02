@@ -349,14 +349,11 @@ impl WebServer {
             }
         };
         let _ = self.listener.set_nonblocking(false);
-        for worker in workers {
-            let _ = worker.join();
-        }
+        crate::drain_workers(workers, crate::SHUTDOWN_DRAIN_TIMEOUT);
         result
     }
 
-    #[cfg(test)]
-    fn stop(&self) {
+    pub fn stop(&self) {
         self.state.stop.store(true, Ordering::Relaxed);
     }
 

@@ -1,0 +1,40 @@
+class Supremal < Formula
+  desc "Local-first engineering forge CLI, API server, and landing-queue control plane"
+  homepage "https://github.com/__REPO__"
+  version "__VERSION__"
+  license "Apache-2.0"
+
+  on_macos do
+    on_intel do
+      url "https://github.com/__REPO__/releases/download/__TAG__/sup-__TAG__-x86_64-apple-darwin.tar.gz"
+      sha256 "__SUP_MACOS_X64_SHA256__"
+    end
+
+    on_arm do
+      url "https://github.com/__REPO__/releases/download/__TAG__/sup-__TAG__-aarch64-apple-darwin.tar.gz"
+      sha256 "__SUP_MACOS_ARM64_SHA256__"
+    end
+  end
+
+  on_linux do
+    on_intel do
+      url "https://github.com/__REPO__/releases/download/__TAG__/sup-__TAG__-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "__SUP_LINUX_X64_SHA256__"
+    end
+
+    on_arm do
+      url "https://github.com/__REPO__/releases/download/__TAG__/sup-__TAG__-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "__SUP_LINUX_ARM64_SHA256__"
+    end
+  end
+
+  def install
+    bin.install "sup"
+  end
+
+  test do
+    output = shell_output("#{bin}/sup --version --json")
+    assert_match '"name":"sup"', output
+    assert_match version.to_s, shell_output("#{bin}/sup --version")
+  end
+end

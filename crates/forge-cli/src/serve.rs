@@ -4,6 +4,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use forge_core::git_http::GitTransferLimits;
 use forge_server::api::{ActionIdentity, Server};
@@ -13,7 +15,11 @@ use forge_server::git_http::{
 use forge_store::SqliteStore;
 use serde_json::json;
 
+use crate::runtime_file::{self, RuntimeFileGuard};
+use crate::signals;
 use crate::{DEFAULT_STORE_PATH, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
+
+const SIGNAL_POLL: Duration = Duration::from_millis(25);
 
 pub fn run(args: &[String]) -> ExitCode {
     if args.iter().any(|arg| arg == "--git") {
@@ -21,6 +27,7 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     let mut bind = None;
     let mut db = None;
+    let mut runtime_file = None;
     let mut actor = None;
     let mut account = None;
     let mut json = false;
@@ -33,6 +40,7 @@ pub fn run(args: &[String]) -> ExitCode {
         let slot = match arg.as_str() {
             "--bind" => &mut bind,
             "--db" => &mut db,
+            "--runtime-file" => &mut runtime_file,
             "--actor" => &mut actor,
             "--account" => &mut account,
             _ => return usage(),
@@ -58,11 +66,17 @@ pub fn run(args: &[String]) -> ExitCode {
         .map(PathBuf::from)
         .or_else(SqliteStore::configured_path)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
+    let runtime_path = runtime_file
+        .map(PathBuf::from)
+        .unwrap_or_else(|| runtime_file::default_path(&db));
+    if let Err(error) = signals::install() {
+        return serve_error(json, &error);
+    }
     let server = match (actor, account) {
-        (None, None) => Server::bind(addr, db),
+        (None, None) => Server::bind(addr, &db),
         (Some(actor), Some(account)) => Server::bind_with_actions(
             addr,
-            db,
+            &db,
             ActionIdentity {
                 actor: actor.clone(),
                 account: account.clone(),
@@ -72,35 +86,64 @@ pub fn run(args: &[String]) -> ExitCode {
     };
     let server = match server {
         Ok(server) => server,
-        Err(error) => {
-            if json {
-                emit_json(
-                    "serve",
-                    false,
-                    &json!({"error":error.to_string()}).to_string(),
-                );
-            } else {
-                eprintln!("sup serve: {error}");
-            }
-            return ExitCode::from(EXIT_UNREADABLE);
-        }
+        Err(error) => return serve_error(json, &error),
     };
     let address = server.local_addr();
-    let token = server.session_token();
+    let token = server.session_token().to_owned();
+    let runtime_guard = match RuntimeFileGuard::write(runtime_path, address, &token) {
+        Ok(guard) => guard,
+        Err(error) => {
+            let _ = server.shutdown();
+            return serve_error(json, &error);
+        }
+    };
     if json {
         emit_json(
             "serve",
             true,
-            &json!({"address":address.to_string(), "session_token":token}).to_string(),
+            &json!({
+                "address": address.to_string(),
+                "session_token": token,
+                "runtime_file": runtime_guard.path().display().to_string(),
+            })
+            .to_string(),
         );
     } else {
         println!("Supremal API: http://{address}/api/v1\nSession token: {token}");
     }
-    if let Err(error) = io::stdout().flush().and_then(|()| server.wait()) {
+    if let Err(error) = io::stdout().flush() {
+        let _ = server.shutdown();
+        runtime_guard.remove();
+        eprintln!("sup serve: {error}");
+        return ExitCode::from(EXIT_UNREADABLE);
+    }
+    while !signals::requested() && !server.is_finished() {
+        thread::park_timeout(SIGNAL_POLL);
+    }
+    let result = if signals::requested() {
+        server.shutdown()
+    } else {
+        server.wait()
+    };
+    runtime_guard.remove();
+    if let Err(error) = result {
         eprintln!("sup serve: {error}");
         return ExitCode::from(EXIT_UNREADABLE);
     }
     ExitCode::from(EXIT_OK)
+}
+
+fn serve_error(json: bool, error: &io::Error) -> ExitCode {
+    if json {
+        emit_json(
+            "serve",
+            false,
+            &json!({"error": error.to_string()}).to_string(),
+        );
+    } else {
+        eprintln!("sup serve: {error}");
+    }
+    ExitCode::from(EXIT_UNREADABLE)
 }
 
 fn run_git(args: &[String]) -> ExitCode {
@@ -112,22 +155,31 @@ fn run_git(args: &[String]) -> ExitCode {
     };
     let json = options.json;
     let https = options.tls.is_some();
-    let result = options.start().and_then(|server| {
-        let address = server.local_addr();
-        let scheme = if https { "https" } else { "http" };
-        if json {
-            emit_json(
+    let result = signals::install()
+        .and_then(|()| options.start())
+        .and_then(|server| {
+            let address = server.local_addr();
+            let scheme = if https { "https" } else { "http" };
+            if json {
+                emit_json(
                 "serve",
                 true,
                 &json!({"address": address.to_string(), "url": format!("{scheme}://{address}")})
                     .to_string(),
             );
-        } else {
-            println!("Supremal Git: {scheme}://{address}");
-        }
-        io::stdout().flush()?;
-        server.wait()
-    });
+            } else {
+                println!("Supremal Git: {scheme}://{address}");
+            }
+            io::stdout().flush()?;
+            while !signals::requested() && !server.is_finished() {
+                thread::park_timeout(SIGNAL_POLL);
+            }
+            if signals::requested() {
+                server.shutdown()
+            } else {
+                server.wait()
+            }
+        });
     if let Err(error) = result {
         if json {
             emit_json(
@@ -240,7 +292,7 @@ fn scaled(value: &str, factor: u64) -> Option<u64> {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage: sup serve [--bind 127.0.0.1:0] [--db PATH] [--actor NAME --account PROVIDER:HOST:USER-ID] [--json]"
+        "Usage: sup serve [--bind 127.0.0.1:0] [--db PATH] [--runtime-file PATH] [--actor NAME --account PROVIDER:HOST:USER-ID] [--json]"
     );
     ExitCode::from(EXIT_USAGE)
 }
