@@ -228,3 +228,88 @@ fn cli_export_restore_backup_and_doctor_workflow() {
     let _ = fs::remove_dir_all(&backups);
     let _ = fs::remove_dir_all(&bad_dst);
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_export_succeeds_on_readonly_files_dir_and_still_rejects_corrupt_content() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePermissions(Vec<(PathBuf, u32)>);
+
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            for (path, mode) in self.0.iter().rev() {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(*mode));
+            }
+        }
+    }
+
+    let src = temp_dir("ro-source");
+    let bundle = temp_dir("ro-bundle");
+    let corrupt_bundle = temp_dir("ro-corrupt-bundle");
+
+    drop(SqliteStore::open(src.join("supremal.db")).unwrap());
+    let files_dir = src.join("files");
+    let files = FilesystemFileStore::open(&files_dir).unwrap();
+    let digest = files.put_once(b"readonly artifact").unwrap();
+    let file_path = files_dir.join(digest.as_str());
+    let staged_path = files_dir.join(".staged-999999-1");
+    fs::write(&staged_path, b"dead-pid-staged").unwrap();
+
+    let mut restore = RestorePermissions(Vec::new());
+    restore.0.push((file_path.clone(), 0o644));
+    restore.0.push((staged_path.clone(), 0o644));
+    restore.0.push((files_dir.clone(), 0o755));
+
+    fs::set_permissions(&file_path, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&staged_path, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&files_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let out = Command::new(sup_bin())
+        .args(["export", "--output"])
+        .arg(&bundle)
+        .arg("--data-dir")
+        .arg(&src)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "export on 0555 files dir failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let export_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(export_json["ok"], true);
+    assert_eq!(export_json["data"]["manifest"]["counts"]["files"], 1);
+    assert_eq!(
+        fs::read(bundle.join("files").join(digest.as_str())).unwrap(),
+        b"readonly artifact"
+    );
+    assert!(staged_path.exists());
+
+    // Corrupt the stored file, re-lock permissions to 0444/0555, and verify export still rejects it.
+    fs::set_permissions(&files_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&file_path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&file_path, b"corrupt-readonly-content").unwrap();
+    fs::set_permissions(&file_path, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&files_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let out = Command::new(sup_bin())
+        .args(["export", "--output"])
+        .arg(&corrupt_bundle)
+        .arg("--data-dir")
+        .arg(&src)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(response["ok"], false);
+    assert!(!corrupt_bundle.join("files").join(digest.as_str()).exists());
+
+    drop(restore);
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle);
+    let _ = fs::remove_dir_all(&corrupt_bundle);
+}

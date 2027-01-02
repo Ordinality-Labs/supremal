@@ -7,7 +7,10 @@ use crate::roles::{BackendDescriptor, FileDigest, FileStore, Guarantee, StorageR
 use crate::sha256::Sha256;
 use crate::{StoreError, sha256_hex};
 
-pub struct FilesystemFileStore(PathBuf);
+pub struct FilesystemFileStore {
+    root: PathBuf,
+    read_only: bool,
+}
 
 impl FilesystemFileStore {
     pub const fn declared_guarantees() -> &'static [Guarantee] {
@@ -28,11 +31,29 @@ impl FilesystemFileStore {
         fs::create_dir_all(path.as_ref())?;
         let root = fs::canonicalize(path)?;
         cleanup_orphaned_staged_files(&root)?;
-        Ok(Self(root))
+        Ok(Self {
+            root,
+            read_only: false,
+        })
+    }
+
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::descriptor().validate()?;
+        let root = fs::canonicalize(path.as_ref())?;
+        if !fs::metadata(&root)?.is_dir() {
+            return Err(StoreError::InvalidInput(format!(
+                "file store path is not a directory: {}",
+                root.display()
+            )));
+        }
+        Ok(Self {
+            root,
+            read_only: true,
+        })
     }
 
     fn path(&self, digest: &FileDigest) -> PathBuf {
-        self.0.join(digest.as_str())
+        self.root.join(digest.as_str())
     }
 
     // Hash and capture in the same pass. A second read after verification could
@@ -95,11 +116,17 @@ impl FilesystemFileStore {
         bytes: &[u8],
         mut checkpoint: impl FnMut(crate::WriteBoundary) -> Result<(), StoreError>,
     ) -> Result<FileDigest, StoreError> {
+        if self.read_only {
+            return Err(StoreError::Backend {
+                backend: Self::descriptor().name.into(),
+                message: "cannot write to a read-only file store".into(),
+            });
+        }
         let digest: FileDigest = sha256_hex(bytes).parse()?;
         let target = self.path(&digest);
         let mut published_new = false;
         if !target.try_exists()? {
-            let (mut file, staged) = StagedFile::create(&self.0)?;
+            let (mut file, staged) = StagedFile::create(&self.root)?;
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
@@ -117,7 +144,7 @@ impl FilesystemFileStore {
             });
         }
         #[cfg(unix)]
-        File::open(&self.0)?.sync_all()?;
+        File::open(&self.root)?.sync_all()?;
         checkpoint(crate::WriteBoundary::Durable)?;
         Ok(digest)
     }
@@ -347,5 +374,58 @@ mod tests {
             b"INFO: No tasks are running which match the specified criteria.\r\n",
             42
         ));
+    }
+
+    #[test]
+    fn open_readonly_rejects_writes_and_non_directories() {
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use super::FilesystemFileStore;
+        use crate::StoreError;
+        use crate::roles::FileStore;
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "sup-fs-readonly-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let missing = root.join("does-not-exist");
+        assert!(matches!(
+            FilesystemFileStore::open_readonly(&missing),
+            Err(StoreError::Io(_))
+        ));
+        assert!(!missing.exists());
+
+        let file_path = root.join("not-a-dir");
+        fs::write(&file_path, b"hello").unwrap();
+        assert!(matches!(
+            FilesystemFileStore::open_readonly(&file_path),
+            Err(StoreError::InvalidInput(_))
+        ));
+
+        let files_dir = root.join("files");
+        let rw = FilesystemFileStore::open(&files_dir).unwrap();
+        let digest = rw.put_once(b"immutable payload").unwrap();
+        let staged = files_dir.join(".staged-999999-1");
+        fs::write(&staged, b"orphan").unwrap();
+
+        let ro = FilesystemFileStore::open_readonly(&files_dir).unwrap();
+        assert!(staged.exists());
+        assert_eq!(ro.get(&digest).unwrap(), b"immutable payload");
+        assert_eq!(ro.read_range(&digest, 0, 9).unwrap(), b"immutable");
+        assert!(ro.verify_checksum(&digest).unwrap());
+        assert!(ro.exists(&digest).unwrap());
+        assert!(matches!(
+            ro.put_once(b"new payload"),
+            Err(StoreError::Backend { backend, message })
+                if backend == "filesystem" && message.contains("read-only")
+        ));
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

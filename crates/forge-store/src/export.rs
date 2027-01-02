@@ -18,7 +18,7 @@ use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde_json::{Map, Value, json};
 
-use crate::migrations::{CURRENT_SCHEMA_VERSION, MIRROR_SCHEMA_VERSION, read_user_version};
+use crate::migrations::{CURRENT_SCHEMA_VERSION, MIRROR_SCHEMA_VERSION};
 use crate::mirror::mirror_repository_name;
 use crate::roles::{FileDigest, FileStore};
 use crate::{
@@ -1036,9 +1036,8 @@ pub fn export_bundle(
     let mut reconnect = Vec::new();
 
     // 1. Open SQLite read-only and pin a single consistent WAL snapshot transaction.
-    let conn = Connection::open_with_flags(&source.database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let (conn, schema_version) = crate::open_readonly_connection(&source.database)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    let schema_version = read_user_version(&conn)?;
     if schema_version > CURRENT_SCHEMA_VERSION {
         return Err(StoreError::SchemaTooNew {
             found: schema_version,
@@ -1095,7 +1094,7 @@ pub fn export_bundle(
             digests.push(digest);
         }
         digests.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        let file_store = FilesystemFileStore::open(files_dir)?;
+        let file_store = FilesystemFileStore::open_readonly(files_dir)?;
         for digest in digests {
             let bytes = file_store.get(&digest)?;
             let rel_path = format!("files/{}", digest.as_str());

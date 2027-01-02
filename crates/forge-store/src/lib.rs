@@ -151,6 +151,65 @@ impl WriterLock {
     }
 }
 
+fn wal_is_absent_or_empty(path: &Path) -> bool {
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    match std::fs::metadata(wal) {
+        Ok(meta) => meta.len() == 0,
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+fn sqlite_immutable_readonly_uri(path: &Path) -> Option<String> {
+    let canonical = std::fs::canonicalize(path).ok()?;
+    let raw = canonical.to_str()?;
+    #[cfg(windows)]
+    let normalized = raw.strip_prefix(r"\\?\").unwrap_or(raw).replace('\\', "/");
+    #[cfg(not(windows))]
+    let normalized = raw;
+    let mut encoded = String::with_capacity(normalized.len() + 32);
+    encoded.push_str("file:");
+    #[cfg(windows)]
+    if !normalized.starts_with('/') {
+        encoded.push('/');
+    }
+    for ch in normalized.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    Some(encoded)
+}
+
+pub(crate) fn open_readonly_connection(path: &Path) -> Result<(Connection, u32), StoreError> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    match conn.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0)) {
+        Ok(version) => Ok((conn, version)),
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if matches!(
+                err.code,
+                rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen
+            ) && wal_is_absent_or_empty(path) =>
+        {
+            drop(conn);
+            let Some(uri) = sqlite_immutable_readonly_uri(path) else {
+                return Err(rusqlite::Error::SqliteFailure(err, None).into());
+            };
+            let immutable = Connection::open_with_flags(
+                uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+            )?;
+            let version = migrations::read_user_version(&immutable)?;
+            Ok((immutable, version))
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// Local SQLite store implementing Supremal's append-only observation log,
 /// versioned derived views, and separate action ledger.
 pub struct SqliteStore {
@@ -267,13 +326,13 @@ impl SqliteStore {
 
     /// Open the store read-only without acquiring the writer lock.
     ///
-    /// Reading continues to work even if another process holds the writer lock
-    /// or the disk is full.
+    /// Reading continues to work even if another process holds the writer lock,
+    /// the database lives in a read-only directory (when no uncheckpointed WAL
+    /// file is present), or the disk is full.
     pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::descriptor().validate()?;
         let path = path.as_ref().to_path_buf();
-        let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let found = migrations::read_user_version(&conn)?;
+        let (conn, found) = open_readonly_connection(&path)?;
         if found > CURRENT_SCHEMA_VERSION {
             return Err(StoreError::SchemaTooNew {
                 found,

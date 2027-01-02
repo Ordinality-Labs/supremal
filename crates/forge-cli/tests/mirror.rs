@@ -327,3 +327,179 @@ fn backup_restores_mirror_repositories_retention_and_outgoing_leases() {
     );
     assert_eq!(db.mirror_remote_refs("out").unwrap().len(), 1);
 }
+
+#[test]
+fn status_and_push_check_missing_db_do_not_create_database() {
+    let dir = Sandbox::new();
+    let db_path = dir.0.join("mirror.db");
+
+    assert!(human(dir.sup(&["status"]), true).contains("No repository mirrors configured."));
+    assert!(!db_path.exists());
+
+    let empty = json(dir.sup(&["status", "--json"]), true);
+    assert_eq!(empty["mirrors"], serde_json::json!([]));
+    assert!(!db_path.exists());
+
+    let missing_status = json(
+        dir.sup(&["status", "--repo", "org/missing", "--json"]),
+        false,
+    );
+    assert_eq!(missing_status["error"], "mirror not found: org/missing");
+    assert!(!db_path.exists());
+
+    let missing_push = json(
+        dir.sup(&["push-check", "--repo", "org/missing", "--json"]),
+        false,
+    );
+    assert_eq!(missing_push["error"], "mirror not found: org/missing");
+    assert!(!db_path.exists());
+}
+
+#[test]
+fn status_and_push_check_succeed_on_writer_locked_database() {
+    let dir = Sandbox::new();
+    dir.git(&["init", "--bare", "-b", "parking", "source.git"]);
+
+    json(
+        dir.sup(&[
+            "add",
+            "--repo",
+            "org/in",
+            "--direction",
+            "incoming",
+            "--remote",
+            "source.git",
+            "--path",
+            "in.git",
+            "--json",
+        ]),
+        true,
+    );
+    json(
+        dir.sup(&[
+            "add",
+            "--repo",
+            "org/out",
+            "--direction",
+            "outgoing",
+            "--remote",
+            "target.git",
+            "--path",
+            "out.git",
+            "--json",
+        ]),
+        true,
+    );
+
+    let _writer_lock = forge_store::SqliteStore::open(dir.0.join("mirror.db")).unwrap();
+
+    let all = json(dir.sup(&["status", "--json"]), true);
+    assert_eq!(all["mirrors"].as_array().unwrap().len(), 2);
+
+    let one = json(dir.sup(&["status", "--repo", "org/out", "--json"]), true);
+    assert_eq!(one["repo_id"], "org/out");
+
+    let allowed = json(
+        dir.sup(&["push-check", "--repo", "org/out", "--json"]),
+        true,
+    );
+    assert_eq!(allowed["allowed"], true);
+
+    let refused = json(
+        dir.sup(&["push-check", "--repo", "org/in", "--json"]),
+        false,
+    );
+    assert_eq!(refused["allowed"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn status_and_push_check_succeed_on_readonly_database_in_readonly_dir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePermissions(Vec<(PathBuf, u32)>);
+
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            for (path, mode) in self.0.iter().rev() {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(*mode));
+            }
+        }
+    }
+
+    let dir = Sandbox::new();
+    dir.git(&["init", "--bare", "-b", "parking", "source.git"]);
+    let db_dir = dir.0.join("ro_db");
+    fs::create_dir_all(&db_dir).unwrap();
+    let db_rel = "ro_db/mirror.db";
+    let db_path = db_dir.join("mirror.db");
+
+    let sup_with_db = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .current_dir(&dir.0)
+            .env_remove("SUP_DATA_DIR")
+            .args(["mirror", args[0], "--db", db_rel])
+            .args(&args[1..])
+            .output()
+            .unwrap()
+    };
+
+    json(
+        sup_with_db(&[
+            "add",
+            "--repo",
+            "org/in",
+            "--direction",
+            "incoming",
+            "--remote",
+            "source.git",
+            "--path",
+            "in.git",
+            "--json",
+        ]),
+        true,
+    );
+    json(
+        sup_with_db(&[
+            "add",
+            "--repo",
+            "org/out",
+            "--direction",
+            "outgoing",
+            "--remote",
+            "target.git",
+            "--path",
+            "out.git",
+            "--json",
+        ]),
+        true,
+    );
+
+    let mut restore = RestorePermissions(Vec::new());
+    restore.0.push((db_path.clone(), 0o644));
+    restore.0.push((db_dir.clone(), 0o755));
+
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&db_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let all = json(sup_with_db(&["status", "--json"]), true);
+    assert_eq!(all["mirrors"].as_array().unwrap().len(), 2);
+
+    let one = json(
+        sup_with_db(&["status", "--repo", "org/out", "--json"]),
+        true,
+    );
+    assert_eq!(one["repo_id"], "org/out");
+
+    let allowed = json(
+        sup_with_db(&["push-check", "--repo", "org/out", "--json"]),
+        true,
+    );
+    assert_eq!(allowed["allowed"], true);
+
+    let refused = json(
+        sup_with_db(&["push-check", "--repo", "org/in", "--json"]),
+        false,
+    );
+    assert_eq!(refused["allowed"], false);
+}
