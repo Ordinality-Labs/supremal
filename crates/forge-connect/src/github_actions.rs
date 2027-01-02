@@ -172,11 +172,12 @@ impl GhCliActionsTransport {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         let output = command
             .output()
             .map_err(|err| TransportError::Failed(format!("gh api GET failed: {err}")))?;
         if !output.status.success() {
+            self.transport.invalidate_if_auth_error(&output.stderr);
             return Err(TransportError::Failed(format!(
                 "gh api GET {endpoint} exited with {}",
                 output.status
@@ -206,7 +207,7 @@ impl GhCliActionsTransport {
         } else {
             command.stdin(Stdio::null());
         }
-        command.stdout(Stdio::piped()).stderr(Stdio::null());
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let mut child = dispatch.start(|| {
             command
@@ -222,8 +223,9 @@ impl GhCliActionsTransport {
                 .write_all(&bytes)
                 .map_err(|err| TransportError::Failed(format!("could not write body: {err}")))?;
         }
-        let (status, stdout) = dispatch.wait_for_child(child)?;
+        let (status, stdout, stderr) = dispatch.wait_for_child_with_stderr(child)?;
         if !status.success() {
+            self.transport.invalidate_if_auth_error(&stderr);
             return Err(TransportError::Failed(format!(
                 "gh api POST {endpoint} exited with {status}"
             )));
@@ -1403,4 +1405,149 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day as i64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+
+    use forge_core::account::AccountId;
+    use forge_store::SqliteStore;
+    use forge_store::profile::Profile;
+
+    use super::*;
+    use crate::credentials::CredentialStore;
+
+    #[derive(Default)]
+    struct MemCreds(Mutex<BTreeMap<String, String>>);
+    impl CredentialStore for MemCreds {
+        fn get(&self, key: &str) -> Result<String, TransportError> {
+            self.0
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .ok_or_else(|| TransportError::Failed("missing test cred".into()))
+        }
+        fn set(&self, key: &str, token: &str) -> Result<(), TransportError> {
+            self.0.lock().unwrap().insert(key.into(), token.into());
+            Ok(())
+        }
+        fn delete(&self, key: &str) -> Result<(), TransportError> {
+            self.0.lock().unwrap().remove(key);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn gh_cli_actions_transport_verifies_once_across_dispatch_sequence() {
+        let root = std::env::temp_dir().join(format!("sup-actions-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let log_file = root.join("gh.log");
+        let executable = root.join("fake-gh");
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let tree = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        fs::write(
+            &executable,
+            format!(
+                r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> '{}'
+case "$*" in
+  *" user"*) printf '{{"id":1,"login":"octo"}}' ;;
+  *"repos/org/repo/git/ref/heads/main"*) printf '{{"object":{{"sha":"{sha}"}}}}' ;;
+  *"repos/org/repo/actions/runners"*) printf '{{"runners":[{{"name":"gpu-1","status":"online","labels":[{{"name":"gpu"}}]}}]}}' ;;
+  *"repos/org/repo/actions/workflows/ci.yml/runs"*) printf '{{"workflow_runs":[]}}' ;;
+  *"repos/org/repo/actions/runs/99/jobs"*) printf '{{"jobs":[]}}' ;;
+  *"repos/org/repo/actions/runs/99"*) printf '{{"id":99,"name":"ci","status":"queued","head_sha":"{sha}","event":"workflow_dispatch"}}' ;;
+  *"repos/org/repo/git/commits/{sha}"*) printf '{{"sha":"{sha}","tree":{{"sha":"{tree}"}},"parents":[]}}' ;;
+  *"repos/org/repo"*) printf '{{"permissions":{{"push":true}}}}' ;;
+  *) exit 1 ;;
+esac
+"#,
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let profile = Profile::new(&root, "work").unwrap();
+        let account = AccountId::new("github", "github.com", "1").unwrap();
+        let mut store = SqliteStore::open(profile.database()).unwrap();
+        let key = store.prepare_account_credential(&account).unwrap();
+        store.activate_account(&account).unwrap();
+        store.bind_repository("org/repo", &account).unwrap();
+
+        let credentials = Arc::new(MemCreds::default());
+        let tok = format!("fixture-actions-{}", std::process::id());
+        credentials.set(&key, &tok).unwrap();
+
+        let transport = GhCliTransport::new(profile.clone(), account.clone())
+            .unwrap()
+            .with_test_backend(executable.clone(), credentials.clone());
+        let actions = GhCliActionsTransport::new(transport);
+
+        assert_eq!(
+            actions.read_ref_sha("org/repo", "refs/heads/main").unwrap(),
+            sha
+        );
+        assert!(actions.check_actions_write_permission("org/repo").unwrap());
+        assert!(actions.is_runner_available("org/repo", "gpu").unwrap());
+        assert!(
+            actions
+                .list_workflow_runs("org/repo", "ci.yml", sha)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(actions.get_workflow_run("org/repo", 99).unwrap().id, 99);
+        assert!(actions.list_run_jobs("org/repo", 99).unwrap().is_empty());
+        assert_eq!(actions.get_commit_object("org/repo", sha).unwrap().oid, sha);
+
+        let calls: Vec<String> = fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let user_calls = calls.iter().filter(|l| l.ends_with(" user")).count();
+        assert_eq!(
+            user_calls, 1,
+            "expected at most 1 gh api user across 7 Actions API calls on cold transport: {calls:?}"
+        );
+
+        // Warm fresh transport issues 0 gh api user calls.
+        fs::write(&log_file, "").unwrap();
+        let warm_transport = GhCliTransport::new(profile.clone(), account.clone())
+            .unwrap()
+            .with_test_backend(executable, credentials);
+        let warm_actions = GhCliActionsTransport::new(warm_transport);
+        assert_eq!(
+            warm_actions
+                .read_ref_sha("org/repo", "refs/heads/main")
+                .unwrap(),
+            sha
+        );
+        assert!(
+            warm_actions
+                .check_actions_write_permission("org/repo")
+                .unwrap()
+        );
+        let warm_calls: Vec<String> = fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            warm_calls.iter().filter(|l| l.ends_with(" user")).count(),
+            0,
+            "expected 0 gh api user on warm transport: {warm_calls:?}"
+        );
+
+        drop((actions, warm_actions, store));
+        fs::remove_dir_all(root).unwrap();
+    }
 }

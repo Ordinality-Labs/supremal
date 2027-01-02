@@ -5,6 +5,7 @@ mod github;
 use std::fmt;
 use std::io::Read;
 use std::process::{Child, ExitStatus};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use forge_core::action::{
@@ -46,40 +47,169 @@ impl<'a> Dispatch<'a> {
         initiate()
     }
 
-    #[allow(clippy::disallowed_methods)]
     pub(crate) fn wait_for_child(
         &self,
-        mut child: Child,
+        child: Child,
     ) -> Result<(ExitStatus, Vec<u8>), TransportError> {
+        let (status, stdout, _) = self.wait_for_child_with_stderr(child)?;
+        Ok((status, stdout))
+    }
+
+    pub(crate) fn wait_for_child_with_stderr(
+        &self,
+        mut child: Child,
+    ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), TransportError> {
         let error = || TransportError::Failed("dispatched request outcome unconfirmed".to_owned());
         let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
         std::thread::scope(|scope| {
-            let read = scope.spawn(move || {
+            let read_stdout = scope.spawn(move || {
                 let mut bytes = Vec::new();
                 if let Some(mut stdout) = stdout {
                     stdout.read_to_end(&mut bytes)?;
                 }
                 Ok::<_, std::io::Error>(bytes)
             });
-            let status = loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => break Ok(status),
-                    Ok(None)
-                        if matches!(self.store.is_automation_stopped(), Ok(false))
-                            && matches!(self.store.automation_generation(), Ok(generation) if generation == self.generation) =>
-                        {}
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break Err(error());
-                    }
+            let read_stderr = scope.spawn(move || {
+                let mut bytes = Vec::new();
+                if let Some(mut stderr) = stderr {
+                    stderr.read_to_end(&mut bytes)?;
                 }
-                std::thread::sleep(Duration::from_millis(20));
-            }?;
-            let bytes = read.join().map_err(|_| error())?.map_err(|_| error())?;
-            Ok((status, bytes))
+                Ok::<_, std::io::Error>(bytes)
+            });
+            let status = wait_child_interruptible(
+                child,
+                Duration::from_millis(20),
+                || {
+                    if matches!(self.store.is_automation_stopped(), Ok(false))
+                        && matches!(self.store.automation_generation(), Ok(generation) if generation == self.generation)
+                    {
+                        Ok(())
+                    } else {
+                        Err(error())
+                    }
+                },
+                error,
+            )?;
+            let stdout_bytes = read_stdout
+                .join()
+                .map_err(|_| error())?
+                .map_err(|_| error())?;
+            let stderr_bytes = read_stderr
+                .join()
+                .map_err(|_| error())?
+                .map_err(|_| error())?;
+            Ok((status, stdout_bytes, stderr_bytes))
         })
     }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct ChildKillHandle(u32);
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct ChildKillHandle(usize);
+
+#[cfg(not(any(unix, windows)))]
+#[derive(Clone, Copy)]
+struct ChildKillHandle;
+
+fn child_kill_handle(child: &Child) -> ChildKillHandle {
+    #[cfg(unix)]
+    {
+        ChildKillHandle(child.id())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        ChildKillHandle(child.as_raw_handle() as usize)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = child;
+        ChildKillHandle
+    }
+}
+
+fn terminate_child(handle: ChildKillHandle) {
+    #[cfg(unix)]
+    {
+        const SIGKILL: i32 = 9;
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        if let Ok(pid) = i32::try_from(handle.0)
+            && pid > 0
+        {
+            // SAFETY: Sends SIGKILL to the still-unreaped child process owned by the scoped waiter thread.
+            let _ = unsafe { kill(pid, SIGKILL) };
+        }
+    }
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn TerminateProcess(h_process: *mut std::ffi::c_void, exit_code: u32) -> i32;
+        }
+        if handle.0 != 0 {
+            // SAFETY: Caller holds the state mutex while the waiter thread has not yet dropped `Child`,
+            // so the underlying process HANDLE remains valid.
+            let _ = unsafe { TerminateProcess(handle.0 as *mut std::ffi::c_void, 1) };
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = handle;
+    }
+}
+
+/// Wait for `child` using a dedicated `child.wait()` thread that wakes the caller
+/// immediately via `Condvar`, while periodically running `check_continue` so
+/// disconnects or automation stops kill the child promptly.
+pub(crate) fn wait_child_interruptible<E>(
+    mut child: Child,
+    check_interval: Duration,
+    mut check_continue: impl FnMut() -> Result<(), E>,
+    wait_error: impl FnOnce() -> E,
+) -> Result<ExitStatus, E> {
+    if let Err(err) = check_continue() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err);
+    }
+
+    let kill_handle = child_kill_handle(&child);
+    let state = (
+        Mutex::new(None::<std::io::Result<ExitStatus>>),
+        Condvar::new(),
+    );
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let result = child.wait();
+            let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(result);
+            state.1.notify_all();
+        });
+
+        let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(result) = guard.take() {
+                return result.map_err(|_| wait_error());
+            }
+            if let Err(err) = check_continue() {
+                terminate_child(kill_handle);
+                drop(guard);
+                return Err(err);
+            }
+            let (next_guard, _) = state
+                .1
+                .wait_timeout(guard, check_interval)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+        }
+    })
 }
 
 pub trait ActionTransport {

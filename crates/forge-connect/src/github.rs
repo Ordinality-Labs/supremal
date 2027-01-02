@@ -3,17 +3,17 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use forge_core::account::AccountId;
 use forge_core::action::ActionKind;
 use forge_store::profile::Profile;
-use forge_store::{SqliteStore, StoreError};
+use forge_store::{SqliteStore, StoreError, sha256_hex};
 use serde_json::Value;
 
 use crate::account::{AccountIdentity, ForgeProvider};
-use crate::action::Dispatch;
+use crate::action::{Dispatch, wait_child_interruptible};
 use crate::ci_evidence::{CommitObject, ReportedCheck, TestedCandidate, is_oid};
 use crate::contract::{
     ActionResult, CapabilityEntry, CapabilityKind, CapabilityReport, CapabilitySupport,
@@ -290,12 +290,24 @@ impl GraphQlTransport for GhCliConfigTransport {
     }
 }
 
+const VERIFICATION_TTL_MS: i64 = 5 * 60 * 1_000;
+
+#[derive(Clone)]
+struct CachedCredential {
+    credential_key: String,
+    token: String,
+    token_digest: String,
+    verified_until_ms: Option<i64>,
+}
+
 /// Uses the profile's OS keyring credential, not the active `gh` account.
 pub struct GhCliTransport {
     profile: Profile,
     account: AccountId,
     executable: PathBuf,
     credentials: Arc<dyn CredentialStore>,
+    readonly_store: Mutex<Option<SqliteStore>>,
+    cache: Mutex<Option<CachedCredential>>,
 }
 
 impl GhCliTransport {
@@ -317,11 +329,24 @@ impl GhCliTransport {
             account,
             executable: "gh".into(),
             credentials: Arc::new(SystemSecretStore::new().map_err(transport_error)?),
+            readonly_store: Mutex::new(None),
+            cache: Mutex::new(None),
         })
     }
 
     pub(crate) fn account(&self) -> &AccountId {
         &self.account
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_backend(
+        mut self,
+        executable: PathBuf,
+        credentials: Arc<dyn CredentialStore>,
+    ) -> Self {
+        self.executable = executable;
+        self.credentials = credentials;
+        self
     }
 
     pub(crate) fn command(&self, args: &[&str]) -> Result<Command, TransportError> {
@@ -362,29 +387,135 @@ impl GhCliTransport {
         }
     }
 
-    fn credential_key(&self) -> Result<String, TransportError> {
-        self.store()?
-            .account_credential_key(&self.account)
-            .map_err(account_store_error)?
-            .ok_or_else(|| {
-                TransportError::Failed(
-                    "no Supremal credential for this account; connect it first".into(),
-                )
-            })
+    fn with_store<T>(
+        &self,
+        f: impl FnOnce(&SqliteStore) -> Result<T, TransportError>,
+    ) -> Result<T, TransportError> {
+        let mut guard = self
+            .readonly_store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            let store = SqliteStore::open_readonly(self.profile.database())
+                .map_err(|_| TransportError::Failed("could not read account profile".into()))?;
+            *guard = Some(store);
+        }
+        f(guard.as_ref().expect("readonly store initialized"))
     }
 
-    fn token(&self) -> Result<String, TransportError> {
-        let token = self.credentials.get(&self.credential_key()?)?;
-        if valid_token(&token) {
-            Ok(token)
-        } else {
-            Err(TransportError::Failed("invalid Supremal credential".into()))
+    fn clear_cache(&self) {
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cache = None;
+    }
+
+    fn set_cached_credential(&self, cred: CachedCredential) {
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cache = Some(cred);
+    }
+
+    pub(crate) fn invalidate_verification(&self) {
+        self.clear_cache();
+        let _ =
+            SqliteStore::clear_account_verification_at_path(self.profile.database(), &self.account);
+    }
+
+    pub(crate) fn invalidate_if_auth_error(&self, stderr: &[u8]) {
+        if is_auth_error_message(&String::from_utf8_lossy(stderr)) {
+            self.invalidate_verification();
         }
     }
 
-    fn store(&self) -> Result<SqliteStore, TransportError> {
-        SqliteStore::open_readonly(self.profile.database())
-            .map_err(|_| TransportError::Failed("could not read account profile".into()))
+    #[cfg(test)]
+    fn credential_key(&self) -> Result<String, TransportError> {
+        self.with_store(|store| {
+            store
+                .account_credential_key(&self.account)
+                .map_err(account_store_error)?
+                .ok_or_else(|| {
+                    TransportError::Failed(
+                        "no Supremal credential for this account; connect it first".into(),
+                    )
+                })
+        })
+    }
+
+    fn load_credential(&self, now_ms: i64) -> Result<(CachedCredential, bool), TransportError> {
+        let state = self.with_store(|store| {
+            store
+                .account_credential_state(&self.account)
+                .map_err(account_store_error)
+        })?;
+        let Some(state) = state else {
+            self.clear_cache();
+            return Err(TransportError::Failed(
+                "no Supremal credential for this account; connect it first".into(),
+            ));
+        };
+        let Some(key) = state.credential_key else {
+            self.clear_cache();
+            return Err(TransportError::Failed(
+                "no Supremal credential for this account; connect it first".into(),
+            ));
+        };
+
+        let persisted_valid_for = |token_digest: &str| -> Option<i64> {
+            if state.active
+                && state.verified_credential_key.as_deref() == Some(key.as_str())
+                && state.verified_token_digest.as_deref() == Some(token_digest)
+                && let Some(until) = state.verified_until_ms
+                && until > now_ms
+            {
+                Some(until)
+            } else {
+                None
+            }
+        };
+
+        {
+            let mut cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = cache.as_mut() {
+                if cached.credential_key == key {
+                    if !state.active {
+                        cached.verified_until_ms = None;
+                    } else if let Some(until) = persisted_valid_for(&cached.token_digest) {
+                        cached.verified_until_ms =
+                            Some(cached.verified_until_ms.map_or(until, |cur| cur.max(until)));
+                    }
+                    return Ok((cached.clone(), state.active));
+                }
+                *cache = None;
+            }
+        }
+
+        let token = self.credentials.get(&key)?;
+        if !valid_token(&token) {
+            self.clear_cache();
+            return Err(TransportError::Failed("invalid Supremal credential".into()));
+        }
+        let token_digest = sha256_hex(token.as_bytes());
+        let verified_until_ms = persisted_valid_for(&token_digest);
+        let cred = CachedCredential {
+            credential_key: key,
+            token,
+            token_digest,
+            verified_until_ms,
+        };
+        self.set_cached_credential(cred.clone());
+        Ok((cred, state.active))
+    }
+
+    fn token(&self) -> Result<String, TransportError> {
+        let (cred, _) = self.load_credential(current_time_ms())?;
+        Ok(cred.token)
     }
 
     pub(crate) fn require_store(&self, store: &SqliteStore) -> Result<(), TransportError> {
@@ -400,10 +531,11 @@ impl GhCliTransport {
     }
 
     pub(crate) fn require_repository(&self, repo: &str) -> Result<(), TransportError> {
-        let account = self
-            .store()?
-            .resolve_repository_account(&self.account, repo)
-            .map_err(|err| TransportError::Failed(err.to_string()))?;
+        let account = self.with_store(|store| {
+            store
+                .resolve_repository_account(&self.account, repo)
+                .map_err(|err| TransportError::Failed(err.to_string()))
+        })?;
         if account != self.account {
             return Err(TransportError::Failed(
                 "repository is bound to a different account".into(),
@@ -413,11 +545,13 @@ impl GhCliTransport {
     }
 
     fn require_active(&self) -> Result<(), TransportError> {
-        if !self
-            .store()?
-            .is_account_active(&self.account)
-            .map_err(|_| TransportError::Failed("could not read account state".into()))?
-        {
+        let active = self.with_store(|store| {
+            store
+                .is_account_active(&self.account)
+                .map_err(|_| TransportError::Failed("could not read account state".into()))
+        })?;
+        if !active {
+            self.clear_cache();
             return Err(TransportError::Failed("account is disconnected".into()));
         }
         Ok(())
@@ -437,11 +571,24 @@ impl GhCliTransport {
         self.credentials.set(&key, &token)?;
         store
             .activate_account(&self.account)
-            .map_err(account_store_error)
+            .map_err(account_store_error)?;
+        let token_digest = sha256_hex(token.as_bytes());
+        let verified_until_ms = current_time_ms().saturating_add(VERIFICATION_TTL_MS);
+        store
+            .record_account_verification(&self.account, &key, &token_digest, verified_until_ms)
+            .map_err(account_store_error)?;
+        self.set_cached_credential(CachedCredential {
+            credential_key: key,
+            token,
+            token_digest,
+            verified_until_ms: Some(verified_until_ms),
+        });
+        Ok(())
     }
 
     pub fn disconnect_account(&self, store: &mut SqliteStore) -> Result<(), TransportError> {
         self.require_store(store)?;
+        self.clear_cache();
         store
             .disconnect_account(&self.account)
             .map_err(account_store_error)?;
@@ -494,7 +641,40 @@ impl GhCliTransport {
     }
 
     pub(crate) fn verify_login(&self) -> Result<(), TransportError> {
-        self.verify_token(&self.token()?)
+        let now_ms = current_time_ms();
+        let (cred, active) = self.load_credential(now_ms)?;
+        if !active {
+            self.clear_cache();
+            return Err(TransportError::Failed("account is disconnected".into()));
+        }
+        if cred
+            .verified_until_ms
+            .is_some_and(|verified_until| verified_until > now_ms)
+        {
+            return Ok(());
+        }
+        self.verify_token(&cred.token)?;
+        let verified_until_ms = current_time_ms().saturating_add(VERIFICATION_TTL_MS);
+        {
+            let mut cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = cache.as_mut()
+                && cached.credential_key == cred.credential_key
+                && cached.token_digest == cred.token_digest
+            {
+                cached.verified_until_ms = Some(verified_until_ms);
+            }
+        }
+        let _ = SqliteStore::record_account_verification_at_path(
+            self.profile.database(),
+            &self.account,
+            &cred.credential_key,
+            &cred.token_digest,
+            verified_until_ms,
+        );
+        Ok(())
     }
 
     fn verify_token(&self, token: &str) -> Result<(), TransportError> {
@@ -505,6 +685,9 @@ impl GhCliTransport {
             .stdin(Stdio::null())
             .output()
             .map_err(|_| TransportError::Offline("could not invoke gh".into()))?;
+        if !output.status.success() {
+            self.invalidate_if_auth_error(&output.stderr);
+        }
         let user = parse_api_response(output)?;
         if user["id"]
             .as_u64()
@@ -521,7 +704,11 @@ impl GhCliTransport {
         let mut command =
             self.command(&["api", "--hostname", self.account.instance(), endpoint])?;
         command.stdin(Stdio::null()).stderr(Stdio::piped());
-        parse_api_response(self.run_read(&mut command, None)?)
+        let output = self.run_read(&mut command, None)?;
+        if !output.status.success() {
+            self.invalidate_if_auth_error(&output.stderr);
+        }
+        parse_api_response(output)
     }
 
     pub fn read_repository(&self, repository: &str) -> Result<Value, TransportError> {
@@ -550,22 +737,12 @@ impl GhCliTransport {
                 .map(|(mut stream, body)| scope.spawn(move || stream.write_all(body)));
             let stdout = scope.spawn(read_pipe(child.stdout.take()));
             let stderr = scope.spawn(read_pipe(child.stderr.take()));
-            let status = loop {
-                if let Err(err) = self.require_active() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(err);
-                }
-                match child.try_wait() {
-                    Ok(Some(status)) => break status,
-                    Ok(None) => std::thread::park_timeout(Duration::from_millis(50)),
-                    Err(_) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(TransportError::Failed("could not wait for gh".into()));
-                    }
-                }
-            };
+            let status = wait_child_interruptible(
+                child,
+                Duration::from_millis(50),
+                || self.require_active(),
+                || TransportError::Failed("could not wait for gh".into()),
+            )?;
             if let Some(stdin) = stdin {
                 stdin
                     .join()
@@ -581,6 +758,25 @@ impl GhCliTransport {
             Ok(output)
         })
     }
+}
+
+#[allow(clippy::disallowed_methods)]
+fn current_time_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+pub(crate) fn is_auth_error_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("http 401")
+        || lower.contains("http 403")
+        || lower.contains("401 unauthorized")
+        || lower.contains("403 forbidden")
+        || lower.contains("bad credentials")
+        || lower.contains("requires authentication")
 }
 
 fn account_store_error(error: StoreError) -> TransportError {
@@ -673,14 +869,15 @@ impl GitHubPrLabelTransport for GhCliTransport {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         let child = dispatch.start(|| {
             command.spawn().map_err(|_| {
                 TransportError::Offline("could not invoke gh for the repair label".to_owned())
             })
         })?;
-        let (status, _) = dispatch.wait_for_child(child)?;
+        let (status, _, stderr) = dispatch.wait_for_child_with_stderr(child)?;
         if !status.success() {
+            self.invalidate_if_auth_error(&stderr);
             return Err(TransportError::Failed(
                 "GitHub did not confirm the repair label".to_owned(),
             ));
@@ -712,6 +909,10 @@ impl GraphQlTransport for GhCliTransport {
         ])?;
         command.stdin(Stdio::piped()).stderr(Stdio::piped());
         let output = self.run_read(&mut command, Some(body.as_bytes()))?;
+
+        if !output.status.success() {
+            self.invalidate_if_auth_error(&output.stderr);
+        }
 
         if output.stdout.is_empty() && !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -2563,7 +2764,7 @@ mod profile_tests {
         );
         assert_eq!(environment[OsStr::new("GITHUB_TOKEN")], None);
         assert_eq!(environment[OsStr::new("GH_ENTERPRISE_TOKEN")], None);
-        drop(store);
+        drop((store, transport));
         let moved = Profile::new(&root, "moved").unwrap();
         fs::rename(
             work.database().parent().unwrap(),
@@ -2589,7 +2790,7 @@ mod profile_tests {
                 .token()
                 .is_ok_and(|value| value == "fixture-replacement")
         );
-        drop(store);
+        drop((store, transport, other, replacement));
         drop(other_store);
         drop(replacement_store);
         fs::remove_dir_all(root).unwrap();
@@ -2617,6 +2818,14 @@ if [ "$1" = auth ]; then
     *) exit 1;;
   esac
   exit 0
+fi
+if [ "$1" = api ] && [ "$2" = graphql ]; then
+  test "$3 $4" = '--hostname github.com'
+  if [ -f "${0%/*}/user-error" ]; then
+    cat "${0%/*}/user-error" >&2
+    exit 1
+  fi
+  exit 1
 fi
 test "$1 $2 $3" = 'api --hostname github.com'
 test "${GITHUB_TOKEN-unset}" = unset
@@ -2711,7 +2920,409 @@ esac
             with_offline_fallback(outcome, Some((Vec::new(), 400)), 1_000).kind(),
             "denied"
         );
-        drop(store);
+        drop((store, first, connector));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[derive(Default)]
+    struct CountingCredentials {
+        inner: MemoryCredentials,
+        gets: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingCredentials {
+        fn get_count(&self) -> usize {
+            self.gets.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl CredentialStore for CountingCredentials {
+        fn get(&self, key: &str) -> Result<String, TransportError> {
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.get(key)
+        }
+
+        fn set(&self, key: &str, token: &str) -> Result<(), TransportError> {
+            self.inner.set(key, token)
+        }
+
+        fn delete(&self, key: &str) -> Result<(), TransportError> {
+            self.inner.delete(key)
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_logging_fake_gh(path: &Path, log_file: &Path) {
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> '{}'
+if [ "$1" = auth ]; then
+  printf 'fixture-tok-1\n'
+  exit 0
+fi
+if [ "$1" = api ] && [ "$2" = graphql ]; then
+  if [ -f "${{0%/*}}/fail-stderr" ]; then
+    cat "${{0%/*}}/fail-stderr" >&2
+    exit 1
+  fi
+  printf '{{"data":{{"viewer":{{"databaseId":1,"id":"U_1"}}}}}}'
+  exit 0
+fi
+case "$4" in
+  user)
+    if [ -f "${{0%/*}}/user-error" ]; then
+      cat "${{0%/*}}/user-error" >&2
+      exit 1
+    fi
+    printf '{{"id":1,"login":"octo"}}'
+    ;;
+  repos/*)
+    if [ -f "${{0%/*}}/fail-stderr" ]; then
+      cat "${{0%/*}}/fail-stderr" >&2
+      exit 1
+    fi
+    printf '{{"full_name":"org/one"}}'
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+            log_file.display()
+        );
+        fs::write(path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warm_verification_cache_skips_gh_api_user_and_reuses_keyring_lookup() {
+        let root = std::env::temp_dir().join(format!("sup-gh-cache-warm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let executable = root.join("fake-gh");
+        let log_file = root.join("gh.log");
+        write_logging_fake_gh(&executable, &log_file);
+
+        let profile = Profile::new(&root, "work").unwrap();
+        let account = AccountId::new("github", "github.com", "1").unwrap();
+        let mut store = SqliteStore::open(profile.database()).unwrap();
+        let key = store.prepare_account_credential(&account).unwrap();
+        store.activate_account(&account).unwrap();
+        store.bind_repository("org/one", &account).unwrap();
+
+        let credentials = Arc::new(CountingCredentials::default());
+        let tok = format!("fixture-token-{}", std::process::id());
+        credentials.set(&key, &tok).unwrap();
+
+        // Cold transport: 1 gh api user + 1 repos/org/one, and only 1 keyring lookup.
+        let transport = GhCliTransport::new(profile.clone(), account.clone())
+            .unwrap()
+            .with_test_backend(executable.clone(), credentials.clone());
+        assert_eq!(
+            transport.read_repository("org/one").unwrap()["full_name"],
+            "org/one"
+        );
+        assert_eq!(credentials.get_count(), 1);
+        let calls: Vec<String> = fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].ends_with(" user"));
+        assert!(calls[1].ends_with(" repos/org/one"));
+
+        // Second call on same transport: 0 gh api user, 0 extra keyring lookups.
+        fs::write(&log_file, "").unwrap();
+        assert_eq!(
+            transport.read_repository("org/one").unwrap()["full_name"],
+            "org/one"
+        );
+        assert_eq!(credentials.get_count(), 1);
+        let calls: Vec<String> = fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].ends_with(" repos/org/one"));
+
+        // Fresh transport (simulating a new CLI process): hits persisted SQLite verification,
+        // runs 0 gh api user calls (1 gh spawn total), and 1 keyring lookup.
+        fs::write(&log_file, "").unwrap();
+        let mut fresh = GhCliTransport::new(profile.clone(), account.clone())
+            .unwrap()
+            .with_test_backend(executable.clone(), credentials.clone());
+        assert_eq!(
+            fresh.read_repository("org/one").unwrap()["full_name"],
+            "org/one"
+        );
+        assert_eq!(credentials.get_count(), 2);
+        let calls: Vec<String> = fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].ends_with(" repos/org/one"));
+
+        // GraphQL execute on warm transport: 1 gh spawn total, 0 gh api user calls.
+        fs::write(&log_file, "").unwrap();
+        let gql = fresh.execute("query { viewer { databaseId } }").unwrap();
+        assert!(gql.contains("databaseId"));
+        let calls: Vec<String> = fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].contains("api graphql"));
+
+        drop((transport, fresh, store));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn modifying_keyring_token_invalidates_cached_digest_and_triggers_fresh_verify() {
+        let root = std::env::temp_dir().join(format!("sup-gh-cache-digest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let executable = root.join("fake-gh");
+        let log_file = root.join("gh.log");
+        write_logging_fake_gh(&executable, &log_file);
+
+        let profile = Profile::new(&root, "work").unwrap();
+        let account = AccountId::new("github", "github.com", "1").unwrap();
+        let mut store = SqliteStore::open(profile.database()).unwrap();
+        let key = store.prepare_account_credential(&account).unwrap();
+        store.activate_account(&account).unwrap();
+        store.bind_repository("org/one", &account).unwrap();
+
+        let credentials = Arc::new(MemoryCredentials::default());
+        let first_tok = format!("fixture-first-{}", std::process::id());
+        let second_tok = format!("fixture-second-{}", std::process::id());
+        credentials.set(&key, &first_tok).unwrap();
+
+        // Warm the persisted verification cache with first_tok.
+        let first = GhCliTransport::new(profile.clone(), account.clone())
+            .unwrap()
+            .with_test_backend(executable.clone(), credentials.clone());
+        assert_eq!(
+            first.read_repository("org/one").unwrap()["full_name"],
+            "org/one"
+        );
+        drop(first);
+
+        // Modify the keyring entry to a different token under the same credential key.
+        credentials.set(&key, &second_tok).unwrap();
+        fs::write(&log_file, "").unwrap();
+
+        let second = GhCliTransport::new(profile.clone(), account.clone())
+            .unwrap()
+            .with_test_backend(executable.clone(), credentials.clone());
+        assert_eq!(
+            second.read_repository("org/one").unwrap()["full_name"],
+            "org/one"
+        );
+        let calls: Vec<String> = fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            calls.len(),
+            2,
+            "expected fresh gh api user after token change: {calls:?}"
+        );
+        assert!(calls[0].ends_with(" user"));
+        assert!(calls[1].ends_with(" repos/org/one"));
+
+        drop((second, store));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_401_and_403_invalidate_in_memory_and_persisted_verification() {
+        let root =
+            std::env::temp_dir().join(format!("sup-gh-cache-auth-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let executable = root.join("fake-gh");
+        let log_file = root.join("gh.log");
+        let fail_stderr = root.join("fail-stderr");
+        write_logging_fake_gh(&executable, &log_file);
+
+        let profile = Profile::new(&root, "work").unwrap();
+        let account = AccountId::new("github", "github.com", "1").unwrap();
+        let mut store = SqliteStore::open(profile.database()).unwrap();
+        let key = store.prepare_account_credential(&account).unwrap();
+        store.activate_account(&account).unwrap();
+        store.bind_repository("org/one", &account).unwrap();
+
+        let credentials = Arc::new(MemoryCredentials::default());
+        let tok = format!("fixture-auth-{}", std::process::id());
+        credentials.set(&key, &tok).unwrap();
+
+        let transport = GhCliTransport::new(profile.clone(), account.clone())
+            .unwrap()
+            .with_test_backend(executable.clone(), credentials.clone());
+        transport.read_repository("org/one").unwrap();
+        assert!(
+            store
+                .account_credential_state(&account)
+                .unwrap()
+                .unwrap()
+                .verified_until_ms
+                .is_some()
+        );
+
+        for message in [
+            "gh: Bad credentials (HTTP 401)\n",
+            "gh: Resource not accessible by integration (HTTP 403)\n",
+        ] {
+            fs::write(&fail_stderr, message).unwrap();
+            assert!(transport.read_repository("org/one").is_err());
+            assert_eq!(
+                store
+                    .account_credential_state(&account)
+                    .unwrap()
+                    .unwrap()
+                    .verified_until_ms,
+                None,
+                "persisted verification must be cleared after {message}"
+            );
+
+            fs::remove_file(&fail_stderr).unwrap();
+            fs::write(&log_file, "").unwrap();
+            transport.read_repository("org/one").unwrap();
+            let calls: Vec<String> = fs::read_to_string(&log_file)
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(
+                calls.len(),
+                2,
+                "expected fresh gh api user after {message}, got {calls:?}"
+            );
+            assert!(calls[0].ends_with(" user"));
+        }
+
+        drop((transport, store));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disconnecting_account_during_run_read_kills_child_and_returns_error() {
+        let root =
+            std::env::temp_dir().join(format!("sup-gh-disconnect-inflight-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let executable = root.join("fake-gh");
+        let marker = root.join("started");
+        fs::write(
+            &executable,
+            format!(
+                r#"#!/bin/sh
+set -eu
+if [ "$4" = user ]; then
+  printf '{{"id":1,"login":"octo"}}'
+  exit 0
+fi
+printf 'started\n' > '{}'
+exec sleep 30
+"#,
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let profile = Profile::new(&root, "work").unwrap();
+        let account = AccountId::new("github", "github.com", "1").unwrap();
+        let mut store = SqliteStore::open(profile.database()).unwrap();
+        let key = store.prepare_account_credential(&account).unwrap();
+        store.activate_account(&account).unwrap();
+        store.bind_repository("org/one", &account).unwrap();
+
+        let credentials = Arc::new(MemoryCredentials::default());
+        let tok = format!("fixture-inflight-{}", std::process::id());
+        credentials.set(&key, &tok).unwrap();
+
+        let transport = GhCliTransport::new(profile.clone(), account.clone())
+            .unwrap()
+            .with_test_backend(executable, credentials);
+        transport.verify_login().unwrap();
+
+        let started = std::time::Instant::now();
+        let result = std::thread::scope(|scope| {
+            let disconnector = scope.spawn(|| {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !marker.exists() && std::time::Instant::now() < deadline {
+                    std::thread::park_timeout(Duration::from_millis(5));
+                }
+                assert!(marker.exists(), "child never started");
+                transport.disconnect_account(&mut store).unwrap();
+            });
+            let read_result = transport.read_repository("org/one");
+            disconnector.join().unwrap();
+            read_result
+        });
+
+        assert!(result.is_err(), "expected error after disconnect");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "in-flight child was not killed promptly: {:?}",
+            started.elapsed()
+        );
+
+        drop((transport, store));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_read_wakes_promptly_on_fast_child_exit() {
+        let root = std::env::temp_dir().join(format!("sup-gh-fast-wakeup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let executable = root.join("fake-gh");
+        let log_file = root.join("gh.log");
+        write_logging_fake_gh(&executable, &log_file);
+
+        let profile = Profile::new(&root, "work").unwrap();
+        let account = AccountId::new("github", "github.com", "1").unwrap();
+        let mut store = SqliteStore::open(profile.database()).unwrap();
+        let key = store.prepare_account_credential(&account).unwrap();
+        store.activate_account(&account).unwrap();
+        store.bind_repository("org/one", &account).unwrap();
+
+        let credentials = Arc::new(MemoryCredentials::default());
+        let tok = format!("fixture-wakeup-{}", std::process::id());
+        credentials.set(&key, &tok).unwrap();
+
+        let transport = GhCliTransport::new(profile.clone(), account.clone())
+            .unwrap()
+            .with_test_backend(executable, credentials);
+        transport.read_repository("org/one").unwrap();
+
+        let mut durations = Vec::new();
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            transport.read_repository("org/one").unwrap();
+            durations.push(start.elapsed());
+        }
+        durations.sort();
+        let median = durations[durations.len() / 2];
+        assert!(
+            median < Duration::from_millis(35),
+            "expected prompt Condvar wakeup well under 50ms polling interval, got median {median:?}"
+        );
+
+        drop((transport, store));
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::process::{Command, Stdio};
 
 use forge_core::action::{ActionKind, ActionPreview, ActionTarget};
@@ -75,7 +76,14 @@ impl<'a> GitHubRefresh<'a> {
     ) -> Result<ActionRecord, ActionError> {
         self.github.transport.require_store(store)?;
         self.validate_preview(&request.preview)?;
-        ActionPipeline::new(store, &RefreshTransport(self)).execute(request, conditions)
+        ActionPipeline::new(
+            store,
+            &RefreshTransport {
+                refresh: self,
+                cached_pull: RefCell::new(None),
+            },
+        )
+        .execute(request, conditions)
     }
 
     fn validate_preview(&self, preview: &ActionPreview) -> Result<(), TransportError> {
@@ -111,13 +119,27 @@ impl<'a> GitHubRefresh<'a> {
     }
 }
 
-struct RefreshTransport<'a>(&'a GitHubRefresh<'a>);
+struct RefreshTransport<'a> {
+    refresh: &'a GitHubRefresh<'a>,
+    cached_pull: RefCell<Option<Value>>,
+}
+
+impl<'a> RefreshTransport<'a> {
+    fn cached_pull(&self) -> Result<Value, TransportError> {
+        if let Some(pull) = self.cached_pull.borrow().as_ref() {
+            return Ok(pull.clone());
+        }
+        let pull = self.refresh.pull()?;
+        *self.cached_pull.borrow_mut() = Some(pull.clone());
+        Ok(pull)
+    }
+}
 
 impl<'a> std::ops::Deref for RefreshTransport<'a> {
     type Target = GitHubRefresh<'a>;
 
     fn deref(&self) -> &Self::Target {
-        self.0
+        self.refresh
     }
 }
 
@@ -126,12 +148,18 @@ impl ActionTransport for RefreshTransport<'_> {
         if repository != self.target.repository || target != self.target.subject {
             return Err(failed("unexpected refresh target"));
         }
-        self.github.read_revision(repository, target)
+        let pull = self.cached_pull()?;
+        pull["head"]["sha"]
+            .as_str()
+            .filter(|revision| !revision.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| failed("GitHub did not return a target revision"))
     }
 
     fn permission_allowed(&self, preview: &ActionPreview) -> Result<bool, TransportError> {
         self.validate_preview(preview)?;
-        if !self.eligible_target(&self.pull()?) {
+        let pull = self.cached_pull()?;
+        if !self.eligible_target(&pull) {
             return Ok(false);
         }
         let repo = self
@@ -142,6 +170,7 @@ impl ActionTransport for RefreshTransport<'_> {
 
     fn read_effect_applied(&self, preview: &ActionPreview) -> Result<bool, TransportError> {
         self.validate_preview(preview)?;
+        // Recovery verification always performs an uncached pull request read.
         let pull = self.pull()?;
         if pull["head"]["ref"].as_str() != self.branch.strip_prefix("refs/heads/")
             || !pull["head"]["repo"]["full_name"]
@@ -162,12 +191,13 @@ impl ActionTransport for RefreshTransport<'_> {
         dispatch: Dispatch<'_>,
     ) -> Result<String, TransportError> {
         self.validate_preview(preview)?;
-        let pull = self.pull()?;
+        let pull = self.cached_pull()?;
         if !self.eligible_target(&pull)
             || pull["head"]["sha"].as_str() != Some(self.rehearsal.head())
         {
             return Err(failed("pull request changed since rehearsal"));
         }
+        self.cached_pull.borrow_mut().take();
         let host = self.github.transport.account().instance();
         let url = format!("https://{host}/{}.git", self.target.repository);
         let credential_helper = format!("credential.https://{host}.helper=!gh auth git-credential");
@@ -284,7 +314,13 @@ impl GhCliActionTransport {
         if paginate {
             command.args(["--paginate", "--slurp"]);
         }
-        gh_response(spawn(&mut command)?)
+        let output = spawn(&mut command)?
+            .wait_with_output()
+            .map_err(|_| failed("could not wait for gh"))?;
+        if !output.status.success() {
+            self.transport.invalidate_if_auth_error(&output.stderr);
+        }
+        parse_response(output.status, &output.stdout)
     }
 
     fn command(&self, method: &str, endpoint: &str) -> Result<Command, TransportError> {
@@ -299,7 +335,7 @@ impl GhCliActionTransport {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         Ok(command)
     }
 }
@@ -358,7 +394,10 @@ impl ActionTransport for GhCliActionTransport {
         let mut command = self.command("POST", &endpoint)?;
         command.args(["--raw-field", &format!("labels[]={}", preview.effect)]);
         let child = dispatch.start(|| spawn(&mut command))?;
-        let (status, stdout) = dispatch.wait_for_child(child)?;
+        let (status, stdout, stderr) = dispatch.wait_for_child_with_stderr(child)?;
+        if !status.success() {
+            self.transport.invalidate_if_auth_error(&stderr);
+        }
         let result = parse_response(status, &stdout)?;
         let labels = result
             .as_array()
@@ -434,13 +473,6 @@ fn spawn(command: &mut Command) -> Result<std::process::Child, TransportError> {
         .map_err(|error| TransportError::Offline(format!("could not invoke gh: {error}")))
 }
 
-fn gh_response(child: std::process::Child) -> Result<Value, TransportError> {
-    let result = child
-        .wait_with_output()
-        .map_err(|_| failed("could not wait for gh"))?;
-    parse_response(result.status, &result.stdout)
-}
-
 fn parse_response(
     status: std::process::ExitStatus,
     stdout: &[u8],
@@ -488,5 +520,266 @@ mod tests {
         assert!(transport.label_endpoint(&preview).is_err());
         assert!(repository("owner/../user").is_err());
         assert!(subject("issue/0").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn github_refresh_deduplicates_pr_fetches_and_caches_verify_login() {
+        use std::collections::BTreeMap;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Mutex};
+
+        use forge_core::account::AccountId;
+        use forge_core::refresh::RefreshContext;
+        use forge_git::ManagedMirror;
+        use forge_git::refresh::RefreshPreparation;
+        use forge_store::profile::Profile;
+
+        use crate::credentials::CredentialStore;
+
+        #[derive(Default)]
+        struct MemCreds(Mutex<BTreeMap<String, String>>);
+        impl CredentialStore for MemCreds {
+            fn get(&self, key: &str) -> Result<String, TransportError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .get(key)
+                    .cloned()
+                    .ok_or_else(|| TransportError::Failed("missing test cred".into()))
+            }
+            fn set(&self, key: &str, token: &str) -> Result<(), TransportError> {
+                self.0.lock().unwrap().insert(key.into(), token.into());
+                Ok(())
+            }
+            fn delete(&self, key: &str) -> Result<(), TransportError> {
+                self.0.lock().unwrap().remove(key);
+                Ok(())
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("sup-refresh-dedup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // Build a minimal git repo with a derived-file conflict so prepare_refresh succeeds.
+        let repo_dir = root.join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let git = |args: &[&str]| -> String {
+            let out = safe_git_command(Some(&repo_dir), args, None, false)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "-b", "main"]);
+        let config = json!({
+            "derived_files": [{
+                "path": "ratchet.json",
+                "rule": "add_differences",
+                "format": "file_size_ratchet",
+                "check": ["sh", "{tool}/check.sh", "{tree}", "{path}"]
+            }]
+        });
+        fs::write(repo_dir.join(".supremal.json"), config.to_string()).unwrap();
+        fs::write(repo_dir.join("check.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(
+            repo_dir.join("ratchet.json"),
+            r#"{"max_lines":10,"allowlist":{"a.txt":100}}"#,
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+        git(&["switch", "-c", "feature"]);
+        fs::write(
+            repo_dir.join("ratchet.json"),
+            r#"{"max_lines":10,"allowlist":{"a.txt":102}}"#,
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "head"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        git(&["switch", "main"]);
+        fs::write(
+            repo_dir.join("ratchet.json"),
+            r#"{"max_lines":10,"allowlist":{"a.txt":101}}"#,
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "trunk"]);
+        let trunk = git(&["rev-parse", "HEAD"]);
+
+        let mirror =
+            ManagedMirror::ensure_from_local(root.join("mirror"), "org-repo", &repo_dir).unwrap();
+        let RefreshPreparation::Ready(rehearsal) = mirror
+            .prepare_refresh(
+                &trunk,
+                &head,
+                RefreshContext {
+                    near_landing: true,
+                    incident_open: false,
+                },
+                &[],
+            )
+            .unwrap()
+        else {
+            panic!("expected rehearsal to succeed");
+        };
+
+        let log_file = root.join("gh.log");
+        let executable = root.join("fake-gh");
+        let pull_json = json!({
+            "state": "open",
+            "head": {
+                "ref": "feature",
+                "sha": rehearsal.head(),
+                "repo": { "full_name": "org/repo" }
+            },
+            "base": {
+                "ref": "main",
+                "sha": rehearsal.trunk(),
+                "repo": { "full_name": "org/repo", "default_branch": "main" }
+            }
+        });
+        let repo_json = json!({ "permissions": { "push": true } });
+        fs::write(
+            &executable,
+            format!(
+                r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> '{}'
+case "$*" in
+  *" user"*) printf '{{"id":1,"login":"octo"}}' ;;
+  *" repos/org/repo/pulls/42"*) printf '%s' '{}' ;;
+  *" repos/org/repo"*) printf '%s' '{}' ;;
+  *) exit 1 ;;
+esac
+"#,
+                log_file.display(),
+                pull_json,
+                repo_json
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let profile = Profile::new(&root, "work").unwrap();
+        let account = AccountId::new("github", "github.com", "1").unwrap();
+        let mut store = SqliteStore::open(profile.database()).unwrap();
+        let key = store.prepare_account_credential(&account).unwrap();
+        store.activate_account(&account).unwrap();
+        store.bind_repository("org/repo", &account).unwrap();
+
+        let credentials = Arc::new(MemCreds::default());
+        let tok = format!("fixture-refresh-{}", std::process::id());
+        credentials.set(&key, &tok).unwrap();
+
+        let make_refresh = || {
+            let transport = GhCliTransport::new(profile.clone(), account.clone())
+                .unwrap()
+                .with_test_backend(executable.clone(), credentials.clone());
+            GitHubRefresh::new(transport, "org/repo", 42, "refs/heads/feature", &rehearsal).unwrap()
+        };
+
+        // Cold transport: permission_allowed + read_revision + send (before git push).
+        let refresh = make_refresh();
+        let preview = refresh.preview("idem-1");
+        let rt = RefreshTransport {
+            refresh: &refresh,
+            cached_pull: RefCell::new(None),
+        };
+        assert!(rt.permission_allowed(&preview).unwrap());
+        assert_eq!(
+            rt.read_revision("org/repo", "pull/42").unwrap(),
+            rehearsal.head()
+        );
+        // `cached_pull` is still populated for `send`, so reading it again hits the cache.
+        assert_eq!(
+            rt.cached_pull().unwrap()["head"]["sha"].as_str(),
+            Some(rehearsal.head())
+        );
+        let cold_calls: Vec<String> = fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let user_calls = cold_calls.iter().filter(|l| l.ends_with(" user")).count();
+        let pr_calls = cold_calls
+            .iter()
+            .filter(|l| l.contains("repos/org/repo/pulls/42"))
+            .count();
+        assert_eq!(
+            user_calls, 1,
+            "expected 1 gh api user on cold: {cold_calls:?}"
+        );
+        assert_eq!(
+            pr_calls, 1,
+            "expected 1 PR fetch before push: {cold_calls:?}"
+        );
+        assert!(
+            cold_calls.len() <= 3,
+            "expected at most 3 gh api calls on cold refresh: {cold_calls:?}"
+        );
+
+        // read_effect_applied MUST bypass the cache for recovery verification.
+        assert!(!rt.read_effect_applied(&preview).unwrap());
+        let after_recovery: Vec<String> = fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let pr_calls_after = after_recovery
+            .iter()
+            .filter(|l| l.contains("repos/org/repo/pulls/42"))
+            .count();
+        assert_eq!(
+            pr_calls_after, 2,
+            "expected uncached PR fetch in read_effect_applied: {after_recovery:?}"
+        );
+        drop(refresh);
+
+        // Warm transport: 0 gh api user calls and 1 PR fetch.
+        fs::write(&log_file, "").unwrap();
+        let warm_refresh = make_refresh();
+        let warm_rt = RefreshTransport {
+            refresh: &warm_refresh,
+            cached_pull: RefCell::new(None),
+        };
+        assert!(warm_rt.permission_allowed(&preview).unwrap());
+        assert_eq!(
+            warm_rt.read_revision("org/repo", "pull/42").unwrap(),
+            rehearsal.head()
+        );
+        let warm_calls: Vec<String> = fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            warm_calls.iter().filter(|l| l.ends_with(" user")).count(),
+            0,
+            "expected 0 gh api user on warm transport: {warm_calls:?}"
+        );
+        assert_eq!(
+            warm_calls
+                .iter()
+                .filter(|l| l.contains("repos/org/repo/pulls/42"))
+                .count(),
+            1,
+            "expected 1 PR fetch on warm transport: {warm_calls:?}"
+        );
+
+        drop((warm_refresh, store, mirror));
+        fs::remove_dir_all(root).unwrap();
     }
 }

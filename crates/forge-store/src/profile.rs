@@ -113,12 +113,21 @@ pub struct CachedRepository {
     pub payload: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountCredentialState {
+    pub active: bool,
+    pub credential_key: Option<String>,
+    pub verified_credential_key: Option<String>,
+    pub verified_token_digest: Option<String>,
+    pub verified_until_ms: Option<i64>,
+}
+
 impl SqliteStore {
     pub fn prepare_account_credential(
         &mut self,
         account: &AccountId,
     ) -> Result<String, StoreError> {
-        Ok(self.conn.query_row(
+        let key: String = self.conn.query_row(
             "INSERT INTO profile_accounts (id, provider, instance, active, credential_key)
              VALUES (?1, ?2, ?3, 0, lower(hex(randomblob(32))))
              ON CONFLICT (id) DO UPDATE
@@ -126,7 +135,12 @@ impl SqliteStore {
              RETURNING credential_key",
             params![account.to_string(), account.provider(), account.instance()],
             |row| row.get(0),
-        )?)
+        )?;
+        self.conn.execute(
+            "DELETE FROM account_verifications WHERE account = ?1 AND credential_key <> ?2",
+            params![account.to_string(), &key],
+        )?;
+        Ok(key)
     }
 
     pub fn account_credential_key(
@@ -144,10 +158,103 @@ impl SqliteStore {
             .flatten())
     }
 
+    pub fn account_credential_state(
+        &self,
+        account: &AccountId,
+    ) -> Result<Option<AccountCredentialState>, StoreError> {
+        if self.schema_version()? < crate::migrations::ACCOUNT_VERIFICATIONS_SCHEMA_VERSION {
+            return Ok(self
+                .conn
+                .query_row(
+                    "SELECT active, credential_key FROM profile_accounts WHERE id = ?1",
+                    [account.to_string()],
+                    |row| {
+                        Ok(AccountCredentialState {
+                            active: row.get(0)?,
+                            credential_key: row.get(1)?,
+                            verified_credential_key: None,
+                            verified_token_digest: None,
+                            verified_until_ms: None,
+                        })
+                    },
+                )
+                .optional()?);
+        }
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT a.active, a.credential_key, v.credential_key, v.token_digest, v.verified_until_ms
+                 FROM profile_accounts a
+                 LEFT JOIN account_verifications v ON v.account = a.id
+                 WHERE a.id = ?1",
+                [account.to_string()],
+                |row| {
+                    Ok(AccountCredentialState {
+                        active: row.get(0)?,
+                        credential_key: row.get(1)?,
+                        verified_credential_key: row.get(2)?,
+                        verified_token_digest: row.get(3)?,
+                        verified_until_ms: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn record_account_verification(
+        &mut self,
+        account: &AccountId,
+        credential_key: &str,
+        token_digest: &str,
+        verified_until_ms: i64,
+    ) -> Result<(), StoreError> {
+        record_account_verification_conn(
+            &self.conn,
+            account,
+            credential_key,
+            token_digest,
+            verified_until_ms,
+        )
+    }
+
+    pub fn clear_account_verification(&mut self, account: &AccountId) -> Result<(), StoreError> {
+        clear_account_verification_conn(&self.conn, account)
+    }
+
+    pub fn record_account_verification_at_path(
+        path: impl AsRef<Path>,
+        account: &AccountId,
+        credential_key: &str,
+        token_digest: &str,
+        verified_until_ms: i64,
+    ) -> Result<(), StoreError> {
+        let conn = Self::open_transactional(path.as_ref())?;
+        record_account_verification_conn(
+            &conn,
+            account,
+            credential_key,
+            token_digest,
+            verified_until_ms,
+        )
+    }
+
+    pub fn clear_account_verification_at_path(
+        path: impl AsRef<Path>,
+        account: &AccountId,
+    ) -> Result<(), StoreError> {
+        let conn = Self::open_transactional(path.as_ref())?;
+        clear_account_verification_conn(&conn, account)
+    }
+
     pub fn clear_account_credential(&mut self, account: &AccountId) -> Result<(), StoreError> {
+        let id = account.to_string();
         self.conn.execute(
             "UPDATE profile_accounts SET credential_key = NULL WHERE id = ?1 AND active = 0",
-            [account.to_string()],
+            [&id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM account_verifications WHERE account = ?1",
+            [&id],
         )?;
         Ok(())
     }
@@ -184,6 +291,10 @@ impl SqliteStore {
             return Err(invalid("account is not registered in this profile"));
         }
         tx.execute("DELETE FROM repository_cache WHERE account = ?1", [&id])?;
+        tx.execute(
+            "DELETE FROM account_verifications WHERE account = ?1",
+            [&id],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -328,6 +439,38 @@ impl SqliteStore {
 
 fn stored_id(id: &str) -> Result<AccountId, StoreError> {
     AccountId::parse(id).ok_or_else(|| invalid("invalid stored account identity"))
+}
+
+fn record_account_verification_conn(
+    conn: &rusqlite::Connection,
+    account: &AccountId,
+    credential_key: &str,
+    token_digest: &str,
+    verified_until_ms: i64,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO account_verifications (account, credential_key, token_digest, verified_until_ms)
+         SELECT id, ?2, ?3, ?4
+         FROM profile_accounts
+         WHERE id = ?1 AND active = 1 AND credential_key = ?2
+         ON CONFLICT (account) DO UPDATE SET
+             credential_key = excluded.credential_key,
+             token_digest = excluded.token_digest,
+             verified_until_ms = excluded.verified_until_ms",
+        params![account.to_string(), credential_key, token_digest, verified_until_ms],
+    )?;
+    Ok(())
+}
+
+fn clear_account_verification_conn(
+    conn: &rusqlite::Connection,
+    account: &AccountId,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "DELETE FROM account_verifications WHERE account = ?1",
+        [account.to_string()],
+    )?;
+    Ok(())
 }
 
 fn repository_key(name: &str) -> Result<String, StoreError> {

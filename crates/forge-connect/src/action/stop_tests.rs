@@ -43,3 +43,98 @@ fn stop_fences_ten_in_flight_dispatches_even_with_the_service_writer_open() {
     drop(service_writer);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn stopping_automation_during_wait_for_child_kills_child_and_returns_error() {
+    use std::process::{Command, Stdio};
+
+    let root = std::env::temp_dir().join(format!("sup-wait-stop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("store.db");
+    let marker = root.join("started");
+    let service_writer = SqliteStore::open(&path).unwrap();
+    let reader = SqliteStore::open_readonly(&path).unwrap();
+    let dispatch = Dispatch::new(&reader, reader.automation_generation().unwrap());
+
+    let child = dispatch
+        .start(|| {
+            Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &format!("printf started > '{}'; exec sleep 30", marker.display()),
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|err| TransportError::Failed(err.to_string()))
+        })
+        .unwrap();
+
+    let started = Instant::now();
+    let outcome = std::thread::scope(|scope| {
+        let stopper = scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !marker.exists() && Instant::now() < deadline {
+                std::thread::park_timeout(Duration::from_millis(5));
+            }
+            assert!(marker.exists(), "child process did not start");
+            stop_with_read_back(&path, 100, "test", |_| panic!("no sends to read back")).unwrap();
+        });
+        let result = dispatch.wait_for_child(child);
+        stopper.join().unwrap();
+        result
+    });
+
+    assert!(
+        outcome.is_err(),
+        "expected wait_for_child to fail on automation stop"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "child was not killed promptly on stop: {:?}",
+        started.elapsed()
+    );
+
+    drop((reader, service_writer));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn wait_for_child_wakes_promptly_on_fast_child_exit() {
+    use std::process::{Command, Stdio};
+
+    let root = std::env::temp_dir().join(format!("sup-wait-fast-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("store.db");
+    let service_writer = SqliteStore::open(&path).unwrap();
+    let reader = SqliteStore::open_readonly(&path).unwrap();
+    let dispatch = Dispatch::new(&reader, reader.automation_generation().unwrap());
+
+    let mut durations = Vec::new();
+    for _ in 0..5 {
+        let start = Instant::now();
+        let child = Command::new("/bin/sh")
+            .args(["-c", "printf ok"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (status, stdout) = dispatch.wait_for_child(child).unwrap();
+        assert!(status.success());
+        assert_eq!(stdout, b"ok");
+        durations.push(start.elapsed());
+    }
+    durations.sort();
+    let median = durations[durations.len() / 2];
+    assert!(
+        median < Duration::from_millis(15),
+        "expected Condvar wakeup well under 20ms sleep interval, got median {median:?}"
+    );
+
+    drop((reader, service_writer));
+    std::fs::remove_dir_all(root).unwrap();
+}
