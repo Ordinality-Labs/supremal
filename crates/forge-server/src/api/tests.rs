@@ -891,3 +891,36 @@ fn claims_endpoint_reads_readonly_and_writer_locked_databases() {
         }
     }
 }
+
+#[test]
+fn server_bind_succeeds_under_active_writer_lock_and_readonly_dir() {
+    let db = Database::new();
+    let mut writer = SqliteStore::open(&db.0).unwrap();
+    append(&mut writer, "pr/1");
+
+    // Server::bind must validate an existing DB read-only while WriterLock is held.
+    let server = db.bind();
+    assert_eq!(get(&server, "/api/v1/doctor")["ok"], true);
+    assert_eq!(get(&server, "/api/v1/actions")["data"]["items"], json!([]));
+    drop(server);
+    drop(writer);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let parent = db.0.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore = RestoreMode(parent);
+
+        let server = db.bind();
+        assert_eq!(get(&server, "/api/v1/doctor")["ok"], true);
+        assert_eq!(get(&server, "/api/v1/actions")["data"]["items"], json!([]));
+        drop(server);
+    }
+}

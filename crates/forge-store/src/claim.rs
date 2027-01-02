@@ -835,7 +835,9 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let parent = temp.0.parent().unwrap();
             std::fs::set_permissions(&temp.0, std::fs::Permissions::from_mode(0o444)).unwrap();
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555)).unwrap();
         }
         #[cfg(not(unix))]
         {
@@ -846,6 +848,12 @@ mod tests {
         let reader = SqliteStore::open_claims_readonly(&temp.0).unwrap();
         assert_eq!(reader.list_claims(20).unwrap(), [claimed]);
         drop(reader);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent = temp.0.parent().unwrap();
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         for suffix in ["", "-wal", "-shm"] {
             let mut candidate = temp.0.as_os_str().to_os_string();
             candidate.push(suffix);
