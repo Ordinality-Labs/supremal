@@ -196,7 +196,9 @@ fn personal_key_clone_push_and_audit_without_key_material() {
         String::from_utf8_lossy(&clone_out.stderr)
     );
     assert_eq!(
-        std::fs::read_to_string(clone_dir.join("README.md")).unwrap(),
+        std::fs::read_to_string(clone_dir.join("README.md"))
+            .unwrap()
+            .replace("\r\n", "\n"),
         "# team/app\n"
     );
 
