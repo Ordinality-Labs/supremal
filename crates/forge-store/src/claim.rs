@@ -266,8 +266,8 @@ impl ClaimStore {
             let now = clock();
             active_claim(&tx, id, now)?.require_owner(actor)?;
             tx.execute(
-                "UPDATE claims SET expires_at_ms = ?1, released_at_ms = ?1 WHERE id = ?2",
-                params![now, id],
+                "UPDATE claims SET expires_at_ms = ?1, released_at_ms = ?2 WHERE id = ?3",
+                params![i64::MIN, now, id],
             )?;
             tx.commit()?;
             now
@@ -992,9 +992,9 @@ mod tests {
             .heartbeat(owner, inflated2.id, 30_000, || 2_000)
             .unwrap();
         assert_eq!(capped2.expires_at_ms, 32_000);
-        // Delegation expiry cap still applies.
+        // Delegation expiry cap still applies (within DEFAULT_MAX_CLAIM_LEASE_MS).
         let capped_del = fresh2
-            .heartbeat(owner, inflated2.id, 5_000_000, || 2_000)
+            .heartbeat(owner, inflated2.id, 1_500_000, || 2_000)
             .unwrap();
         assert_eq!(capped_del.expires_at_ms, short_del.expires_at_ms);
     }
@@ -1024,5 +1024,147 @@ mod tests {
             handle.join().unwrap();
         }
         assert!(setup.list_claims(3).unwrap().is_empty());
+    }
+
+    #[test]
+    fn oversized_ttl_is_refused_without_mutating_claims_or_budgets() {
+        use forge_core::claim::DEFAULT_MAX_CLAIM_LEASE_MS;
+
+        let temp = TestDb::new("claim-ttl-cap");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let owner = agent("a");
+        let item = work(Scope::Incident, "ttl-1");
+        let mut long_delegation = delegation(owner, &item, 2);
+        long_delegation.expires_at_ms = 10_000_000;
+        store
+            .issue_delegation(HUMAN, &long_delegation, || 0)
+            .unwrap();
+        let id = long_delegation.id;
+
+        // Oversized claim TTL is refused without consuming delegation or incident attempts.
+        assert!(matches!(
+            store.claim(owner, &item, &id, DEFAULT_MAX_CLAIM_LEASE_MS + 1, || 100),
+            Err(ClaimError::Refused(Refusal::InvalidInput))
+        ));
+        assert!(store.list_claims(100).unwrap().is_empty());
+        assert_eq!(store.delegation(&id).unwrap().unwrap().attempts_used, 0);
+        let incident_attempts: i64 = store
+            .0
+            .query_row(
+                "SELECT COALESCE(SUM(attempts), 0) FROM incident_attempts WHERE repository = ?1 AND target = ?2",
+                params![item.repository, item.target],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(incident_attempts, 0);
+
+        // Claim at the exact maximum succeeds.
+        let claim = store
+            .claim(owner, &item, &id, DEFAULT_MAX_CLAIM_LEASE_MS, || 100)
+            .unwrap();
+        assert_eq!(claim.expires_at_ms, 100 + DEFAULT_MAX_CLAIM_LEASE_MS);
+
+        // Oversized agent heartbeat is refused and leaves the active claim untouched.
+        assert!(matches!(
+            store.heartbeat(owner, claim.id, DEFAULT_MAX_CLAIM_LEASE_MS + 1, || 200),
+            Err(ClaimError::Refused(Refusal::InvalidInput))
+        ));
+        assert_eq!(
+            store.list_claims(200).unwrap(),
+            std::slice::from_ref(&claim)
+        );
+
+        // Oversized human takeover is refused without mutating owner or audit log.
+        assert!(matches!(
+            store.takeover(HUMAN, claim.id, DEFAULT_MAX_CLAIM_LEASE_MS + 1, || 300),
+            Err(ClaimError::Refused(Refusal::InvalidInput))
+        ));
+        assert_eq!(
+            store.list_claims(300).unwrap(),
+            std::slice::from_ref(&claim)
+        );
+        let takeover_count: i64 = store
+            .0
+            .query_row("SELECT count(*) FROM claim_takeovers", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(takeover_count, 0);
+
+        // Takeover at the exact maximum succeeds, and oversized human heartbeat is refused.
+        let taken = store
+            .takeover(HUMAN, claim.id, DEFAULT_MAX_CLAIM_LEASE_MS, || 300)
+            .unwrap();
+        assert_eq!(taken.expires_at_ms, 300 + DEFAULT_MAX_CLAIM_LEASE_MS);
+        assert!(matches!(
+            store.heartbeat(HUMAN, taken.id, DEFAULT_MAX_CLAIM_LEASE_MS + 1, || 400),
+            Err(ClaimError::Refused(Refusal::InvalidInput))
+        ));
+        assert_eq!(store.list_claims(400).unwrap(), [taken]);
+    }
+
+    #[test]
+    fn agent_claim_and_heartbeat_still_clamp_valid_ttl_to_delegation_expiry() {
+        use forge_core::claim::DEFAULT_MAX_CLAIM_LEASE_MS;
+
+        let temp = TestDb::new("claim-ttl-clamp");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let owner = agent("a");
+        let item = work(Scope::Incident, "clamp-1");
+        let mut short_delegation = delegation(owner, &item, 1);
+        short_delegation.expires_at_ms = 500;
+        store
+            .issue_delegation(HUMAN, &short_delegation, || 0)
+            .unwrap();
+
+        let claim = store
+            .claim(
+                owner,
+                &item,
+                &short_delegation.id,
+                DEFAULT_MAX_CLAIM_LEASE_MS,
+                || 100,
+            )
+            .unwrap();
+        assert_eq!(claim.expires_at_ms, 500);
+
+        let renewed = store
+            .heartbeat(owner, claim.id, DEFAULT_MAX_CLAIM_LEASE_MS, || 200)
+            .unwrap();
+        assert_eq!(renewed.expires_at_ms, 500);
+        assert_eq!(renewed.heartbeat_at_ms, 200);
+    }
+
+    #[test]
+    fn released_claim_stays_inactive_after_backward_clock_step() {
+        let temp = TestDb::new("claim-release-clock-rollback");
+        let mut store = SqliteStore::open_claims(&temp.0).unwrap();
+        let owner = agent("a");
+        let item = work(Scope::Incident, "rollback-1");
+        let mut del = delegation(owner, &item, 2);
+        del.expires_at_ms = 10_000;
+        store.issue_delegation(HUMAN, &del, || 0).unwrap();
+
+        let first = store.claim(owner, &item, &del.id, 1_000, || 5_000).unwrap();
+        store.release(owner, first.id, || 5_500).unwrap();
+
+        let stored_expiry: i64 = store
+            .0
+            .query_row(
+                "SELECT expires_at_ms FROM claims WHERE id = ?1",
+                [first.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_expiry, i64::MIN);
+
+        // Even if the wall clock steps backward before the release timestamp (or to i64::MIN),
+        // the released claim does not reappear and cannot be renewed.
+        assert!(store.list_claims(1_000).unwrap().is_empty());
+        assert!(store.list_claims(i64::MIN).unwrap().is_empty());
+        assert!(matches!(
+            store.heartbeat(owner, first.id, 100, || 1_000),
+            Err(ClaimError::Refused(Refusal::Inactive))
+        ));
+        let second = store.claim(owner, &item, &del.id, 1_000, || 1_000).unwrap();
+        assert_ne!(second.id, first.id);
     }
 }
