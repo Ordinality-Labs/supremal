@@ -128,13 +128,84 @@ function batchRan(value) {
   return t(value === true ? "yes" : value === false ? "no" : "unknown");
 }
 
+const MAX_ERROR_DETAIL_LENGTH = 240;
+const JSON_CONTENT_TYPE = /^application\/(?:[\w.+-]+\+)?json\b/i;
+const TEXT_CONTENT_TYPE = /^text\/plain\b/i;
+
+function boundErrorDetail(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const chars = Array.from(trimmed);
+  return chars.length > MAX_ERROR_DETAIL_LENGTH
+    ? `${chars.slice(0, MAX_ERROR_DETAIL_LENGTH - 1).join("")}…`
+    : trimmed;
+}
+
+async function readResponse(response) {
+  const ok = Boolean(response?.ok);
+  const status = typeof response?.status === "number" ? response.status : (ok ? 200 : 0);
+  const contentType = String(response?.headers?.get?.("content-type") ?? "").trim();
+  const isJson = JSON_CONTENT_TYPE.test(contentType) || (!contentType && ok && typeof response?.json === "function");
+  if (isJson) {
+    try {
+      const json = await response.json();
+      const message = typeof json?.error?.message === "string"
+        ? json.error.message
+        : (typeof json?.message === "string" ? json.message : null);
+      return { ok, status, json, hasJson: true, detail: ok ? null : boundErrorDetail(message) };
+    } catch {
+      return { ok, status, json: undefined, hasJson: false, detail: null };
+    }
+  }
+  if (!ok && TEXT_CONTENT_TYPE.test(contentType) && typeof response?.text === "function") {
+    try {
+      const text = await response.text();
+      return { ok, status, json: undefined, hasJson: false, detail: boundErrorDetail(text) };
+    } catch {
+      return { ok, status, json: undefined, hasJson: false, detail: null };
+    }
+  }
+  return { ok, status, json: undefined, hasJson: false, detail: null };
+}
+
+function classifyHttpError(status, detail = null) {
+  const cleanDetail = boundErrorDetail(detail);
+  if (status === 401) return { category: "unauthorized", status, detail: cleanDetail, retryable: false };
+  if (status === 403) return { category: "forbidden", status, detail: cleanDetail, retryable: false };
+  if (status === 404) return { category: "notFound", status, detail: cleanDetail, retryable: false };
+  if (status >= 400 && status < 500) return { category: "clientError", status, detail: cleanDetail, retryable: false };
+  if (status >= 500 && status < 600) return { category: "serverError", status, detail: cleanDetail, retryable: true };
+  return { category: "offline", status: null, detail: null, retryable: true };
+}
+
+const HTTP_ERROR_NOTICE = {
+  unauthorized: ["sessionExpired", "×", "negative", "sessionExpiredDetail"],
+  forbidden: ["accessDenied", "×", "negative", "accessDeniedDetail"],
+  notFound: ["unavailable", "!", "caution", "unavailableDetail"],
+  clientError: ["requestFailed", "×", "negative", "requestFailedDetail"],
+  serverError: ["serverError", "×", "negative", "serverErrorEmpty"],
+};
+
 function notice(key, glyph, tone, detail, retry = false) {
   return `<div class="notice state-${tone}">${label([key, glyph, tone])}<p>${detail}</p>${retry ? `<button type="button" class="retry">${t("retry")}</button>` : ""}</div>`;
 }
 
-function viewStatus(data, { offline = false, loading = false } = {}, formatSource = safeText) {
+function viewStatus(data, { offline = false, error = null, loading = false } = {}, formatSource = safeText) {
+  const lastKnown = Boolean(data && data.data_status !== "empty");
+  if (error) {
+    if (error.category === "offline") {
+      return ["offline", "×", "negative", t(lastKnown ? "offlineCached" : "offlineEmpty"), true];
+    }
+    const spec = HTTP_ERROR_NOTICE[error.category];
+    if (spec) {
+      const [key, glyph, tone, fallbackKey] = spec;
+      const fallback = error.category === "serverError" && lastKnown ? "serverErrorCached" : fallbackKey;
+      const detail = error.detail ? formatSource(error.detail) : t(fallback);
+      return [key, glyph, tone, detail, Boolean(error.retryable)];
+    }
+  }
   if (offline || data?.data_status === "offline") {
-    const lastKnown = data && data.data_status !== "empty";
     return ["offline", "×", "negative", t(lastKnown ? "offlineCached" : "offlineEmpty"), true];
   }
   if (loading && !data) return ["loading", "…", "neutral", t("reading")];
@@ -688,7 +759,7 @@ function start() {
   const paletteFocus = [search, characterShortcuts, closeButton];
   const cache = new Map();
   const pending = new Map();
-  const failures = new Set();
+  const errors = new Map();
   const renderers = [renderLanding, renderTrunk];
   const repoIndex = tabs.findIndex(tab => tab.dataset.view === "repositories");
   let repositoryRequestPending = false;
@@ -720,7 +791,7 @@ function start() {
     const reviews = tabs[active].dataset.view === "reviews";
     const repositories = active === repoIndex;
     const markup = renderStatus((reviews || repositories) && data ? { data_status: "ready" } : data, {
-      offline: failures.has(active),
+      error: errors.get(active) ?? null,
       loading: pending.has(active),
     });
     if (status.innerHTML !== markup) status.innerHTML = markup;
@@ -753,11 +824,16 @@ function start() {
     try {
       const url = index === repoIndex ? "/api/repos?include_deleted=true" : `/api/v1/views/${tabs[index].dataset.view}`;
       const response = await fetch(url, { cache: "no-store" });
-      if (!response.ok) {
-        failures.add(index);
+      const body = await readResponse(response);
+      if (!body.ok) {
+        errors.set(index, classifyHttpError(body.status, body.detail));
         return;
       }
-      const data = await response.json();
+      if (!body.hasJson || (index === repoIndex && (!body.json || typeof body.json.data !== "object" || !body.json.data))) {
+        errors.set(index, classifyHttpError(500, null));
+        return;
+      }
+      const data = body.json;
       if (tabs[index].dataset.view === "reviews") {
         const snapshot = JSON.stringify(data);
         if (snapshot !== cachedReviewSnapshot) {
@@ -765,19 +841,20 @@ function start() {
           cachedReviewSnapshot = snapshot;
         }
       } else cache.set(index, index === repoIndex ? { ...data.data, data_status: "ready" } : data);
-      failures.delete(index);
+      errors.delete(index);
     } catch {
-      failures.add(index);
+      errors.set(index, classifyHttpError(0, null));
     } finally {
       pending.delete(index);
       done.resolve();
       if (index === active) {
         paint();
         const data = cache.get(index);
-        const offline = failures.has(index);
-        const status = viewStatus(data, { offline }, plainText);
+        const error = errors.get(index) ?? null;
+        const statusData = (tabs[index].dataset.view === "reviews" || index === repoIndex) && data ? { data_status: "ready" } : data;
+        const status = viewStatus(statusData, { error }, plainText);
         const view = t(tabs[index].dataset.view);
-        const complete = t(offline || data?.data_status === "offline"
+        const complete = t(error || data?.data_status === "offline"
           ? (refresh ? "viewRefreshFailed" : "viewLoadFailed")
           : (refresh ? "viewRefreshed" : "viewLoaded"), { view });
         if (status) {
@@ -812,9 +889,16 @@ function start() {
           options.body = JSON.stringify(payload);
         }
         const response = await fetch(url, options);
-        const value = await response.json();
-        if (!response.ok) {
-          result.textContent = value.error?.message ?? t("repoError");
+        const body = await readResponse(response);
+        if (!body.ok) {
+          const error = classifyHttpError(body.status, body.detail);
+          const fallbackKey = HTTP_ERROR_NOTICE[error.category]?.[3] ?? "repoError";
+          result.textContent = error.detail ? plainText(error.detail) : t(fallbackKey);
+          return;
+        }
+        const value = body.json;
+        if (!body.hasJson || !value || typeof value !== "object" || !value.data) {
+          result.textContent = t("repoError");
           return;
         }
         if (action === "show") {
@@ -825,7 +909,7 @@ function start() {
           form.reset();
           await pending.get(repoIndex);
           await load(repoIndex, true);
-          result.textContent = t("repoUpdated", repoSettings(value.data));
+          result.textContent = t(errors.has(repoIndex) ? "repoRefreshFailed" : "repoUpdated", repoSettings(value.data));
         }
       } catch {
         result.textContent = t("repoError");
@@ -851,7 +935,7 @@ function start() {
     if (changed) announce("viewChanged", { view });
     if (focus || restoreFocus) tabs[active].focus();
     paint();
-    if (!cache.has(active) || failures.has(active)) void load(active);
+    if (!cache.has(active) || errors.has(active)) void load(active);
     if (dialog.open) updateCommands();
   }
 
@@ -1020,5 +1104,5 @@ function start() {
   fromHash();
 }
 
-if (typeof module !== "undefined") module.exports = { t, escapeHtml, plainText, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
+if (typeof module !== "undefined") module.exports = { t, escapeHtml, plainText, safeText, formatAge, readResponse, classifyHttpError, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
 else start();

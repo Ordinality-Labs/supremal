@@ -59,6 +59,7 @@ main { padding-block: var(--space-5) var(--space-7); }
 .state-neutral { --state: var(--neutral); }
 .status { color: var(--state, var(--neutral)); font-weight: 700; }
 .notice p, .muted { color: var(--muted); }
+.notice p { margin-block-start: var(--space-1); }
 .meta { color: var(--muted); font-size: var(--text-small); }
 .retry, .toolbar button, #command-close { border: 1px solid currentColor; border-radius: var(--corner); color: var(--accent); background: var(--surface); padding: var(--space-1) var(--space-3); min-height: 2.75rem; cursor: pointer; }
 .retry { margin-top: var(--space-2); }

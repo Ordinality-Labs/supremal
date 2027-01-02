@@ -7,7 +7,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { landing, trunk } = require("../fixtures/ui-view.json");
 const messages = require("./messages.js");
-const { escapeHtml, formatAge, plainText, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
+const { classifyHttpError, escapeHtml, formatAge, plainText, readResponse, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
 
 const read = path => readFileSync(require.resolve(path), "utf8");
 const index = read("./index.html");
@@ -339,6 +339,7 @@ test("view landmarks, section headings, live regions and accessibility styles ar
 function keyboardFixture(t, views = { landing, trunk }, { onLine = true, localStorage } = {}) {
   const elements = new Map();
   const calls = [];
+  const queuedResponses = [];
   let fail = false;
   let throwError = false;
   class Element {
@@ -356,7 +357,7 @@ function keyboardFixture(t, views = { landing, trunk }, { onLine = true, localSt
       this.innerHTML = "";
       if (id) elements.set(id, this);
     }
-    querySelector(selector) { return this.children.find(child => child.selector === selector); }
+    querySelector(selector) { return this.children.find(child => child.selector === selector) ?? null; }
     contains(target) { return target === this || (!!target?.parent && this.contains(target.parent)); }
     closest(selector) {
       if (selector === "[hidden]") return this.hidden ? this : this.parent?.closest(selector);
@@ -384,6 +385,7 @@ function keyboardFixture(t, views = { landing, trunk }, { onLine = true, localSt
   }
   const document = new Element();
   const window = new Element();
+  window.confirm = () => true;
   const location = { hash: "#/landing" };
   const history = {
     pushState: (_, __, hash) => { location.hash = hash; },
@@ -397,10 +399,22 @@ function keyboardFixture(t, views = { landing, trunk }, { onLine = true, localSt
     status.selector = ".view-status";
     content.selector = ".content";
     panel.children.push(status, content);
+    if (view === "repositories") {
+      const repoResult = new Element("", panel);
+      repoResult.selector = ".repo-result";
+      panel.children.push(repoResult);
+    }
     if (view === "reviews") {
       content.ownerDocument = dom;
       content.append = (...children) => content.children.push(...children);
     }
+    Object.defineProperty(status, "innerHTML", {
+      get: () => status.html ?? "",
+      set(html) {
+        status.html = html;
+        status.children = html.includes('class="retry"') ? [Object.assign(new Element("", status), { selector: ".retry" })] : [];
+      },
+    });
     Object.defineProperty(content, "innerHTML", {
       get: () => content.html ?? "",
       set(html) {
@@ -426,13 +440,48 @@ function keyboardFixture(t, views = { landing, trunk }, { onLine = true, localSt
   document.querySelectorAll = selector => selector === '[role="tab"]' ? tabs : [];
   document.getElementById = id => elements.get(id) ?? null;
   document.createElement = () => new Element();
-  const fetch = async url => {
+  function mockHeaders(contentType) {
+    return {
+      get: name => name.toLowerCase() === "content-type" ? (contentType ?? null) : null,
+    };
+  }
+  class MockFormData extends Map {
+    constructor(form) {
+      super(form?.fields ?? []);
+    }
+  }
+  const fetch = async (url, options) => {
     calls.push(url);
+    if (queuedResponses.length) {
+      const next = queuedResponses.shift();
+      if (next.throwError) throw new Error(next.throwError);
+      const status = next.status ?? 200;
+      const ok = status >= 200 && status < 300;
+      const contentType = next.contentType ?? (typeof next.body === "string" ? "text/plain; charset=utf-8" : "application/json");
+      return {
+        ok,
+        status,
+        headers: mockHeaders(contentType),
+        json: async () => {
+          if (next.forbidJson) assert.fail("Unexpected response.json() call");
+          if (typeof next.body === "string") return JSON.parse(next.body);
+          return structuredClone(next.body);
+        },
+        text: async () => (typeof next.body === "string" ? next.body : JSON.stringify(next.body ?? "")),
+      };
+    }
     if (throwError) throw new Error("connection refused");
     const key = url.startsWith("/api/repos?") ? "repositories" : url.split("/").at(-1);
-    return { ok: !fail, json: async () => structuredClone(views[key] ?? null) };
+    const body = structuredClone(views[key] ?? null);
+    return {
+      ok: !fail,
+      status: fail ? 0 : 200,
+      headers: mockHeaders(fail ? "" : "application/json"),
+      json: async () => body,
+      text: async () => JSON.stringify(body),
+    };
   };
-  for (const [key, value] of Object.entries({ document, window, location, history, navigator: { onLine }, fetch, localStorage })) {
+  for (const [key, value] of Object.entries({ document, window, location, history, navigator: { onLine }, fetch, localStorage, FormData: MockFormData })) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { value, configurable: true });
     t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key]);
@@ -442,6 +491,16 @@ function keyboardFixture(t, views = { landing, trunk }, { onLine = true, localSt
   return {
     get: document.getElementById, document, window, skip, calls, location,
     makeEditable: () => new Element("", document, true),
+    queueResponse: spec => queuedResponses.push(spec),
+    submitRepoForm: (action, fields = [], dataset = {}) => {
+      const panel = document.getElementById("repositories-panel");
+      const form = new Element("", panel);
+      form.dataset = { repoAction: action, ...dataset };
+      form.fields = fields;
+      form.reset = () => { form.wasReset = true; };
+      form.dispatch("submit");
+      return form;
+    },
     rejectNext: () => { fail = true; },
     throwNext: () => { throwError = true; },
     recover: () => { fail = false; throwError = false; },
@@ -712,6 +771,265 @@ test("refresh preserves the Reviews workspace when the comparison has not change
   await settle();
   assert.match(get("live-announcer").textContent, /Could not refresh Reviews observations/);
   assert.equal(withClass(root, "review-path")[0].textContent, "changed.rs");
+});
+
+test("readResponse inspects content-type, parses JSON or plain text safely, and bounds long error bodies", async () => {
+  const headers = contentType => ({ get: name => name.toLowerCase() === "content-type" ? contentType : null });
+  const plain401 = await readResponse({
+    ok: false,
+    status: 401,
+    headers: headers("text/plain; charset=utf-8"),
+    json: async () => assert.fail("must not parse plain text as JSON"),
+    text: async () => "  Open the Supremal URL printed at startup.  ",
+  });
+  assert.deepEqual(plain401, {
+    ok: false, status: 401, json: undefined, hasJson: false,
+    detail: "Open the Supremal URL printed at startup.",
+  });
+
+  const json409 = await readResponse({
+    ok: false,
+    status: 409,
+    headers: headers("application/json; charset=utf-8"),
+    json: async () => ({ error: { message: "Repository already exists." } }),
+    text: async () => assert.fail("must not call text() for JSON"),
+  });
+  assert.deepEqual(json409, {
+    ok: false, status: 409, json: { error: { message: "Repository already exists." } }, hasJson: true,
+    detail: "Repository already exists.",
+  });
+
+  const html502 = await readResponse({
+    ok: false,
+    status: 502,
+    headers: headers("text/html; charset=utf-8"),
+    json: async () => assert.fail("must not parse HTML as JSON"),
+    text: async () => "<html><body>Bad Gateway</body></html>",
+  });
+  assert.equal(html502.detail, null);
+
+  const longBody = "🎉".repeat(300);
+  const truncated = await readResponse({
+    ok: false,
+    status: 503,
+    headers: headers("text/plain"),
+    text: async () => longBody,
+  });
+  assert.equal(Array.from(truncated.detail).length, 240);
+  assert.ok(truncated.detail.endsWith("…"));
+  assert.ok(truncated.detail.startsWith("🎉".repeat(10)));
+
+  const okNull = await readResponse({
+    ok: true,
+    status: 200,
+    headers: headers("application/json"),
+    json: async () => null,
+  });
+  assert.deepEqual(okNull, { ok: true, status: 200, json: null, hasJson: true, detail: null });
+});
+
+test("renderStatus classifies 401, 403, 404, other 4xx, and 5xx errors with escaping and retryability", () => {
+  const unauth = renderStatus(landing, { error: classifyHttpError(401, "Open the Supremal URL printed at startup.") });
+  assert.match(unauth, /class="notice state-negative".*×<\/span> Session expired.*Open the Supremal URL printed at startup\./s);
+  assert.doesNotMatch(unauth, /class="retry"/);
+
+  const forbidden = renderStatus(landing, { error: classifyHttpError(403, "Request origin not allowed.") });
+  assert.match(forbidden, /×<\/span> Access denied.*Request origin not allowed\./s);
+  assert.doesNotMatch(forbidden, /class="retry"/);
+
+  const notFound = renderStatus(undefined, { error: classifyHttpError(404, "") });
+  assert.match(notFound, /class="notice state-caution".*!<\/span> Unavailable.*This view is not enabled on the local server\./s);
+  assert.doesNotMatch(notFound, /class="retry"/);
+
+  const badRequest = renderStatus(undefined, { error: classifyHttpError(400, "<script>x</script>\u202E") });
+  assert.match(badRequest, /×<\/span> Request failed.*&lt;script&gt;x&lt;\/script&gt;.*U\+202E/s);
+  assert.doesNotMatch(badRequest, /<script>|class="retry"|\u202E/);
+
+  const serverErrCached = renderStatus(landing, { error: classifyHttpError(503, null) });
+  assert.match(serverErrCached, /×<\/span> Server error.*Showing last-known observations.*class="retry"/s);
+
+  const serverErrEmpty = renderStatus(undefined, { error: classifyHttpError(500, null) });
+  assert.match(serverErrEmpty, /×<\/span> Server error.*Retry when the server is ready.*class="retry"/s);
+});
+
+test("view loads classify 401, 403, 404, 422, 503, and network errors with live announcements and focus restoration", async t => {
+  const views = { landing, trunk };
+  const { get, document, key, queueResponse, throwNext, recover, settle } = keyboardFixture(t, views);
+  const live = get("live-announcer");
+  const landingStatus = get("landing-panel").querySelector(".view-status");
+  const landingContent = get("landing-panel").querySelector(".content");
+  await settle();
+  assert.equal(landingStatus.innerHTML, "");
+  assert.match(landingContent.innerHTML, /INC-42/);
+
+  // 401 Unauthorized after server restart: Session expired, no Retry button, cached view preserved.
+  queueResponse({
+    status: 401,
+    contentType: "text/plain; charset=utf-8",
+    body: "Open the Supremal URL printed at startup.",
+    forbidJson: true,
+  });
+  key(get("landing-tab"), "r");
+  await settle();
+  assert.match(landingStatus.innerHTML, /Session expired.*Open the Supremal URL printed at startup\./s);
+  assert.doesNotMatch(landingStatus.innerHTML, /class="retry"/);
+  assert.match(landingContent.innerHTML, /INC-42/);
+  assert.equal(
+    live.textContent,
+    "Could not refresh Landing observations. Session expired. Open the Supremal URL printed at startup.",
+  );
+
+  // 403 Forbidden on Trunk: Access denied, no Retry button.
+  queueResponse({
+    status: 403,
+    contentType: "text/plain; charset=utf-8",
+    body: "Request origin not allowed.",
+    forbidJson: true,
+  });
+  key(get("landing-tab"), "2");
+  await settle();
+  const trunkStatus = get("trunk-panel").querySelector(".view-status");
+  assert.match(trunkStatus.innerHTML, /Access denied.*Request origin not allowed\./s);
+  assert.doesNotMatch(trunkStatus.innerHTML, /class="retry"/);
+  assert.equal(
+    live.textContent,
+    "Could not load Trunk observations. Access denied. Request origin not allowed.",
+  );
+
+  // 404 Not Found on Repositories when started without a database: Unavailable, no Retry button.
+  queueResponse({
+    status: 404,
+    contentType: "text/plain; charset=utf-8",
+    body: "Not found.",
+    forbidJson: true,
+  });
+  key(get("trunk-tab"), "4");
+  await settle();
+  const repoStatus = get("repositories-panel").querySelector(".view-status");
+  assert.match(repoStatus.innerHTML, /Unavailable.*Not found\./s);
+  assert.doesNotMatch(repoStatus.innerHTML, /Offline|class="retry"/);
+  assert.equal(
+    live.textContent,
+    "Could not load Repositories observations. Unavailable. Not found.",
+  );
+
+  // 422 JSON error with hostile markup & bidi control on Landing: escaped in HTML and plainText in live region.
+  key(get("repositories-tab"), "1");
+  await settle();
+  queueResponse({
+    status: 422,
+    contentType: "application/json",
+    body: { error: { message: "Bad query <b>x</b>\u202E" } },
+  });
+  key(get("landing-tab"), "r");
+  await settle();
+  assert.match(landingStatus.innerHTML, /Request failed.*Bad query &lt;b&gt;x&lt;\/b&gt;.*U\+202E/s);
+  assert.doesNotMatch(landingStatus.innerHTML, /<b>|class="retry"|\u202E/);
+  assert.equal(
+    live.textContent,
+    "Could not refresh Landing observations. Request failed. Bad query <b>x</b>[Bidirectional control character U+202E (RLO)]",
+  );
+
+  // 503 Service Unavailable renders Server error with working Retry button and focus restoration.
+  queueResponse({
+    status: 503,
+    contentType: "text/plain; charset=utf-8",
+    body: "Database busy.",
+    forbidJson: true,
+  });
+  key(get("landing-tab"), "r");
+  await settle();
+  assert.match(landingStatus.innerHTML, /Server error.*Database busy\..*class="retry"/s);
+  assert.equal(
+    live.textContent,
+    "Could not refresh Landing observations. Server error. Database busy.",
+  );
+  const retryButton = landingStatus.querySelector(".retry");
+  assert.ok(retryButton);
+  retryButton.focus();
+  // Clicking Retry when server returns 401 drops the Retry button and restores focus to the panel.
+  queueResponse({
+    status: 401,
+    contentType: "text/plain; charset=utf-8",
+    body: "Open the Supremal URL printed at startup.",
+    forbidJson: true,
+  });
+  retryButton.onclick();
+  await settle();
+  assert.equal(document.activeElement, get("landing-panel"));
+  assert.equal(landingStatus.querySelector(".retry"), null);
+
+  // Network error renders Offline with working Retry button that recovers on retry.
+  throwNext();
+  key(get("landing-tab"), "r");
+  await settle();
+  assert.match(landingStatus.innerHTML, /Offline.*Showing last-known observations.*class="retry"/s);
+  const offlineRetry = landingStatus.querySelector(".retry");
+  assert.ok(offlineRetry);
+  recover();
+  offlineRetry.onclick();
+  await settle();
+  assert.equal(landingStatus.innerHTML, "");
+  assert.equal(live.textContent, "Landing observations refreshed.");
+});
+
+test("repository forms handle plain-text 401/403/404, JSON errors, network failures, and post-mutation refresh failures", async t => {
+  const repoPayload = { id: "r1", owner: "local", name: "demo", state: "active", visibility: "private", description: "", size_bytes: 0 };
+  const views = {
+    landing,
+    trunk,
+    repositories: { data: { actor: "local", items: [repoPayload] } },
+  };
+  const { get, key, queueResponse, submitRepoForm, settle } = keyboardFixture(t, views);
+  await settle();
+  key(get("landing-tab"), "4");
+  await settle();
+  const result = get("repositories-panel").querySelector(".repo-result");
+
+  // Plain-text 401, 403, 404 must not call response.json() and must show server text.
+  for (const [status, text] of [
+    [401, "Open the Supremal URL printed at startup."],
+    [403, "Request origin not allowed."],
+    [404, "Not found."],
+  ]) {
+    queueResponse({ status, contentType: "text/plain; charset=utf-8", body: text, forbidJson: true });
+    submitRepoForm("create", [["name", "demo"], ["description", ""]]);
+    await settle();
+    assert.equal(result.textContent, text);
+  }
+
+  // Plain-text error with bidi control is sanitized in .repo-result.
+  queueResponse({ status: 403, contentType: "text/plain; charset=utf-8", body: "Denied\u202E", forbidJson: true });
+  submitRepoForm("create", [["name", "demo"], ["description", ""]]);
+  await settle();
+  assert.equal(result.textContent, "Denied[Bidirectional control character U+202E (RLO)]");
+
+  // JSON error displays error.message.
+  queueResponse({ status: 409, contentType: "application/json", body: { error: { message: "Repository already exists." } } });
+  submitRepoForm("create", [["name", "demo"], ["description", ""]]);
+  await settle();
+  assert.equal(result.textContent, "Repository already exists.");
+
+  // Network error displays repoError fallback.
+  queueResponse({ throwError: "connection refused" });
+  submitRepoForm("create", [["name", "demo"], ["description", ""]]);
+  await settle();
+  assert.equal(result.textContent, "Repository request failed.");
+
+  // Successful mutation with successful follow-up list refresh reports clean update.
+  queueResponse({ status: 201, contentType: "application/json", body: { data: repoPayload } });
+  const okForm = submitRepoForm("create", [["name", "demo"], ["description", ""]]);
+  await settle();
+  assert.equal(okForm.wasReset, true);
+  assert.equal(result.textContent, "Repository updated: local/demo.");
+
+  // Successful mutation whose follow-up load(repoIndex, true) fails warns about refresh failure.
+  queueResponse({ status: 201, contentType: "application/json", body: { data: repoPayload } });
+  queueResponse({ status: 503, contentType: "text/plain; charset=utf-8", body: "Store unavailable.", forbidJson: true });
+  submitRepoForm("create", [["name", "demo"], ["description", ""]]);
+  await settle();
+  assert.equal(result.textContent, "Updated local/demo, but refreshing the repository list failed.");
+  assert.match(get("repositories-panel").querySelector(".view-status").innerHTML, /Server error.*Store unavailable\./s);
 });
 
 class Element {
