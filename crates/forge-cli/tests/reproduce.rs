@@ -183,6 +183,62 @@ fn unavailable_runtime_or_image_and_external_services_are_explicit() {
 }
 
 #[test]
+fn dry_run_and_early_exits_skip_mirror_and_worktree_creation() {
+    let fixture = Fixture::new();
+    let unusable_tmp = fixture.0.join("must-not-exist-tmp");
+    let run_with_unusable_tmp = |recording: &Value, execute: bool, image: &str| {
+        let input = fixture.0.join("job.json");
+        fs::write(&input, recording.to_string()).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sup"));
+        command
+            .args(["reproduce", "job-42", "--input"])
+            .arg(input)
+            .arg("--repo")
+            .arg(fixture.repo())
+            .args(["--image", image, "--json"])
+            .env("TMPDIR", &unusable_tmp)
+            .env("TEMP", &unusable_tmp)
+            .env("TMP", &unusable_tmp)
+            .env("ACCESS_TOKEN", "synthetic-private-host-credential")
+            .env("SUP_REPRODUCE_AMBIENT", "synthetic-private-host-credential");
+        if execute {
+            command.arg("--run");
+        }
+        command.output().unwrap()
+    };
+
+    let recording = fixture.recording();
+    let dry_run = data(
+        &run_with_unusable_tmp(&recording, false, "operator-selected-image"),
+        0,
+    );
+    assert_eq!(dry_run["status"], "prepared");
+    assert_eq!(dry_run["commit"], recording["commit"]);
+    assert_eq!(dry_run["tree"], recording["tree"]);
+    assert!(!unusable_tmp.exists());
+
+    let mut with_services = fixture.recording();
+    with_services["environment"]["services"] = json!(["production-database"]);
+    let services_exit = data(
+        &run_with_unusable_tmp(&with_services, true, "absent-test-image"),
+        2,
+    );
+    assert_eq!(services_exit["status"], "cannot_reproduce");
+    assert!(!unusable_tmp.exists());
+
+    let missing_image_exit = data(
+        &run_with_unusable_tmp(
+            &recording,
+            true,
+            "supremal-intentionally-missing-image:never",
+        ),
+        2,
+    );
+    assert_eq!(missing_image_exit["status"], "cannot_reproduce");
+    assert!(!unusable_tmp.exists());
+}
+
+#[test]
 #[ignore = "requires local Docker and scripts/reproduction/Dockerfile image"]
 fn live_recorded_failures_and_a_local_pass() {
     let image = std::env::var("SUP_REPRODUCTION_TEST_IMAGE")

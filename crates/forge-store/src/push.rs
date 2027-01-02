@@ -442,6 +442,14 @@ impl PushRepository {
     }
 
     fn repair_locked(&self, db: &mut Connection) -> Result<Refs, StoreError> {
+        self.repair_locked_with(db, wait_for_git)
+    }
+
+    fn repair_locked_with(
+        &self,
+        db: &mut Connection,
+        mut wait_for_pid: impl FnMut(u32) -> Result<(), StoreError>,
+    ) -> Result<Refs, StoreError> {
         let pending = db
             .query_row(
                 "SELECT id, git_pid FROM push_records WHERE repository = ?1 AND accepted = 0",
@@ -450,7 +458,7 @@ impl PushRepository {
             )
             .optional()?;
         if let Some((_, pid)) = pending {
-            wait_for_git(pid)?;
+            wait_for_pid(pid)?;
             remove_if_exists(&self.root.join("reftable/tables.list.lock"))?;
         }
         let objects = self.root.join("objects");
@@ -601,41 +609,29 @@ fn remove_if_exists(path: &Path) -> io::Result<()> {
 }
 
 fn wait_for_git(pid: u32) -> Result<(), StoreError> {
+    wait_for_git_with(
+        pid,
+        crate::process::pid_is_alive,
+        std::time::Duration::from_secs(5),
+    )
+}
+
+fn wait_for_git_with(
+    pid: u32,
+    mut is_alive: impl FnMut(u32) -> bool,
+    timeout: std::time::Duration,
+) -> Result<(), StoreError> {
     use std::time::{Duration, Instant};
 
     let started = Instant::now();
-    let pid = pid.to_string();
     loop {
-        #[cfg(windows)]
-        let running = {
-            let output = Command::new("tasklist")
-                .args(["/NH", "/FO", "CSV", "/FI"])
-                .arg(format!("PID eq {pid}"))
-                .output()?;
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout)
-                    .to_ascii_lowercase()
-                    .contains("\"git.exe\"")
-        };
-        #[cfg(unix)]
-        let running = {
-            let output = Command::new("ps")
-                .args(["-p", &pid, "-o", "stat=,comm="])
-                .output()?;
-            let output = String::from_utf8_lossy(&output.stdout);
-            let mut fields = output.split_ascii_whitespace();
-            fields.next().is_some_and(|state| !state.starts_with('Z'))
-                && fields
-                    .next()
-                    .is_some_and(|name| name == "git" || name.ends_with("/git"))
-        };
-        if !running {
+        if !is_alive(pid) {
             return Ok(());
         }
-        if started.elapsed() >= Duration::from_secs(5) {
+        if started.elapsed() >= timeout {
             return Err(backend("interrupted Git ref transaction is still running"));
         }
-        std::thread::park_timeout(Duration::from_millis(20));
+        std::thread::park_timeout(Duration::from_millis(20).min(timeout));
     }
 }
 
@@ -823,4 +819,112 @@ fn finish_push(
     }
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "supremal-push-unit-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn wait_for_git_with_returns_ok_when_process_exits() {
+        let mut checks = 0;
+        let result = wait_for_git_with(
+            42,
+            |pid| {
+                assert_eq!(pid, 42);
+                checks += 1;
+                checks < 2
+            },
+            Duration::from_secs(1),
+        );
+        assert!(result.is_ok(), "expected Ok after process exit: {result:?}");
+        assert_eq!(checks, 2);
+    }
+
+    #[test]
+    fn wait_for_git_with_times_out_when_probe_stays_live_or_inconclusive() {
+        let mut checks = 0;
+        let result = wait_for_git_with(
+            42,
+            |pid| {
+                assert_eq!(pid, 42);
+                checks += 1;
+                true
+            },
+            Duration::from_millis(10),
+        );
+        match result {
+            Err(StoreError::Backend { message, .. }) => {
+                assert!(
+                    message.contains("interrupted Git ref transaction is still running"),
+                    "unexpected backend error: {message}"
+                );
+            }
+            other => panic!("expected Backend timeout error, got {other:?}"),
+        }
+        assert!(checks >= 1);
+    }
+
+    #[test]
+    fn repair_locked_preserves_reftable_lock_when_wait_for_git_errors() {
+        let dir = TestDir::new("preserve-lock");
+        let db_path = dir.0.join("store.db");
+        let repo_path = dir.0.join("repo.git");
+        let repo = PushRepository::open(&db_path, "repo", &repo_path).expect("open push repo");
+
+        let lock_path = repo.root.join("reftable/tables.list.lock");
+        fs::write(&lock_path, b"active-lock").expect("write reftable lock");
+
+        let mut db = repo.db.lock().expect("lock db");
+        let pending_id = insert_intent(&mut db, "repo", "alice", &[], 4242).expect("insert intent");
+
+        let err = repo
+            .repair_locked_with(&mut db, |pid| {
+                assert_eq!(pid, 4242);
+                wait_for_git_with(pid, |_| true, Duration::ZERO)
+            })
+            .expect_err("repair should fail closed when wait_for_git times out");
+        assert!(matches!(err, StoreError::Backend { .. }), "got {err:?}");
+
+        assert!(
+            lock_path.exists(),
+            "reftable/tables.list.lock must be preserved on wait_for_git error"
+        );
+        assert_eq!(
+            fs::read(&lock_path).expect("read lock"),
+            b"active-lock",
+            "lock contents should remain untouched"
+        );
+        let still_pending: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM push_records WHERE id = ?1 AND accepted = 0",
+                [pending_id],
+                |row| row.get(0),
+            )
+            .expect("query pending record");
+        assert_eq!(still_pending, 1);
+    }
 }

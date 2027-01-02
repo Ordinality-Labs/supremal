@@ -1062,6 +1062,64 @@ fn next_json_empty_output_validates_against_next_schema() {
 }
 
 #[test]
+fn next_head_json_output_validates_against_next_schema() {
+    let schema = load_next_schema();
+    let dir = std::env::temp_dir().join(format!("sup-cli-next-schema-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    std::fs::write(dir.join("shared.txt"), "base\n").unwrap();
+    git(&["add", "shared.txt"]);
+    git(&["commit", "-m", "base"]);
+    git(&["checkout", "-b", "sibling-a", "main"]);
+    std::fs::write(dir.join("pair.txt"), "a\n").unwrap();
+    git(&["add", "pair.txt"]);
+    git(&["commit", "-m", "a"]);
+    git(&["checkout", "-b", "sibling-b", "main"]);
+    std::fs::write(dir.join("pair.txt"), "b\n").unwrap();
+    git(&["add", "pair.txt"]);
+    git(&["commit", "-m", "b"]);
+    git(&["checkout", "-b", "trunk-conflict", "main"]);
+    std::fs::write(dir.join("shared.txt"), "branch\n").unwrap();
+    git(&["add", "shared.txt"]);
+    git(&["commit", "-m", "branch"]);
+    git(&["switch", "main"]);
+    std::fs::write(dir.join("shared.txt"), "trunk\n").unwrap();
+    git(&["add", "shared.txt"]);
+    git(&["commit", "-m", "trunk"]);
+
+    let repo = dir.to_str().unwrap();
+    let out = run(&[
+        "next",
+        "--repo",
+        repo,
+        "--head",
+        "sibling-a",
+        "--head",
+        "sibling-b",
+        "--head",
+        "trunk-conflict",
+        "--json",
+    ]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(0));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse next --head --json output");
+    validate_against_schema(&schema, &schema, &payload, "$")
+        .expect("next --head --json output must satisfy next.schema.json");
+}
+
+#[test]
 fn next_schema_validates_populated_decisions_for_all_eight_rules() {
     use forge_core::next_step::{ChangeState, decide_next_step};
 
@@ -1468,6 +1526,6 @@ fn next_populates_decision_owner_from_trunk_codeowners_and_ignores_branch_edits(
     assert_eq!(items[0]["evidence"]["decision_owner"], "@alice, @org/core");
 
     assert_eq!(items[1]["change"], "unowned-change");
-    assert_eq!(items[1]["step"], "wait");
-    assert_eq!(items[1]["reason_code"], "queued_or_running");
+    assert_eq!(items[1]["step"], "unknown");
+    assert_eq!(items[1]["reason_code"], "data_missing_or_stale");
 }

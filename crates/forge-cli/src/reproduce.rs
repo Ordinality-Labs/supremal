@@ -10,7 +10,7 @@ use forge_core::check_class::CheckClass;
 use forge_core::reproduce::{ReproductionOutcome, classify_wrapper_status};
 use forge_git::sandbox::{
     SandboxConfig, SandboxLimits, SandboxRuntime, ScratchMode, resolve_local_sandbox_image,
-    run_check_in_sandbox_with_status,
+    run_check_in_sandbox_with_output, run_check_in_sandbox_with_status,
 };
 use forge_git::{ManagedMirror, TrunkCheckCommand, safe_git_command};
 use serde_json::{Value, json};
@@ -45,12 +45,33 @@ grep -F -q -- "$signature" "$log"
 case $? in 0) exit 0;; 1) exit 2;; *) exit 3;; esac
 "#;
 
-const VERSION_PROBE: &str = r#"
-expected=$(printf '%b' "$1"); shift
-command -v "$1" >/dev/null 2>&1 || exit 3
-actual=$("$@" 2>&1) || exit 3
-[ "$actual" = "$expected" ] && exit 0
-exit 1
+// Runs one or more (argc, literal_expected, program, args...) probes inside a
+// single container without shell interpolation, emitting one status code
+// (0 = matches, 1 = differs, 3 = unavailable) per line.
+const BATCH_VERSION_PROBE: &str = r#"
+while [ "$#" -gt 0 ]; do
+    [ "$#" -ge 2 ] || exit 3
+    count=$1
+    expected=$(printf '%b' "$2")
+    shift 2
+    [ "$count" -ge 1 ] && [ "$count" -le "$#" ] || exit 3
+    (
+        i=$count
+        drop=$(($# - count))
+        while [ "$i" -gt 0 ]; do
+            set -- "$@" "$1"
+            shift
+            i=$((i - 1))
+        done
+        shift "$drop"
+        command -v "$1" >/dev/null 2>&1 || exit 3
+        actual=$("$@" 2>&1) || exit 3
+        [ "$actual" = "$expected" ] && exit 0
+        exit 1
+    ) </dev/null >/dev/null 2>&1
+    printf '%s\n' "$?"
+    shift "$count"
+done
 "#;
 
 struct Options<'a> {
@@ -306,19 +327,64 @@ fn preflight(plan: &Value) -> Result<(), &'static str> {
     .map_err(|_| "cannot write reproduction preflight")
 }
 
+fn build_batch_probe_args(recording: &Recording) -> Vec<String> {
+    let mut args = vec![
+        "2".into(),
+        literal(&recording.arch),
+        "uname".into(),
+        "-m".into(),
+    ];
+    for (program, version_args, version) in &recording.tools {
+        args.push((1 + version_args.len()).to_string());
+        args.push(literal(version));
+        args.push(program.clone());
+        args.extend(version_args.iter().cloned());
+    }
+    args
+}
+
+fn parse_batch_probe_output(
+    exit_status: Option<u8>,
+    stdout: Option<&str>,
+    expected_count: usize,
+) -> Vec<Option<u8>> {
+    if exit_status != Some(0) {
+        return vec![None; expected_count];
+    }
+    let Some(stdout) = stdout else {
+        return vec![None; expected_count];
+    };
+    let trailing_truncated = !stdout.is_empty() && !stdout.ends_with('\n');
+    let lines: Vec<&str> = stdout.lines().collect();
+    if lines.len() > expected_count {
+        return vec![None; expected_count];
+    }
+    let mut statuses = Vec::with_capacity(expected_count);
+    for i in 0..expected_count {
+        let is_truncated_last = trailing_truncated && i + 1 == lines.len();
+        let parsed = if is_truncated_last {
+            None
+        } else {
+            match lines.get(i).copied() {
+                Some("0") => Some(0),
+                Some("1") => Some(1),
+                Some("3") => Some(3),
+                _ => None,
+            }
+        };
+        statuses.push(parsed);
+    }
+    statuses
+}
+
 fn execute(options: &Options<'_>) -> Result<(u8, Value), &'static str> {
     let recording = Recording::load(options.input, options.job)?;
-    let scratch = Scratch::new()?;
-    let mirror = ManagedMirror::ensure_from_local(scratch.0.join("git"), "job", options.repo)
-        .map_err(|_| "cannot prepare isolated local Git mirror")?;
-    let commit = git_identity(mirror.mirror_dir(), &recording.commit, "commit")?;
-    let tree = git_identity(mirror.mirror_dir(), &commit, "tree")?;
+    let repo = Path::new(options.repo);
+    let commit = git_identity(repo, &recording.commit, "commit")?;
+    let tree = git_identity(repo, &commit, "tree")?;
     if tree != recording.tree {
         return Err("recorded tree does not match the commit");
     }
-    let checkout = mirror
-        .create_worktree(&commit)
-        .map_err(|_| "cannot prepare exact checkout")?;
     let mut config = SandboxConfig {
         runtime: SandboxRuntime::Auto,
         image: options.image.into(),
@@ -363,6 +429,12 @@ fn execute(options: &Options<'_>) -> Result<(u8, Value), &'static str> {
         preflight(&plan)?;
         return Ok((EXIT_INCOMPLETE, plan));
     };
+    let scratch = Scratch::new()?;
+    let mirror = ManagedMirror::ensure_from_local(scratch.0.join("git"), "job", options.repo)
+        .map_err(|_| "cannot prepare isolated local Git mirror")?;
+    let checkout = mirror
+        .create_worktree(&commit)
+        .map_err(|_| "cannot prepare exact checkout")?;
     config.runtime = runtime;
     config.image = image;
     plan["differences"][2]["local_image_id"] = json!(config.image);
@@ -370,35 +442,30 @@ fn execute(options: &Options<'_>) -> Result<(u8, Value), &'static str> {
         plan["differences"][2]["matches"] = json!(recording.image == config.image);
     }
     // Probe inside the selected image, never by executing recording data on host.
-    let arch_check = check(
-        VERSION_PROBE,
-        vec![literal(&recording.arch), "uname".into(), "-m".into()],
-        10,
+    let probe_count = 1 + recording.tools.len();
+    let probe_timeout = 10u64.saturating_mul(probe_count as u64);
+    let probe_check = check(
+        BATCH_VERSION_PROBE,
+        build_batch_probe_args(&recording),
+        probe_timeout,
     );
-    let (arch_result, arch_status) = run_check_in_sandbox_with_status(
+    let (probe_result, probe_exit, probe_stdout) = run_check_in_sandbox_with_output(
         &config,
-        &arch_check,
+        &probe_check,
         checkout.path(),
         checkout.path(),
         ScratchMode::DataOnly,
     );
+    let probe_statuses = parse_batch_probe_output(probe_exit, probe_stdout.as_deref(), probe_count);
+    let arch_status = probe_statuses[0];
     plan["differences"][1]["diagnostic"] =
-        json!(arch_result.diagnostic.map(|s| redact_secrets(&s)));
+        json!(probe_result.diagnostic.map(|s| redact_secrets(&s)));
     plan["differences"][1]["matches"] = match arch_status {
         Some(0) => json!(true),
         Some(1) => json!(false),
         _ => Value::Null,
     };
-    for (i, (program, version_args, version)) in recording.tools.iter().enumerate() {
-        let mut args = vec![literal(version), program.clone()];
-        args.extend(version_args.iter().cloned());
-        let (_, status) = run_check_in_sandbox_with_status(
-            &config,
-            &check(VERSION_PROBE, args, 10),
-            checkout.path(),
-            checkout.path(),
-            ScratchMode::DataOnly,
-        );
+    for (i, status) in probe_statuses[1..].iter().enumerate() {
         plan["tools"][i]["status"] = json!(match status {
             Some(0) => "matches",
             Some(1) => "different_version",
