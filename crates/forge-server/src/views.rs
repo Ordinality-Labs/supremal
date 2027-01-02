@@ -21,11 +21,15 @@ pub fn trunk() -> Value {
 /// Analyze trunk exposure for `repo_path` (or the discovered current repository)
 /// and render the `sup trunk --json` envelope from the resulting [`crate::web::TrunkView`].
 pub fn trunk_for_repo(repo_path: Option<&std::path::Path>) -> Value {
-    trunk_from_view(&trunk_view_for_repo(repo_path))
+    trunk_from_view(&trunk_view_for_repo(repo_path, None))
 }
 
-/// Build a [`crate::web::TrunkView`] for `repo_path` (or the discovered current repository).
-pub fn trunk_view_for_repo(repo_path: Option<&std::path::Path>) -> crate::web::TrunkView {
+/// Build a [`crate::web::TrunkView`] for `repo_path` (or the discovered current repository),
+/// optionally overriding the analyzed trunk branch.
+pub fn trunk_view_for_repo(
+    repo_path: Option<&std::path::Path>,
+    branch: Option<&str>,
+) -> crate::web::TrunkView {
     let resolved_root = match repo_path {
         Some(path) => Some(path.to_path_buf()),
         None => std::env::current_dir()
@@ -33,8 +37,17 @@ pub fn trunk_view_for_repo(repo_path: Option<&std::path::Path>) -> crate::web::T
             .and_then(|cwd| crate::exposure::discover_repo_root(&cwd)),
     };
     match resolved_root {
-        Some(root) => match crate::exposure::analyze_repo_offline(&root) {
+        Some(root) => match crate::exposure::analyze_repo_offline_with_branch(&root, branch) {
             Ok(view) => view,
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => crate::web::TrunkView {
+                data_status: crate::web::DataStatus::Partial,
+                missing_sources: vec![
+                    format!("local_config ({})", redact_secrets(&err.to_string())),
+                    "rulesets".to_owned(),
+                    "historical_checks".to_owned(),
+                ],
+                ..crate::web::TrunkView::default()
+            },
             Err(_) => crate::web::TrunkView {
                 data_status: crate::web::DataStatus::Partial,
                 missing_sources: vec![
@@ -57,7 +70,13 @@ pub fn trunk_view_for_repo(repo_path: Option<&std::path::Path>) -> crate::web::T
 /// state rendered by the web UI.
 pub fn trunk_from_view(view: &crate::web::TrunkView) -> Value {
     let rendered = view.to_json();
-    let reason = if view.checks.is_empty() && view.exposure.is_empty() {
+    let has_config_error = view
+        .missing_sources
+        .iter()
+        .any(|source| source.starts_with("local_config"));
+    let reason = if has_config_error {
+        "invalid_local_config"
+    } else if view.checks.is_empty() && view.exposure.is_empty() {
         "no_observations"
     } else if view.checks.is_empty() {
         "no_trunk_verdicts_static_exposure_analyzed"
@@ -66,7 +85,7 @@ pub fn trunk_from_view(view: &crate::web::TrunkView) -> Value {
     };
     envelope(
         "trunk",
-        true,
+        !has_config_error,
         json!({
             "health": "unknown",
             "host_gate": "unknown",
