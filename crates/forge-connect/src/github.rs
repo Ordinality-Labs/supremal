@@ -544,6 +544,29 @@ impl GhCliTransport {
         Ok(value)
     }
 
+    /// Read branch protection rulesets for `branch` using read-only `gh api` GET.
+    pub fn read_branch_rulesets(
+        &self,
+        repository: &str,
+        branch: &str,
+    ) -> Result<Vec<crate::exposure::BranchRulesetSummary>, TransportError> {
+        self.require_repository(repository)?;
+        if branch.is_empty()
+            || branch.contains("..")
+            || branch.bytes().any(|b| {
+                b.is_ascii_control() || matches!(b, b' ' | b'\t' | b'?' | b'#' | b'%' | b'\\')
+            })
+        {
+            return Err(TransportError::Failed(
+                "branch name contains disallowed characters".into(),
+            ));
+        }
+        self.verify_login()?;
+        let value = self.api(&format!("repos/{repository}/rules/branches/{branch}"))?;
+        self.require_repository(repository)?;
+        crate::exposure::parse_branch_rulesets_json(&value).map_err(TransportError::Failed)
+    }
+
     fn run_read(
         &self,
         command: &mut Command,

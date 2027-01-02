@@ -190,8 +190,18 @@ fn parse_trunk(value: &Value) -> Parsed<TrunkView> {
                 account: optional(&entry["account"], string)?,
                 repository: optional(&entry["repository"], string)?,
                 skipped_paths: array(&entry["skipped_paths"], string)?,
+                static_paths: optional(&entry["static_paths"], |v| array(v, string))?
+                    .unwrap_or_default(),
+                observed_skipped_paths: optional(&entry["observed_skipped_paths"], |v| {
+                    array(v, string)
+                })?
+                .unwrap_or_default(),
                 reason: string(&entry["reason"])?,
+                source: optional(&entry["source"], string)?,
                 age: age(&entry["age"])?,
+                observed_skips: optional(&entry["observed_skips"], count)?,
+                observed_runs: optional(&entry["observed_runs"], count)?,
+                skip_rate: optional(&entry["skip_rate"], string)?,
             })
         })?,
     })

@@ -258,10 +258,30 @@ function renderTrunk(data, now = Date.now(), options) {
       ["repairingChange", code(entry.repairing_change)], ["status", safeText(entry.status)],
       ...sourceFields(entry),
     ])}`, "noBreakages") +
-  renderList("exposure", data.exposure, entry => `
+  renderList("exposure", data.exposure, entry => {
+    const exposureFields = [];
+    const staticPaths = Array.isArray(entry.static_paths) ? entry.static_paths : [];
+    const observedPaths = Array.isArray(entry.observed_skipped_paths) ? entry.observed_skipped_paths : [];
+    if (staticPaths.length || observedPaths.length) {
+      if (staticPaths.length) {
+        exposureFields.push(["staticPaths", staticPaths.map(code).join(", ")]);
+      }
+      if (observedPaths.length) {
+        exposureFields.push(["observedSkippedPaths", observedPaths.map(code).join(", ")]);
+      }
+    } else {
+      exposureFields.push(["skippedPaths", entry.skipped_paths.length ? entry.skipped_paths.map(code).join(", ") : t("noneRecorded")]);
+    }
+    if (entry.source) {
+      exposureFields.push(["detectionSource", safeText(entry.source)]);
+    }
+    if (entry.skip_rate) {
+      exposureFields.push(["skipRate", safeText(entry.skip_rate)]);
+    }
+    return `
     <h3>${safeText(entry.check)}</h3>
-    ${fields([["skippedPaths", entry.skipped_paths.length ? entry.skipped_paths.map(code).join(", ") : t("noneRecorded")],
-      ...sourceFields(entry)])}`, "noExposure");
+    ${fields([...exposureFields, ...sourceFields(entry)])}`;
+  }, "noExposure");
 }
 
 const DIFF_LINES = new Map([

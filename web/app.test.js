@@ -134,6 +134,34 @@ test("Trunk shows verdict glyphs with words, accessible history, breakages, and 
   }
 });
 
+test("Trunk exposure distinguishes static workflow patterns from observed skipped paths and shows source and skip rate", () => {
+  const hybridTrunk = {
+    ...trunk,
+    data_status: "partial",
+    missing_sources: ["rulesets"],
+    exposure: [
+      {
+        check: "index_rust",
+        account: null,
+        repository: "Ordinality-Labs/supremal",
+        skipped_paths: ["crates/**", "if: needs.gate.outputs.enabled == 'true'", "docs/requirements.md"],
+        static_paths: ["crates/**", "if: needs.gate.outputs.enabled == 'true'"],
+        observed_skipped_paths: ["docs/requirements.md"],
+        reason: "Landing batches can skip trunk check via workflow paths filter",
+        source: "static_workflow+historical_skips",
+        skip_rate: "18/20 (90%)",
+        age: now,
+      },
+    ],
+  };
+  const html = renderTrunk(hybridTrunk, now);
+  assert.match(html, /Static workflow patterns.*crates\/\*\*.*needs\.gate\.outputs\.enabled/s);
+  assert.match(html, /Observed skipped paths.*docs\/requirements\.md/s);
+  assert.match(html, /Detection source.*static_workflow\+historical_skips/s);
+  assert.match(html, /Observed skip rate.*18\/20 \(90%\)/s);
+  assert.match(renderStatus(hybridTrunk), /Partial data.*Missing or stale:.*rulesets/s);
+});
+
 test("states distinguish no data, available partial data, and offline retry with or without data", () => {
   const empty = { data_status: "empty" };
   assert.match(renderStatus(empty), /○<\/span> No observations yet/);
