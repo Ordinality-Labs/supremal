@@ -463,6 +463,32 @@ fn run_created_container(
     ]) else {
         return not_evaluated(NotEvaluatedReason::SandboxUnavailable, true);
     };
+    let (result, exit_status) = classify_container_state(check, &state);
+    *status = exit_status;
+    if result.verdict == CheckVerdict::Pass
+        && let Some((captured, output)) = attached_output
+    {
+        *captured = Some(output);
+    }
+    result
+}
+
+fn classify_container_state(
+    check: &TrunkCheckCommand,
+    state: &str,
+) -> (CandidateCheckOutcome, Option<u8>) {
+    let not_evaluated = |reason, ran_in_sandbox| {
+        (
+            outcome(
+                check,
+                CheckVerdict::NotEvaluated,
+                Some(reason),
+                ran_in_sandbox,
+                None,
+            ),
+            None,
+        )
+    };
     let mut fields = state.split_whitespace();
     let (Some(container_status), Some(code), Some(oom), None) =
         (fields.next(), fields.next(), fields.next(), fields.next())
@@ -472,25 +498,29 @@ fn run_created_container(
     if matches!(container_status, "created" | "configured") {
         return not_evaluated(NotEvaluatedReason::SandboxUnavailable, false);
     }
+    if !matches!(container_status, "exited" | "stopped") {
+        return not_evaluated(NotEvaluatedReason::SandboxUnavailable, true);
+    }
     match (code, oom) {
         (_, "true") => not_evaluated(NotEvaluatedReason::MemoryLimit, true),
-        ("0", "false") => {
-            *status = Some(0);
-            if let Some((captured, output)) = attached_output {
-                *captured = Some(output);
-            }
-            outcome(check, CheckVerdict::Pass, None, true, None)
-        }
-        (code, "false") if code.parse::<u8>().is_ok() => {
-            *status = code.parse().ok();
-            outcome(
-                check,
-                CheckVerdict::Fail,
-                None,
-                true,
-                Some(format!("sandbox check exited with status {code}")),
-            )
-        }
+        ("0", "false") => (
+            outcome(check, CheckVerdict::Pass, None, true, None),
+            Some(0),
+        ),
+        ("126" | "127", "false") => not_evaluated(NotEvaluatedReason::SandboxUnavailable, true),
+        (code, "false") => match code.parse::<u8>() {
+            Ok(exit_code) => (
+                outcome(
+                    check,
+                    CheckVerdict::Fail,
+                    None,
+                    true,
+                    Some(format!("sandbox check exited with status {code}")),
+                ),
+                Some(exit_code),
+            ),
+            Err(_) => not_evaluated(NotEvaluatedReason::SandboxUnavailable, true),
+        },
         _ => not_evaluated(NotEvaluatedReason::SandboxUnavailable, true),
     }
 }
@@ -555,7 +585,7 @@ fn run_cli(cmd: &mut Command, timeout: Duration) -> Result<String, CliError> {
                         mpsc::RecvTimeoutError::Disconnected => CliError::Failed,
                     })?
                     .map_err(|_| CliError::Failed)?;
-                return String::from_utf8(bytes).map_err(|_| CliError::Failed);
+                return Ok(String::from_utf8_lossy(&bytes).into_owned());
             }
             Ok(Some(status)) => return Err(CliError::Exit(status)),
             Ok(None) => thread::park_timeout(remaining.min(Duration::from_millis(10))),
@@ -768,5 +798,160 @@ mod tests {
         let output = run_cli(&mut cmd, Duration::from_secs(5)).unwrap();
         assert_eq!(output.len(), 4096);
         assert!(output.bytes().all(|b| b == b'a'));
+    }
+
+    #[test]
+    fn classify_container_state_rejects_non_exited_states() {
+        let cmd = TrunkCheckCommand {
+            spec: CandidateCheckSpec {
+                name: String::from("test"),
+                class: CheckClass::WholeTree,
+                fast: true,
+                requires_sandbox: true,
+            },
+            program: String::from("{tree}/check"),
+            args: vec![],
+            checker_paths: vec![],
+            timeout: Duration::from_secs(5),
+            sandbox: None,
+        };
+        for state in ["created 0 false", "configured 0 false"] {
+            let (result, status) = classify_container_state(&cmd, state);
+            assert_eq!(result.verdict, CheckVerdict::NotEvaluated, "{state}");
+            assert_eq!(
+                result.reason,
+                Some(NotEvaluatedReason::SandboxUnavailable),
+                "{state}"
+            );
+            assert!(!result.ran_in_sandbox, "{state}");
+            assert_eq!(status, None, "{state}");
+        }
+        for state in [
+            "running 0 false",
+            "paused 0 false",
+            "dead 0 false",
+            "dead 1 false",
+            "restarting 0 false",
+        ] {
+            let (result, status) = classify_container_state(&cmd, state);
+            assert_eq!(result.verdict, CheckVerdict::NotEvaluated, "{state}");
+            assert_eq!(
+                result.reason,
+                Some(NotEvaluatedReason::SandboxUnavailable),
+                "{state}"
+            );
+            assert!(result.ran_in_sandbox, "{state}");
+            assert_eq!(status, None, "{state}");
+        }
+    }
+
+    #[test]
+    fn classify_container_state_handles_exited_and_stopped_outcomes() {
+        let cmd = TrunkCheckCommand {
+            spec: CandidateCheckSpec {
+                name: String::from("test"),
+                class: CheckClass::WholeTree,
+                fast: true,
+                requires_sandbox: true,
+            },
+            program: String::from("{tree}/check"),
+            args: vec![],
+            checker_paths: vec![],
+            timeout: Duration::from_secs(5),
+            sandbox: None,
+        };
+        for state in ["exited 0 false", "stopped 0 false"] {
+            let (result, status) = classify_container_state(&cmd, state);
+            assert_eq!(result.verdict, CheckVerdict::Pass, "{state}");
+            assert_eq!(result.reason, None, "{state}");
+            assert!(result.ran_in_sandbox, "{state}");
+            assert_eq!(result.diagnostic, None, "{state}");
+            assert_eq!(status, Some(0), "{state}");
+        }
+        for (state, expected_code) in [("exited 1 false", 1), ("stopped 2 false", 2)] {
+            let (result, status) = classify_container_state(&cmd, state);
+            assert_eq!(result.verdict, CheckVerdict::Fail, "{state}");
+            assert_eq!(result.reason, None, "{state}");
+            assert!(result.ran_in_sandbox, "{state}");
+            assert_eq!(
+                result.diagnostic.as_deref(),
+                Some(format!("sandbox check exited with status {expected_code}").as_str()),
+                "{state}"
+            );
+            assert_eq!(status, Some(expected_code), "{state}");
+        }
+        for state in ["exited 137 true", "stopped 137 true"] {
+            let (result, status) = classify_container_state(&cmd, state);
+            assert_eq!(result.verdict, CheckVerdict::NotEvaluated, "{state}");
+            assert_eq!(
+                result.reason,
+                Some(NotEvaluatedReason::MemoryLimit),
+                "{state}"
+            );
+            assert!(result.ran_in_sandbox, "{state}");
+            assert_eq!(status, None, "{state}");
+        }
+        for state in ["exited 0", "exited 999 false", "exited 0 maybe"] {
+            let (result, status) = classify_container_state(&cmd, state);
+            assert_eq!(result.verdict, CheckVerdict::NotEvaluated, "{state}");
+            assert_eq!(
+                result.reason,
+                Some(NotEvaluatedReason::SandboxUnavailable),
+                "{state}"
+            );
+            assert!(result.ran_in_sandbox, "{state}");
+            assert_eq!(status, None, "{state}");
+        }
+    }
+
+    #[test]
+    fn classify_container_state_maps_exit_126_and_127_to_not_evaluated() {
+        let cmd = TrunkCheckCommand {
+            spec: CandidateCheckSpec {
+                name: String::from("test"),
+                class: CheckClass::WholeTree,
+                fast: true,
+                requires_sandbox: true,
+            },
+            program: String::from("{tree}/check"),
+            args: vec![],
+            checker_paths: vec![],
+            timeout: Duration::from_secs(5),
+            sandbox: None,
+        };
+        for state in [
+            "exited 126 false",
+            "exited 127 false",
+            "stopped 126 false",
+            "stopped 127 false",
+        ] {
+            let (result, status) = classify_container_state(&cmd, state);
+            assert_eq!(result.verdict, CheckVerdict::NotEvaluated, "{state}");
+            assert_eq!(
+                result.reason,
+                Some(NotEvaluatedReason::SandboxUnavailable),
+                "{state}"
+            );
+            assert!(result.ran_in_sandbox, "{state}");
+            assert_eq!(result.diagnostic, None, "{state}");
+            assert_eq!(status, None, "{state}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cli_decodes_non_utf8_and_split_multibyte_stdout_lossily() {
+        let mut raw_cmd = Command::new("sh");
+        raw_cmd.args(["-c", "printf 'ok-\\377-end'"]);
+        let raw_output = run_cli(&mut raw_cmd, Duration::from_secs(5)).unwrap();
+        assert_eq!(raw_output, "ok-\u{FFFD}-end");
+
+        let mut split_cmd = Command::new("sh");
+        split_cmd.args([
+            "-c",
+            "head -c 4095 /dev/zero | tr '\\0' 'a'; printf '\\303\\251tail'",
+        ]);
+        let split_output = run_cli(&mut split_cmd, Duration::from_secs(5)).unwrap();
+        assert_eq!(split_output, format!("{}\u{FFFD}", "a".repeat(4095)));
     }
 }
