@@ -703,6 +703,80 @@ fn distinguishes_empty_partial_offline_and_invalid_data() {
 }
 
 #[test]
+fn trunk_stale_sources_round_trip_with_backward_compat_and_redaction() {
+    // Older snapshots without stale_sources still parse with an empty list and round-trip.
+    let without_stale = snapshot();
+    assert!(without_stale["trunk"].get("stale_sources").is_none());
+    let parsed_without = Views::from_json(&without_stale).unwrap();
+    assert!(parsed_without.trunk.stale_sources.is_empty());
+    assert_eq!(parsed_without.to_json(), without_stale);
+
+    // Explicit empty stale_sources array also parses cleanly.
+    let mut empty_stale = snapshot();
+    empty_stale["trunk"]["stale_sources"] = json!([]);
+    let parsed_empty = Views::from_json(&empty_stale).unwrap();
+    assert!(parsed_empty.trunk.stale_sources.is_empty());
+
+    // Snapshots with stale_sources preserve source, age_ms, and reason across round-trips.
+    let mut with_stale = snapshot();
+    with_stale["trunk"]["data_status"] = json!("offline");
+    with_stale["trunk"]["stale_sources"] = json!([
+        {
+            "source": "rulesets",
+            "age_ms": 120_000,
+            "reason": "cached rulesets served offline"
+        },
+        {
+            "source": "historical_checks",
+            "age_ms": 300_000,
+            "reason": "cached check history after timeout"
+        }
+    ]);
+    let parsed_with = Views::from_json(&with_stale).unwrap();
+    assert_eq!(parsed_with.trunk.data_status, DataStatus::Offline);
+    assert_eq!(
+        parsed_with.trunk.stale_sources,
+        vec![
+            StaleSource {
+                source: "rulesets".to_owned(),
+                age_ms: 120_000,
+                reason: "cached rulesets served offline".to_owned(),
+            },
+            StaleSource {
+                source: "historical_checks".to_owned(),
+                age_ms: 300_000,
+                reason: "cached check history after timeout".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(parsed_with.to_json(), with_stale);
+
+    // Credentials inside stale_sources reason are redacted while schema keys remain intact.
+    let token = concat!("ghp_", "staleSnapshotFixtureCredential012345");
+    let mut with_secret = with_stale.clone();
+    with_secret["trunk"]["stale_sources"][0]["reason"] =
+        json!(format!("upstream error using {token}"));
+    let rendered = Views::from_json(&with_secret).unwrap().trunk.to_json();
+    assert!(!rendered.to_string().contains(token));
+    assert_eq!(rendered["stale_sources"][0]["source"], "rulesets");
+    assert_eq!(rendered["stale_sources"][0]["age_ms"], 120_000);
+    assert!(
+        rendered["stale_sources"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("[REDACTED]")
+    );
+
+    // Invalid stale_sources entries are rejected.
+    let mut invalid = with_stale;
+    invalid["trunk"]["stale_sources"][0]["age_ms"] = json!("not-an-integer");
+    assert_eq!(
+        Views::from_json(&invalid).unwrap_err(),
+        "expected stale source age in milliseconds"
+    );
+}
+
+#[test]
 fn builds_and_serializes_200_rows_under_budget() {
     let mut fixture = snapshot();
     let groups = fixture["landing"]["groups"].as_array_mut().unwrap();

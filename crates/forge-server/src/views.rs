@@ -64,19 +64,19 @@ pub fn trunk_from_view(view: &crate::web::TrunkView) -> Value {
     } else {
         "evaluated"
     };
-    envelope(
-        "trunk",
-        true,
-        json!({
-            "health": "unknown",
-            "host_gate": "unknown",
-            "checks": rendered["checks"],
-            "reason": reason,
-            "data_status": rendered["data_status"],
-            "missing_sources": rendered["missing_sources"],
-            "exposure": rendered["exposure"],
-        }),
-    )
+    let mut data = json!({
+        "health": "unknown",
+        "host_gate": "unknown",
+        "checks": rendered["checks"],
+        "reason": reason,
+        "data_status": rendered["data_status"],
+        "missing_sources": rendered["missing_sources"],
+        "exposure": rendered["exposure"],
+    });
+    if let Some(stale_sources) = rendered.get("stale_sources") {
+        data["stale_sources"] = stale_sources.clone();
+    }
+    envelope("trunk", true, data)
 }
 
 pub fn next(limit: Option<usize>) -> Value {
