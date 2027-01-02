@@ -106,7 +106,7 @@ pub fn run(args: &[String]) -> ExitCode {
 fn run_git(args: &[String]) -> ExitCode {
     let Some(options) = git_options(args) else {
         eprintln!(
-            "Usage: sup serve --git --repos-dir PATH [--bind ADDR] [--tls-cert PATH --tls-key PATH] [--access-log PATH] [--token-file PATH] [--max-concurrent-per-user N] [--transfer-timeout-secs N] [--max-memory-mb N] [--json]"
+            "Usage: sup serve --git --repos-dir PATH [--bind ADDR] [--tls-cert PATH --tls-key PATH] [--access-log PATH] [--token-file PATH] [--max-concurrent-per-user N] [--transfer-timeout-secs N] [--max-memory-mb N] [--pack-threads N] [--json]"
         );
         return ExitCode::from(EXIT_USAGE);
     };
@@ -194,7 +194,8 @@ fn git_options(args: &[String]) -> Option<GitOptions<'_>> {
             | "--token-file"
             | "--max-concurrent-per-user"
             | "--transfer-timeout-secs"
-            | "--max-memory-mb" => args
+            | "--max-memory-mb"
+            | "--pack-threads" => args
                 .next()
                 .filter(|value| !value.trim().is_empty() && !value.starts_with("--"))?,
             _ => return None,
@@ -218,6 +219,9 @@ fn git_options(args: &[String]) -> Option<GitOptions<'_>> {
     }
     if let Some(value) = value("--max-memory-mb") {
         limits.max_memory_bytes = scaled(value, 1024 * 1024)?;
+    }
+    if let Some(value) = value("--pack-threads") {
+        limits.max_pack_threads = Some(value.parse().ok().filter(|&value| value > 0)?);
     }
     Some(GitOptions {
         bind: value("--bind").unwrap_or("127.0.0.1:0").parse().ok()?,

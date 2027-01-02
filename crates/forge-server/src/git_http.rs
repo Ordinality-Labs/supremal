@@ -25,6 +25,7 @@ use self::http::{Fault, RESPONSE_OVERHEAD, RESPONSE_PAYLOAD, RESPONSE_PREFIX, Re
 
 const MAX_CONNECTIONS: usize = 64;
 const MAX_PRE_AUTH_CONNECTIONS: usize = 16;
+const MAX_DEFAULT_PACK_THREADS: usize = 8;
 const POLL: Duration = Duration::from_millis(5);
 
 pub struct TlsConfig(TlsAcceptor);
@@ -248,6 +249,7 @@ impl GitHttpServer {
             || limits.max_memory_bytes < 1024 * 1024
             || limits.max_concurrent_per_user == 0
             || limits.max_request_body_bytes == 0
+            || limits.max_pack_threads == Some(0)
         {
             return Err(invalid(
                 "Git transfer limits must be positive; memory must be at least 1 MiB",
@@ -818,6 +820,15 @@ fn check_receive_pack(path: &Path, transfer: &Transfer) -> http::Result<()> {
     }
 }
 
+fn resolve_pack_threads(max_pack_threads: Option<usize>) -> usize {
+    match max_pack_threads {
+        Some(threads) => threads.max(1),
+        None => thread::available_parallelism().map_or(1, |threads| {
+            threads.get().clamp(1, MAX_DEFAULT_PACK_THREADS)
+        }),
+    }
+}
+
 fn git_command(
     path: &Path,
     action: GitAction,
@@ -826,14 +837,16 @@ fn git_command(
     limits: &GitTransferLimits,
 ) -> Command {
     let mut git = repository_git(path);
+    let threads = resolve_pack_threads(limits.max_pack_threads);
     let pack_memory = limits.max_memory_bytes / 2;
+    let window_memory = (pack_memory / threads as u64).max(1);
     git.args([
         "-c",
-        &format!("pack.windowMemory={pack_memory}"),
+        &format!("pack.windowMemory={window_memory}"),
         "-c",
         &format!("core.packedGitLimit={pack_memory}"),
         "-c",
-        "pack.threads=1",
+        &format!("pack.threads={threads}"),
     ])
     .arg(action.service().trim_start_matches("git-"))
     .arg("--stateless-rpc");
@@ -968,5 +981,86 @@ mod tests {
             https_default,
             false
         ));
+    }
+
+    #[test]
+    fn git_command_applies_bounded_pack_threads_and_per_thread_window_memory() {
+        let default_limits = GitTransferLimits::default();
+        let default_threads = resolve_pack_threads(default_limits.max_pack_threads);
+        assert!((1..=MAX_DEFAULT_PACK_THREADS).contains(&default_threads));
+        let default_cmd = git_command(
+            Path::new("."),
+            GitAction::Read,
+            false,
+            None,
+            &default_limits,
+        );
+        let default_args: Vec<String> = default_cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let default_pack_memory = default_limits.max_memory_bytes / 2;
+        let expected_window = (default_pack_memory / default_threads as u64).max(1);
+        assert!(default_args.contains(&format!("pack.threads={default_threads}")));
+        assert!(default_args.contains(&format!("core.packedGitLimit={default_pack_memory}")));
+        assert!(default_args.contains(&format!("pack.windowMemory={expected_window}")));
+
+        let explicit_limits = GitTransferLimits {
+            max_pack_threads: Some(4),
+            ..GitTransferLimits::default()
+        };
+        let explicit_cmd = git_command(
+            Path::new("."),
+            GitAction::Read,
+            false,
+            None,
+            &explicit_limits,
+        );
+        let explicit_args: Vec<String> = explicit_cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(explicit_args.contains(&"pack.threads=4".to_string()));
+        assert!(explicit_args.contains(&"core.packedGitLimit=33554432".to_string()));
+        assert!(explicit_args.contains(&"pack.windowMemory=8388608".to_string()));
+
+        let clamped_limits = GitTransferLimits {
+            max_memory_bytes: 1024 * 1024,
+            max_pack_threads: Some(1_000_000),
+            ..GitTransferLimits::default()
+        };
+        let clamped_cmd = git_command(
+            Path::new("."),
+            GitAction::Write,
+            false,
+            None,
+            &clamped_limits,
+        );
+        let clamped_args: Vec<String> = clamped_cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(clamped_args.contains(&"pack.threads=1000000".to_string()));
+        assert!(clamped_args.contains(&"core.packedGitLimit=524288".to_string()));
+        assert!(clamped_args.contains(&"pack.windowMemory=1".to_string()));
+    }
+
+    #[test]
+    fn bind_rejects_zero_pack_threads() {
+        let limits = GitTransferLimits {
+            max_pack_threads: Some(0),
+            ..GitTransferLimits::default()
+        };
+        let err = GitHttpServer::bind(GitHttpConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            repos_root: std::env::temp_dir(),
+            tls: None,
+            limits,
+            tokens: Arc::new(GitTokenStore::default()),
+            access_log: None,
+        })
+        .err()
+        .expect("bind should reject zero pack threads");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

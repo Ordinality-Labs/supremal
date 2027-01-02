@@ -171,6 +171,8 @@ fn git_mode_rejects_malformed_options_and_plaintext_remote_bind() {
         &[][..],
         &["--repos-dir", ".", "--tls-cert", "cert.pem"][..],
         &["--repos-dir", ".", "--max-memory-mb", "0"][..],
+        &["--repos-dir", ".", "--pack-threads", "0"][..],
+        &["--repos-dir", ".", "--pack-threads", "abc"][..],
         &[
             "--repos-dir",
             ".",
@@ -191,4 +193,28 @@ fn git_mode_rejects_malformed_options_and_plaintext_remote_bind() {
             .unwrap()
             .contains("requires TLS")
     );
+}
+
+#[test]
+fn git_mode_accepts_pack_threads_option() {
+    let root = std::env::temp_dir().join(format!("sup-cli-git-threads-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut child = Process(
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(["serve", "--git", "--repos-dir"])
+            .arg(&root)
+            .args(["--pack-threads", "2", "--json"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let startup: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(startup["command"], "serve");
+    assert_eq!(startup["ok"], true);
+    drop(child);
+    std::fs::remove_dir_all(root).unwrap();
 }

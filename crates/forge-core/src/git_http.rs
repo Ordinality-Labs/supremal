@@ -55,6 +55,7 @@ pub struct GitTransferLimits {
     pub max_concurrent_per_user: usize,
     pub io_timeout_ms: u64,
     pub max_request_body_bytes: u64,
+    pub max_pack_threads: Option<usize>,
 }
 
 impl Default for GitTransferLimits {
@@ -65,6 +66,7 @@ impl Default for GitTransferLimits {
             max_concurrent_per_user: 4,
             io_timeout_ms: 15_000,
             max_request_body_bytes: 1024 * 1024 * 1024,
+            max_pack_threads: None,
         }
     }
 }

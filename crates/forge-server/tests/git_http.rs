@@ -715,3 +715,54 @@ fn loopback_security_guards_reject_cross_origin_rebinding_and_emit_defensive_hea
     assert!(not_found.starts_with("HTTP/1.1 404 "));
     assert_defensive_headers(&not_found);
 }
+
+#[test]
+fn hosted_shallow_clone_succeeds_with_bounded_pack_threads() {
+    let temp = Temp::new();
+    let root = &temp.0;
+    init(root, "sha1");
+    let write_token = format!("test-w-shallow-{}", std::process::id());
+    let read_token = format!("test-r-shallow-{}", std::process::id());
+    let mut cfg = config(
+        root,
+        json!([
+            token("writer", "author", "repo", &write_token, "write", u64::MAX),
+            token(
+                "reader",
+                "reader",
+                "repo.git",
+                &read_token,
+                "read",
+                u64::MAX
+            ),
+        ]),
+    );
+    cfg.limits.max_pack_threads = Some(2);
+    let server = GitHttpServer::bind(cfg).unwrap();
+    let url = format!("http://{}/repo.git", server.local_addr());
+
+    checked(git(root).args(["init", "--initial-branch=main", "source"]));
+    let source = root.join("source");
+    fs::write(source.join("file.txt"), "first commit\n").unwrap();
+    checked(git(&source).args(["add", "file.txt"]));
+    checked(git(&source).args(["commit", "-m", "first"]));
+    fs::write(source.join("file.txt"), "second commit\n").unwrap();
+    checked(git(&source).args(["add", "file.txt"]));
+    checked(git(&source).args(["commit", "-m", "second"]));
+    checked(client(&source, &write_token, "2", false).args(["push", &url, "main"]));
+
+    checked(client(root, &read_token, "2", false).args([
+        "clone",
+        "--depth=1",
+        &url,
+        "shallow-cloned",
+    ]));
+    let cloned = root.join("shallow-cloned");
+    assert_eq!(
+        fs::read_to_string(cloned.join("file.txt")).unwrap(),
+        "second commit\n"
+    );
+    let count = checked(git(&cloned).args(["rev-list", "--count", "HEAD"]));
+    assert_eq!(String::from_utf8_lossy(&count.stdout).trim(), "1");
+    server.shutdown().unwrap();
+}
