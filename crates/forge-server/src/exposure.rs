@@ -6,7 +6,8 @@
 //! and feeds both `sup trunk` and [`TrunkView`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use forge_connect::exposure::{
@@ -14,7 +15,9 @@ use forge_connect::exposure::{
     correlate_historical_skips, required_check_names, scan_workflows_dir,
 };
 use forge_connect::model::FetchOutcome;
+use forge_core::config::{RepositoryConfig, format_validation_errors, is_safe_branch_name};
 use forge_core::culprit::{CheckSkipRule, is_check_exposed};
+use forge_git::config::{CONFIG_PATH, MAX_CONFIG_BYTES, detect_local_trunk_branch, parse_config};
 
 use crate::web::{DataStatus, ExposureView, TrunkView};
 
@@ -28,6 +31,7 @@ pub struct ExposureAnalysisInput {
     pub account: Option<String>,
     pub trunk_branch: String,
     pub workflows: Vec<ParsedWorkflow>,
+    pub local_required_checks: Vec<String>,
     pub rulesets: Option<FetchOutcome<Vec<BranchRulesetSummary>>>,
     pub historical_checks: Option<FetchOutcome<Vec<HistoricalRunObservation>>>,
 }
@@ -39,11 +43,23 @@ impl ExposureAnalysisInput {
         trunk_branch: impl Into<String>,
         workflows: Vec<ParsedWorkflow>,
     ) -> Self {
+        Self::offline_with_required_checks(repository, trunk_branch, workflows, Vec::new())
+    }
+
+    /// Construct an offline analysis input with locally configured required checks
+    /// from `.supremal.json` (`policy.required_checks`).
+    pub fn offline_with_required_checks(
+        repository: Option<String>,
+        trunk_branch: impl Into<String>,
+        workflows: Vec<ParsedWorkflow>,
+        local_required_checks: Vec<String>,
+    ) -> Self {
         Self {
             repository,
             account: None,
             trunk_branch: trunk_branch.into(),
             workflows,
+            local_required_checks,
             rulesets: None,
             historical_checks: None,
         }
@@ -51,11 +67,14 @@ impl ExposureAnalysisInput {
 }
 
 /// Discover the nearest repository root starting at `start` by walking upward
-/// for `.github/workflows` or `.git`.
+/// for `.github/workflows`, `.git`, or `.supremal.json`.
 pub fn discover_repo_root(start: &Path) -> Option<PathBuf> {
     let mut current = Some(start);
     while let Some(dir) = current {
-        if dir.join(".github").join("workflows").is_dir() || dir.join(".git").exists() {
+        if dir.join(".github").join("workflows").is_dir()
+            || dir.join(".git").exists()
+            || dir.join(CONFIG_PATH).exists()
+        {
             return Some(dir.to_path_buf());
         }
         current = dir.parent();
@@ -72,16 +91,110 @@ pub fn local_repo_label(repo_root: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn load_local_repo_config(repo_root: &Path) -> io::Result<Option<RepositoryConfig>> {
+    let config_path = repo_root.join(CONFIG_PATH);
+    let metadata = match fs::symlink_metadata(&config_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("cannot read {CONFIG_PATH}: {err}"),
+            ));
+        }
+    };
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{CONFIG_PATH} is not a regular file"),
+        ));
+    }
+    if metadata.len() > MAX_CONFIG_BYTES as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{CONFIG_PATH} exceeds maximum size of {MAX_CONFIG_BYTES} bytes"),
+        ));
+    }
+    let file = File::open(&config_path).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("cannot read {CONFIG_PATH}: {err}"),
+        )
+    })?;
+    let mut bytes = Vec::new();
+    file.take((MAX_CONFIG_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("cannot read {CONFIG_PATH}: {err}"),
+            )
+        })?;
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{CONFIG_PATH} exceeds maximum size of {MAX_CONFIG_BYTES} bytes"),
+        ));
+    }
+    parse_config(&bytes).map(Some).map_err(|errors| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "invalid {CONFIG_PATH}: {}",
+                format_validation_errors(&errors)
+            ),
+        )
+    })
+}
+
 /// Analyze a local repository clone offline without any network or host account.
 ///
-/// Always parses local `.github/workflows/*.yml` and `*.yaml` files and
-/// explicitly records `rulesets` and `historical_checks` in `missing_sources`.
+/// Always parses local `.github/workflows/*.yml` and `*.yaml` files, loads
+/// `.supremal.json` when present, detects the local trunk branch, and explicitly
+/// records `rulesets` and `historical_checks` in `missing_sources`.
 pub fn analyze_repo_offline(repo_root: &Path) -> io::Result<TrunkView> {
+    analyze_repo_offline_with_branch(repo_root, None)
+}
+
+/// Analyze a local repository clone offline with an optional explicit trunk branch
+/// override.
+///
+/// Resolves the effective trunk branch in precedence order:
+/// 1. `branch_override` (e.g. CLI `--branch`)
+/// 2. `policy.trunk_branch` from `.supremal.json`
+/// 3. Local Git default branch (`origin/HEAD`, then current `HEAD`)
+/// 4. [`DEFAULT_TRUNK_BRANCH`] (`main`)
+pub fn analyze_repo_offline_with_branch(
+    repo_root: &Path,
+    branch_override: Option<&str>,
+) -> io::Result<TrunkView> {
+    if let Some(branch) = branch_override
+        && !is_safe_branch_name(branch)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid branch name: {branch}"),
+        ));
+    }
+    let config = load_local_repo_config(repo_root)?;
+    let trunk_branch = branch_override
+        .map(str::to_owned)
+        .or_else(|| {
+            config
+                .as_ref()
+                .and_then(|cfg| cfg.policy.trunk_branch.clone())
+        })
+        .or_else(|| detect_local_trunk_branch(repo_root))
+        .unwrap_or_else(|| DEFAULT_TRUNK_BRANCH.to_owned());
+    let local_required_checks = config
+        .map(|cfg| cfg.policy.required_checks)
+        .unwrap_or_default();
     let workflows = scan_workflows_dir(repo_root)?;
-    let input = ExposureAnalysisInput::offline(
+    let input = ExposureAnalysisInput::offline_with_required_checks(
         local_repo_label(repo_root),
-        DEFAULT_TRUNK_BRANCH,
+        trunk_branch,
         workflows,
+        local_required_checks,
     );
     Ok(analyze_exposure(&input))
 }
@@ -133,7 +246,12 @@ pub fn analyze_exposure(input: &ExposureAnalysisInput) -> TrunkView {
         }
     };
 
-    let required_checks = required_check_names(rulesets);
+    let ruleset_required_checks = required_check_names(rulesets);
+    let local_required_checks: BTreeSet<&str> = input
+        .local_required_checks
+        .iter()
+        .map(String::as_str)
+        .collect();
     let history_map = correlate_historical_skips(history_obs);
     let mut matched_history_keys: BTreeSet<String> = BTreeSet::new();
     let mut exposures: BTreeMap<String, ExposureView> = BTreeMap::new();
@@ -148,8 +266,11 @@ pub fn analyze_exposure(input: &ExposureAnalysisInput) -> TrunkView {
         for job in &workflow.jobs {
             let check_name = job.display_name().to_owned();
             let history = lookup_history(&history_map, &check_name, &job.id);
-            let is_required =
-                required_checks.contains(&check_name) || required_checks.contains(&job.id);
+            let is_ruleset_required = ruleset_required_checks.contains(&check_name)
+                || ruleset_required_checks.contains(&job.id);
+            let is_local_required = local_required_checks.contains(check_name.as_str())
+                || local_required_checks.contains(job.id.as_str());
+            let is_required = is_ruleset_required || is_local_required;
 
             // Skip pure upstream gate/scope producer jobs unless required or historically skipped.
             if pure_gates.contains(&job.id)
@@ -236,8 +357,11 @@ pub fn analyze_exposure(input: &ExposureAnalysisInput) -> TrunkView {
             if !static_paths.is_empty() {
                 sources.push("static_workflow");
             }
-            if has_rulesets && is_required {
+            if has_rulesets && is_ruleset_required {
                 sources.push("rulesets");
+            }
+            if is_local_required {
+                sources.push("local_config");
             }
             if has_history && hist_skipped {
                 sources.push("historical_skips");
@@ -254,8 +378,11 @@ pub fn analyze_exposure(input: &ExposureAnalysisInput) -> TrunkView {
             if has_if_gate && let Some(cond) = &job.if_condition {
                 reason_parts.push(format!("job condition ({cond}) in {}", workflow.file));
             }
-            if is_required {
+            if is_ruleset_required {
                 reason_parts.push("required by branch ruleset".to_owned());
+            }
+            if is_local_required {
+                reason_parts.push("required by local .supremal.json policy".to_owned());
             }
             if let Some((_, hist)) = history
                 && hist.skipped_runs > 0
@@ -319,7 +446,9 @@ pub fn analyze_exposure(input: &ExposureAnalysisInput) -> TrunkView {
         if hist.skipped_runs == 0 {
             continue;
         }
-        let is_required = required_checks.contains(check_name);
+        let is_ruleset_required = ruleset_required_checks.contains(check_name);
+        let is_local_required = local_required_checks.contains(check_name.as_str());
+        let is_required = is_ruleset_required || is_local_required;
         let can_fail_on_trunk = is_required || hist.failed_on_trunk || hist.skipped_on_trunk;
         let skippable_by_batch = hist.skipped_in_batch || hist.skipped_runs > 0;
         let skip_refs: Vec<&str> = hist
@@ -338,8 +467,11 @@ pub fn analyze_exposure(input: &ExposureAnalysisInput) -> TrunkView {
         }
 
         let mut sources = Vec::new();
-        if has_rulesets && is_required {
+        if has_rulesets && is_ruleset_required {
             sources.push("rulesets");
+        }
+        if is_local_required {
+            sources.push("local_config");
         }
         sources.push("historical_skips");
 
@@ -347,8 +479,11 @@ pub fn analyze_exposure(input: &ExposureAnalysisInput) -> TrunkView {
             "Observed SKIPPED in {} historical runs",
             hist.skip_rate_label()
         );
-        if is_required {
+        if is_ruleset_required {
             reason.push_str("; required by branch ruleset");
+        }
+        if is_local_required {
+            reason.push_str("; required by local .supremal.json policy");
         }
 
         exposures.insert(
@@ -475,6 +610,7 @@ mod tests {
             account: Some("github:github.com:1".to_owned()),
             trunk_branch: "main".to_owned(),
             workflows,
+            local_required_checks: Vec::new(),
             rulesets: Some(FetchOutcome::Complete {
                 value: vec![],
                 fetched_at_ms: 1_798_650_000_000,
@@ -597,6 +733,7 @@ jobs:
             account: Some("github:github.com:1".to_owned()),
             trunk_branch: "main".to_owned(),
             workflows: vec![parsed],
+            local_required_checks: Vec::new(),
             rulesets: Some(FetchOutcome::Complete {
                 value: rulesets,
                 fetched_at_ms: 1_798_646_600_000,
@@ -659,6 +796,7 @@ jobs:
             account: Some("github:github.com:1".to_owned()),
             trunk_branch: "main".to_owned(),
             workflows,
+            local_required_checks: Vec::new(),
             rulesets: Some(FetchOutcome::RateLimited {
                 remaining: 0,
                 reset_at: Some("2027-01-01T12:00:00Z".to_owned()),
@@ -697,6 +835,326 @@ jobs:
         assert_eq!(
             index_rust.observed_skipped_paths,
             vec!["README.md".to_owned()]
+        );
+    }
+
+    fn write_workflow(repo_root: &Path, filename: &str, content: &str) {
+        let workflows_dir = repo_root.join(".github").join("workflows");
+        fs::create_dir_all(&workflows_dir).unwrap();
+        fs::write(workflows_dir.join(filename), content).unwrap();
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn offline_uses_supremal_config_trunk_branch_and_required_checks() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo_root = temp.path();
+
+        fs::write(
+            repo_root.join(CONFIG_PATH),
+            r#"{
+  "schema_version": 1,
+  "policy": {
+    "trunk_branch": "trunk",
+    "required_checks": ["trunk_lint", "pr_only_gate"]
+  }
+}"#,
+        )
+        .unwrap();
+
+        write_workflow(
+            repo_root,
+            "trunk.yml",
+            r#"
+name: Trunk CI
+on:
+  push:
+    branches: [trunk]
+    paths: ["src/**"]
+jobs:
+  trunk_lint:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo lint
+"#,
+        );
+        write_workflow(
+            repo_root,
+            "main-only.yml",
+            r#"
+name: Main CI
+on:
+  push:
+    branches: [main]
+    paths: ["src/**"]
+jobs:
+  main_only_check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo main
+"#,
+        );
+        write_workflow(
+            repo_root,
+            "pr-only.yml",
+            r#"
+name: PR CI
+on:
+  pull_request:
+    branches: [trunk]
+    paths: ["docs/**"]
+jobs:
+  pr_only_gate:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo pr
+"#,
+        );
+
+        let view = analyze_repo_offline(repo_root).unwrap();
+        assert_eq!(view.data_status, DataStatus::Partial);
+        assert_eq!(
+            view.missing_sources,
+            vec!["rulesets".to_owned(), "historical_checks".to_owned()]
+        );
+
+        let names: Vec<_> = view.exposure.iter().map(|e| e.check.as_str()).collect();
+        assert_eq!(names, vec!["pr_only_gate", "trunk_lint"]);
+
+        for entry in &view.exposure {
+            assert_eq!(
+                entry.source.as_deref(),
+                Some("static_workflow+local_config")
+            );
+            assert!(
+                entry
+                    .reason
+                    .contains("required by local .supremal.json policy"),
+                "unexpected reason for {}: {}",
+                entry.check,
+                entry.reason
+            );
+            assert!(
+                !entry.reason.contains("required by branch ruleset"),
+                "offline run must not claim branch ruleset for {}",
+                entry.check
+            );
+        }
+    }
+
+    #[test]
+    fn offline_detects_git_master_and_origin_head_and_respects_precedence() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo_root = temp.path();
+
+        git_in(repo_root, &["init", "-b", "master"]);
+
+        for (branch, job) in [
+            ("master", "master_check"),
+            ("release/v1", "release_check"),
+            ("trunk", "trunk_check"),
+            ("custom", "custom_check"),
+        ] {
+            write_workflow(
+                repo_root,
+                &format!("{job}.yml"),
+                &format!(
+                    "name: {job}\non:\n  push:\n    branches: [{branch}]\n    paths: ['src/**']\njobs:\n  {job}:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo {job}\n"
+                ),
+            );
+        }
+
+        // 1. No .supremal.json, no origin/HEAD -> detects HEAD (master).
+        let view = analyze_repo_offline(repo_root).unwrap();
+        let names: Vec<_> = view.exposure.iter().map(|e| e.check.as_str()).collect();
+        assert_eq!(names, vec!["master_check"]);
+
+        // 2. origin/HEAD takes precedence over current HEAD.
+        git_in(
+            repo_root,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/release/v1",
+            ],
+        );
+        let view = analyze_repo_offline(repo_root).unwrap();
+        let names: Vec<_> = view.exposure.iter().map(|e| e.check.as_str()).collect();
+        assert_eq!(names, vec!["release_check"]);
+
+        // 3. .supremal.json policy.trunk_branch takes precedence over origin/HEAD and HEAD.
+        fs::write(
+            repo_root.join(CONFIG_PATH),
+            r#"{"schema_version": 1, "policy": {"trunk_branch": "trunk"}}"#,
+        )
+        .unwrap();
+        let view = analyze_repo_offline(repo_root).unwrap();
+        let names: Vec<_> = view.exposure.iter().map(|e| e.check.as_str()).collect();
+        assert_eq!(names, vec!["trunk_check"]);
+
+        // 4. Explicit --branch override takes precedence over everything.
+        let view = analyze_repo_offline_with_branch(repo_root, Some("custom")).unwrap();
+        let names: Vec<_> = view.exposure.iter().map(|e| e.check.as_str()).collect();
+        assert_eq!(names, vec!["custom_check"]);
+
+        // 5. Invalid branch override is rejected.
+        let err = analyze_repo_offline_with_branch(repo_root, Some("-bad")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn offline_rejects_malformed_non_regular_and_oversized_supremal_config() {
+        // Malformed JSON
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join(CONFIG_PATH), "{not valid json").unwrap();
+        let err = analyze_repo_offline(temp.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("invalid .supremal.json"));
+
+        // Schema validation error (unknown key + invalid trunk_branch)
+        fs::write(
+            temp.path().join(CONFIG_PATH),
+            r#"{"policy": {"trunk_branch": "-bad"}}"#,
+        )
+        .unwrap();
+        let err = analyze_repo_offline(temp.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("policy.trunk_branch"));
+
+        // Oversized config (> MAX_CONFIG_BYTES)
+        let oversized = vec![b' '; MAX_CONFIG_BYTES + 1];
+        fs::write(temp.path().join(CONFIG_PATH), oversized).unwrap();
+        let err = analyze_repo_offline(temp.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds maximum size"));
+
+        // Directory instead of regular file
+        fs::remove_file(temp.path().join(CONFIG_PATH)).unwrap();
+        fs::create_dir(temp.path().join(CONFIG_PATH)).unwrap();
+        let err = analyze_repo_offline(temp.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("not a regular file"));
+
+        // Symlink instead of regular file
+        #[cfg(unix)]
+        {
+            fs::remove_dir(temp.path().join(CONFIG_PATH)).unwrap();
+            let target = temp.path().join("real.json");
+            fs::write(&target, "{}").unwrap();
+            std::os::unix::fs::symlink(&target, temp.path().join(CONFIG_PATH)).unwrap();
+            let err = analyze_repo_offline(temp.path()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("not a regular file"));
+        }
+    }
+
+    #[test]
+    fn hybrid_unions_local_required_checks_with_host_rulesets() {
+        let workflow = parse_workflow_yaml(
+            ".github/workflows/ci.yml",
+            r#"
+name: CI
+on:
+  pull_request:
+    paths: ["src/**"]
+jobs:
+  ruleset_only:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo r
+  local_only:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo l
+  both_required:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo b
+"#,
+            Some(1_798_640_000_000),
+        );
+
+        let rulesets = vec![BranchRulesetSummary {
+            id: 1,
+            name: "main".to_owned(),
+            enforcement: "active".to_owned(),
+            target_branches: vec!["refs/heads/main".to_owned()],
+            required_checks: vec![
+                RequiredStatusCheck {
+                    context: "ruleset_only".to_owned(),
+                    integration_id: None,
+                },
+                RequiredStatusCheck {
+                    context: "both_required".to_owned(),
+                    integration_id: None,
+                },
+            ],
+        }];
+
+        let input = ExposureAnalysisInput {
+            repository: Some("org/repo".to_owned()),
+            account: None,
+            trunk_branch: "main".to_owned(),
+            workflows: vec![workflow],
+            local_required_checks: vec!["local_only".to_owned(), "both_required".to_owned()],
+            rulesets: Some(FetchOutcome::Complete {
+                value: rulesets,
+                fetched_at_ms: 1_798_650_000_000,
+            }),
+            historical_checks: Some(FetchOutcome::Empty {
+                fetched_at_ms: 1_798_650_000_000,
+            }),
+        };
+
+        let view = analyze_exposure(&input);
+        assert_eq!(view.data_status, DataStatus::Ready);
+
+        let find = |name: &str| {
+            view.exposure
+                .iter()
+                .find(|e| e.check == name)
+                .unwrap_or_else(|| panic!("missing exposure for {name}"))
+        };
+
+        let ruleset_only = find("ruleset_only");
+        assert_eq!(
+            ruleset_only.source.as_deref(),
+            Some("static_workflow+rulesets")
+        );
+        assert!(ruleset_only.reason.contains("required by branch ruleset"));
+        assert!(!ruleset_only.reason.contains(".supremal.json"));
+
+        let local_only = find("local_only");
+        assert_eq!(
+            local_only.source.as_deref(),
+            Some("static_workflow+local_config")
+        );
+        assert!(
+            local_only
+                .reason
+                .contains("required by local .supremal.json policy")
+        );
+        assert!(!local_only.reason.contains("required by branch ruleset"));
+
+        let both = find("both_required");
+        assert_eq!(
+            both.source.as_deref(),
+            Some("static_workflow+rulesets+local_config")
+        );
+        assert!(both.reason.contains("required by branch ruleset"));
+        assert!(
+            both.reason
+                .contains("required by local .supremal.json policy")
         );
     }
 }

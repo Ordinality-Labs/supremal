@@ -1,8 +1,9 @@
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{self, BufReader};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use forge_server::views::redact_secrets;
 use forge_server::web::{Views, WebServer};
 use forge_store::SqliteStore;
 use serde_json::{Value, json};
@@ -11,7 +12,8 @@ use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAG
 
 pub(super) fn run(args: &[String]) -> ExitCode {
     let mut args = args.iter();
-    let (mut port, mut input, mut repo, mut store, mut json) = (None, None, None, None, false);
+    let (mut port, mut input, mut repo, mut branch, mut store, mut json) =
+        (None, None, None, None, None, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--port" if port.is_none() => {
@@ -35,6 +37,16 @@ pub(super) fn run(args: &[String]) -> ExitCode {
                     return usage();
                 }
             }
+            "--branch" if branch.is_none() => {
+                let Some(value) = args.next() else {
+                    return usage();
+                };
+                if !forge_core::config::is_safe_branch_name(value) {
+                    eprintln!("Invalid --branch value: {}", redact_secrets(value));
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                branch = Some(value.as_str());
+            }
             "--store" if store.is_none() => {
                 store = args
                     .next()
@@ -47,6 +59,9 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             "--json" if !json => json = true,
             _ => return usage(),
         }
+    }
+    if branch.is_some() && repo.is_none() {
+        return usage();
     }
     let views = if let Some(path) = input {
         let Ok(file) = File::open(path) else {
@@ -63,11 +78,14 @@ pub(super) fn run(args: &[String]) -> ExitCode {
             Err(_) => return input_error(json, "invalid snapshot JSON", EXIT_FAILED),
         }
     } else if let Some(repo_root) = repo {
-        match forge_server::exposure::analyze_repo_offline(&repo_root) {
+        match forge_server::exposure::analyze_repo_offline_with_branch(&repo_root, branch) {
             Ok(trunk) => Views {
                 trunk,
                 ..Views::default()
             },
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                return input_error(json, &redact_secrets(&err.to_string()), EXIT_FAILED);
+            }
             Err(_) => {
                 return input_error(json, "cannot analyze repository workflows", EXIT_UNREADABLE);
             }
@@ -99,7 +117,9 @@ pub(super) fn run(args: &[String]) -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("Usage: sup ui [--port PORT] [--input FILE] [--repo PATH] [--store PATH] [--json]");
+    eprintln!(
+        "Usage: sup ui [--port PORT] [--input FILE] [--repo PATH [--branch NAME]] [--store PATH] [--json]"
+    );
     ExitCode::from(EXIT_USAGE)
 }
 

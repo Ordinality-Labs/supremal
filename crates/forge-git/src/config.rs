@@ -700,3 +700,40 @@ pub fn read_repo_config_at_commit(
     }
     Ok(Some(blob_out.stdout))
 }
+
+/// Detect the local Git repository's default trunk branch without network access.
+///
+/// Checks `refs/remotes/origin/HEAD` first, then the current symbolic `HEAD`.
+/// Returns `None` if `repo_dir` is not a Git repository, `HEAD` is detached,
+/// or the resolved branch name fails [`forge_core::config::is_safe_branch_name`].
+pub fn detect_local_trunk_branch(repo_dir: &Path) -> Option<String> {
+    if !repo_dir.join(".git").exists() {
+        return None;
+    }
+    if let Some(branch) =
+        symbolic_ref_branch(repo_dir, "refs/remotes/origin/HEAD", "refs/remotes/origin/")
+    {
+        return Some(branch);
+    }
+    symbolic_ref_branch(repo_dir, "HEAD", "refs/heads/")
+}
+
+fn symbolic_ref_branch(repo_dir: &Path, ref_name: &str, strip_prefix: &str) -> Option<String> {
+    let output = run_git(
+        Some(repo_dir),
+        &["symbolic-ref", "-q", ref_name],
+        None,
+        false,
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = std::str::from_utf8(&output.stdout).ok()?.trim();
+    let branch = raw.strip_prefix(strip_prefix)?;
+    if forge_core::config::is_safe_branch_name(branch) {
+        Some(branch.to_owned())
+    } else {
+        None
+    }
+}

@@ -143,6 +143,7 @@ fn main() -> ExitCode {
     let mut fail_on_broken = false;
     let mut limit: Option<usize> = None;
     let mut repo_path: Option<&str> = None;
+    let mut branch: Option<&str> = None;
     let mut input = None;
     let mut events = None;
     let mut html = None;
@@ -192,6 +193,21 @@ fn main() -> ExitCode {
                 };
                 if repo_path.replace(path.as_str()).is_some() {
                     eprintln!("Duplicate --repo flag");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                i += 1;
+            }
+            "--branch" if command == "trunk" => {
+                let Some(name) = rest.get(i + 1) else {
+                    eprintln!("Missing value for --branch");
+                    return ExitCode::from(EXIT_USAGE);
+                };
+                if !forge_core::config::is_safe_branch_name(name) {
+                    eprintln!("Invalid --branch value: {}", redact_secrets(name));
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                if branch.replace(name.as_str()).is_some() {
+                    eprintln!("Duplicate --branch flag");
                     return ExitCode::from(EXIT_USAGE);
                 }
                 i += 1;
@@ -252,7 +268,7 @@ fn main() -> ExitCode {
 
     match command {
         "init" => cmd_init(json),
-        "trunk" => cmd_trunk(json, fail_on_broken, repo_path),
+        "trunk" => cmd_trunk(json, fail_on_broken, repo_path, branch),
         "next" => cmd_next(json, limit),
         "why" if events.is_some() || html.is_some() => why::run(json, &positional, events, html),
         "why" => cmd_why(json, &positional),
@@ -315,9 +331,15 @@ fn cmd_init(json: bool) -> ExitCode {
     ExitCode::from(EXIT_OK)
 }
 
-fn cmd_trunk(json: bool, fail_on_broken: bool, repo_path: Option<&str>) -> ExitCode {
-    let view = views::trunk_view_for_repo(repo_path.map(std::path::Path::new));
+fn cmd_trunk(
+    json: bool,
+    fail_on_broken: bool,
+    repo_path: Option<&str>,
+    branch: Option<&str>,
+) -> ExitCode {
+    let view = views::trunk_view_for_repo(repo_path.map(std::path::Path::new), branch);
     let response = views::trunk_from_view(&view);
+    let ok = response["ok"] == true;
     let health = response["data"]["health"].as_str().expect("trunk health");
     let host_gate = response["data"]["host_gate"].as_str().expect("host gate");
     if json {
@@ -329,6 +351,13 @@ fn cmd_trunk(json: bool, fail_on_broken: bool, repo_path: Option<&str>) -> ExitC
         );
         if !view.missing_sources.is_empty() {
             println!("  missing sources: {}", view.missing_sources.join(", "));
+        }
+        if !ok {
+            for source in &view.missing_sources {
+                if source.starts_with("local_config") {
+                    eprintln!("Error: {source}");
+                }
+            }
         }
         if view.exposure.is_empty() {
             println!("  exposure: none detected");
@@ -352,7 +381,7 @@ fn cmd_trunk(json: bool, fail_on_broken: bool, repo_path: Option<&str>) -> ExitC
             }
         }
     }
-    ExitCode::from(if fail_on_broken && health == "broken" {
+    ExitCode::from(if !ok || (fail_on_broken && health == "broken") {
         EXIT_FAILED
     } else {
         EXIT_OK
