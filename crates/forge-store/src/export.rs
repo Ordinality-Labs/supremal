@@ -321,14 +321,21 @@ const EXPORT_TABLES: &[TableSpec] = &[
     },
     TableSpec {
         name: "review_items",
-        columns: &["provider", "instance", "account", "id", "payload"],
+        columns: &[
+            "provider",
+            "instance",
+            "account",
+            "id",
+            "payload",
+            "account_id",
+        ],
         redacted_columns: &["payload"],
         order_by: "provider, instance, account, id",
         autoincrement_col: None,
     },
     TableSpec {
         name: "review_drafts",
-        columns: &["id", "payload"],
+        columns: &["id", "payload", "account_id"],
         redacted_columns: &["payload"],
         order_by: "id",
         autoincrement_col: None,

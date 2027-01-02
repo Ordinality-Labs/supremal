@@ -138,7 +138,7 @@ mod tests {
              DROP TABLE ci_results;
              DELETE FROM schema_migrations WHERE version > 13;
              PRAGMA user_version = 13;
-             INSERT INTO review_drafts VALUES ('existing-draft', '{}');",
+             INSERT INTO review_drafts (id, payload) VALUES ('existing-draft', '{}');",
             )
             .unwrap();
         drop(old);

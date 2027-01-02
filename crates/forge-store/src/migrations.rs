@@ -9,8 +9,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = REVIEW_ACCOUNT_LINK_SCHEMA_VERSION;
 
+pub(crate) const REVIEW_ACCOUNT_LINK_SCHEMA_VERSION: u32 = 25;
 pub(crate) const CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
@@ -714,6 +715,7 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             tx.commit()
         }
         CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION => migrate_claim_targets(conn),
+        REVIEW_ACCOUNT_LINK_SCHEMA_VERSION => migrate_review_account_links(conn),
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -796,6 +798,97 @@ fn migrate_claim_targets(conn: &mut Connection) -> rusqlite::Result<()> {
     tx.execute_batch(
         "INSERT OR IGNORE INTO schema_migrations (version) VALUES (24);
          PRAGMA user_version = 24;",
+    )?;
+    tx.commit()
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn migrate_review_account_links(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+
+    if !table_has_column(&tx, "review_items", "account_id")? {
+        tx.execute_batch(
+            "ALTER TABLE review_items ADD COLUMN account_id TEXT REFERENCES profile_accounts(id);",
+        )?;
+    }
+    if !table_has_column(&tx, "review_drafts", "account_id")? {
+        tx.execute_batch(
+            "ALTER TABLE review_drafts ADD COLUMN account_id TEXT REFERENCES profile_accounts(id);",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS review_items_account_id ON review_items (account_id);
+         CREATE INDEX IF NOT EXISTS review_drafts_account_id ON review_drafts (account_id);",
+    )?;
+
+    let item_sources = {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT provider, instance, account FROM review_items WHERE account_id IS NULL",
+        )?;
+        stmt.query_map([], |row| {
+            Ok(forge_core::review::ReviewAccount {
+                provider: row.get(0)?,
+                instance: row.get(1)?,
+                account: row.get(2)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    for source in item_sources {
+        if let Some(account_id) = crate::review::resolve_review_account_id(&tx, &source)? {
+            tx.execute(
+                "UPDATE review_items SET account_id = ?1
+                 WHERE provider = ?2 AND instance = ?3 AND account = ?4 AND account_id IS NULL",
+                params![account_id, source.provider, source.instance, source.account],
+            )?;
+        }
+    }
+
+    let drafts = {
+        let mut stmt =
+            tx.prepare("SELECT id, payload FROM review_drafts WHERE account_id IS NULL")?;
+        stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
+    for (id, payload) in drafts {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) else {
+            continue;
+        };
+        let (Some(provider), Some(instance), Some(account)) = (
+            value.get("provider").and_then(serde_json::Value::as_str),
+            value.get("instance").and_then(serde_json::Value::as_str),
+            value.get("account").and_then(serde_json::Value::as_str),
+        ) else {
+            continue;
+        };
+        let source = forge_core::review::ReviewAccount {
+            provider: provider.to_owned(),
+            instance: instance.to_owned(),
+            account: account.to_owned(),
+        };
+        if let Some(account_id) = crate::review::resolve_review_account_id(&tx, &source)? {
+            tx.execute(
+                "UPDATE review_drafts SET account_id = ?1 WHERE id = ?2 AND account_id IS NULL",
+                params![account_id, id],
+            )?;
+        }
+    }
+
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO schema_migrations (version) VALUES (25);
+         PRAGMA user_version = 25;",
     )?;
     tx.commit()
 }
@@ -1358,6 +1451,227 @@ mod tests {
             .unwrap();
         assert_eq!(rows, vec![("inc-42".into(), 2), ("inc-99".into(), 1)]);
         drop(stmt);
+        drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_five_links_review_rows_to_profile_accounts() {
+        use crate::review::{review_draft_json, review_item_json};
+        use forge_core::action::ActionKind;
+        use forge_core::review::{
+            AllowedNow, FourFacts, HostSays, ProofVerifies, ReviewAccount, ReviewDraft,
+            ReviewInboxItem, ReviewItemKind, ReviewTarget, SupremalSaw,
+        };
+
+        let db = crate::tests::temp_db("migration-review-account-link");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+
+        conn.execute_batch(
+            "INSERT INTO profile_accounts (id, provider, instance, active) VALUES
+                ('github:github.com:10', 'github', 'github.com', 1),
+                ('github:github.com:20', 'github', 'github.com', 1),
+                ('github:github.com:30', 'github', 'github.com', 0);
+             INSERT INTO credential_refs (
+                id, provider, instance, provider_user_id, login, scopes, store_backend,
+                status, created_at_ms, updated_at_ms
+             ) VALUES
+                ('cred-20', 'github', 'github.com', '20', 'bob', 'repo', 'os-keyring', 'active', 1, 1),
+                ('cred-30', 'github', 'github.com', '30', 'charlie', 'repo', 'os-keyring', 'active', 1, 1);",
+        )
+        .unwrap();
+
+        let make_item = |id: &str, account: &str| {
+            let source = ReviewAccount {
+                provider: "github".into(),
+                instance: "github.com".into(),
+                account: account.into(),
+            };
+            ReviewInboxItem {
+                id: id.into(),
+                kind: ReviewItemKind::ReviewRequest,
+                target: ReviewTarget {
+                    source,
+                    repository: "owner/repo".into(),
+                    change: "1".into(),
+                },
+                title: format!("Review {id}"),
+                facts: FourFacts {
+                    host_says: HostSays {
+                        approval_state: None,
+                        approval_rules: None,
+                    },
+                    supremal_saw: SupremalSaw {
+                        revision: "rev1".into(),
+                        trunk: None,
+                        rehearsal: None,
+                        observed_at_ms: 1,
+                    },
+                    proof_verifies: ProofVerifies::NotRequired,
+                    allowed_now: AllowedNow {
+                        actions: vec![ActionKind::Comment],
+                    },
+                },
+                approvals: Vec::new(),
+            }
+        };
+        let make_draft = |id: &str, account: &str| ReviewDraft {
+            id: id.into(),
+            target: ReviewTarget {
+                source: ReviewAccount {
+                    provider: "github".into(),
+                    instance: "github.com".into(),
+                    account: account.into(),
+                },
+                repository: "owner/repo".into(),
+                change: "1".into(),
+            },
+            revision: "rev1".into(),
+            body: format!("Draft {id}"),
+        };
+
+        for (item_id, account) in [
+            ("item-by-id", "github:github.com:10"),
+            ("item-by-uid", "10"),
+            ("item-by-login", "bob"),
+            ("item-inactive", "charlie"),
+            ("item-standalone", "unlinked-user"),
+        ] {
+            let item = make_item(item_id, account);
+            conn.execute(
+                "INSERT INTO review_items (provider, instance, account, id, payload)
+                 VALUES ('github', 'github.com', ?1, ?2, ?3)",
+                params![account, item_id, review_item_json(&item).to_string()],
+            )
+            .unwrap();
+        }
+        for (draft_id, account) in [
+            ("draft-by-id", "github:github.com:10"),
+            ("draft-by-uid", "10"),
+            ("draft-by-login", "bob"),
+            ("draft-inactive", "charlie"),
+            ("draft-standalone", "unlinked-user"),
+        ] {
+            let draft = make_draft(draft_id, account);
+            conn.execute(
+                "INSERT INTO review_drafts (id, payload) VALUES (?1, ?2)",
+                params![draft_id, review_draft_json(&draft).to_string()],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        // Pre-v25 read-only open must work without referencing account_id and hide inactive rows.
+        let readonly = crate::SqliteStore::open_readonly(&db).unwrap();
+        assert_eq!(
+            readonly.schema_version().unwrap(),
+            CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION
+        );
+        let pre_items: Vec<String> = readonly
+            .list_review_items()
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect();
+        assert!(!pre_items.iter().any(|id| id == "item-inactive"));
+        assert_eq!(pre_items.len(), 4);
+        assert!(
+            readonly
+                .get_review_draft("draft-inactive")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(readonly.list_review_drafts().unwrap().len(), 4);
+        drop(readonly);
+
+        // Migrating to v25 backfills account_id and preserves backup.
+        let store = crate::SqliteStore::open(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(backup_path_for(&db, CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION).exists());
+
+        let item_link = |id: &str| -> Option<String> {
+            store
+                .conn
+                .query_row(
+                    "SELECT account_id FROM review_items WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            item_link("item-by-id").as_deref(),
+            Some("github:github.com:10")
+        );
+        assert_eq!(
+            item_link("item-by-uid").as_deref(),
+            Some("github:github.com:10")
+        );
+        assert_eq!(
+            item_link("item-by-login").as_deref(),
+            Some("github:github.com:20")
+        );
+        assert_eq!(
+            item_link("item-inactive").as_deref(),
+            Some("github:github.com:30")
+        );
+        assert_eq!(item_link("item-standalone"), None);
+
+        let draft_link = |id: &str| -> Option<String> {
+            store
+                .conn
+                .query_row(
+                    "SELECT account_id FROM review_drafts WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            draft_link("draft-by-id").as_deref(),
+            Some("github:github.com:10")
+        );
+        assert_eq!(
+            draft_link("draft-by-uid").as_deref(),
+            Some("github:github.com:10")
+        );
+        assert_eq!(
+            draft_link("draft-by-login").as_deref(),
+            Some("github:github.com:20")
+        );
+        assert_eq!(
+            draft_link("draft-inactive").as_deref(),
+            Some("github:github.com:30")
+        );
+        assert_eq!(draft_link("draft-standalone"), None);
+
+        let visible_items: Vec<String> = store
+            .list_review_items()
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect();
+        assert!(!visible_items.iter().any(|id| id == "item-inactive"));
+        assert_eq!(visible_items.len(), 4);
+
+        let visible_drafts: Vec<String> = store
+            .list_review_drafts()
+            .unwrap()
+            .into_iter()
+            .map(|draft| draft.id)
+            .collect();
+        assert!(!visible_drafts.iter().any(|id| id == "draft-inactive"));
+        assert_eq!(visible_drafts.len(), 4);
+        assert!(store.get_review_draft("draft-inactive").unwrap().is_none());
+        assert!(store.get_review_draft("draft-by-login").unwrap().is_some());
+
         drop(store);
         crate::tests::cleanup(&db);
     }

@@ -184,6 +184,33 @@ impl SqliteStore {
             return Err(invalid("account is not registered in this profile"));
         }
         tx.execute("DELETE FROM repository_cache WHERE account = ?1", [&id])?;
+        tx.execute(
+            "DELETE FROM review_items
+             WHERE account_id = ?1
+                OR (
+                    account_id IS NULL
+                    AND lower(provider) = ?2
+                    AND lower(instance) = ?3
+                    AND (
+                        account = ?1
+                        OR account = ?4
+                        OR EXISTS (
+                            SELECT 1
+                            FROM credential_refs cr
+                            WHERE lower(cr.provider) = ?2
+                              AND lower(cr.instance) = ?3
+                              AND cr.provider_user_id = ?4
+                              AND cr.login = review_items.account
+                        )
+                    )
+                )",
+            params![
+                id,
+                account.provider(),
+                account.instance(),
+                account.user_id()
+            ],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -466,6 +493,210 @@ mod tests {
         assert!(other.is_account_active(&first).unwrap());
         drop(store);
         drop(other);
+        crate::tests::cleanup(&root);
+    }
+
+    #[test]
+    fn disconnect_purges_review_items_hides_drafts_and_restores_drafts_on_reconnect() {
+        use forge_core::action::ActionKind;
+        use forge_core::auth::{CredentialRef, CredentialStatus, Provider};
+        use forge_core::review::{
+            AllowedNow, FourFacts, HostSays, ProofVerifies, ReviewAccount, ReviewDraft,
+            ReviewInboxItem, ReviewItemKind, ReviewTarget, SupremalSaw,
+        };
+
+        let root = crate::tests::temp_db("profile-review-disconnect");
+        let work = Profile::new(&root, "work").unwrap();
+        let mut store = SqliteStore::open_for_test(work.database()).unwrap();
+
+        let first = AccountId::new("github", "github.com", "1").unwrap();
+        let second = AccountId::new("github", "github.com", "2").unwrap();
+        let third = AccountId::new("github", "github.com", "3").unwrap();
+        for account in [&first, &second, &third] {
+            store.activate_account(account).unwrap();
+        }
+        for (cred_id, uid, login) in [("cred-1", "1", "alice"), ("cred-2", "2", "bob")] {
+            store
+                .save_credential_ref(&CredentialRef {
+                    id: cred_id.into(),
+                    provider: Provider::GitHub,
+                    instance: "github.com".into(),
+                    provider_user_id: uid.into(),
+                    login: login.into(),
+                    scopes: "repo".into(),
+                    store_backend: "os-keyring".into(),
+                    status: CredentialStatus::Active,
+                    expires_at_ms: None,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                })
+                .unwrap();
+        }
+
+        let make_item = |id: &str, account: &str| {
+            let source = ReviewAccount {
+                provider: "github".into(),
+                instance: "github.com".into(),
+                account: account.into(),
+            };
+            ReviewInboxItem {
+                id: id.into(),
+                kind: ReviewItemKind::ReviewRequest,
+                target: ReviewTarget {
+                    source,
+                    repository: "org/private".into(),
+                    change: "42".into(),
+                },
+                title: format!("Review {id}"),
+                facts: FourFacts {
+                    host_says: HostSays {
+                        approval_state: Some("review_required".into()),
+                        approval_rules: None,
+                    },
+                    supremal_saw: SupremalSaw {
+                        revision: "rev-1".into(),
+                        trunk: None,
+                        rehearsal: None,
+                        observed_at_ms: 10,
+                    },
+                    proof_verifies: ProofVerifies::NotRequired,
+                    allowed_now: AllowedNow {
+                        actions: vec![ActionKind::Comment],
+                    },
+                },
+                approvals: Vec::new(),
+            }
+        };
+        let make_draft = |id: &str, account: &str| ReviewDraft {
+            id: id.into(),
+            target: ReviewTarget {
+                source: ReviewAccount {
+                    provider: "github".into(),
+                    instance: "github.com".into(),
+                    account: account.into(),
+                },
+                repository: "org/private".into(),
+                change: "42".into(),
+            },
+            revision: "rev-1".into(),
+            body: format!("Private draft for {account}"),
+        };
+
+        let alice_source = ReviewAccount {
+            provider: "github".into(),
+            instance: "github.com".into(),
+            account: "alice".into(),
+        };
+        let bob_source = ReviewAccount {
+            provider: "github".into(),
+            instance: "github.com".into(),
+            account: "bob".into(),
+        };
+        let third_login_source = ReviewAccount {
+            provider: "github".into(),
+            instance: "github.com".into(),
+            account: "carol-no-cred".into(),
+        };
+        let third_uid_source = ReviewAccount {
+            provider: "github".into(),
+            instance: "github.com".into(),
+            account: "3".into(),
+        };
+
+        store
+            .replace_review_items(&alice_source, &[make_item("item-alice", "alice")])
+            .unwrap();
+        store
+            .replace_review_items(&bob_source, &[make_item("item-bob", "bob")])
+            .unwrap();
+        store
+            .replace_review_items_for_account(
+                &third,
+                &third_login_source,
+                &[make_item("item-carol-linked", "carol-no-cred")],
+            )
+            .unwrap();
+        store
+            .replace_review_items(&third_uid_source, &[make_item("item-carol-uid", "3")])
+            .unwrap();
+
+        let alice_draft = make_draft("draft-alice", "alice");
+        let bob_draft = make_draft("draft-bob", "bob");
+        store.save_review_draft(&alice_draft).unwrap();
+        store.save_review_draft(&bob_draft).unwrap();
+
+        assert_eq!(store.list_review_items().unwrap().len(), 4);
+        assert_eq!(store.list_review_drafts().unwrap().len(), 2);
+
+        // Disconnect first account (alice): items purged, draft hidden, sibling bob untouched.
+        store.disconnect_account(&first).unwrap();
+        let remaining_items: Vec<String> = store
+            .list_review_items()
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect();
+        assert!(!remaining_items.iter().any(|id| id == "item-alice"));
+        assert!(remaining_items.iter().any(|id| id == "item-bob"));
+
+        let raw_alice_items: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM review_items WHERE account = 'alice'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw_alice_items, 0);
+
+        let raw_alice_drafts: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM review_drafts WHERE id = 'draft-alice'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw_alice_drafts, 1);
+
+        assert!(store.get_review_draft("draft-alice").unwrap().is_none());
+        assert_eq!(
+            store.get_review_draft("draft-bob").unwrap(),
+            Some(bob_draft.clone())
+        );
+        assert_eq!(store.list_review_drafts().unwrap(), vec![bob_draft.clone()]);
+
+        // Disconnect third account (no credential_refs row): both linked and user_id items purged.
+        store.disconnect_account(&third).unwrap();
+        let remaining_after_third: Vec<String> = store
+            .list_review_items()
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(remaining_after_third, vec!["item-bob".to_owned()]);
+
+        // Reconnect first account (alice): hidden draft reappears, review_items stay empty until resync.
+        drop(store);
+        let mut store = SqliteStore::open_for_test(work.database()).unwrap();
+        store.activate_account(&first).unwrap();
+        assert_eq!(
+            store.get_review_draft("draft-alice").unwrap(),
+            Some(alice_draft.clone())
+        );
+        assert_eq!(
+            store.list_review_drafts().unwrap(),
+            vec![alice_draft, bob_draft]
+        );
+        let items_after_reconnect: Vec<String> = store
+            .list_review_items()
+            .unwrap()
+            .into_iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(items_after_reconnect, vec!["item-bob".to_owned()]);
+
+        drop(store);
         crate::tests::cleanup(&root);
     }
 }

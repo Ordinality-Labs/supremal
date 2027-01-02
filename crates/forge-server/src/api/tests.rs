@@ -549,6 +549,146 @@ fn review_drafts_are_saved_listed_and_deleted_locally() {
     assert_eq!(get(&server, path)["data"]["items"], json!([]));
 }
 
+#[test]
+fn reviews_and_drafts_endpoints_omit_disconnected_accounts() {
+    use forge_core::account::AccountId;
+    use forge_core::auth::{CredentialRef, CredentialStatus, Provider};
+    use forge_core::review::ReviewDraft;
+
+    let db = Database::new();
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    let alice = AccountId::new("github", "github.com", "1").unwrap();
+    let bob = AccountId::new("github", "github.com", "2").unwrap();
+    store.activate_account(&alice).unwrap();
+    store.activate_account(&bob).unwrap();
+    for (cred_id, uid, login) in [("cred-alice", "1", "alice"), ("cred-bob", "2", "bob")] {
+        store
+            .save_credential_ref(&CredentialRef {
+                id: cred_id.into(),
+                provider: Provider::GitHub,
+                instance: "github.com".into(),
+                provider_user_id: uid.into(),
+                login: login.into(),
+                scopes: "repo".into(),
+                store_backend: "os-keyring".into(),
+                status: CredentialStatus::Active,
+                expires_at_ms: None,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            })
+            .unwrap();
+    }
+
+    let make_item = |id: &str, account: &str| {
+        let source = ReviewAccount {
+            provider: "github".into(),
+            instance: "github.com".into(),
+            account: account.into(),
+        };
+        ReviewInboxItem {
+            id: id.into(),
+            kind: ReviewItemKind::ReviewRequest,
+            target: ReviewTarget {
+                source,
+                repository: "owner/repo".into(),
+                change: "42".into(),
+            },
+            title: format!("Review {id}"),
+            facts: FourFacts {
+                host_says: HostSays {
+                    approval_state: Some("review_required".into()),
+                    approval_rules: None,
+                },
+                supremal_saw: SupremalSaw {
+                    revision: "abc".into(),
+                    trunk: None,
+                    rehearsal: None,
+                    observed_at_ms: 42,
+                },
+                proof_verifies: ProofVerifies::NotRequired,
+                allowed_now: AllowedNow {
+                    actions: vec![ActionKind::Comment],
+                },
+            },
+            approvals: Vec::new(),
+        }
+    };
+    let make_draft = |id: &str, account: &str| ReviewDraft {
+        id: id.into(),
+        target: ReviewTarget {
+            source: ReviewAccount {
+                provider: "github".into(),
+                instance: "github.com".into(),
+                account: account.into(),
+            },
+            repository: "owner/repo".into(),
+            change: "42".into(),
+        },
+        revision: "abc".into(),
+        body: format!("Note for {account}"),
+    };
+
+    for (item_id, draft_id, account) in [
+        ("req-alice", "d-alice", "alice"),
+        ("req-bob", "d-bob", "bob"),
+    ] {
+        let source = ReviewAccount {
+            provider: "github".into(),
+            instance: "github.com".into(),
+            account: account.into(),
+        };
+        store
+            .replace_review_items(&source, &[make_item(item_id, account)])
+            .unwrap();
+        store
+            .save_review_draft(&make_draft(draft_id, account))
+            .unwrap();
+    }
+    drop(store);
+
+    let server = db.bind();
+    assert_eq!(
+        get(&server, "/api/v1/reviews")["data"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        get(&server, "/api/v1/reviews/drafts")["data"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    store.disconnect_account(&alice).unwrap();
+    drop(store);
+
+    let reviews = get(&server, "/api/v1/reviews");
+    let items = reviews["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["account"], "bob");
+
+    let drafts = get(&server, "/api/v1/reviews/drafts");
+    let draft_items = drafts["data"]["items"].as_array().unwrap();
+    assert_eq!(draft_items.len(), 1);
+    assert_eq!(draft_items[0]["id"], "d-bob");
+
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    store.activate_account(&alice).unwrap();
+    drop(store);
+
+    let reviews_after = get(&server, "/api/v1/reviews");
+    let items_after = reviews_after["data"]["items"].as_array().unwrap();
+    assert_eq!(items_after.len(), 1);
+    assert_eq!(items_after[0]["account"], "bob");
+
+    let drafts_after = get(&server, "/api/v1/reviews/drafts");
+    assert_eq!(drafts_after["data"]["items"].as_array().unwrap().len(), 2);
+}
+
 fn append(store: &mut SqliteStore, id: &str) {
     store
         .append_observation(&ObservationInput {
