@@ -1214,6 +1214,27 @@ mod tests {
     }
 
     #[test]
+    fn writer_lock_drop_unlocks_even_with_cloned_handle() {
+        let db = temp_db("lock-drop-cloned");
+        let lock = WriterLock::acquire(&db).unwrap();
+        let inherited = lock._lock.0.try_clone().unwrap();
+
+        let err = match WriterLock::acquire(&db) {
+            Ok(_) => panic!("second lock should fail while first is held"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, StoreError::WriterLocked { .. }));
+
+        drop(lock);
+
+        let reacquired = WriterLock::acquire(&db)
+            .expect("dropping WriterLock should unlock even while a cloned handle stays open");
+        drop(reacquired);
+        drop(inherited);
+        cleanup(&db);
+    }
+
+    #[test]
     fn upgrades_a_v1_store_and_backs_up_its_original_schema_and_data() {
         let db = temp_db("upgrade");
         let mut v1 = Connection::open(&db).unwrap();
