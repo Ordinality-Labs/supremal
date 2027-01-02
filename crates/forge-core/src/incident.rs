@@ -2994,4 +2994,101 @@ unexpected boom";
             })]
         );
     }
+
+    #[test]
+    fn closing_confirmed_incident_resumes_owned_pause_while_suspected_remains_open() {
+        use crate::queue_control::{
+            PauseOwner, QueueAction, QueueActionGrant, QueueActionKind, QueueDecision, QueueInput,
+            QueuePolicy, QueueRepairStrategy,
+        };
+
+        let policy = QueuePolicy {
+            strategy: QueueRepairStrategy::PauseThenPriority,
+            max_pause_duration_ms: 60_000,
+        };
+        let grant = QueueActionGrant {
+            automation_generation: 1,
+            repository: "Ordinality-Labs/ordinality",
+            actor: "forge",
+            kinds: &[
+                QueueActionKind::Pause,
+                QueueActionKind::Resume,
+                QueueActionKind::LabelTrunkFix,
+            ],
+            expires_at_ms: 100_000,
+        };
+
+        let mut ledger = IncidentLedger::default();
+
+        // Open a Suspected incident on one check.
+        let sig = ratchet_sig("docs/prototypes/app.js");
+        for (batch_id, pr) in [(1, 10), (2, 20), (3, 30)] {
+            ledger.apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+                batch_id,
+                members: alloc::vec![pr],
+                timestamp_ms: batch_id as i64 * 1000,
+                failure_signatures: alloc::vec![sig.clone()],
+            }));
+        }
+        assert_eq!(ledger.trunk_incident(), TrunkIncident::Suspected);
+
+        // Confirm an unrelated check on trunk and pause the queue.
+        ledger.apply(trunk_event(
+            "cargo-test",
+            CheckVerdict::Fail,
+            448,
+            Some(4851),
+            6_000,
+        ));
+        let confirmed = ledger.trunk_incident();
+        let TrunkIncident::Confirmed { reason } = confirmed else {
+            panic!("expected Confirmed trunk incident, got {confirmed:?}");
+        };
+        assert_eq!(
+            policy.decide(
+                QueueInput {
+                    repository: "Ordinality-Labs/ordinality",
+                    actor: "forge",
+                    now_ms: 6_000,
+                    incident: confirmed,
+                    repair: None,
+                    pause: None,
+                },
+                Some(grant),
+            ),
+            alloc::vec![QueueDecision::Granted(QueueAction::Pause {
+                reason,
+                deadline_ms: 66_000,
+            })]
+        );
+
+        // Close the confirmed incident via a strictly later trunk pass while the
+        // suspected incident on "file-size-ratchet" remains open.
+        ledger.apply(trunk_event(
+            "cargo-test",
+            CheckVerdict::Pass,
+            449,
+            Some(4852),
+            12_000,
+        ));
+        assert_eq!(ledger.trunk_incident(), TrunkIncident::Suspected);
+
+        let resume_decisions = policy.decide(
+            QueueInput {
+                repository: "Ordinality-Labs/ordinality",
+                actor: "forge",
+                now_ms: 12_000,
+                incident: ledger.trunk_incident(),
+                repair: None,
+                pause: Some(PauseOwner::Supremal {
+                    deadline_ms: 66_000,
+                }),
+            },
+            Some(grant),
+        );
+        assert_eq!(
+            resume_decisions,
+            alloc::vec![QueueDecision::Granted(QueueAction::Resume)]
+        );
+    }
 }
