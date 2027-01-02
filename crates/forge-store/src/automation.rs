@@ -21,6 +21,7 @@ impl Drop for AutomationFence {
 pub struct StopStoreSummary {
     pub revoked_grants: usize,
     pub revoked_claims: usize,
+    pub paused_mirrors: usize,
 }
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
@@ -140,10 +141,26 @@ fn persist_stop(
          WHERE state IN ('drafted', 'previewed', 'approved')",
         params![at_ms, reason],
     )?;
+    let has_mirrors: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'repository_mirrors')",
+        [],
+        |row| row.get(0),
+    )?;
+    let paused_mirrors = if has_mirrors {
+        tx.execute(
+            "UPDATE repository_mirrors
+             SET state = 'stopped', stopped_reason = ?2, lag_reason = ?2, updated_at_ms = ?1
+             WHERE direction = 'outgoing' AND state != 'stopped'",
+            params![at_ms, reason],
+        )?
+    } else {
+        0
+    };
     tx.commit()?;
     Ok(StopStoreSummary {
         revoked_grants,
         revoked_claims,
+        paused_mirrors,
     })
 }
 
@@ -506,6 +523,109 @@ mod tests {
         let claims = store.list_view_records(RecordKind::Claim).unwrap();
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].id, "new");
+        drop(store);
+        let _ = fs::remove_file(sidecar(&db, ".dispatch.lock"));
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn stop_pauses_non_stopped_outgoing_mirrors_and_resume_keeps_them_stopped() {
+        use forge_core::mirror::{MirrorConfig, MirrorState, Refs};
+
+        let db = crate::tests::temp_db("stop-mirrors");
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
+        store
+            .create_mirror(
+                "out-active",
+                &MirrorConfig::Outgoing {
+                    destination: "/tmp/out-active.git".into(),
+                },
+                "/tmp/local-out-active.git",
+                60,
+                1,
+            )
+            .unwrap();
+        store
+            .record_mirror_success("out-active", 2, None, &[], Some(&Refs::new()))
+            .unwrap();
+        store
+            .create_mirror(
+                "out-never",
+                &MirrorConfig::Outgoing {
+                    destination: "/tmp/out-never.git".into(),
+                },
+                "/tmp/local-out-never.git",
+                60,
+                1,
+            )
+            .unwrap();
+        store
+            .create_mirror(
+                "out-already-stopped",
+                &MirrorConfig::Outgoing {
+                    destination: "/tmp/out-stopped.git".into(),
+                },
+                "/tmp/local-out-stopped.git",
+                60,
+                1,
+            )
+            .unwrap();
+        store
+            .record_mirror_stop("out-already-stopped", 2, "prior divergence", Some(1))
+            .unwrap();
+        store
+            .create_mirror(
+                "in-active",
+                &MirrorConfig::Incoming {
+                    source: "/tmp/in-active.git".into(),
+                },
+                "/tmp/local-in-active.git",
+                60,
+                1,
+            )
+            .unwrap();
+        store
+            .record_mirror_success("in-active", 2, None, &[], None)
+            .unwrap();
+
+        let summary = SqliteStore::stop_at_path(&db, 100, "operator", "emergency halt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.paused_mirrors, 2);
+
+        for id in ["out-active", "out-never"] {
+            assert_eq!(
+                store.get_mirror(id).unwrap().unwrap().state,
+                MirrorState::Stopped {
+                    reason: "emergency halt".into()
+                }
+            );
+        }
+        assert_eq!(
+            store
+                .get_mirror("out-already-stopped")
+                .unwrap()
+                .unwrap()
+                .state,
+            MirrorState::Stopped {
+                reason: "prior divergence".into()
+            }
+        );
+        assert_eq!(
+            store.get_mirror("in-active").unwrap().unwrap().state,
+            MirrorState::Active
+        );
+
+        // Resuming must NOT unpause stopped mirrors automatically.
+        store.resume_automation(ActorRole::Human).unwrap();
+        for id in ["out-active", "out-never"] {
+            assert_eq!(
+                store.get_mirror(id).unwrap().unwrap().state,
+                MirrorState::Stopped {
+                    reason: "emergency halt".into()
+                }
+            );
+        }
         drop(store);
         let _ = fs::remove_file(sidecar(&db, ".dispatch.lock"));
         crate::tests::cleanup(&db);

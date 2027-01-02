@@ -1,6 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use forge_connect::action::{
+    ActionConditions, ActionError, ActionPipeline, ActionRequest, MirrorActionTransport,
+};
+use forge_core::action::{ActionActors, ActionClass, ActionDenial, ActionKind, ActionState};
 use forge_core::mirror::{
     DEFAULT_RETENTION_SECS, MirrorConfig, MirrorState, PushDecision, RepositoryAuthority,
     mirror_lag,
@@ -9,14 +13,18 @@ use forge_core::packet::redact_secrets;
 use forge_git::mirror as git;
 use forge_server::{claims::now_ms, views};
 use forge_store::mirror::{RepositoryMirror, RetainedCommit, mirror_repository_name};
-use forge_store::{SqliteStore, StorageConfig};
+use forge_store::{NewAction, NewActionLogEntry, SqliteStore, StorageConfig, StoreError};
 use serde_json::{Value, json};
 
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE};
 
+const DEFAULT_INITIATOR: &str = "local-operator";
+const DEFAULT_EXECUTOR: &str = "sup-mirror-cli";
+const DEFAULT_ACCOUNT: &str = "local:mirror:operator";
+
 const USAGE: &str = "Usage: sup mirror <command> [--db PATH] [--json]
   add --repo ID --direction incoming|outgoing --remote ADDRESS [--path BARE_PATH] [--retention-days N]
-  sync --repo ID
+  sync --repo ID [--grant-id ID] [--initiator NAME] [--agent NAME] [--executor NAME] [--account ID] [--idempotency-key KEY]
   status [--repo ID]
   push-check --repo ID
   prune-retained --repo ID [--now-ms MS]";
@@ -29,6 +37,12 @@ struct Options<'a> {
     path: Option<&'a str>,
     retention_days: Option<&'a str>,
     now_ms: Option<&'a str>,
+    grant_id: Option<&'a str>,
+    initiator: Option<&'a str>,
+    agent: Option<&'a str>,
+    executor: Option<&'a str>,
+    account: Option<&'a str>,
+    idempotency_key: Option<&'a str>,
     db: Option<&'a str>,
     json: bool,
 }
@@ -105,6 +119,12 @@ fn parse(args: &[String]) -> Option<(&str, Options<'_>)> {
             "--path" if command == "add" => &mut options.path,
             "--retention-days" if command == "add" => &mut options.retention_days,
             "--now-ms" if command == "prune-retained" => &mut options.now_ms,
+            "--grant-id" if command == "sync" => &mut options.grant_id,
+            "--initiator" if command == "sync" => &mut options.initiator,
+            "--agent" if command == "sync" => &mut options.agent,
+            "--executor" if command == "sync" => &mut options.executor,
+            "--account" if command == "sync" => &mut options.account,
+            "--idempotency-key" if command == "sync" => &mut options.idempotency_key,
             _ => return None,
         };
         let value = args
@@ -180,6 +200,12 @@ fn execute(command: &str, options: &Options<'_>) -> Result<Reply, Box<dyn std::e
     let repo = options.repo.unwrap();
     let existing = store.get_mirror(repo)?;
     if command == "add" {
+        if store.is_automation_stopped()? {
+            return Ok(Reply::error(
+                EXIT_FAILED,
+                ActionDenial::AutomationStopped.reason(),
+            ));
+        }
         if existing.is_some() {
             return Ok(Reply::error(
                 EXIT_FAILED,
@@ -246,8 +272,14 @@ fn execute(command: &str, options: &Options<'_>) -> Result<Reply, Box<dyn std::e
                 })
             }
         },
-        "sync" => sync(&mut store, &mirror, time),
+        "sync" => sync(&mut store, &mirror, options, time),
         "prune-retained" => {
+            if store.is_automation_stopped()? {
+                return Ok(Reply::error(
+                    EXIT_FAILED,
+                    ActionDenial::AutomationStopped.reason(),
+                ));
+            }
             let pruned = git::prune_expired_retained(path, time)?;
             store.prune_retained_mirror_commits(repo, time)?;
             Ok(Reply::ok(
@@ -262,19 +294,32 @@ fn execute(command: &str, options: &Options<'_>) -> Result<Reply, Box<dyn std::e
 fn sync(
     store: &mut SqliteStore,
     mirror: &RepositoryMirror,
+    options: &Options<'_>,
     time: i64,
 ) -> Result<Reply, Box<dyn std::error::Error>> {
+    match &mirror.config {
+        MirrorConfig::Incoming { source } => sync_incoming(store, mirror, source, time),
+        MirrorConfig::Outgoing { destination } => {
+            sync_outgoing(store, mirror, destination, options, time)
+        }
+    }
+}
+
+fn sync_incoming(
+    store: &mut SqliteStore,
+    mirror: &RepositoryMirror,
+    source: &str,
+    time: i64,
+) -> Result<Reply, Box<dyn std::error::Error>> {
+    if store.is_automation_stopped()? {
+        return Ok(Reply::error(
+            EXIT_FAILED,
+            ActionDenial::AutomationStopped.reason(),
+        ));
+    }
     let repo = &mirror.repo_id;
     let path = Path::new(&mirror.local_path);
-    let result = match &mirror.config {
-        MirrorConfig::Incoming { source } => {
-            git::sync_incoming(path, source, mirror.retention_secs, time)
-        }
-        MirrorConfig::Outgoing { destination } => {
-            git::sync_outgoing(path, destination, &store.mirror_remote_refs(repo)?)
-        }
-    };
-    match result {
+    match git::sync_incoming(path, source, mirror.retention_secs, time) {
         Ok(summary) => {
             let retained: Vec<_> = summary
                 .retained
@@ -288,14 +333,12 @@ fn sync(
                     expires_at_ms: commit.expires_at_ms,
                 })
                 .collect();
-            let outgoing = matches!(mirror.config, MirrorConfig::Outgoing { .. })
-                .then_some(&summary.remote_refs);
             store.record_mirror_success(
                 repo,
                 time,
                 summary.source_commit_at_ms,
                 &retained,
-                outgoing,
+                None,
             )?;
             let updated = summary.updated_refs;
             let retained = retained.len();
@@ -308,9 +351,233 @@ fn sync(
             ))
         }
         Err(err) => {
-            store.record_mirror_stop(repo, time, &err.reason, err.refs_behind)?;
+            if !store.is_automation_stopped()? {
+                store.record_mirror_stop(repo, time, &err.reason, err.refs_behind)?;
+            }
             Ok(Reply::error(EXIT_FAILED, err.reason))
         }
+    }
+}
+
+fn sync_outgoing(
+    store: &mut SqliteStore,
+    mirror: &RepositoryMirror,
+    destination: &str,
+    options: &Options<'_>,
+    time: i64,
+) -> Result<Reply, Box<dyn std::error::Error>> {
+    let repo = &mirror.repo_id;
+    let path = Path::new(&mirror.local_path);
+    let actors = ActionActors {
+        initiator: options.initiator.unwrap_or(DEFAULT_INITIATOR).to_owned(),
+        agent: options.agent.map(str::to_owned),
+        executor: options.executor.unwrap_or(DEFAULT_EXECUTOR).to_owned(),
+        account: options.account.unwrap_or(DEFAULT_ACCOUNT).to_owned(),
+    };
+    let grant_id = options.grant_id.map(str::to_owned);
+    if store.is_automation_stopped()? {
+        record_stopped_outgoing_sync(
+            store,
+            repo,
+            destination,
+            &actors,
+            grant_id.as_deref(),
+            options.idempotency_key,
+            time,
+        )?;
+        return Ok(Reply::error(
+            EXIT_FAILED,
+            ActionDenial::AutomationStopped.reason(),
+        ));
+    }
+
+    let expected = store.mirror_remote_refs(repo)?;
+    let plan = match git::plan_outgoing(path, destination, &expected) {
+        Ok(plan) => plan,
+        Err(err) => {
+            if !store.is_automation_stopped()? {
+                store.record_mirror_stop(repo, time, &err.reason, err.refs_behind)?;
+            }
+            return Ok(Reply::error(EXIT_FAILED, err.reason));
+        }
+    };
+    let conflict_detail = plan.conflict_detail();
+    let refs_behind = plan.updated_refs();
+    let transport = MirrorActionTransport::new(repo, path, &actors.account, expected, plan);
+    let idempotency_key = options.idempotency_key.map_or_else(
+        || transport.default_idempotency_key(actors.requesting_actor(), grant_id.as_deref()),
+        str::to_owned,
+    );
+    let action_id = MirrorActionTransport::action_id_for_key(&idempotency_key);
+    let preview = transport.preview(&idempotency_key);
+    let request = ActionRequest {
+        id: action_id,
+        preview,
+        actors: actors.clone(),
+        grant_id: grant_id.clone(),
+        approval: None,
+    };
+
+    let execution = ActionPipeline::new(store, &transport).execute(&request, |_| {
+        Ok(ActionConditions {
+            now_ms: time,
+            permission_allowed: true,
+            policy_allowed: true,
+        })
+    });
+
+    match execution {
+        Ok(record) => match ActionState::parse(&record.state) {
+            Some(ActionState::Confirmed) => {
+                let summary = transport.into_plan().into_summary();
+                store.record_mirror_success(
+                    repo,
+                    time,
+                    summary.source_commit_at_ms,
+                    &[],
+                    Some(&summary.remote_refs),
+                )?;
+                let updated = summary.updated_refs;
+                Ok(Reply::ok(
+                    format!(
+                        "Synced {}: {updated} refs updated, 0 retained.",
+                        redact_secrets(repo)
+                    ),
+                    json!({
+                        "repo_id": redact_secrets(repo),
+                        "action_id": record.id,
+                        "updated_refs": updated,
+                        "refs_behind": 0,
+                        "retained": 0,
+                    }),
+                ))
+            }
+            Some(ActionState::Refused) => {
+                let reason = record
+                    .outcome
+                    .unwrap_or_else(|| "mirror push refused".to_owned());
+                Ok(Reply::error(EXIT_FAILED, reason))
+            }
+            Some(ActionState::Superseded) => {
+                let reason = conflict_detail
+                    .or(record.outcome)
+                    .unwrap_or_else(|| "mirror push superseded".to_owned());
+                let reason = redact_secrets(&reason);
+                if !store.is_automation_stopped()? {
+                    store.record_mirror_stop(repo, time, &reason, Some(refs_behind))?;
+                }
+                Ok(Reply::error(EXIT_FAILED, reason))
+            }
+            _ => {
+                let reason = record.outcome.unwrap_or_else(|| {
+                    format!("mirror push did not complete (state: {})", record.state)
+                });
+                let reason = redact_secrets(&reason);
+                if !store.is_automation_stopped()? {
+                    store.record_mirror_stop(repo, time, &reason, Some(refs_behind))?;
+                }
+                Ok(Reply::error(EXIT_FAILED, reason))
+            }
+        },
+        Err(ActionError::Store(StoreError::AutomationStopped)) => {
+            record_stopped_outgoing_sync(
+                store,
+                repo,
+                destination,
+                &actors,
+                grant_id.as_deref(),
+                Some(&idempotency_key),
+                time,
+            )?;
+            Ok(Reply::error(
+                EXIT_FAILED,
+                ActionDenial::AutomationStopped.reason(),
+            ))
+        }
+        Err(err) => {
+            let reason = redact_secrets(&err.to_string());
+            if !store.is_automation_stopped()? {
+                store.record_mirror_stop(repo, time, &reason, Some(refs_behind))?;
+            }
+            Ok(Reply::error(EXIT_FAILED, reason))
+        }
+    }
+}
+
+fn record_stopped_outgoing_sync(
+    store: &mut SqliteStore,
+    repo: &str,
+    destination: &str,
+    actors: &ActionActors,
+    grant_id: Option<&str>,
+    explicit_key: Option<&str>,
+    time: i64,
+) -> Result<(), StoreError> {
+    let redacted_destination = redact_secrets(destination);
+    let idempotency_key = explicit_key.map_or_else(
+        || {
+            let material = format!(
+                "push-mirror-stopped\0{repo}\0{redacted_destination}\0{}\0{}\0{}",
+                actors.account,
+                actors.requesting_actor(),
+                grant_id.unwrap_or("")
+            );
+            format!(
+                "push-mirror-stopped:{}",
+                forge_store::sha256_hex(material.as_bytes())
+            )
+        },
+        str::to_owned,
+    );
+    let action_id = MirrorActionTransport::action_id_for_key(&idempotency_key);
+    let detail = ActionDenial::AutomationStopped.reason().to_owned();
+    let entry = NewActionLogEntry {
+        action_id: action_id.clone(),
+        idempotency_key: idempotency_key.clone(),
+        event_kind: "automation_stopped".to_owned(),
+        state: ActionState::Refused.as_str().to_owned(),
+        initiator: actors.initiator.clone(),
+        agent: actors.agent.clone(),
+        executor: actors.executor.clone(),
+        account: actors.account.clone(),
+        grant_id: grant_id.map(str::to_owned),
+        detail: detail.clone(),
+        created_at_ms: time,
+    };
+    if store
+        .get_action_by_idempotency_key(&idempotency_key)?
+        .is_some()
+    {
+        store.append_action_log(&entry)
+    } else {
+        let payload = json!({
+            "kind": ActionKind::PushMirror.as_str(),
+            "class": ActionClass::A2.as_str(),
+            "repository": repo,
+            "subject": format!("mirror:{redacted_destination}"),
+            "account": actors.account,
+            "actor_account": actors.account,
+            "initiator": actors.initiator,
+            "agent": actors.agent,
+            "executor": actors.executor,
+        })
+        .to_string();
+        store.record_action_with_log(
+            &NewAction {
+                id: action_id,
+                idempotency_key,
+                action_class: ActionClass::A2.as_str().to_owned(),
+                state: ActionState::Refused.as_str().to_owned(),
+                actor: actors.requesting_actor().to_owned(),
+                account: actors.account.clone(),
+                grant_id: grant_id.map(str::to_owned),
+                payload,
+                outcome: Some(detail),
+                created_at_ms: time,
+                updated_at_ms: time,
+            },
+            &entry,
+        )
     }
 }
 

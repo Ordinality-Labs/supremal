@@ -86,6 +86,7 @@ fn print_report(report: &StopReport, as_json: bool) {
                     "stopped": true,
                     "revoked_grants": report.revocations.as_ref().map(|summary| summary.revoked_grants),
                     "revoked_claims": report.revocations.as_ref().map(|summary| summary.revoked_claims),
+                    "paused_mirrors": report.revocations.as_ref().map(|summary| summary.paused_mirrors),
                     "actions": actions, "paused_queues": queues,
                     "warnings": report.warnings.iter().map(|warning| redact_secrets(warning)).collect::<Vec<_>>(),
                 },
@@ -96,8 +97,8 @@ fn print_report(report: &StopReport, as_json: bool) {
     println!("Automation stopped. Run sup resume to turn it back on.");
     if let Some(summary) = &report.revocations {
         println!(
-            "Revoked {} grants and {} claims.",
-            summary.revoked_grants, summary.revoked_claims
+            "Revoked {} grants and {} claims; paused {} outgoing mirrors.",
+            summary.revoked_grants, summary.revoked_claims, summary.paused_mirrors
         );
     }
     if report.actions.is_empty() {
