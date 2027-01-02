@@ -211,6 +211,11 @@ fn rehearsal_discovers_heads_caches_pairs_and_surfaces_queue_guidance() {
     let text = String::from_utf8(repo.run("next", &queue, 0).stdout).unwrap();
     assert!(text.contains("second: Required data is missing or too old to decide safely."));
     assert!(text.contains("first: Required data is missing or too old to decide safely."));
+    assert!(text.contains("step: unknown"));
+    assert!(text.contains("reason: data_missing_or_stale"));
+    assert!(text.contains("actor: none"));
+    assert!(text.contains("missing_source: ci_and_queue"));
+    assert!(text.contains("age: "));
     assert!(text.contains("sibling conflicts: first (path.txt)"));
     assert!(text.contains("sibling conflicts: second (path.txt)"));
     let mut args = queue.to_vec();
@@ -279,6 +284,10 @@ fn next_trunk_conflict_returns_repair_with_conflict_paths() {
 
     let text = String::from_utf8(repo.run("next", &["--head", "conflicting"], 0).stdout).unwrap();
     assert!(text.contains("conflicting: Change conflicts with the trunk."));
+    assert!(text.contains("step: repair"));
+    assert!(text.contains("reason: conflicts_with_trunk"));
+    assert!(text.contains("actor: agent"));
+    assert!(text.contains("age: 0ms"));
     assert!(text.contains("trunk conflicts: path.txt"));
 
     let data = json(

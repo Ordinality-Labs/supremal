@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use forge_core::next_step::{Actor, ChangeState, NextStep, NextStepEvidence, decide_next_step};
+use forge_core::next_step::{
+    Actor, ChangeState, NextStep, NextStepDecision, NextStepEvidence, decide_next_step,
+};
 use forge_core::vcs::{
     DisagreementKind, GitBackendLoss, PairVerdict, RehearsalDisagreement, RehearsalOutcome,
     UnsupportedOperation, compare_rehearsal_outcomes, describe_git_backend_losses, track_changes,
@@ -789,41 +791,282 @@ fn head_evidence_age_ms(
     u64::try_from(now_ms.saturating_sub(oldest_ms).max(0)).unwrap_or(0)
 }
 
-fn format_next_text_line(
-    label: &str,
-    message: &str,
+fn next_step_label(step: NextStep) -> &'static str {
+    match step {
+        NextStep::Wait => "wait",
+        NextStep::Repair => "repair",
+        NextStep::Decide => "decide",
+        NextStep::Unknown => "unknown",
+    }
+}
+
+fn actor_label(actor: Actor) -> &'static str {
+    match actor {
+        Actor::Agent => "agent",
+        Actor::Maintainer => "maintainer",
+        Actor::None => "none",
+    }
+}
+
+fn push_redacted_field(details: &mut Vec<String>, key: &str, value: Option<&str>) {
+    if let Some(value) = value.filter(|value| !value.is_empty()) {
+        details.push(format!("{key}: {}", redact_secrets(value)));
+    }
+}
+
+fn append_conflict_details(
+    details: &mut Vec<String>,
     trunk_conflict_paths: &[String],
     sibling_conflicts: &[SiblingConflict],
-) -> String {
-    let mut details = Vec::new();
+) {
     if !trunk_conflict_paths.is_empty() {
-        details.push(format!(
-            "trunk conflicts: {}",
-            trunk_conflict_paths.join(", ")
-        ));
+        let paths: Vec<String> = trunk_conflict_paths
+            .iter()
+            .map(|path| redact_secrets(path))
+            .collect();
+        details.push(format!("trunk conflicts: {}", paths.join(", ")));
     }
     if !sibling_conflicts.is_empty() {
         let peers: Vec<String> = sibling_conflicts
             .iter()
             .map(|conflict| {
+                let change = redact_secrets(&conflict.change);
                 if conflict.conflict_paths.is_empty() {
-                    conflict.change.clone()
+                    change
                 } else {
-                    format!(
-                        "{} ({})",
-                        conflict.change,
-                        conflict.conflict_paths.join(", ")
-                    )
+                    let paths: Vec<String> = conflict
+                        .conflict_paths
+                        .iter()
+                        .map(|path| redact_secrets(path))
+                        .collect();
+                    format!("{change} ({})", paths.join(", "))
                 }
             })
             .collect();
         details.push(format!("sibling conflicts: {}", peers.join("; ")));
     }
-    if details.is_empty() {
-        format!("{label}: {message}")
+}
+
+fn format_next_line_parts(label: &str, message: &str, details: &[String]) -> String {
+    let label = redact_secrets(label);
+    let prefix = if message.is_empty() {
+        label
     } else {
-        format!("{label}: {message} [{}]", details.join("; "))
+        format!("{label}: {message}")
+    };
+    if details.is_empty() {
+        prefix
+    } else {
+        format!("{prefix} [{}]", details.join("; "))
     }
+}
+
+fn format_next_text_line(
+    label: &str,
+    decision: &NextStepDecision<'_>,
+    trunk_conflict_paths: &[String],
+    sibling_conflicts: &[SiblingConflict],
+) -> String {
+    let mut details = vec![
+        format!("step: {}", next_step_label(decision.step)),
+        format!("reason: {}", decision.reason_code),
+        format!("actor: {}", actor_label(decision.actor)),
+        format!("age: {}ms", decision.evidence_age_ms),
+    ];
+    if decision.do_not_push {
+        details.push("do not push".to_owned());
+    }
+    let mut fallback_trunk_paths: Vec<String> = Vec::new();
+    match decision.evidence {
+        NextStepEvidence::MissingOrStale { source, since } => {
+            push_redacted_field(&mut details, "missing_source", source);
+            push_redacted_field(&mut details, "since", since);
+        }
+        NextStepEvidence::OwnCheckFailed {
+            job,
+            failure,
+            repro_command,
+        } => {
+            push_redacted_field(&mut details, "job", job);
+            push_redacted_field(&mut details, "failure", failure);
+            push_redacted_field(&mut details, "repro", repro_command);
+        }
+        NextStepEvidence::ConflictsWithTrunk { paths, landing } => {
+            push_redacted_field(&mut details, "landing", landing);
+            if trunk_conflict_paths.is_empty() && !paths.is_empty() {
+                fallback_trunk_paths = paths.iter().map(|path| (*path).to_owned()).collect();
+            }
+        }
+        NextStepEvidence::RepairsOpenIncident { incident_id }
+        | NextStepEvidence::OpenIncident { incident_id } => {
+            push_redacted_field(&mut details, "incident", incident_id);
+        }
+        NextStepEvidence::NeedsDecision { decision_owner } => {
+            push_redacted_field(&mut details, "decision_owner", decision_owner);
+        }
+        NextStepEvidence::QueuedSiblingConflict {
+            blocking_change,
+            paths,
+            repair_needed_when,
+        } => {
+            push_redacted_field(&mut details, "blocking_change", blocking_change);
+            if sibling_conflicts.is_empty() && !paths.is_empty() {
+                let redacted: Vec<String> = paths.iter().map(|path| redact_secrets(path)).collect();
+                details.push(format!("conflict paths: {}", redacted.join(", ")));
+            }
+            push_redacted_field(&mut details, "repair_needed_when", repair_needed_when);
+        }
+        NextStepEvidence::QueuedOrRunning {
+            queue_position,
+            normal_duration_ms,
+        } => {
+            if let Some(position) = queue_position {
+                details.push(format!("queue_position: {position}"));
+            }
+            if let Some(duration_ms) = normal_duration_ms {
+                details.push(format!("normal_duration: {duration_ms}ms"));
+            }
+        }
+    }
+    let effective_trunk_paths = if trunk_conflict_paths.is_empty() {
+        fallback_trunk_paths.as_slice()
+    } else {
+        trunk_conflict_paths
+    };
+    append_conflict_details(&mut details, effective_trunk_paths, sibling_conflicts);
+    format_next_line_parts(label, decision.message, &details)
+}
+
+pub(crate) fn format_next_json_item(item: &Value) -> String {
+    let label = item["change"].as_str().unwrap_or("unknown");
+    let message = item["message"].as_str().unwrap_or("");
+    let mut details = Vec::new();
+    push_redacted_field(&mut details, "step", item["step"].as_str());
+    push_redacted_field(&mut details, "reason", item["reason_code"].as_str());
+    push_redacted_field(&mut details, "actor", item["actor"].as_str());
+    if let Some(age_ms) = item["evidence_age_ms"].as_u64() {
+        details.push(format!("age: {age_ms}ms"));
+    }
+    if item["do_not_push"].as_bool() == Some(true) {
+        details.push("do not push".to_owned());
+    }
+    let trunk_conflict_paths: Vec<String> = item["conflict_paths"]
+        .as_array()
+        .map(|paths| {
+            paths
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let sibling_conflicts: Vec<SiblingConflict> = item["sibling_conflicts"]
+        .as_array()
+        .map(|conflicts| {
+            conflicts
+                .iter()
+                .filter_map(|conflict| {
+                    let change = conflict["change"].as_str()?.to_owned();
+                    let commit = conflict["commit"].as_str().unwrap_or("").to_owned();
+                    let conflict_paths = conflict["conflict_paths"]
+                        .as_array()
+                        .map(|paths| {
+                            paths
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .filter(|path| !path.is_empty())
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(SiblingConflict {
+                        change,
+                        commit,
+                        conflict_paths,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut fallback_trunk_paths: Vec<String> = Vec::new();
+    if let Some(evidence) = item.get("evidence").filter(|value| value.is_object()) {
+        match evidence["kind"].as_str() {
+            Some("missing_or_stale") => {
+                push_redacted_field(&mut details, "missing_source", evidence["source"].as_str());
+                push_redacted_field(&mut details, "since", evidence["since"].as_str());
+            }
+            Some("own_check_failed") => {
+                push_redacted_field(&mut details, "job", evidence["job"].as_str());
+                push_redacted_field(&mut details, "failure", evidence["failure"].as_str());
+                push_redacted_field(&mut details, "repro", evidence["repro_command"].as_str());
+            }
+            Some("conflicts_with_trunk") => {
+                push_redacted_field(&mut details, "landing", evidence["landing"].as_str());
+                if trunk_conflict_paths.is_empty()
+                    && let Some(paths) = evidence["paths"].as_array()
+                {
+                    fallback_trunk_paths = paths
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|path| !path.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                }
+            }
+            Some("repairs_open_incident" | "open_incident") => {
+                push_redacted_field(&mut details, "incident", evidence["incident_id"].as_str());
+            }
+            Some("needs_decision") => {
+                push_redacted_field(
+                    &mut details,
+                    "decision_owner",
+                    evidence["decision_owner"].as_str(),
+                );
+            }
+            Some("queued_sibling_conflict") => {
+                push_redacted_field(
+                    &mut details,
+                    "blocking_change",
+                    evidence["blocking_change"].as_str(),
+                );
+                if sibling_conflicts.is_empty()
+                    && let Some(paths) = evidence["paths"].as_array()
+                {
+                    let redacted: Vec<String> = paths
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|path| !path.is_empty())
+                        .map(redact_secrets)
+                        .collect();
+                    if !redacted.is_empty() {
+                        details.push(format!("conflict paths: {}", redacted.join(", ")));
+                    }
+                }
+                push_redacted_field(
+                    &mut details,
+                    "repair_needed_when",
+                    evidence["repair_needed_when"].as_str(),
+                );
+            }
+            Some("queued_or_running") => {
+                if let Some(position) = evidence["queue_position"].as_u64() {
+                    details.push(format!("queue_position: {position}"));
+                }
+                if let Some(duration_ms) = evidence["normal_duration_ms"].as_u64() {
+                    details.push(format!("normal_duration: {duration_ms}ms"));
+                }
+            }
+            _ => {}
+        }
+    }
+    let effective_trunk_paths = if trunk_conflict_paths.is_empty() {
+        fallback_trunk_paths.as_slice()
+    } else {
+        trunk_conflict_paths.as_slice()
+    };
+    append_conflict_details(&mut details, effective_trunk_paths, &sibling_conflicts);
+    format_next_line_parts(label, &redact_secrets(message), &details)
 }
 
 fn output_next(
@@ -894,7 +1137,7 @@ fn output_next(
                     "{}",
                     format_next_text_line(
                         &labels[head],
-                        decision.message,
+                        &decision,
                         trunk_conflict_paths,
                         head_sibling_conflicts,
                     )
@@ -904,13 +1147,8 @@ fn output_next(
                 "change": labels[head],
                 "commit": head,
                 "rule_order": decision.rule_order,
-                "step": match decision.step {
-                    NextStep::Wait => "wait", NextStep::Repair => "repair", NextStep::Decide => "decide",
-                    NextStep::Unknown => "unknown",
-                },
-                "actor": match decision.actor {
-                    Actor::Agent => "agent", Actor::Maintainer => "maintainer", Actor::None => "none",
-                },
+                "step": next_step_label(decision.step),
+                "actor": actor_label(decision.actor),
                 "reason_code": decision.reason_code,
                 "message": decision.message,
                 "do_not_push": decision.do_not_push,
@@ -1330,5 +1568,87 @@ mod tests {
             head_evidence_age_ms(&"a".repeat(40), &report, &CacheTimestamps::new(), 15_500),
             0
         );
+    }
+
+    #[test]
+    fn format_next_text_line_renders_unknown_missing_source_and_since() {
+        let decision = decide_next_step(&ChangeState {
+            data_missing_or_stale: true,
+            missing_source: Some("ci_and_queue"),
+            missing_since: Some("2027-01-01T00:00:00Z"),
+            evidence_age_ms: 0,
+            ..ChangeState::EMPTY
+        });
+        let line = format_next_text_line("clean", &decision, &[], &[]);
+        assert_eq!(
+            line,
+            "clean: Required data is missing or too old to decide safely. [step: unknown; reason: data_missing_or_stale; actor: none; age: 0ms; missing_source: ci_and_queue; since: 2027-01-01T00:00:00Z]"
+        );
+
+        let decision_no_evidence = decide_next_step(&ChangeState {
+            data_missing_or_stale: true,
+            ..ChangeState::EMPTY
+        });
+        let line_no_evidence = format_next_text_line("clean", &decision_no_evidence, &[], &[]);
+        assert_eq!(
+            line_no_evidence,
+            "clean: Required data is missing or too old to decide safely. [step: unknown; reason: data_missing_or_stale; actor: none; age: 0ms]"
+        );
+        assert!(!line_no_evidence.contains("null"));
+        assert!(!line_no_evidence.contains("missing_source"));
+        assert!(!line_no_evidence.contains("since"));
+    }
+
+    #[test]
+    fn format_next_text_line_renders_repair_with_trunk_conflicts() {
+        let paths = ["src/lib.rs"];
+        let decision = decide_next_step(&ChangeState {
+            conflicts_with_trunk: true,
+            trunk_conflict_paths: &paths,
+            trunk_conflict_landing: Some("#4568"),
+            evidence_age_ms: 420,
+            ..ChangeState::EMPTY
+        });
+        let line = format_next_text_line("conflicting", &decision, &["src/lib.rs".to_owned()], &[]);
+        assert_eq!(
+            line,
+            "conflicting: Change conflicts with the trunk. [step: repair; reason: conflicts_with_trunk; actor: agent; age: 420ms; landing: #4568; trunk conflicts: src/lib.rs]"
+        );
+    }
+
+    #[test]
+    fn format_next_text_line_renders_wait_with_do_not_push_and_age() {
+        let decision = decide_next_step(&ChangeState {
+            incident_open: true,
+            incident_id: Some("inc-42"),
+            queued: true,
+            evidence_age_ms: 5_500,
+            ..ChangeState::EMPTY
+        });
+        let line = format_next_text_line("queued-branch", &decision, &[], &[]);
+        assert_eq!(
+            line,
+            "queued-branch: Not caused by this change. Do not push; pushing loses its place in the queue. [step: wait; reason: open_incident; actor: none; age: 5500ms; do not push; incident: inc-42]"
+        );
+    }
+
+    #[test]
+    fn format_next_text_line_redacts_secrets_in_labels_and_paths() {
+        let secret = concat!("ghp_", "1234567890abcdefghijklmnopqrstuv1234");
+        let paths = [secret];
+        let decision = decide_next_step(&ChangeState {
+            conflicts_with_trunk: true,
+            trunk_conflict_paths: &paths,
+            evidence_age_ms: 10,
+            ..ChangeState::EMPTY
+        });
+        let line = format_next_text_line(
+            &format!("branch-{secret}"),
+            &decision,
+            &[format!("dir/{secret}.txt")],
+            &[],
+        );
+        assert!(!line.contains(secret));
+        assert!(line.contains("[REDACTED]"));
     }
 }
