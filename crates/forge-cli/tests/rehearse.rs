@@ -796,3 +796,278 @@ fn live_rehearse_json_pipes_into_suggest_order_and_rehearse_stdin() {
     assert_eq!(data["unrehearsed"][0]["id"], "stale");
     assert_eq!(data["unrehearsed"][0]["reason_code"], "trunk_conflict");
 }
+
+fn git_stdout(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+fn rehearse_and_next_detect_master_trunk_from_policy_config_and_ignore_feature_override() {
+    let repo = Repo::new();
+    repo.git(&["branch", "-m", "main", "master"]);
+    fs::write(repo.0.join("path.txt"), "base\n").unwrap();
+    fs::write(
+        repo.0.join(".supremal.json"),
+        r#"{"policy":{"trunk_branch":"master"}}"#,
+    )
+    .unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "configure master trunk"]);
+
+    repo.git(&["checkout", "-b", "feat-a", "master"]);
+    fs::write(repo.0.join("path.txt"), "feat-a\n").unwrap();
+    // Attempt to override trunk_branch on the feature branch.
+    fs::write(
+        repo.0.join(".supremal.json"),
+        r#"{"policy":{"trunk_branch":"feat-a"}}"#,
+    )
+    .unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "feat-a change"]);
+
+    repo.git(&["checkout", "master"]);
+    fs::write(repo.0.join("path.txt"), "master\n").unwrap();
+    repo.git(&["add", "path.txt"]);
+    repo.git(&["commit", "-m", "master change"]);
+    let master_oid = git_stdout(&repo.0, &["rev-parse", "master"]);
+
+    repo.git(&["checkout", "feat-a"]);
+    let feat_oid = git_stdout(&repo.0, &["rev-parse", "feat-a"]);
+    // Also write an uncommitted .supremal.json override in the working tree.
+    fs::write(
+        repo.0.join(".supremal.json"),
+        r#"{"policy":{"trunk_branch":"feat-a"}}"#,
+    )
+    .unwrap();
+
+    let rehearse = json(&repo.run("rehearse", &["--json"], 0), "rehearse", true);
+    assert_eq!(rehearse["trunk_commit"], master_oid);
+    assert_eq!(rehearse["status"], "conflicts");
+    assert_eq!(rehearse["trunk"][0]["right"], "feat-a");
+    assert_eq!(rehearse["trunk"][0]["clean"], false);
+    assert_eq!(
+        rehearse["trunk"][0]["conflict_paths"],
+        serde_json::json!(["path.txt"])
+    );
+
+    let next = json(
+        &repo.run("next", &["--head", "feat-a", "--json"], 0),
+        "next",
+        true,
+    );
+    assert_eq!(
+        next["items"][0]["conflict_paths"],
+        serde_json::json!(["path.txt"])
+    );
+
+    // Explicit --trunk still takes highest precedence for both commands.
+    let override_rehearse = json(
+        &repo.run(
+            "rehearse",
+            &["--trunk", "feat-a", "--head", "feat-a", "--json"],
+            0,
+        ),
+        "rehearse",
+        true,
+    );
+    assert_eq!(override_rehearse["trunk_commit"], feat_oid);
+    assert_eq!(override_rehearse["status"], "clean_text_merge");
+
+    let override_next = json(
+        &repo.run(
+            "next",
+            &["--trunk", "feat-a", "--head", "feat-a", "--json"],
+            0,
+        ),
+        "next",
+        true,
+    );
+    assert_eq!(
+        override_next["items"][0]["conflict_paths"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn rehearse_and_next_detect_trunk_from_origin_head_without_config() {
+    let repo = Repo::new();
+    repo.git(&["branch", "-m", "main", "trunk"]);
+    fs::write(repo.0.join("path.txt"), "base\n").unwrap();
+    repo.git(&["add", "path.txt"]);
+    repo.git(&["commit", "-m", "base"]);
+
+    repo.git(&["checkout", "-b", "feat-a", "trunk"]);
+    fs::write(repo.0.join("path.txt"), "feat-a\n").unwrap();
+    repo.git(&["add", "path.txt"]);
+    repo.git(&["commit", "-m", "feat-a"]);
+
+    repo.git(&["checkout", "trunk"]);
+    fs::write(repo.0.join("path.txt"), "trunk\n").unwrap();
+    repo.git(&["add", "path.txt"]);
+    repo.git(&["commit", "-m", "trunk update"]);
+    let trunk_oid = git_stdout(&repo.0, &["rev-parse", "trunk"]);
+
+    repo.git(&["update-ref", "refs/remotes/origin/trunk", &trunk_oid]);
+    repo.git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/trunk",
+    ]);
+    repo.git(&["checkout", "feat-a"]);
+
+    let rehearse = json(&repo.run("rehearse", &["--json"], 0), "rehearse", true);
+    assert_eq!(rehearse["trunk_commit"], trunk_oid);
+    assert_eq!(rehearse["status"], "conflicts");
+    assert_eq!(rehearse["trunk"][0]["right"], "feat-a");
+    assert_eq!(
+        rehearse["trunk"][0]["conflict_paths"],
+        serde_json::json!(["path.txt"])
+    );
+
+    let next = json(
+        &repo.run("next", &["--head", "feat-a", "--json"], 0),
+        "next",
+        true,
+    );
+    assert_eq!(
+        next["items"][0]["conflict_paths"],
+        serde_json::json!(["path.txt"])
+    );
+
+    // Deleting local `trunk` still resolves through `refs/remotes/origin/trunk`.
+    repo.git(&["branch", "-D", "trunk"]);
+    let rehearse_remote = json(&repo.run("rehearse", &["--json"], 0), "rehearse", true);
+    assert_eq!(rehearse_remote["trunk_commit"], trunk_oid);
+    assert_eq!(rehearse_remote["status"], "conflicts");
+    let next_remote = json(
+        &repo.run("next", &["--head", "feat-a", "--json"], 0),
+        "next",
+        true,
+    );
+    assert_eq!(
+        next_remote["items"][0]["conflict_paths"],
+        serde_json::json!(["path.txt"])
+    );
+}
+
+#[test]
+fn rehearse_and_next_detect_custom_develop_trunk_from_config_only() {
+    let repo = Repo::new();
+    repo.git(&["branch", "-m", "main", "develop"]);
+    fs::write(repo.0.join("path.txt"), "base\n").unwrap();
+    fs::write(
+        repo.0.join(".supremal.json"),
+        r#"{"policy":{"trunk_branch":"develop"}}"#,
+    )
+    .unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "configure develop trunk"]);
+
+    repo.git(&["checkout", "-b", "feat-a", "develop"]);
+    fs::write(repo.0.join("path.txt"), "feat-a\n").unwrap();
+    repo.git(&["add", "path.txt"]);
+    repo.git(&["commit", "-m", "feat-a"]);
+
+    repo.git(&["checkout", "develop"]);
+    fs::write(repo.0.join("path.txt"), "develop\n").unwrap();
+    repo.git(&["add", "path.txt"]);
+    repo.git(&["commit", "-m", "develop update"]);
+    let develop_oid = git_stdout(&repo.0, &["rev-parse", "develop"]);
+
+    repo.git(&["checkout", "feat-a"]);
+
+    let rehearse = json(&repo.run("rehearse", &["--json"], 0), "rehearse", true);
+    assert_eq!(rehearse["trunk_commit"], develop_oid);
+    assert_eq!(rehearse["status"], "conflicts");
+    assert_eq!(rehearse["trunk"][0]["right"], "feat-a");
+    assert_eq!(
+        rehearse["trunk"][0]["conflict_paths"],
+        serde_json::json!(["path.txt"])
+    );
+
+    let next = json(
+        &repo.run("next", &["--head", "feat-a", "--json"], 0),
+        "next",
+        true,
+    );
+    assert_eq!(
+        next["items"][0]["conflict_paths"],
+        serde_json::json!(["path.txt"])
+    );
+}
+
+#[test]
+fn rehearse_and_next_fall_back_when_config_is_malformed_or_branch_missing() {
+    let repo = Repo::new();
+    repo.git(&["branch", "-m", "main", "master"]);
+    fs::write(repo.0.join("path.txt"), "base\n").unwrap();
+    fs::write(repo.0.join(".supremal.json"), "{not valid json").unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "malformed config"]);
+
+    repo.git(&["checkout", "-b", "feat-a", "master"]);
+    fs::write(repo.0.join("path.txt"), "feat-a\n").unwrap();
+    repo.git(&["add", "path.txt"]);
+    repo.git(&["commit", "-m", "feat-a"]);
+
+    repo.git(&["checkout", "master"]);
+    fs::write(repo.0.join("path.txt"), "master\n").unwrap();
+    repo.git(&["add", "path.txt"]);
+    repo.git(&["commit", "-m", "master update"]);
+    let master_oid = git_stdout(&repo.0, &["rev-parse", "master"]);
+
+    repo.git(&["checkout", "feat-a"]);
+
+    let rehearse = json(&repo.run("rehearse", &["--json"], 0), "rehearse", true);
+    assert_eq!(rehearse["trunk_commit"], master_oid);
+    assert_eq!(rehearse["status"], "conflicts");
+    assert_eq!(
+        rehearse["trunk"][0]["conflict_paths"],
+        serde_json::json!(["path.txt"])
+    );
+
+    let next = json(
+        &repo.run("next", &["--head", "feat-a", "--json"], 0),
+        "next",
+        true,
+    );
+    assert_eq!(
+        next["items"][0]["conflict_paths"],
+        serde_json::json!(["path.txt"])
+    );
+
+    // Valid config pointing to a missing branch also falls back cleanly to master.
+    repo.git(&["checkout", "master"]);
+    fs::write(
+        repo.0.join(".supremal.json"),
+        r#"{"policy":{"trunk_branch":"missing-trunk"}}"#,
+    )
+    .unwrap();
+    repo.git(&["add", ".supremal.json"]);
+    repo.git(&["commit", "-m", "missing trunk_branch config"]);
+    let master_oid = git_stdout(&repo.0, &["rev-parse", "master"]);
+    repo.git(&["checkout", "feat-a"]);
+
+    let rehearse = json(&repo.run("rehearse", &["--json"], 0), "rehearse", true);
+    assert_eq!(rehearse["trunk_commit"], master_oid);
+    assert_eq!(rehearse["status"], "conflicts");
+    let next = json(
+        &repo.run("next", &["--head", "feat-a", "--json"], 0),
+        "next",
+        true,
+    );
+    assert_eq!(
+        next["items"][0]["conflict_paths"],
+        serde_json::json!(["path.txt"])
+    );
+}
