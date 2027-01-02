@@ -1,15 +1,93 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
+use std::fmt;
 use std::path::PathBuf;
+use std::sync::Mutex;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use forge_connect::{
-    AccountIdentity, CredentialRef, CredentialStore, CredentialStoreError, CredentialToken,
-    DEFAULT_GITHUB_HOST, FetchOutcome, ForgeProvider, GhCliAccountConfig, GhCliConfigTransport,
-    GitHubConnector, GitHubViewerIdentity, GraphQlTransport, InMemoryCredentialStore, RateBudget,
-    SCRUBBED_GH_ENV_VARS, TransportError,
+    DEFAULT_GITHUB_HOST, FetchOutcome, GhCliAccountConfig, GhCliConfigTransport, GitHubConnector,
+    GitHubViewerIdentity, GraphQlTransport, RateBudget, SCRUBBED_GH_ENV_VARS, TransportError,
 };
+use forge_core::account::AccountId;
+use forge_store::StoreError;
+use forge_store::roles::SecretStore;
+
+/// Thread-safe in-memory [`SecretStore`] test double with redacted `Debug` output.
+#[derive(Default)]
+struct InMemorySecretStore {
+    entries: Mutex<BTreeMap<String, String>>,
+}
+
+impl InMemorySecretStore {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn len(&self) -> usize {
+        self.entries.lock().map(|guard| guard.len()).unwrap_or(0)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl fmt::Debug for InMemorySecretStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self.len();
+        f.debug_struct("InMemorySecretStore")
+            .field("entries", &count)
+            .finish()
+    }
+}
+
+impl SecretStore for InMemorySecretStore {
+    fn store_secret(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        if key.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "credential key must be non-empty".to_owned(),
+            ));
+        }
+        if value.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "credential value must be non-empty".to_owned(),
+            ));
+        }
+        let mut guard = self.entries.lock().map_err(|_| StoreError::Backend {
+            backend: "in-memory-test".to_owned(),
+            message: "secret store lock poisoned".to_owned(),
+        })?;
+        guard.insert(key.to_owned(), value.to_owned());
+        Ok(())
+    }
+
+    fn load_secret(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let guard = self.entries.lock().map_err(|_| StoreError::Backend {
+            backend: "in-memory-test".to_owned(),
+            message: "secret store lock poisoned".to_owned(),
+        })?;
+        Ok(guard.get(key).cloned())
+    }
+
+    fn delete_secret(&self, key: &str) -> Result<(), StoreError> {
+        let mut guard = self.entries.lock().map_err(|_| StoreError::Backend {
+            backend: "in-memory-test".to_owned(),
+            message: "secret store lock poisoned".to_owned(),
+        })?;
+        guard.remove(key);
+        Ok(())
+    }
+}
+
+fn github_account(instance: &str, user_id: &str) -> AccountId {
+    AccountId::new("github", instance, user_id).expect("valid GitHub AccountId")
+}
+
+fn github_com_account(user_id: &str) -> AccountId {
+    github_account(DEFAULT_GITHUB_HOST, user_id)
+}
 
 struct MockTransport {
     responses: VecDeque<Result<String, TransportError>>,
@@ -179,7 +257,7 @@ fn gh_cli_transport_rejects_empty_hostname_or_config_dir() {
 
 #[test]
 fn github_connector_denies_sync_when_viewer_permanent_id_mismatches() {
-    let expected = AccountIdentity::github_com("42001");
+    let expected = github_com_account("42001");
 
     // 1. fetch_open_changes denied before repository query runs.
     let mut connector = GitHubConnector::for_account(
@@ -232,7 +310,7 @@ fn github_connector_denies_sync_when_viewer_permanent_id_mismatches() {
 #[test]
 fn github_connector_verifies_viewer_once_per_session_by_database_id_or_node_id() {
     // Match by numeric databaseId.
-    let account = AccountIdentity::github_com("42001");
+    let account = github_com_account("42001");
     let mut connector = GitHubConnector::for_account(
         MockTransport::from_responses([
             Ok(viewer_response(42_001, "U_kgDOA42001", 1, 4999)),
@@ -274,7 +352,7 @@ fn github_connector_verifies_viewer_once_per_session_by_database_id_or_node_id()
     assert!(queries[2].contains("refs/heads/main"));
 
     // Match by permanent GraphQL node id on GitHub Enterprise host.
-    let ghe_account = AccountIdentity::github("ghe.corp.example", "U_kgDOA_GHE_7");
+    let ghe_account = github_account("ghe.corp.example", "U_kgDOA_GHE_7");
     let mut ghe_connector = GitHubConnector::new(
         MockTransport::from_responses([Ok(viewer_response(777, "U_kgDOA_GHE_7", 1, 4999))]),
         RateBudget::default_at(0),
@@ -301,14 +379,14 @@ fn github_connector_denies_missing_viewer_fields_or_wrong_provider() {
     let mut connector = GitHubConnector::for_account(
         MockTransport::from_responses([Ok(missing_id)]),
         RateBudget::default_at(0),
-        AccountIdentity::github_com("42001"),
+        github_com_account("42001"),
     );
     assert!(matches!(
         connector.verify_viewer_identity(0),
         FetchOutcome::Denied { .. }
     ));
 
-    let gitlab_account = AccountIdentity::new(ForgeProvider::GitLab, "gitlab.com", "123");
+    let gitlab_account = AccountId::new("gitlab", "gitlab.com", "123").unwrap();
     let mut wrong_provider = GitHubConnector::for_account(
         MockTransport::from_responses([]),
         RateBudget::default_at(0),
@@ -325,7 +403,7 @@ fn github_connector_denies_missing_viewer_fields_or_wrong_provider() {
 fn concurrent_multi_account_connectors_isolate_state_and_rate_budgets() {
     let accounts = [
         (
-            AccountIdentity::github_com("1001"),
+            github_com_account("1001"),
             GhCliAccountConfig::github_com("/tmp/supremal-personal"),
             1001_u64,
             "U_1001",
@@ -333,7 +411,7 @@ fn concurrent_multi_account_connectors_isolate_state_and_rate_budgets() {
             2_u32,
         ),
         (
-            AccountIdentity::github_com("2002"),
+            github_com_account("2002"),
             GhCliAccountConfig::github_com("/tmp/supremal-work"),
             2002_u64,
             "U_2002",
@@ -341,7 +419,7 @@ fn concurrent_multi_account_connectors_isolate_state_and_rate_budgets() {
             5_u32,
         ),
         (
-            AccountIdentity::github("ghe.corp.example", "3003"),
+            github_account("ghe.corp.example", "3003"),
             GhCliAccountConfig::new("ghe.corp.example", "/tmp/supremal-ghe"),
             3003_u64,
             "U_3003",
@@ -413,68 +491,88 @@ fn concurrent_multi_account_connectors_isolate_state_and_rate_budgets() {
 }
 
 #[test]
-fn account_identity_and_in_memory_credential_store_isolate_and_redact_tokens() {
-    let personal = AccountIdentity::github("GitHub.COM", "1001");
-    let work = AccountIdentity::github_com("2002");
-    let ghe = AccountIdentity::github("ghe.corp.example", "1001");
+fn account_id_rejects_emails_invalid_hostnames_and_malformed_components() {
+    // Email addresses and commit author strings must be rejected.
+    assert!(AccountId::new("github", "github.com", "alice@example.com").is_none());
+    assert!(AccountId::new("github", "github.com", "Alice Example <alice@example.com>").is_none());
 
-    assert_eq!(personal.provider, ForgeProvider::GitHub);
-    assert_eq!(personal.instance, "github.com");
+    // Invalid DNS hostnames (empty labels, leading/trailing hyphens, spaces, paths) must be rejected.
+    assert!(AccountId::new("github", "", "1001").is_none());
+    assert!(AccountId::new("github", "github..com", "1001").is_none());
+    assert!(AccountId::new("github", "-github.com", "1001").is_none());
+    assert!(AccountId::new("github", "github-.com", "1001").is_none());
+    assert!(AccountId::new("github", "github.com ", "1001").is_none());
+    assert!(AccountId::new("github", "github.com/org", "1001").is_none());
+
+    // Empty or whitespace user IDs must be rejected.
+    assert!(AccountId::new("github", "github.com", "").is_none());
+    assert!(AccountId::new("github", "github.com", "   ").is_none());
+    assert!(AccountId::new("github", "github.com", "user 1").is_none());
+
+    // Provider names use hyphens (e.g. `azure-devops`), not underscores.
+    assert!(AccountId::new("azure_devops", "dev.azure.com", "1001").is_none());
+    let ado = AccountId::new("azure-devops", "dev.azure.com", "1001").unwrap();
+    assert_eq!(ado.to_string(), "azure-devops:dev.azure.com:1001");
+}
+
+#[test]
+fn account_id_and_secret_store_isolate_and_redact_credentials() {
+    let personal = AccountId::new("GitHub", "GitHub.COM", "1001").unwrap();
+    let work = github_com_account("2002");
+    let ghe = github_account("ghe.corp.example", "1001");
+
+    assert_eq!(personal.provider(), "github");
+    assert_eq!(personal.instance(), "github.com");
     assert_eq!(personal.to_string(), "github:github.com:1001");
     assert_ne!(personal, work);
     assert_ne!(personal, ghe);
 
-    let personal_ref = personal.credential_ref();
-    let work_ref = work.credential_ref();
-    assert_eq!(personal_ref.service(), CredentialRef::DEFAULT_SERVICE);
-    assert_ne!(personal_ref, work_ref);
+    let personal_key = personal.to_string();
+    let work_key = work.to_string();
+    assert_ne!(personal_key, work_key);
 
     // Construct synthetic test values dynamically to avoid literal token patterns.
     let synthetic_val_a = format!("{}-alpha-{}", "device-flow-value", 1001);
     let synthetic_val_b = format!("{}-beta-{}", "device-flow-value", 2002);
-    let tok_a = CredentialToken::new(synthetic_val_a.clone());
-    let tok_b = CredentialToken::new(synthetic_val_b.clone());
 
-    let store = InMemoryCredentialStore::new();
+    let store = InMemorySecretStore::new();
     assert!(store.is_empty());
-    assert_eq!(store.load(&personal_ref).unwrap(), None);
+    assert_eq!(store.load_secret(&personal_key).unwrap(), None);
 
-    store.store(&personal_ref, &tok_a).unwrap();
-    store.store(&work_ref, &tok_b).unwrap();
+    store.store_secret(&personal_key, &synthetic_val_a).unwrap();
+    store.store_secret(&work_key, &synthetic_val_b).unwrap();
     assert_eq!(store.len(), 2);
     assert_eq!(
-        store.load(&personal_ref).unwrap().unwrap().expose(),
-        synthetic_val_a
+        store.load_secret(&personal_key).unwrap().as_deref(),
+        Some(synthetic_val_a.as_str())
     );
     assert_eq!(
-        store.load(&work_ref).unwrap().unwrap().expose(),
-        synthetic_val_b
+        store.load_secret(&work_key).unwrap().as_deref(),
+        Some(synthetic_val_b.as_str())
     );
 
-    // Debug output must never reveal credential values.
-    let debug_tok = format!("{tok_a:?}");
+    // Debug output must never reveal stored credential values.
     let debug_store = format!("{store:?}");
-    assert!(!debug_tok.contains(&synthetic_val_a));
     assert!(!debug_store.contains(&synthetic_val_a));
     assert!(!debug_store.contains(&synthetic_val_b));
 
-    // Reject empty credentials or empty references.
+    // Reject empty credentials or empty keys.
     assert!(matches!(
-        store.store(&personal_ref, &CredentialToken::new("   ")),
-        Err(CredentialStoreError::InvalidCredential(_))
+        store.store_secret(&personal_key, "   "),
+        Err(StoreError::InvalidInput(_))
     ));
     assert!(matches!(
-        store.store(&CredentialRef::new("", "k"), &tok_a),
-        Err(CredentialStoreError::InvalidCredential(_))
+        store.store_secret("   ", &synthetic_val_a),
+        Err(StoreError::InvalidInput(_))
     ));
 
     // Delete removes only the targeted account's credential and is idempotent.
-    store.delete(&personal_ref).unwrap();
-    store.delete(&personal_ref).unwrap();
-    assert_eq!(store.load(&personal_ref).unwrap(), None);
+    store.delete_secret(&personal_key).unwrap();
+    store.delete_secret(&personal_key).unwrap();
+    assert_eq!(store.load_secret(&personal_key).unwrap(), None);
     assert_eq!(
-        store.load(&work_ref).unwrap().unwrap().expose(),
-        synthetic_val_b
+        store.load_secret(&work_key).unwrap().as_deref(),
+        Some(synthetic_val_b.as_str())
     );
 }
 
@@ -582,7 +680,7 @@ esac
                 scope.spawn(move || {
                     let transport = GhCliConfigTransport::new(GhCliAccountConfig::new(*host, dir))
                         .with_gh_bin(gh_path);
-                    let account = AccountIdentity::github(*host, db_id.to_string());
+                    let account = github_account(host, &db_id.to_string());
                     let mut connector =
                         GitHubConnector::for_account(transport, RateBudget::default_at(0), account);
                     let FetchOutcome::Complete { value: tip, .. } =
