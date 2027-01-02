@@ -2,8 +2,8 @@ use super::*;
 use std::process::{Command, Output};
 
 fn wrap(root: &Path, expected: u8, signature: &str, program: &str, args: &[&str]) -> Output {
-    Command::new("sh")
-        .current_dir(root)
+    let mut cmd = Command::new("sh");
+    cmd.current_dir(root)
         .args([
             "-c",
             WRAPPER,
@@ -16,9 +16,17 @@ fn wrap(root: &Path, expected: u8, signature: &str, program: &str, args: &[&str]
         ])
         .args(args)
         .env("TMPDIR", root)
-        .env("ACCESS_TOKEN", "ambient-value-must-be-replaced")
-        .output()
-        .unwrap()
+        .env("ACCESS_TOKEN", "ambient-value-must-be-replaced");
+    if cfg!(windows) {
+        // Prevent MSYS2/Cygwin sh.exe from brace-globbing unquoted Windows
+        // argv items (such as `{tree}/src/main.rs` or `--tool={tool}`) or
+        // rewriting POSIX-looking arguments when spawning Windows executables.
+        cmd.env("MSYS", "noglob")
+            .env("CYGWIN", "noglob")
+            .env("MSYS_NO_PATHCONV", "1")
+            .env("MSYS2_ARG_CONV_EXCL", "*");
+    }
+    cmd.output().unwrap()
 }
 
 #[test]
