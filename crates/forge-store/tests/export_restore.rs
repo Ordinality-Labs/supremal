@@ -733,3 +733,97 @@ fn export_redacts_tokens_in_free_text_and_json_columns() {
     let _ = fs::remove_dir_all(&bundle);
     let _ = fs::remove_dir_all(&dst);
 }
+
+#[test]
+fn streaming_verification_rejects_size_and_sha256_mismatches_naming_exact_part() {
+    let src = temp_dir("stream-mismatch-src");
+    let bundle = temp_dir("stream-mismatch-bundle");
+    let dst = temp_dir("stream-mismatch-dst");
+
+    let _ = seed_reference_workload(&src);
+    let file_store = FilesystemFileStore::open(src.join("files")).unwrap();
+    // Larger than two 64 KiB streaming chunks so multi-chunk hashing is exercised.
+    let large_payload: Vec<u8> = (0..150_001).map(|i| (i % 251) as u8).collect();
+    let large_digest = file_store.put_once(&large_payload).unwrap();
+
+    let source = ExportSource::from_data_root(&src);
+    export_bundle(
+        &source,
+        &bundle,
+        ExportOptions {
+            exported_at_ms: 1_700_000_030_000,
+        },
+    )
+    .unwrap();
+
+    let part_rel = format!("files/{}", large_digest.as_str());
+    let part_abs = bundle.join(&part_rel);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(bundle.join("files"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&part_abs).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    // 1. Size mismatch (truncated file) must name the exact part path.
+    fs::write(&part_abs, &large_payload[..140_000]).unwrap();
+    let size_err = verify_bundle(&bundle).unwrap_err().to_string();
+    assert!(
+        size_err.contains(&part_rel) && size_err.contains("size mismatch"),
+        "expected size mismatch naming {part_rel}, got: {size_err}"
+    );
+
+    // 2. Same-size SHA-256 mismatch (flipped byte past 64 KiB boundary) must name the exact part path.
+    let mut flipped = large_payload.clone();
+    flipped[100_000] ^= 0xff;
+    fs::write(&part_abs, &flipped).unwrap();
+    let sha_err = verify_bundle(&bundle).unwrap_err().to_string();
+    assert!(
+        sha_err.contains(&part_rel) && sha_err.contains("SHA-256 mismatch"),
+        "expected SHA-256 mismatch naming {part_rel}, got: {sha_err}"
+    );
+
+    // 3. Restoring valid bytes succeeds and preserves private permissions on restored files.
+    fs::write(&part_abs, &large_payload).unwrap();
+    let report = restore_bundle(&bundle, &dst).unwrap();
+    assert!(report.inventory_matched);
+
+    let restored_files = FilesystemFileStore::open(dst.join("files")).unwrap();
+    assert_eq!(restored_files.get(&large_digest).unwrap(), large_payload);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(dst.join("files"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(dst.join("files").join(large_digest.as_str()))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle);
+    let _ = fs::remove_dir_all(&dst);
+}

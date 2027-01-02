@@ -1,5 +1,11 @@
 //! Incremental form of the existing SHA-256 implementation for file checksums.
 
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+pub(crate) const STREAM_BUFFER_BYTES: usize = 64 * 1024;
+
 pub(crate) struct Sha256 {
     state: [u32; 8],
     buffer: [u8; 64],
@@ -174,6 +180,45 @@ impl Sha256 {
         self.state[6] = self.state[6].wrapping_add(g);
         self.state[7] = self.state[7].wrapping_add(hh);
     }
+}
+
+pub(crate) fn stream_file_sha256(path: &Path) -> io::Result<(u64, String)> {
+    let mut file = File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0_u8; STREAM_BUFFER_BYTES];
+    let mut total = 0_u64;
+    loop {
+        let read = match file.read(&mut buffer) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+        total += read as u64;
+    }
+    Ok((total, hash.finish()))
+}
+
+pub(crate) fn stream_copy_sha256(src: &mut File, dst: &mut File) -> io::Result<(u64, String)> {
+    let mut hash = Sha256::new();
+    let mut buffer = [0_u8; STREAM_BUFFER_BYTES];
+    let mut total = 0_u64;
+    loop {
+        let read = match src.read(&mut buffer) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
+        if read == 0 {
+            break;
+        }
+        let chunk = &buffer[..read];
+        hash.update(chunk);
+        dst.write_all(chunk)?;
+        total += read as u64;
+    }
+    Ok((total, hash.finish()))
 }
 
 #[cfg(test)]

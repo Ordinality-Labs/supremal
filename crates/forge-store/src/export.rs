@@ -20,10 +20,9 @@ use serde_json::{Map, Value, json};
 
 use crate::migrations::{CURRENT_SCHEMA_VERSION, MIRROR_SCHEMA_VERSION, read_user_version};
 use crate::mirror::mirror_repository_name;
-use crate::roles::{FileDigest, FileStore};
-use crate::{
-    BareGitDataStore, FilesystemFileStore, SqliteStore, StorageConfig, StoreError, sha256_hex,
-};
+use crate::roles::FileDigest;
+use crate::sha256::stream_file_sha256;
+use crate::{BareGitDataStore, FilesystemFileStore, SqliteStore, StorageConfig, StoreError};
 
 /// Canonical format version for Supremal export bundles.
 pub const EXPORT_FORMAT_VERSION: &str = "supremal.export.v1";
@@ -1097,13 +1096,23 @@ pub fn export_bundle(
         digests.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         let file_store = FilesystemFileStore::open(files_dir)?;
         for digest in digests {
-            let bytes = file_store.get(&digest)?;
             let rel_path = format!("files/{}", digest.as_str());
-            write_synced(&output_dir.join(&rel_path), &bytes)?;
+            let dest = output_dir.join(&rel_path);
+            let copy_result = (|| -> Result<u64, StoreError> {
+                let mut dest_file = create_private_file(&dest)?;
+                file_store.stream_copy_checked(&digest, &mut dest_file)
+            })();
+            let size_bytes = match copy_result {
+                Ok(size) => size,
+                Err(err) => {
+                    let _ = fs::remove_file(&dest);
+                    return Err(err);
+                }
+            };
             parts.push(BundlePart {
                 path: rel_path,
                 kind: "file".into(),
-                size_bytes: bytes.len() as u64,
+                size_bytes,
                 sha256: digest.as_str().to_owned(),
             });
             file_count += 1;
@@ -1199,10 +1208,26 @@ pub fn export_bundle(
         reconnect,
     };
 
+    // Sync all parent directories so every exported part is durable before manifest.json appears.
+    let mut dirs_to_sync = BTreeSet::new();
+    dirs_to_sync.insert(output_dir.join("records"));
+    dirs_to_sync.insert(output_dir.join("files"));
+    dirs_to_sync.insert(output_dir.join("git"));
+    for part in &manifest.parts {
+        if let Some(parent) = output_dir.join(&part.path).parent() {
+            dirs_to_sync.insert(parent.to_path_buf());
+        }
+    }
+    for dir in dirs_to_sync {
+        sync_dir(&dir)?;
+    }
+    sync_dir(output_dir)?;
+
     // Write manifest.json last so an interrupted export never appears complete.
     let manifest_bytes = serde_json::to_vec_pretty(&manifest.to_json_value())
         .map_err(|err| StoreError::InvalidInput(format!("failed to serialize manifest: {err}")))?;
     write_synced(&output_dir.join("manifest.json"), &manifest_bytes)?;
+    sync_dir(output_dir)?;
 
     Ok(manifest)
 }
@@ -1232,19 +1257,17 @@ pub fn verify_bundle(bundle_dir: impl AsRef<Path>) -> Result<ExportManifest, Sto
         if !abs.try_exists()? {
             return Err(damaged(&part.path, "missing part"));
         }
-        let bytes = fs::read(&abs)
+        let (actual_size, actual_sha) = stream_file_sha256(&abs)
             .map_err(|err| damaged(&part.path, &format!("unreadable part: {err}")))?;
-        if bytes.len() as u64 != part.size_bytes {
+        if actual_size != part.size_bytes {
             return Err(damaged(
                 &part.path,
                 &format!(
-                    "size mismatch (expected {} bytes, found {} bytes)",
-                    part.size_bytes,
-                    bytes.len()
+                    "size mismatch (expected {} bytes, found {actual_size} bytes)",
+                    part.size_bytes
                 ),
             ));
         }
-        let actual_sha = sha256_hex(&bytes);
         if actual_sha != part.sha256 {
             return Err(damaged(
                 &part.path,
@@ -1291,6 +1314,8 @@ pub fn verify_bundle(bundle_dir: impl AsRef<Path>) -> Result<ExportManifest, Sto
             }
             "config" => {
                 if part.path == "config/storage.json" {
+                    let bytes = fs::read(&abs)
+                        .map_err(|err| damaged(&part.path, &format!("unreadable part: {err}")))?;
                     let text = std::str::from_utf8(&bytes)
                         .map_err(|_| damaged(&part.path, "config is not valid UTF-8"))?;
                     StorageConfig::from_json_str(text)
@@ -1512,15 +1537,18 @@ pub fn restore_bundle(
         .filter(|part| part.kind == "file")
         .collect();
     if !file_parts.is_empty() {
-        let file_store = FilesystemFileStore::open(target_dir.join("files"))?;
+        let files_dir = target_dir.join("files");
+        create_private_dir_all(&files_dir)?;
+        let file_store = FilesystemFileStore::open(&files_dir)?;
+        let mut restore_entries = Vec::with_capacity(file_parts.len());
         for part in file_parts {
-            let bytes = fs::read(bundle_dir.join(&part.path))?;
-            let digest = file_store.put_once(&bytes)?;
-            if digest.as_str() != part.sha256 {
-                return Err(damaged(&part.path, "restored file digest mismatch"));
-            }
-            restored_files += 1;
+            let expected_digest: FileDigest = part
+                .sha256
+                .parse()
+                .map_err(|_| damaged(&part.path, "invalid file part SHA-256 digest"))?;
+            restore_entries.push((bundle_dir.join(&part.path), expected_digest));
         }
+        restored_files = file_store.restore_from_paths(restore_entries)?;
     }
 
     // 4. Restore bare Git repositories from Git bundles.
@@ -2054,13 +2082,25 @@ fn find_table_spec(name: &str) -> Option<&'static TableSpec> {
 }
 
 fn part_for_file(root: &Path, rel_path: &str, kind: &str) -> Result<BundlePart, StoreError> {
-    let bytes = fs::read(root.join(rel_path))?;
+    let (size_bytes, sha256) = stream_file_sha256(&root.join(rel_path))?;
     Ok(BundlePart {
         path: rel_path.to_owned(),
         kind: kind.to_owned(),
-        size_bytes: bytes.len() as u64,
-        sha256: sha256_hex(&bytes),
+        size_bytes,
+        sha256,
     })
+}
+
+fn sync_dir(path: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        File::open(path)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
