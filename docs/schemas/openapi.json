@@ -26,6 +26,103 @@
       "get": { "operationId": "showHostedRepository", "description": "Resolves redirects. Private and missing repositories return the same 404.", "parameters": [{ "$ref": "#/components/parameters/RepoOwner" }, { "$ref": "#/components/parameters/RepoName" }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } },
       "delete": { "operationId": "deleteHostedRepository", "description": "Soft-deletes a repository with a 30-day recovery window.", "parameters": [{ "$ref": "#/components/parameters/RepoOwner" }, { "$ref": "#/components/parameters/RepoName" }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
     },
+    "/v1/repos/{owner}/{name}/refs": {
+      "get": {
+        "operationId": "listHostedRepositoryRefs",
+        "description": "Lists branches and tags with default-branch resolution and pinned commit OIDs. Private, missing, and deleted repositories return 404.",
+        "parameters": [
+          { "$ref": "#/components/parameters/RepoOwner" },
+          { "$ref": "#/components/parameters/RepoName" },
+          { "in": "query", "name": "rev", "schema": { "type": "string" } },
+          { "in": "query", "name": "limit", "schema": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 } },
+          { "in": "query", "name": "max_bytes", "schema": { "type": "integer", "minimum": 1, "maximum": 16777216, "default": 1048576 } }
+        ],
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/v1/repos/{owner}/{name}/tree": {
+      "get": {
+        "operationId": "browseHostedRepositoryTree",
+        "description": "Lists directory entries at a pinned commit without creating a checkout.",
+        "parameters": [
+          { "$ref": "#/components/parameters/RepoOwner" },
+          { "$ref": "#/components/parameters/RepoName" },
+          { "in": "query", "name": "rev", "schema": { "type": "string", "default": "HEAD" } },
+          { "in": "query", "name": "path", "schema": { "type": "string" } },
+          { "in": "query", "name": "path_hex", "schema": { "type": "string" } },
+          { "in": "query", "name": "limit", "schema": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 } },
+          { "in": "query", "name": "max_bytes", "schema": { "type": "integer", "minimum": 1, "maximum": 16777216, "default": 1048576 } }
+        ],
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/v1/repos/{owner}/{name}/file": {
+      "get": {
+        "operationId": "browseHostedRepositoryFile",
+        "description": "Reads a single file or symlink target at a pinned commit with secret redaction and binary detection.",
+        "parameters": [
+          { "$ref": "#/components/parameters/RepoOwner" },
+          { "$ref": "#/components/parameters/RepoName" },
+          { "in": "query", "name": "rev", "schema": { "type": "string", "default": "HEAD" } },
+          { "in": "query", "name": "path", "schema": { "type": "string" } },
+          { "in": "query", "name": "path_hex", "schema": { "type": "string" } },
+          { "in": "query", "name": "max_bytes", "schema": { "type": "integer", "minimum": 1, "maximum": 16777216, "default": 1048576 } }
+        ],
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/v1/repos/{owner}/{name}/history": {
+      "get": {
+        "operationId": "browseHostedRepositoryHistory",
+        "description": "Returns bounded commit history for a repository or path at a pinned commit.",
+        "parameters": [
+          { "$ref": "#/components/parameters/RepoOwner" },
+          { "$ref": "#/components/parameters/RepoName" },
+          { "in": "query", "name": "rev", "schema": { "type": "string", "default": "HEAD" } },
+          { "in": "query", "name": "path", "schema": { "type": "string" } },
+          { "in": "query", "name": "path_hex", "schema": { "type": "string" } },
+          { "in": "query", "name": "skip", "schema": { "type": "integer", "minimum": 0, "default": 0 } },
+          { "in": "query", "name": "limit", "schema": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 } },
+          { "in": "query", "name": "max_bytes", "schema": { "type": "integer", "minimum": 1, "maximum": 16777216, "default": 1048576 } }
+        ],
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/v1/repos/{owner}/{name}/blame": {
+      "get": {
+        "operationId": "browseHostedRepositoryBlame",
+        "description": "Returns bounded line-by-line blame for a file at a pinned commit.",
+        "parameters": [
+          { "$ref": "#/components/parameters/RepoOwner" },
+          { "$ref": "#/components/parameters/RepoName" },
+          { "in": "query", "name": "rev", "schema": { "type": "string", "default": "HEAD" } },
+          { "in": "query", "name": "path", "schema": { "type": "string" } },
+          { "in": "query", "name": "path_hex", "schema": { "type": "string" } },
+          { "in": "query", "name": "start_line", "schema": { "type": "integer", "minimum": 1, "default": 1 } },
+          { "in": "query", "name": "limit", "schema": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 } },
+          { "in": "query", "name": "max_bytes", "schema": { "type": "integer", "minimum": 1, "maximum": 16777216, "default": 1048576 } }
+        ],
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/v1/repos/{owner}/{name}/search": {
+      "get": {
+        "operationId": "searchHostedRepository",
+        "description": "Runs bounded fixed-string git grep against a pinned commit, skipping binary files.",
+        "parameters": [
+          { "$ref": "#/components/parameters/RepoOwner" },
+          { "$ref": "#/components/parameters/RepoName" },
+          { "in": "query", "name": "q", "required": true, "schema": { "type": "string", "minLength": 1 } },
+          { "in": "query", "name": "rev", "schema": { "type": "string", "default": "HEAD" } },
+          { "in": "query", "name": "path", "schema": { "type": "string" } },
+          { "in": "query", "name": "path_hex", "schema": { "type": "string" } },
+          { "in": "query", "name": "case_sensitive", "schema": { "type": "boolean", "default": true } },
+          { "in": "query", "name": "limit", "schema": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 } },
+          { "in": "query", "name": "max_bytes", "schema": { "type": "integer", "minimum": 1, "maximum": 16777216, "default": 1048576 } }
+        ],
+        "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } }
+      }
+    },
     "/v1/repos/{owner}/{name}/rename": {
       "post": { "operationId": "renameHostedRepository", "description": "JSON: new_name (required). Leaves a redirect at the previous name.", "parameters": [{ "$ref": "#/components/parameters/RepoOwner" }, { "$ref": "#/components/parameters/RepoName" }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
     },

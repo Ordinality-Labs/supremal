@@ -7,7 +7,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { landing, trunk } = require("../fixtures/ui-view.json");
 const messages = require("./messages.js");
-const { escapeHtml, formatAge, plainText, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, safeText, start, t } = require("./app.js");
+const { escapeHtml, formatAge, plainText, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, renderRepoExplorer, repoBrowseUrl, repositoryRequest, safeText, start, t } = require("./app.js");
 
 const read = path => readFileSync(require.resolve(path), "utf8");
 const index = read("./index.html");
@@ -1108,3 +1108,151 @@ test("500 files and 10,000 lines mount bounded windows in under one second p95",
     assert.ok(p95 < 1000);
   }
 });
+
+test("Repository browse buttons, URLs, and explorer render refs, trees, files, history, blame, and search safely", () => {
+  const active = { id: "r1", owner: "local", name: "demo", state: "active", visibility: "public", description: "", size_bytes: 12 };
+  const archived = { ...active, id: "r2", name: "old", state: "archived" };
+  const deleted = { ...active, id: "r3", name: "gone", state: "deleted", purge_after_ms: now };
+  const activeHtml = renderRepositories({ actor: "other", items: [active, archived, deleted] });
+  assert.match(activeHtml, /id="repo-browse-r1"[^>]*data-repo-browse="open"/);
+  assert.match(activeHtml, /id="repo-browse-r2"[^>]*data-repo-browse="open"/);
+  assert.doesNotMatch(activeHtml, /id="repo-browse-r3"/);
+  assert.match(index, /id="repo-explorer"[^>]*hidden[^>]*data-label="repoExplorer"/);
+
+  assert.equal(repoBrowseUrl("local", "demo", "refs"), "/api/repos/local/demo/refs");
+  assert.equal(
+    repoBrowseUrl("a b", "c/d", "search", { rev: "main", q: "needle", path: "", case_sensitive: true }),
+    "/api/repos/a%20b/c%2Fd/search?rev=main&q=needle&case_sensitive=true",
+  );
+
+  const root = dom.createElement("section");
+  const events = [];
+  const handlers = {
+    onSelectRef: ref => events.push(["ref", ref.name]),
+    onClose: () => events.push(["close"]),
+    onOpenTree: (path, hex) => events.push(["tree", path, hex]),
+    onOpenFile: (path, hex, line) => events.push(["file", path, hex, line]),
+    onSwitchTab: tab => events.push(["tab", tab]),
+    onMoreHistory: skip => events.push(["moreHistory", skip]),
+    onMoreBlame: line => events.push(["moreBlame", line]),
+    onSearch: (q, prefix, cs) => events.push(["search", q, prefix, cs]),
+    onClearSearch: () => events.push(["clearSearch"]),
+  };
+
+  renderRepoExplorer(root, null, handlers);
+  assert.equal(root.hidden, true);
+
+  renderRepoExplorer(root, { repo: active, emptyRepo: true, refs: [] }, handlers);
+  assert.equal(root.hidden, false);
+  assert.match(root.textContent, /has no commits yet/i);
+
+  const refs = [
+    { name: "main", kind: "branch", commit: "1111111111111111", is_default: true },
+    { name: "v1.0", kind: "tag", commit: "2222222222222222", is_default: false },
+  ];
+  renderRepoExplorer(root, {
+    repo: archived,
+    refs,
+    selectedRef: "main",
+    revision: "1111111111111111",
+    tab: "tree",
+    pathDisplay: "src/app",
+    truncated: true,
+    tree: {
+      entries: [
+        { path: "src/app/mod", path_hex: "737263", kind: "tree", mode: "040000", derived: false },
+        { path: "src/app/gen.lock", path_hex: "67656e", kind: "blob", mode: "100644", size_bytes: 99, derived: true },
+        { path: "src/app/link", path_hex: "6c696e", kind: "blob", mode: "120000", size_bytes: 5, derived: false },
+      ],
+    },
+  }, handlers);
+  assert.match(root.textContent, /Archived/);
+  assert.match(root.textContent, /111111111111/);
+  assert.match(root.textContent, /Results were truncated to the configured limit\./);
+  assert.match(root.textContent, /Derived/);
+  assert.match(root.textContent, /link5/);
+  const select = root.querySelector("select");
+  select.selectedIndex = 1;
+  select.onchange();
+  assert.deepEqual(events.at(-1), ["ref", "v1.0"]);
+  const entryButtons = withClass(root, "explorer-entry-btn");
+  entryButtons[0].onclick();
+  assert.deepEqual(events.at(-1), ["tree", "src/app/mod", "737263"]);
+  entryButtons[1].onclick();
+  assert.deepEqual(events.at(-1), ["file", "src/app/gen.lock", "67656e", null]);
+
+  // File view with untrusted content, symlink notice, derived badge, and highlighted line
+  renderRepoExplorer(root, {
+    repo: active,
+    refs,
+    selectedRef: "main",
+    revision: "1111111111111111",
+    tab: "file",
+    isFile: true,
+    pathDisplay: "src/lib.rs",
+    highlightLine: 2,
+    file: {
+      entry: { path: "src/lib.rs", derived: true, size_bytes: 30 },
+      symlink: true,
+      binary: false,
+      content: "line1\n<script>\u202Eline2\n",
+    },
+  }, handlers);
+  assert.match(root.textContent, /Symbolic link target \(not followed\)\./);
+  assert.equal(withClass(root, "explorer-line-highlight").length, 1);
+  assert.match(withClass(root, "explorer-line-highlight")[0].textContent, /<script>.*U\+202E.*line2/);
+
+  // Binary file view
+  renderRepoExplorer(root, {
+    repo: active,
+    refs,
+    tab: "file",
+    isFile: true,
+    pathDisplay: "bin.dat",
+    file: { entry: { path: "bin.dat", size_bytes: 512 }, binary: true },
+  }, handlers);
+  assert.match(root.textContent, /Binary file \(512 bytes\)/);
+
+  // History pagination
+  renderRepoExplorer(root, {
+    repo: active,
+    refs,
+    tab: "history",
+    history: {
+      commits: [{ commit: "abcdef0123456789", subject: "Initial", author: "Alice", timestamp_seconds: 1700000000 }],
+      next_skip: 1,
+    },
+  }, handlers);
+  withClass(root, "explorer-more")[0].onclick();
+  assert.deepEqual(events.at(-1), ["moreHistory", 1]);
+
+  // Blame pagination
+  renderRepoExplorer(root, {
+    repo: active,
+    refs,
+    tab: "blame",
+    isFile: true,
+    blame: {
+      lines: [{ line: 1, commit: "abcdef0123456789", author: "Alice", text: "fn main() {}" }],
+      next_line: 2,
+    },
+  }, handlers);
+  withClass(root, "explorer-more")[0].onclick();
+  assert.deepEqual(events.at(-1), ["moreBlame", 2]);
+
+  // Code search matches jump to file & line
+  renderRepoExplorer(root, {
+    repo: active,
+    refs,
+    tab: "search",
+    searchQuery: "needle",
+    search: {
+      query: "needle",
+      matches: [{ path: "src/lib.rs", path_hex: "737263", line: 4, text: "let x = needle;" }],
+    },
+  }, handlers);
+  assert.match(root.textContent, /1 matches for “needle”/);
+  withClass(root, "explorer-match-btn")[0].onclick();
+  assert.deepEqual(events.at(-1), ["file", "src/lib.rs", "737263", 4]);
+});
+

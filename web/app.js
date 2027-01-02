@@ -643,14 +643,276 @@ function renderRepositories(data) {
     const own = repo.owner.toLowerCase() === data.actor.toLowerCase();
     const deadline = deleted && Number.isFinite(repo.purge_after_ms)
       ? `<p>${escapeHtml(t("repoRecoverUntil", { date: LOCAL_TIME.format(repo.purge_after_ms) }))}</p>` : "";
+    const browseBtn = deleted ? "" : `<p><button type="button" id="repo-browse-${id}" class="repo-browse-btn" data-repo-browse="open" ${address} data-state="${escapeHtml(repo.state)}" aria-label="${escapeHtml(`${t("repoBrowse")} ${settings.repo}`)}">${t("repoBrowse")}</button></p>`;
     const actions = !own ? "" : deleted
       ? form("restore", "repoRestore", field("restore-name", "repoRestoreName", false))
       : form("rename", "repoRename", field("rename-name", "repoNewName", true)) +
         (repo.state === "archived" ? form("unarchive", "repoUnarchive") : form("archive", "repoArchive")) +
         form("delete", "repoDelete");
     return `<li><h2>${name}</h2><p>${escapeHtml(t("repoSettings", settings))}</p>
-      ${repo.description ? `<p>${safeText(repo.description)}</p>` : ""}${deadline}${actions}</li>`;
+      ${repo.description ? `<p>${safeText(repo.description)}</p>` : ""}${deadline}${browseBtn}${actions}</li>`;
   }).join("")}</ul>`;
+}
+
+function repoBrowseUrl(owner, name, endpoint, params = {}) {
+  const base = `/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/${endpoint}`;
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value != null && value !== "") query.set(key, String(value));
+  }
+  const qs = query.toString();
+  return qs ? `${base}?${qs}` : base;
+}
+
+function renderRepoExplorer(root, state, handlers) {
+  root.replaceChildren();
+  if (!state || !state.repo) {
+    root.hidden = true;
+    return;
+  }
+  root.hidden = false;
+  const header = node(root, "div", "explorer-header");
+  const titleWrap = node(header, "div", "explorer-title");
+  const heading = node(titleWrap, "h2", "");
+  isolated(`${state.repo.owner}/${state.repo.name}`)(heading);
+  if (state.repo.state === "archived") {
+    node(titleWrap, "span", "explorer-badge", t("repoStateArchived"));
+  }
+  if (state.revision) {
+    node(titleWrap, "code", "meta", t("repoPinnedRevision", { rev: state.revision.slice(0, 12) }));
+  }
+
+  const controls = node(header, "div", "explorer-controls");
+  if (state.refs && state.refs.length) {
+    const refLabel = node(controls, "label", "", `${t("repoRefLabel")} `);
+    const select = node(refLabel, "select", "");
+    select.setAttribute("aria-label", t("repoRefLabel"));
+    for (const ref of state.refs) {
+      const label = t("repoBranchTag", { kind: ref.kind, name: plainText(ref.name) }) + (ref.is_default ? t("repoDefaultSuffix") : "");
+      const option = node(select, "option", "", label);
+      option.value = ref.commit;
+      option.setAttribute("data-ref-name", ref.name);
+      if (state.selectedRef === ref.name || (!state.selectedRef && ref.is_default)) {
+        option.selected = true;
+      }
+    }
+    select.onchange = () => {
+      const chosen = state.refs[select.selectedIndex];
+      if (chosen) handlers.onSelectRef(chosen);
+    };
+  }
+  const closeBtn = node(controls, "button", "explorer-explorer-btn", t("repoCloseExplorer"));
+  closeBtn.type = "button";
+  closeBtn.onclick = () => handlers.onClose();
+
+  if (state.emptyRepo) {
+    node(root, "p", "muted", t("repoEmptyGit"));
+    return;
+  }
+
+  // Code search form
+  const searchForm = node(root, "form", "explorer-search");
+  const qLabel = node(searchForm, "label", "", `${t("repoSearchLabel")} `);
+  const qInput = node(qLabel, "input", "");
+  qInput.type = "search";
+  qInput.name = "q";
+  qInput.placeholder = t("repoSearchPlaceholder");
+  qInput.value = state.searchQuery ?? "";
+  const pLabel = node(searchForm, "label", "", `${t("repoSearchPathLabel")} `);
+  const pInput = node(pLabel, "input", "");
+  pInput.type = "text";
+  pInput.name = "path";
+  pInput.placeholder = t("repoSearchPathPlaceholder");
+  pInput.value = state.searchPrefix ?? "";
+  const csLabel = node(searchForm, "label", "");
+  const csInput = node(csLabel, "input", "");
+  csInput.type = "checkbox";
+  csInput.checked = Boolean(state.searchCaseSensitive);
+  node(csLabel, "span", "", ` ${t("repoSearchCaseSensitive")}`);
+  const searchBtn = node(searchForm, "button", "explorer-explorer-btn", t("repoSearchSubmit"));
+  searchBtn.type = "submit";
+  searchForm.onsubmit = event => {
+    event.preventDefault();
+    const q = qInput.value.trim();
+    if (!q) return;
+    handlers.onSearch(q, pInput.value.trim(), csInput.checked);
+  };
+  if (state.tab === "search") {
+    const clearBtn = node(searchForm, "button", "explorer-explorer-btn", t("repoSearchClear"));
+    clearBtn.type = "button";
+    clearBtn.onclick = () => handlers.onClearSearch();
+  }
+
+  // Breadcrumbs
+  const crumbs = node(root, "nav", "explorer-breadcrumbs");
+  crumbs.setAttribute("aria-label", t("repoBreadcrumbs"));
+  const rootCrumb = node(crumbs, "button", "explorer-crumb", t("repoRoot"));
+  rootCrumb.type = "button";
+  rootCrumb.onclick = () => handlers.onOpenTree("", "");
+  if (state.pathDisplay) {
+    const parts = state.pathDisplay.split("/").filter(Boolean);
+    parts.forEach((part, idx) => {
+      node(crumbs, "span", "meta", "/");
+      const prefix = parts.slice(0, idx + 1).join("/");
+      const isLast = idx === parts.length - 1;
+      if (isLast) {
+        isolated(part)(node(crumbs, "span", "meta"));
+      } else {
+        const btn = node(crumbs, "button", "explorer-crumb");
+        btn.type = "button";
+        isolated(part)(btn);
+        btn.onclick = () => handlers.onOpenTree(prefix, "");
+      }
+    });
+  }
+
+  // Mode tabs
+  const modeTabs = node(root, "div", "explorer-tabs");
+  const modes = state.isFile
+    ? [["file", "repoTabFile"], ["history", "repoTabHistory"], ["blame", "repoTabBlame"]]
+    : [["tree", "repoTabFiles"], ["history", "repoTabHistory"]];
+  if (state.tab === "search") modes.push(["search", "repoTabSearch"]);
+  for (const [id, msg] of modes) {
+    const btn = node(modeTabs, "button", "explorer-tab", t(msg));
+    btn.type = "button";
+    btn.setAttribute("aria-pressed", String(state.tab === id));
+    btn.onclick = () => handlers.onSwitchTab(id);
+  }
+
+  if (state.loading) {
+    node(root, "p", "muted", t("repoBrowseLoading"));
+    return;
+  }
+  if (state.error) {
+    isolated(state.error)(node(root, "p", "notice state-negative"));
+    return;
+  }
+  if (state.truncated) {
+    node(root, "p", "notice state-caution", t("repoTruncatedNotice"));
+  }
+
+  if (state.tab === "tree") {
+    const entries = list(state.tree?.entries);
+    if (!entries.length) {
+      node(root, "p", "muted", t("repoTreeEmpty"));
+      return;
+    }
+    const table = node(root, "table", "explorer-table");
+    const thead = node(table, "thead", "");
+    const headRow = node(thead, "tr", "");
+    node(headRow, "th", "", t("repoColName"));
+    node(headRow, "th", "", t("repoColKind"));
+    node(headRow, "th", "", t("repoColSize"));
+    const tbody = node(table, "tbody", "");
+    for (const entry of entries) {
+      const tr = node(tbody, "tr", "");
+      const nameTd = node(tr, "td", "");
+      const displayName = entry.path.includes("/") ? entry.path.slice(entry.path.lastIndexOf("/") + 1) : entry.path;
+      const btn = node(nameTd, "button", "explorer-entry-btn");
+      btn.type = "button";
+      isolated(entry.kind === "tree" ? `${displayName}/` : displayName)(btn);
+      if (entry.kind === "tree") {
+        btn.onclick = () => handlers.onOpenTree(entry.path, entry.path_hex);
+      } else if (entry.kind === "blob") {
+        btn.onclick = () => handlers.onOpenFile(entry.path, entry.path_hex, null);
+      } else {
+        btn.disabled = true;
+      }
+      if (entry.derived === true) {
+        node(nameTd, "span", "explorer-badge", t("repoDerivedBadge"));
+      }
+      const kindKey = entry.kind === "tree" ? "repoKindTree"
+        : entry.mode === "120000" ? "repoKindSymlink"
+        : entry.kind === "commit" ? "repoKindCommit" : "repoKindBlob";
+      node(tr, "td", "meta", t(kindKey));
+      node(tr, "td", "meta", entry.size_bytes != null ? String(entry.size_bytes) : "—");
+    }
+  } else if (state.tab === "file" && state.file) {
+    const file = state.file;
+    const meta = node(root, "p", "meta");
+    isolated(file.entry?.path ?? state.pathDisplay)(meta);
+    if (file.entry?.derived === true) {
+      node(meta, "span", "explorer-badge", t("repoDerivedBadge"));
+    }
+    if (file.symlink) {
+      node(root, "p", "notice state-neutral", t("repoSymlinkNotice"));
+    }
+    if (file.binary) {
+      node(root, "p", "muted", t("repoBinaryNotice", { bytes: file.entry?.size_bytes ?? file.bytes_returned ?? 0 }));
+      return;
+    }
+    const codeBox = node(root, "div", "explorer-code");
+    const lines = String(file.content ?? "").split("\n");
+    if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+    lines.forEach((lineText, idx) => {
+      const lineNo = idx + 1;
+      const cls = state.highlightLine === lineNo ? "explorer-code-line explorer-line-highlight" : "explorer-code-line";
+      const row = node(codeBox, "div", cls);
+      row.id = `explorer-line-${lineNo}`;
+      node(row, "span", "explorer-line-num", String(lineNo));
+      isolated(lineText)(node(row, "code", ""));
+    });
+  } else if (state.tab === "history") {
+    const commits = list(state.history?.commits);
+    if (!commits.length) {
+      node(root, "p", "muted", t("repoHistoryEmpty"));
+      return;
+    }
+    const ul = node(root, "ul", "explorer-history-list");
+    for (const commit of commits) {
+      const li = node(ul, "li", "");
+      const subj = node(li, "strong", "");
+      isolated(commit.subject)(subj);
+      const meta = node(li, "span", "meta");
+      node(meta, "code", "", commit.commit.slice(0, 12));
+      node(meta, "span", "", " · ");
+      isolated(commit.author)(meta);
+      if (Number.isFinite(commit.timestamp_seconds)) {
+        node(meta, "span", "", ` · ${LOCAL_TIME.format(commit.timestamp_seconds * 1000)}`);
+      }
+    }
+    if (state.history?.next_skip != null) {
+      const more = node(root, "button", "explorer-more", t("repoLoadMore"));
+      more.type = "button";
+      more.onclick = () => handlers.onMoreHistory(state.history.next_skip);
+    }
+  } else if (state.tab === "blame") {
+    const lines = list(state.blame?.lines);
+    if (!lines.length) {
+      node(root, "p", "muted", t("repoBlameEmpty"));
+      return;
+    }
+    const box = node(root, "div", "explorer-code");
+    for (const item of lines) {
+      const row = node(box, "div", "explorer-blame-line");
+      node(row, "span", "explorer-line-num", String(item.line));
+      node(row, "code", "meta", item.commit.slice(0, 8));
+      const author = node(row, "span", "meta");
+      isolated(item.author)(author);
+      isolated(item.text)(node(row, "code", ""));
+    }
+    if (state.blame?.next_line != null) {
+      const more = node(root, "button", "explorer-more", t("repoLoadMore"));
+      more.type = "button";
+      more.onclick = () => handlers.onMoreBlame(state.blame.next_line);
+    }
+  } else if (state.tab === "search") {
+    const matches = list(state.search?.matches);
+    node(root, "p", "meta", t("repoSearchCount", { count: matches.length, query: plainText(state.search?.query ?? state.searchQuery ?? "") }));
+    if (!matches.length) {
+      node(root, "p", "muted", t("repoSearchEmpty"));
+      return;
+    }
+    const ul = node(root, "ul", "explorer-matches");
+    for (const match of matches) {
+      const li = node(ul, "li", "");
+      const btn = node(li, "button", "explorer-match-btn");
+      btn.type = "button";
+      isolated(`${match.path}:${match.line}`)(btn);
+      btn.onclick = () => handlers.onOpenFile(match.path, match.path_hex, match.line);
+      isolated(match.text)(node(li, "code", "explorer-match-code"));
+    }
+  }
 }
 
 function repositoryRequest(action, fields, repo) {
@@ -793,6 +1055,175 @@ function start() {
 
   if (repoIndex >= 0) {
     const panel = panels[repoIndex];
+    const explorerEl = document.getElementById("repo-explorer");
+    let explorerState = null;
+
+    function paintExplorer() {
+      if (!explorerEl) return;
+      renderRepoExplorer(explorerEl, explorerState, explorerHandlers);
+    }
+
+    async function fetchBrowse(endpoint, params) {
+      const { owner, name } = explorerState.repo;
+      const response = await fetch(repoBrowseUrl(owner, name, endpoint, params), { cache: "no-store" });
+      const value = await response.json();
+      if (!response.ok) throw new Error(value.error?.message ?? t("repoBrowseError"));
+      return value.data;
+    }
+
+    function pathParams(pathDisplay, pathHex) {
+      return pathHex ? { path_hex: pathHex } : pathDisplay ? { path: pathDisplay } : {};
+    }
+
+    async function loadTree(pathDisplay, pathHex) {
+      explorerState = {
+        ...explorerState, tab: "tree", isFile: false, pathDisplay, pathHex,
+        highlightLine: null, loading: true, error: null, truncated: false,
+      };
+      paintExplorer();
+      try {
+        const data = await fetchBrowse("tree", { rev: explorerState.revision, ...pathParams(pathDisplay, pathHex) });
+        explorerState = { ...explorerState, tree: data, revision: data.revision, truncated: Boolean(data.truncated), loading: false };
+      } catch (err) {
+        explorerState = { ...explorerState, error: err.message, loading: false };
+      }
+      paintExplorer();
+    }
+
+    async function loadFile(pathDisplay, pathHex, highlightLine) {
+      explorerState = {
+        ...explorerState, tab: "file", isFile: true, pathDisplay, pathHex,
+        highlightLine, loading: true, error: null, truncated: false,
+      };
+      paintExplorer();
+      try {
+        const data = await fetchBrowse("file", { rev: explorerState.revision, ...pathParams(pathDisplay, pathHex) });
+        explorerState = { ...explorerState, file: data, revision: data.revision, truncated: Boolean(data.truncated), loading: false };
+      } catch (err) {
+        explorerState = { ...explorerState, error: err.message, loading: false };
+      }
+      paintExplorer();
+      if (highlightLine) document.getElementById(`explorer-line-${highlightLine}`)?.scrollIntoView?.({ block: "center" });
+    }
+
+    async function loadHistory(skip = 0) {
+      const append = skip > 0 && explorerState.history;
+      explorerState = { ...explorerState, tab: "history", loading: !append, error: null };
+      if (!append) paintExplorer();
+      try {
+        const data = await fetchBrowse("history", {
+          rev: explorerState.revision,
+          ...pathParams(explorerState.pathDisplay, explorerState.pathHex),
+          ...(skip > 0 ? { skip } : {}),
+        });
+        const commits = append ? [...explorerState.history.commits, ...data.commits] : data.commits;
+        explorerState = { ...explorerState, history: { ...data, commits }, truncated: Boolean(data.truncated), loading: false };
+      } catch (err) {
+        explorerState = { ...explorerState, error: err.message, loading: false };
+      }
+      paintExplorer();
+    }
+
+    async function loadBlame(startLine = 1) {
+      const append = startLine > 1 && explorerState.blame;
+      explorerState = { ...explorerState, tab: "blame", loading: !append, error: null };
+      if (!append) paintExplorer();
+      try {
+        const data = await fetchBrowse("blame", {
+          rev: explorerState.revision,
+          ...pathParams(explorerState.pathDisplay, explorerState.pathHex),
+          start_line: startLine,
+        });
+        const lines = append ? [...explorerState.blame.lines, ...data.lines] : data.lines;
+        explorerState = { ...explorerState, blame: { ...data, lines }, truncated: Boolean(data.truncated), loading: false };
+      } catch (err) {
+        explorerState = { ...explorerState, error: err.message, loading: false };
+      }
+      paintExplorer();
+    }
+
+    async function runSearch(query, prefix, caseSensitive) {
+      explorerState = {
+        ...explorerState, tab: "search", searchQuery: query, searchPrefix: prefix,
+        searchCaseSensitive: caseSensitive, loading: true, error: null, truncated: false,
+      };
+      paintExplorer();
+      try {
+        const data = await fetchBrowse("search", {
+          rev: explorerState.revision, q: query, case_sensitive: caseSensitive ? "true" : "false",
+          ...(prefix ? { path: prefix } : {}),
+        });
+        explorerState = { ...explorerState, search: data, truncated: Boolean(data.truncated), loading: false };
+      } catch (err) {
+        explorerState = { ...explorerState, error: err.message, loading: false };
+      }
+      paintExplorer();
+    }
+
+    async function openExplorer(repo) {
+      explorerState = {
+        repo, refs: [], selectedRef: null, revision: null, emptyRepo: false,
+        tab: "tree", isFile: false, pathDisplay: "", pathHex: "",
+        searchQuery: "", searchPrefix: "", searchCaseSensitive: false,
+        loading: true, error: null, truncated: false,
+      };
+      paintExplorer();
+      try {
+        const refsData = await fetchBrowse("refs", {});
+        const refs = Array.isArray(refsData.refs) ? refsData.refs : [];
+        const preferred = refs.find(r => r.is_default) ?? refs[0];
+        const revision = refsData.revision ?? preferred?.commit ?? null;
+        if (!revision) {
+          explorerState = { ...explorerState, refs, emptyRepo: true, loading: false };
+          paintExplorer();
+          return;
+        }
+        explorerState = {
+          ...explorerState, refs, selectedRef: preferred?.name ?? null,
+          revision, emptyRepo: false,
+        };
+        await loadTree("", "");
+      } catch (err) {
+        explorerState = { ...explorerState, error: err.message, loading: false };
+        paintExplorer();
+      }
+    }
+
+    const explorerHandlers = {
+      onClose() { explorerState = null; paintExplorer(); },
+      onSelectRef(ref) {
+        explorerState = { ...explorerState, selectedRef: ref.name, revision: ref.commit };
+        void loadTree("", "");
+      },
+      onOpenTree(pathDisplay, pathHex) { void loadTree(pathDisplay, pathHex); },
+      onOpenFile(pathDisplay, pathHex, line) { void loadFile(pathDisplay, pathHex, line); },
+      onSwitchTab(tab) {
+        if (tab === "tree") void loadTree(explorerState.pathDisplay, explorerState.pathHex);
+        else if (tab === "file") void loadFile(explorerState.pathDisplay, explorerState.pathHex, explorerState.highlightLine);
+        else if (tab === "history") void loadHistory(0);
+        else if (tab === "blame") void loadBlame(1);
+        else if (tab === "search") { explorerState = { ...explorerState, tab: "search" }; paintExplorer(); }
+      },
+      onMoreHistory(nextSkip) { void loadHistory(nextSkip); },
+      onMoreBlame(nextLine) { void loadBlame(nextLine); },
+      onSearch(q, prefix, cs) { void runSearch(q, prefix, cs); },
+      onClearSearch() {
+        if (explorerState.isFile) void loadFile(explorerState.pathDisplay, explorerState.pathHex, null);
+        else void loadTree(explorerState.pathDisplay, explorerState.pathHex);
+      },
+    };
+
+    panel.addEventListener("click", event => {
+      const target = event.target?.closest?.('[data-repo-browse="open"]');
+      if (!target) return;
+      void openExplorer({
+        owner: target.dataset.owner,
+        name: target.dataset.name,
+        id: target.dataset.id,
+        state: target.dataset.state,
+      });
+    });
+
     panel.addEventListener("submit", async event => {
       const form = event.target;
       const action = form.dataset.repoAction;
@@ -1020,5 +1451,5 @@ function start() {
   fromHash();
 }
 
-if (typeof module !== "undefined") module.exports = { t, escapeHtml, plainText, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, start };
+if (typeof module !== "undefined") module.exports = { t, escapeHtml, plainText, safeText, formatAge, renderStatus, renderLanding, renderTrunk, renderDiff, renderReviews, renderRepositories, repositoryRequest, repoBrowseUrl, renderRepoExplorer, start };
 else start();

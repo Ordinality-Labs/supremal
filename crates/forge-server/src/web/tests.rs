@@ -646,3 +646,95 @@ fn builds_and_serializes_200_rows_under_budget() {
         "200-row build and serialization p95: {p95:?}"
     );
 }
+
+#[test]
+fn web_server_serves_hosted_repository_browse_refs_and_search_routes() {
+    use std::process::Command;
+
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("supremal.db");
+    let mut store = forge_store::SqliteStore::open(&db).unwrap();
+    let now = crate::claims::now_ms();
+    store
+        .create_hosted_repo(
+            "local",
+            forge_store::hosted_repo::NewHostedRepo {
+                owner: "local",
+                name: "WebRepo",
+                visibility: forge_core::hosted_repo::RepoVisibility::Private,
+                description: "web browse test",
+            },
+            Default::default(),
+            now,
+        )
+        .unwrap();
+    let (_, git_dir) = store
+        .hosted_repo_git_dir("local", "local", "WebRepo")
+        .unwrap();
+    drop(store);
+
+    let work = tempfile::tempdir().unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(work.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?}", args);
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "Web Tester"]);
+    run_git(&["config", "user.email", "web@example.invalid"]);
+    std::fs::write(
+        work.path().join("README.md"),
+        "# Hello Web\nsearch_target\n",
+    )
+    .unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "web init"]);
+    run_git(&["push", git_dir.to_str().unwrap(), "main"]);
+    let head_set = Command::new("git")
+        .arg("-C")
+        .arg(&git_dir)
+        .args(["symbolic-ref", "HEAD", "refs/heads/main"])
+        .status()
+        .unwrap();
+    assert!(head_set.success());
+
+    let server = WebServer::bind_with_repositories(0, &Views::default(), &db).unwrap();
+    let auth = format!("Authorization: Bearer {}\r\n", server.session_token());
+
+    for path in [
+        "/api/repos/local/WebRepo/refs",
+        "/api/v1/repos/local/WebRepo/tree?rev=main",
+        "/api/repos/local/WebRepo/file?rev=main&path=README.md",
+        "/api/v1/repos/local/WebRepo/history?rev=main",
+        "/api/repos/local/WebRepo/blame?rev=main&path=README.md",
+        "/api/v1/repos/local/WebRepo/search?rev=main&q=search_target",
+    ] {
+        let resp = request(&server, path, &auth);
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{path}: {resp}");
+        let body = resp.split_once("\r\n\r\n").unwrap().1;
+        let json: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(json["data"]["trust"], "untrusted_repository_data");
+    }
+
+    // 405 for non-GET
+    let post = web_request(&server, "POST", "/api/repos/local/WebRepo/refs", &auth, "");
+    assert!(
+        post.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+        "{post}"
+    );
+
+    // 404 for deleted repo
+    forge_store::SqliteStore::open(&db)
+        .unwrap()
+        .delete_hosted_repo("local", "local", "WebRepo", now + 10)
+        .unwrap();
+    let deleted = request(&server, "/api/repos/local/WebRepo/refs", &auth);
+    assert!(
+        deleted.starts_with("HTTP/1.1 404 Not Found\r\n"),
+        "{deleted}"
+    );
+}

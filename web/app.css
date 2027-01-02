@@ -45,6 +45,34 @@ main { padding-block: var(--space-5) var(--space-7); }
 #repositories-panel form { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-block: var(--space-2); }
 #repositories-panel input { max-width: 100%; font: inherit; }
 .repo-result:not(:empty) { margin-block: var(--space-3); }
+.repo-browse-btn { border: 1px solid currentColor; border-radius: var(--corner); color: var(--accent); background: var(--surface); padding: var(--space-1) var(--space-3); min-height: 2.75rem; cursor: pointer; margin-block-start: var(--space-2); }
+.repo-explorer { display: grid; gap: var(--space-3); margin-block-end: var(--space-4); }
+.explorer-header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); justify-content: space-between; }
+.explorer-title { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
+.explorer-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.explorer-controls select { font: inherit; min-height: 2.75rem; padding: var(--space-1) var(--space-3); border: 1px solid var(--border); border-radius: var(--corner); color: var(--text); background: var(--surface); max-inline-size: 100%; }
+.explorer-explorer-btn, .explorer-tab, .explorer-crumb, .explorer-entry-btn, .explorer-match-btn, .explorer-more { border: 1px solid currentColor; border-radius: var(--corner); color: var(--accent); background: var(--surface); padding: var(--space-1) var(--space-3); min-height: 2.25rem; cursor: pointer; text-align: start; }
+.explorer-tab[aria-pressed="true"] { background: var(--inset); font-weight: 700; }
+.explorer-search { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2); background: var(--inset); border-radius: var(--corner); }
+.explorer-search input[type="text"], .explorer-search input[type="search"] { min-height: 2.25rem; padding: var(--space-1) var(--space-2); border: 1px solid var(--border); border-radius: var(--corner); color: var(--text); background: var(--surface); }
+.explorer-breadcrumbs { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
+.explorer-crumb { border: 0; background: transparent; padding: var(--space-1) var(--space-2); text-decoration: underline; }
+.explorer-tabs { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.explorer-table { width: 100%; border-collapse: collapse; }
+.explorer-table th, .explorer-table td { text-align: start; padding: var(--space-2); border-bottom: 1px solid var(--border); vertical-align: top; }
+.explorer-entry-btn { border: 0; background: transparent; padding: 0; min-height: auto; text-decoration: underline; font-family: var(--font-mono); }
+.explorer-badge { display: inline-block; padding: 0 .45em; border: 1px solid currentColor; border-radius: var(--corner); font-size: var(--text-small); color: var(--accent); margin-inline-start: var(--space-2); }
+.explorer-code { border: 1px solid var(--border); border-radius: var(--corner); overflow: auto; max-block-size: 32rem; background: var(--inset); font-family: var(--font-mono); font-size: var(--text-small); }
+.explorer-code-line { display: grid; grid-template-columns: minmax(3.5ch, auto) minmax(0, 1fr); gap: var(--space-2); padding: 2px var(--space-2); }
+.explorer-code-line code { white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.explorer-line-num { color: var(--muted); text-align: end; user-select: none; }
+.explorer-line-highlight { background: var(--surface); border-inline-start: 3px solid var(--accent); }
+.explorer-blame-line { display: grid; grid-template-columns: minmax(3.5ch, auto) minmax(7ch, auto) minmax(8rem, 12rem) minmax(0, 1fr); gap: var(--space-2); padding: 2px var(--space-2); border-bottom: 1px solid var(--border); font-family: var(--font-mono); font-size: var(--text-small); }
+.explorer-blame-line code { white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: plaintext; }
+.explorer-history-list, .explorer-matches { list-style: none; padding: 0; margin: 0; display: grid; gap: var(--space-2); }
+.explorer-history-list > li, .explorer-matches > li { padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--corner); background: var(--inset); display: grid; gap: var(--space-1); }
+.explorer-match-btn { border: 0; background: transparent; padding: 0; min-height: auto; text-decoration: underline; font-family: var(--font-mono); justify-self: start; }
+.explorer-match-code { font-family: var(--font-mono); font-size: var(--text-small); white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .card, .notice {
   padding: var(--space-4);

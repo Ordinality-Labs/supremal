@@ -60,6 +60,51 @@ pub struct HistoryEntry {
     pub subject: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefKind {
+    Branch,
+    Tag,
+}
+
+impl RefKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Branch => "branch",
+            Self::Tag => "tag",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefEntry {
+    pub name: String,
+    pub kind: RefKind,
+    pub commit: String,
+    pub is_default: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchOptions<'a> {
+    pub case_sensitive: bool,
+    pub path_prefix: Option<&'a [u8]>,
+}
+
+impl Default for SearchOptions<'_> {
+    fn default() -> Self {
+        Self {
+            case_sensitive: true,
+            path_prefix: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub path: Vec<u8>,
+    pub line: u64,
+    pub text: String,
+}
+
 #[derive(Debug)]
 pub struct BlameLine {
     pub commit: String,
@@ -79,15 +124,7 @@ pub struct RepositoryReader {
 
 impl RepositoryReader {
     pub fn open(repo: &Path, revision: &str, limits: BrowseLimits) -> Result<Self, GitError> {
-        if limits.max_bytes == 0
-            || limits.max_bytes > 16 * 1024 * 1024
-            || limits.max_items == 0
-            || limits.max_items > 1000
-            || limits.timeout.is_zero()
-            || limits.timeout > Duration::from_secs(30)
-        {
-            return Err(invalid("invalid repository browsing limits"));
-        }
+        validate_limits(limits)?;
         validate_safe_rev("revision", revision)?;
         let mut reader = Self {
             repo: std::fs::canonicalize(repo)?,
@@ -105,20 +142,176 @@ impl RepositoryReader {
             return Err(invalid("Git did not return a complete commit ID"));
         }
         reader.revision = oid.to_owned();
-        let (prefix, cut) = reader.run(&strings(&["rev-parse", "--show-prefix"]), 64 * 1024)?;
+        reader.normalize_repo_root()?;
+        Ok(reader)
+    }
+
+    /// List branches and tags in a repository, succeeding even if HEAD is unborn (empty repo).
+    pub fn list_refs(repo: &Path, limits: BrowseLimits) -> Result<BrowsePage<RefEntry>, GitError> {
+        validate_limits(limits)?;
+        let mut reader = Self {
+            repo: std::fs::canonicalize(repo)?,
+            revision: String::new(),
+            limits,
+            started: Instant::now(),
+        };
+        reader.normalize_repo_root()?;
+        let (bytes, cut, status) = reader.run_status(
+            &strings(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                "HEAD^{commit}",
+            ]),
+            128,
+        )?;
+        if status == Some(0) && !cut {
+            let oid = std::str::from_utf8(&bytes).unwrap_or_default().trim();
+            if is_oid(oid) {
+                reader.revision = oid.to_owned();
+            }
+        }
+        reader.refs()
+    }
+
+    fn normalize_repo_root(&mut self) -> Result<(), GitError> {
+        let (prefix, cut) = self.run(&strings(&["rev-parse", "--show-prefix"]), 64 * 1024)?;
         if cut {
             return Err(invalid("repository prefix exceeds the size limit"));
         }
         for _ in prefix.iter().filter(|byte| **byte == b'/') {
-            if !reader.repo.pop() {
+            if !self.repo.pop() {
                 return Err(invalid("invalid repository prefix"));
             }
         }
-        Ok(reader)
+        Ok(())
     }
 
     pub fn revision(&self) -> &str {
         &self.revision
+    }
+
+    /// List branches (`refs/heads/`) and tags (`refs/tags/`) with HEAD default-branch resolution.
+    pub fn refs(&self) -> Result<BrowsePage<RefEntry>, GitError> {
+        let default_ref =
+            match self.run_status(&strings(&["symbolic-ref", "--quiet", "HEAD"]), 4096)? {
+                (bytes, false, Some(0)) => {
+                    let target = std::str::from_utf8(&bytes).unwrap_or_default().trim();
+                    (!target.is_empty()).then(|| target.to_owned())
+                }
+                _ => None,
+            };
+        let (bytes, cut) = self.run(
+            &strings(&[
+                "for-each-ref",
+                "--sort=refname",
+                "--format=%(refname)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)",
+                "refs/heads",
+                "refs/tags",
+            ]),
+            self.limits.max_bytes,
+        )?;
+        let mut entries = Vec::new();
+        let mut lines = bytes.split(|b| *b == b'\n').peekable();
+        while let Some(line) = lines.next() {
+            if line.is_empty() {
+                continue;
+            }
+            if cut && lines.peek().is_none() {
+                break;
+            }
+            let fields: Vec<_> = line.split(|b| *b == 0).collect();
+            if fields.len() != 5 {
+                return Err(invalid("incomplete Git ref record"));
+            }
+            let full_name = text(fields[0]);
+            let obj_type = text(fields[1]);
+            let obj_oid = text(fields[2]);
+            let peeled_type = text(fields[3]);
+            let peeled_oid = text(fields[4]);
+            let (kind, name) = if let Some(branch) = full_name.strip_prefix("refs/heads/") {
+                (RefKind::Branch, branch.to_owned())
+            } else if let Some(tag) = full_name.strip_prefix("refs/tags/") {
+                (RefKind::Tag, tag.to_owned())
+            } else {
+                continue;
+            };
+            let commit = if obj_type == "commit" && is_oid(&obj_oid) {
+                obj_oid
+            } else if peeled_type == "commit" && is_oid(&peeled_oid) {
+                peeled_oid
+            } else {
+                continue;
+            };
+            let is_default =
+                kind == RefKind::Branch && default_ref.as_deref() == Some(full_name.as_str());
+            entries.push(RefEntry {
+                name,
+                kind,
+                commit,
+                is_default,
+            });
+        }
+        let truncated = cut || entries.len() > self.limits.max_items;
+        entries.truncate(self.limits.max_items);
+        Ok(BrowsePage {
+            revision: self.revision.clone(),
+            items: entries,
+            truncated,
+        })
+    }
+
+    /// Run a bounded fixed-string search (`git grep`) against the pinned commit.
+    pub fn search(
+        &self,
+        query: &str,
+        options: SearchOptions<'_>,
+    ) -> Result<BrowsePage<SearchMatch>, GitError> {
+        if query.is_empty() || query.contains('\0') || query.len() > 4096 {
+            return Err(invalid(
+                "search query must be non-empty, at most 4096 bytes, and contain no NUL bytes",
+            ));
+        }
+        let mut args = strings(&["grep", "-n", "-z", "-I", "--fixed-strings", "--no-textconv"]);
+        if !options.case_sensitive {
+            args.push(OsString::from("--ignore-case"));
+        }
+        args.push(OsString::from("-e"));
+        args.push(OsString::from(query));
+        args.push(OsString::from(&self.revision));
+        args.push(OsString::from("--"));
+        if let Some(prefix) = options.path_prefix
+            && !prefix.is_empty()
+        {
+            validate_path(prefix)?;
+            args.push(os_path(prefix)?);
+        }
+        let (bytes, cut, status) = self.run_status(&args, self.limits.max_bytes)?;
+        match status {
+            Some(0) => {}
+            Some(1) if !cut => {
+                return Ok(BrowsePage {
+                    revision: self.revision.clone(),
+                    items: Vec::new(),
+                    truncated: false,
+                });
+            }
+            _ if cut => {}
+            _ => {
+                return Err(invalid(
+                    "Git could not search the requested revision or path",
+                ));
+            }
+        }
+        let mut matches = parse_grep(&bytes, &self.revision, cut, self.limits.max_items + 1)?;
+        let truncated = cut || matches.len() > self.limits.max_items;
+        matches.truncate(self.limits.max_items);
+        Ok(BrowsePage {
+            revision: self.revision.clone(),
+            items: matches,
+            truncated,
+        })
     }
 
     /// Read only declarative rules at this pinned commit; never run a generator.
@@ -419,6 +612,18 @@ impl RepositoryReader {
     }
 
     fn run(&self, args: &[OsString], cap: usize) -> Result<(Vec<u8>, bool), GitError> {
+        let (bytes, truncated, status) = self.run_status(args, cap)?;
+        if status != Some(0) && !truncated {
+            return Err(invalid("Git could not read the requested revision or path"));
+        }
+        Ok((bytes, truncated))
+    }
+
+    fn run_status(
+        &self,
+        args: &[OsString],
+        cap: usize,
+    ) -> Result<(Vec<u8>, bool, Option<i32>), GitError> {
         let remaining = || self.limits.timeout.saturating_sub(self.started.elapsed());
         if remaining().is_zero() {
             return Err(timeout().into());
@@ -444,16 +649,43 @@ impl RepositoryReader {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        capture(command, cap, self.started, self.limits.timeout)
+        capture_status(command, cap, self.started, self.limits.timeout)
     }
 }
 
+fn validate_limits(limits: BrowseLimits) -> Result<(), GitError> {
+    if limits.max_bytes == 0
+        || limits.max_bytes > 16 * 1024 * 1024
+        || limits.max_items == 0
+        || limits.max_items > 1000
+        || limits.timeout.is_zero()
+        || limits.timeout > Duration::from_secs(30)
+    {
+        return Err(invalid("invalid repository browsing limits"));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
 fn capture(
-    mut command: std::process::Command,
+    command: std::process::Command,
     cap: usize,
     started: Instant,
     budget: Duration,
 ) -> Result<(Vec<u8>, bool), GitError> {
+    let (bytes, truncated, status) = capture_status(command, cap, started, budget)?;
+    if status != Some(0) && !truncated {
+        return Err(invalid("Git could not read the requested revision or path"));
+    }
+    Ok((bytes, truncated))
+}
+
+fn capture_status(
+    mut command: std::process::Command,
+    cap: usize,
+    started: Instant,
+    budget: Duration,
+) -> Result<(Vec<u8>, bool, Option<i32>), GitError> {
     let remaining = || budget.saturating_sub(started.elapsed());
     if remaining().is_zero() {
         return Err(timeout().into());
@@ -493,7 +725,7 @@ fn capture(
                 let _ = child.kill();
                 let _ = child.wait();
                 bytes.truncate(cap);
-                return Ok((bytes, true));
+                return Ok((bytes, true, None));
             }
             captured = Some(bytes);
         }
@@ -505,10 +737,7 @@ fn capture(
                 };
                 let truncated = bytes.len() > cap;
                 bytes.truncate(cap);
-                if !status.success() && !truncated {
-                    return Err(invalid("Git could not read the requested revision or path"));
-                }
-                return Ok((bytes, truncated));
+                return Ok((bytes, truncated, status.code()));
             }
             Ok(None) if !remaining().is_zero() => {
                 thread::park_timeout(remaining().min(Duration::from_millis(2)))
@@ -520,6 +749,60 @@ fn capture(
             }
         }
     }
+}
+
+fn parse_grep(
+    bytes: &[u8],
+    revision: &str,
+    truncated: bool,
+    limit: usize,
+) -> Result<Vec<SearchMatch>, GitError> {
+    let prefix = format!("{revision}:");
+    let prefix = prefix.as_bytes();
+    let mut matches = Vec::new();
+    let mut rest = bytes;
+    while !rest.is_empty() && matches.len() < limit {
+        let Some(after_prefix) = rest.strip_prefix(prefix) else {
+            if truncated {
+                break;
+            }
+            return Err(invalid("invalid Git grep record"));
+        };
+        let Some(nul1) = after_prefix.iter().position(|b| *b == 0) else {
+            if truncated {
+                break;
+            }
+            return Err(invalid("invalid Git grep path"));
+        };
+        let path = after_prefix[..nul1].to_vec();
+        let after_path = &after_prefix[nul1 + 1..];
+        let Some(nul2) = after_path.iter().position(|b| *b == 0) else {
+            if truncated {
+                break;
+            }
+            return Err(invalid("invalid Git grep line number"));
+        };
+        let line_str = std::str::from_utf8(&after_path[..nul2])
+            .map_err(|_| invalid("invalid Git grep line number"))?;
+        let line: u64 = line_str
+            .parse()
+            .map_err(|_| invalid("invalid Git grep line number"))?;
+        let after_line = &after_path[nul2 + 1..];
+        let Some(nl) = after_line.iter().position(|b| *b == b'\n') else {
+            if truncated {
+                break;
+            }
+            return Err(invalid("incomplete Git grep match line"));
+        };
+        let content = &after_line[..nl];
+        matches.push(SearchMatch {
+            path,
+            line,
+            text: text(content),
+        });
+        rest = &after_line[nl + 1..];
+    }
+    Ok(matches)
 }
 
 fn parse_tree(bytes: &[u8], truncated: bool) -> Result<Vec<TreeEntry>, GitError> {

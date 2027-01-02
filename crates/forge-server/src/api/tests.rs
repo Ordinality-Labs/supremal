@@ -891,3 +891,189 @@ fn claims_endpoint_reads_readonly_and_writer_locked_databases() {
         }
     }
 }
+
+#[test]
+fn hosted_repository_browse_refs_and_search_routes() {
+    use forge_core::hosted_repo::{RepoLimits, RepoVisibility};
+    use forge_store::hosted_repo::NewHostedRepo;
+    use std::process::Command;
+
+    let db = Database::new();
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    let now = claims::now_ms();
+    store
+        .create_hosted_repo(
+            "local",
+            NewHostedRepo {
+                owner: "local",
+                name: "Demo",
+                visibility: RepoVisibility::Private,
+                description: "browseable",
+            },
+            RepoLimits::default(),
+            now,
+        )
+        .unwrap();
+    store
+        .create_hosted_repo(
+            "alice",
+            NewHostedRepo {
+                owner: "alice",
+                name: "Secret",
+                visibility: RepoVisibility::Private,
+                description: "private to alice",
+            },
+            RepoLimits::default(),
+            now,
+        )
+        .unwrap();
+    let (_, git_dir) = store.hosted_repo_git_dir("local", "local", "Demo").unwrap();
+    drop(store);
+
+    // Populate the bare hosted repo with commits, a branch, and a tag
+    let work = tempfile::tempdir().unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(work.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "Server Test"]);
+    run_git(&["config", "user.email", "server@example.invalid"]);
+    std::fs::create_dir(work.path().join("src")).unwrap();
+    let secret = concat!("ghp_", "serverBrowseFixture01234567890123");
+    std::fs::write(
+        work.path().join("src/main.rs"),
+        format!("fn main() {{\n    println!(\"hello needle\");\n    // {secret}\n}}\n"),
+    )
+    .unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "initial commit"]);
+    run_git(&["tag", "v1.0"]);
+    run_git(&["checkout", "-b", "feature"]);
+    std::fs::write(
+        work.path().join("src/feature.txt"),
+        "feature branch content\n",
+    )
+    .unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "add feature"]);
+    run_git(&["push", git_dir.to_str().unwrap(), "main", "feature", "v1.0"]);
+    let head_set = Command::new("git")
+        .arg("-C")
+        .arg(&git_dir)
+        .args(["symbolic-ref", "HEAD", "refs/heads/main"])
+        .status()
+        .unwrap();
+    assert!(head_set.success());
+
+    let server = db.bind();
+    let call = |method: &str, path: &str| {
+        let (status, _, body) = request(&server, &format!("{}\r\n", head(&server, method, path)));
+        (status, serde_json::from_str::<Value>(&body).unwrap())
+    };
+
+    // /refs
+    let (status, refs) = call("GET", "/api/v1/repos/local/Demo/refs");
+    assert_eq!(status, 200, "{refs}");
+    assert_eq!(refs["data"]["default_branch"], "main");
+    assert_eq!(refs["data"]["refs"].as_array().unwrap().len(), 3);
+    assert_eq!(refs["data"]["trust"], "untrusted_repository_data");
+    let main_oid = refs["data"]["revision"].as_str().unwrap().to_owned();
+
+    // /tree (root and subdirectory on feature branch)
+    let (status, tree) = call(
+        "GET",
+        &format!("/api/v1/repos/local/Demo/tree?rev={main_oid}&path=src"),
+    );
+    assert_eq!(status, 200, "{tree}");
+    assert_eq!(tree["data"]["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(tree["data"]["entries"][0]["path"], "src/main.rs");
+
+    // /file with secret redaction
+    let (status, file) = call(
+        "GET",
+        "/api/v1/repos/local/Demo/file?rev=main&path=src/main.rs",
+    );
+    assert_eq!(status, 200, "{file}");
+    let content = file["data"]["content"].as_str().unwrap();
+    assert!(content.contains("hello needle"));
+    assert!(!content.contains(secret));
+    assert!(content.contains("[REDACTED]"));
+
+    // /history
+    let (status, history) = call(
+        "GET",
+        "/api/v1/repos/local/Demo/history?rev=feature&limit=1",
+    );
+    assert_eq!(status, 200, "{history}");
+    assert_eq!(history["data"]["commits"][0]["subject"], "add feature");
+    assert_eq!(history["data"]["truncated"], true);
+    assert_eq!(history["data"]["next_skip"], 1);
+
+    // /blame
+    let (status, blame) = call(
+        "GET",
+        "/api/v1/repos/local/Demo/blame?rev=main&path=src/main.rs&start_line=1&limit=2",
+    );
+    assert_eq!(status, 200, "{blame}");
+    assert_eq!(blame["data"]["lines"].as_array().unwrap().len(), 2);
+    assert_eq!(blame["data"]["lines"][1]["line"], 2);
+    assert_eq!(blame["data"]["truncated"], true);
+    assert_eq!(blame["data"]["next_line"], 3);
+
+    // /search
+    let (status, found) = call(
+        "GET",
+        "/api/v1/repos/local/Demo/search?rev=main&q=NEEDLE&case_sensitive=false&path=src",
+    );
+    assert_eq!(status, 200, "{found}");
+    assert_eq!(found["data"]["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(found["data"]["matches"][0]["path"], "src/main.rs");
+    assert_eq!(found["data"]["matches"][0]["line"], 2);
+
+    // 405 for non-GET methods on read-only browse routes
+    for suffix in ["refs", "tree", "file", "history", "blame", "search"] {
+        let (status, _) = call("POST", &format!("/api/v1/repos/local/Demo/{suffix}"));
+        assert_eq!(status, 405, "{suffix}");
+    }
+
+    // 404 for unauthorized private repo
+    for suffix in [
+        "refs",
+        "tree",
+        "file?path=a",
+        "history",
+        "blame?path=a",
+        "search?q=a",
+    ] {
+        let (status, _) = call("GET", &format!("/api/v1/repos/alice/Secret/{suffix}"));
+        assert_eq!(status, 404, "{suffix}");
+    }
+
+    // 404 for deleted repo
+    SqliteStore::open(&db.0)
+        .unwrap()
+        .delete_hosted_repo("local", "local", "Demo", now + 10)
+        .unwrap();
+    for suffix in [
+        "refs",
+        "tree",
+        "file?path=src/main.rs",
+        "history",
+        "blame?path=src/main.rs",
+        "search?q=needle",
+    ] {
+        let (status, _) = call("GET", &format!("/api/v1/repos/local/Demo/{suffix}"));
+        assert_eq!(status, 404, "{suffix}");
+    }
+}

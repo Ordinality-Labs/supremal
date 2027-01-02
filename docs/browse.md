@@ -7,11 +7,13 @@ network protocols are disabled. Source text stays data; Markdown, HTML and
 notebooks are not executed or rendered by these commands.
 
 ```sh
+sup browse refs --repo . --json
 sup browse tree --repo . --rev main --json
 sup browse tree --repo . --rev main --path crates --json
 sup browse file --repo . --rev main --path README.md --json
 sup browse history --repo . --rev main --path README.md --limit 20 --json
 sup browse blame --repo . --rev main --path README.md --start-line 1 --limit 50 --json
+sup browse search --repo . --rev main --query "Supremal" --path crates --ignore-case --json
 ```
 
 The revision defaults to `HEAD` and is resolved once to a complete commit ID.

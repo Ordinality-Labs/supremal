@@ -158,6 +158,37 @@ impl SqliteStore {
             .ok_or(HostedRepoError::NotFound)
     }
 
+    /// Authorize `actor` for an active or archived hosted repository, verify
+    /// ownership of the hosted root, and return its canonical `<id>.git` path.
+    pub fn hosted_repo_git_dir(
+        &self,
+        actor: &str,
+        owner: &str,
+        name: &str,
+    ) -> Result<(RepoLookup, PathBuf)> {
+        let lookup = self.get_hosted_repo(actor, owner, name)?;
+        if !matches!(lookup.repo.state, RepoState::Active | RepoState::Archived) {
+            return Err(HostedRepoError::NotFound);
+        }
+        if !self.owns_hosted_root()? {
+            return Err(root_conflict().into());
+        }
+        let root = self.hosted_root();
+        let path = repo_path(&root, &lookup.repo.id)?;
+        let metadata = path.symlink_metadata().map_err(StoreError::from)?;
+        if !metadata.is_dir() {
+            return Err(
+                StoreError::InvalidInput("hosted repository must be a directory".into()).into(),
+            );
+        }
+        let canonical_root = fs::canonicalize(&root).map_err(StoreError::from)?;
+        let canonical = fs::canonicalize(&path).map_err(StoreError::from)?;
+        if !canonical.starts_with(&canonical_root) {
+            return Err(root_conflict().into());
+        }
+        Ok((lookup, canonical))
+    }
+
     pub fn get_hosted_repo_by_id(&self, actor: &str, id: &HostedRepoId) -> Result<HostedRepo> {
         if self.schema_version()? < crate::migrations::HOSTED_REPOS_SCHEMA_VERSION {
             return Err(HostedRepoError::NotFound);
@@ -1118,6 +1149,44 @@ mod tests {
                 .size_bytes,
             repo.size_bytes + 5
         );
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn hosted_repo_git_dir_authorizes_active_archived_and_rejects_deleted_or_unauthorized() {
+        let db = temp_db("hosted-git-dir");
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
+        let limits = RepoLimits::default();
+        let repo = create(&mut store, "Alpha", limits).unwrap();
+        let (lookup, dir) = store
+            .hosted_repo_git_dir("Alice", "Alice", "Alpha")
+            .unwrap();
+        assert_eq!(lookup.repo.id, repo.id);
+        assert!(dir.is_dir());
+        assert!(dir.join("HEAD").is_file());
+        // Unauthorized actor gets NotFound on private repo
+        assert!(matches!(
+            store.hosted_repo_git_dir("Bob", "Alice", "Alpha"),
+            Err(HostedRepoError::NotFound)
+        ));
+        // Archived repo remains readable
+        store
+            .archive_hosted_repo("Alice", "Alice", "Alpha", 20)
+            .unwrap();
+        let (archived, archived_dir) = store
+            .hosted_repo_git_dir("Alice", "Alice", "Alpha")
+            .unwrap();
+        assert_eq!(archived.repo.state, RepoState::Archived);
+        assert_eq!(archived_dir, dir);
+        // Deleted repo is rejected with NotFound
+        store
+            .delete_hosted_repo("Alice", "Alice", "Alpha", 30)
+            .unwrap();
+        assert!(matches!(
+            store.hosted_repo_git_dir("Alice", "Alice", "Alpha"),
+            Err(HostedRepoError::NotFound)
+        ));
         drop(store);
         cleanup(&db);
     }

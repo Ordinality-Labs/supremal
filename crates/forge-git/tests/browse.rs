@@ -361,3 +361,173 @@ fn blame_metadata_ignores_dirty_mailmaps_and_local_revision_exclusions() {
     assert_eq!(blame.items[1].commit, original);
     assert!(blame.items.iter().all(|line| line.author == "Reader Test"));
 }
+
+#[test]
+fn refs_lists_branches_and_tags_on_ordinary_bare_and_empty_repos() {
+    use forge_git::browse::RefKind;
+
+    // Empty repository (unborn HEAD)
+    let empty_dir =
+        std::env::temp_dir().join(format!("sup-browse-empty-refs-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&empty_dir);
+    fs::create_dir(&empty_dir).unwrap();
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&empty_dir)
+        .args(["init", "-b", "main"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let empty_refs = RepositoryReader::list_refs(&empty_dir, BrowseLimits::default()).unwrap();
+    assert!(empty_refs.items.is_empty());
+    assert!(empty_refs.revision.is_empty());
+    assert!(!empty_refs.truncated);
+    let _ = fs::remove_dir_all(&empty_dir);
+
+    // Ordinary repository with branches and lightweight + annotated tags
+    let repo = Repo::new();
+    let initial = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&["checkout", "-b", "feature/demo"]);
+    fs::write(repo.0.join("feature.txt"), "feature line\n").unwrap();
+    repo.git(&["add", "feature.txt"]);
+    repo.git(&["commit", "-m", "feature commit"]);
+    let feature = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&["tag", "v0.1"]);
+    repo.git(&["tag", "-a", "v0.2", "-m", "release 0.2"]);
+    repo.git(&["checkout", "main"]);
+
+    let reader = repo.reader("HEAD", BrowseLimits::default());
+    let refs = reader.refs().unwrap();
+    assert!(!refs.truncated);
+    assert_eq!(refs.revision, initial);
+    assert_eq!(refs.items.len(), 4);
+    assert!(refs.items.iter().any(|r| r.name == "main"
+        && r.kind == RefKind::Branch
+        && r.commit == initial
+        && r.is_default));
+    assert!(refs.items.iter().any(|r| r.name == "feature/demo"
+        && r.kind == RefKind::Branch
+        && r.commit == feature
+        && !r.is_default));
+    assert!(refs.items.iter().any(|r| r.name == "v0.1"
+        && r.kind == RefKind::Tag
+        && r.commit == feature
+        && !r.is_default));
+    assert!(refs.items.iter().any(|r| r.name == "v0.2"
+        && r.kind == RefKind::Tag
+        && r.commit == feature
+        && !r.is_default));
+
+    // Bare repository
+    let bare = repo.0.join("bare.git");
+    repo.git(&["clone", "--bare", ".", bare.to_str().unwrap()]);
+    let bare_refs = RepositoryReader::list_refs(&bare, BrowseLimits::default()).unwrap();
+    assert_eq!(bare_refs.items.len(), 4);
+    assert!(!bare_refs.truncated);
+
+    // Truncation by max_items
+    let limited = RepositoryReader::list_refs(
+        &bare,
+        BrowseLimits {
+            max_items: 2,
+            ..BrowseLimits::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(limited.items.len(), 2);
+    assert!(limited.truncated);
+}
+
+#[test]
+fn search_finds_matches_with_case_prefix_binary_skip_non_utf8_and_limits() {
+    use forge_git::browse::SearchOptions;
+
+    let repo = Repo::new();
+    fs::write(repo.0.join("notes.txt"), "Alpha needle\nalpha NEEDLE\n").unwrap();
+    fs::write(repo.0.join("binary.bin"), b"needle\0binary\xff").unwrap();
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "add search fixtures"]);
+
+    #[cfg(unix)]
+    repo.commit_byte_path(b"dir/odd-\xff\n\t.txt", b"first\nneedle in odd path\n");
+
+    let reader = repo.reader("HEAD", BrowseLimits::default());
+
+    // Case-sensitive search skips binary.bin
+    let exact = reader.search("needle", SearchOptions::default()).unwrap();
+    assert!(!exact.truncated);
+    assert!(exact.items.iter().all(|m| m.path != b"binary.bin"));
+    assert!(
+        exact
+            .items
+            .iter()
+            .any(|m| m.path == b"notes.txt" && m.line == 1 && m.text == "Alpha needle")
+    );
+    assert!(
+        !exact
+            .items
+            .iter()
+            .any(|m| m.path == b"notes.txt" && m.line == 2)
+    );
+
+    #[cfg(unix)]
+    assert!(exact.items.iter().any(|m| m.path == b"dir/odd-\xff\n\t.txt"
+        && m.line == 2
+        && m.text == "needle in odd path"));
+
+    // Case-insensitive search with path prefix
+    let insensitive = reader
+        .search(
+            "needle",
+            SearchOptions {
+                case_sensitive: false,
+                path_prefix: Some(b"notes.txt"),
+            },
+        )
+        .unwrap();
+    assert_eq!(insensitive.items.len(), 2);
+    assert!(!insensitive.truncated);
+
+    // No matches returns empty page without error
+    let empty = reader
+        .search("definitely_not_present_xyz", SearchOptions::default())
+        .unwrap();
+    assert!(empty.items.is_empty());
+    assert!(!empty.truncated);
+
+    // Fixed-string regex metacharacters do not match as regex
+    let literal = reader
+        .search("Al.*needle", SearchOptions::default())
+        .unwrap();
+    assert!(literal.items.is_empty());
+
+    // Truncation limit
+    let limited = repo
+        .reader(
+            "HEAD",
+            BrowseLimits {
+                max_items: 1,
+                ..BrowseLimits::default()
+            },
+        )
+        .search(
+            "needle",
+            SearchOptions {
+                case_sensitive: false,
+                path_prefix: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(limited.items.len(), 1);
+    assert!(limited.truncated);
+
+    // Bare repository search
+    let bare = repo.0.join("search-bare.git");
+    repo.git(&["clone", "--bare", ".", bare.to_str().unwrap()]);
+    let bare_reader = RepositoryReader::open(&bare, "HEAD", BrowseLimits::default()).unwrap();
+    let bare_matches = bare_reader
+        .search("Alpha needle", SearchOptions::default())
+        .unwrap();
+    assert_eq!(bare_matches.items.len(), 1);
+    assert_eq!(bare_matches.items[0].path, b"notes.txt");
+}

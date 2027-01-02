@@ -238,3 +238,68 @@ fn empty_committed_file_has_complete_empty_blame() {
     let missing = data(repo.run("blame", &["--path", "missing.txt", "--json"]), 1);
     assert!(missing["error"].is_string());
 }
+
+#[test]
+fn refs_and_search_subcommands_support_text_json_and_bounded_exit_codes() {
+    let repo = Repo::new();
+    repo.git(&["branch", "topic"]);
+    repo.git(&["tag", "v1.0"]);
+
+    // refs --json
+    let refs = data(repo.run("refs", &["--json"]), 0);
+    assert_eq!(refs["default_branch"], "main");
+    assert_eq!(refs["truncated"], false);
+    assert_eq!(refs["trust"], "untrusted_repository_data");
+    assert_eq!(refs["refs"].as_array().unwrap().len(), 3);
+
+    // refs text mode
+    let text_refs = repo.run("refs", &[]);
+    assert_eq!(text_refs.status.code(), Some(0));
+    let parsed: Value = serde_json::from_slice(&text_refs.stdout).unwrap();
+    assert_eq!(parsed["default_branch"], "main");
+
+    // refs truncation exit code 2
+    let limited_refs = data(repo.run("refs", &["--limit", "1", "--json"]), 2);
+    assert_eq!(limited_refs["truncated"], true);
+    assert_eq!(limited_refs["refs"].as_array().unwrap().len(), 1);
+
+    // search --json (case-sensitive and --ignore-case)
+    let found = data(repo.run("search", &["--query", "one", "--json"]), 0);
+    assert_eq!(found["truncated"], false);
+    assert_eq!(found["case_sensitive"], true);
+    assert_eq!(found["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(found["matches"][0]["path"], "file.txt");
+    assert_eq!(found["matches"][0]["line"], 1);
+    assert_eq!(found["matches"][0]["text"], "one");
+
+    let ci = data(
+        repo.run("search", &["--query", "ONE", "--ignore-case", "--json"]),
+        0,
+    );
+    assert_eq!(ci["case_sensitive"], false);
+    assert_eq!(ci["matches"].as_array().unwrap().len(), 1);
+
+    // search text mode
+    let text_search = repo.run("search", &["--query", "two", "--path", "file.txt"]);
+    assert_eq!(text_search.status.code(), Some(0));
+    let parsed_search: Value = serde_json::from_slice(&text_search.stdout).unwrap();
+    assert_eq!(parsed_search["matches"][0]["line"], 2);
+
+    // search truncation exit code 2
+    fs::write(repo.0.join("file.txt"), "match 1\nmatch 2\n").unwrap();
+    repo.git(&["add", "file.txt"]);
+    repo.git(&["commit", "-m", "two matches"]);
+    let limited_search = data(
+        repo.run("search", &["--query", "match", "--limit", "1", "--json"]),
+        2,
+    );
+    assert_eq!(limited_search["truncated"], true);
+    assert_eq!(limited_search["matches"].as_array().unwrap().len(), 1);
+
+    // bad arguments exit 64
+    assert_eq!(repo.run("search", &["--json"]).status.code(), Some(64));
+    assert_eq!(
+        repo.run("refs", &["--path", "file.txt"]).status.code(),
+        Some(64)
+    );
+}

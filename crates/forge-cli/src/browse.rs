@@ -2,20 +2,22 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use forge_git::browse::{BrowseLimits, RepositoryReader, TreeEntry};
+use forge_git::browse::{BrowseLimits, RepositoryReader, SearchOptions, TreeEntry};
 use serde_json::{Value, json};
 
 use crate::{
     EXIT_FAILED, EXIT_INCOMPLETE, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json, redact_secrets,
 };
 
-const USAGE: &str = "Usage: sup browse <tree|file|history|blame> --repo PATH [--rev REV] [--path PATH | --path-hex HEX] [--limit N] [--max-bytes N] [--start-line N | --skip N] [--json | --raw]";
+const USAGE: &str = "Usage: sup browse <refs|tree|file|history|blame|search> --repo PATH [--rev REV] [--path PATH | --path-hex HEX] [--query TEXT] [--ignore-case] [--limit N] [--max-bytes N] [--start-line N | --skip N] [--json | --raw]";
 
 struct Options<'a> {
     command: &'a str,
     repo: &'a Path,
-    revision: &'a str,
+    revision: Option<&'a str>,
     path: Option<Vec<u8>>,
+    query: Option<&'a str>,
+    case_sensitive: bool,
     limits: BrowseLimits,
     start: u64,
     skip: usize,
@@ -25,12 +27,24 @@ struct Options<'a> {
 
 fn options(args: &[String]) -> Option<Options<'_>> {
     let command = args.first()?.as_str();
-    if !matches!(command, "tree" | "file" | "history" | "blame") {
+    if !matches!(
+        command,
+        "refs" | "tree" | "file" | "history" | "blame" | "search"
+    ) {
         return None;
     }
-    let (mut repo, mut rev, mut path, mut hex, mut limit, mut max_bytes, mut start, mut skip) =
-        (None, None, None, None, None, None, None, None);
-    let (mut json, mut raw) = (false, false);
+    let (
+        mut repo,
+        mut rev,
+        mut path,
+        mut hex,
+        mut query,
+        mut limit,
+        mut max_bytes,
+        mut start,
+        mut skip,
+    ) = (None, None, None, None, None, None, None, None, None);
+    let (mut json, mut raw, mut ignore_case) = (false, false, false);
     let mut args = args[1..].iter().map(String::as_str);
     while let Some(flag) = args.next() {
         let slot = match flag {
@@ -40,6 +54,19 @@ fn options(args: &[String]) -> Option<Options<'_>> {
             }
             "--raw" if !raw && !json => {
                 raw = true;
+                continue;
+            }
+            "--ignore-case" | "-i" if !ignore_case => {
+                ignore_case = true;
+                continue;
+            }
+            "--query" => {
+                if query
+                    .replace(args.next().filter(|s| !s.is_empty())?)
+                    .is_some()
+                {
+                    return None;
+                }
                 continue;
             }
             "--repo" => &mut repo,
@@ -67,6 +94,8 @@ fn options(args: &[String]) -> Option<Options<'_>> {
         || start.is_some() && command != "blame"
         || skip.is_some() && command != "history"
         || limit.is_some() && command == "file"
+        || (path.is_some() || hex.is_some()) && command == "refs"
+        || (query.is_some() || ignore_case) && command != "search"
     {
         return None;
     }
@@ -77,6 +106,9 @@ fn options(args: &[String]) -> Option<Options<'_>> {
         _ => return None,
     };
     if matches!(command, "file" | "blame") && path.is_none() {
+        return None;
+    }
+    if command == "search" && query.is_none() {
         return None;
     }
     let limits = BrowseLimits {
@@ -101,8 +133,10 @@ fn options(args: &[String]) -> Option<Options<'_>> {
     Some(Options {
         command,
         repo: Path::new(repo?),
-        revision: rev.unwrap_or("HEAD"),
+        revision: rev,
         path,
+        query,
+        case_sensitive: !ignore_case,
         limits,
         start,
         skip,
@@ -155,7 +189,44 @@ pub fn run(args: &[String]) -> ExitCode {
 }
 
 fn read(options: &Options<'_>) -> Result<(Value, Vec<u8>, bool), forge_git::GitError> {
-    let reader = RepositoryReader::open(options.repo, options.revision, options.limits)?;
+    if options.command == "refs" {
+        let page = if let Some(rev) = options.revision {
+            RepositoryReader::open(options.repo, rev, options.limits)?.refs()?
+        } else {
+            RepositoryReader::list_refs(options.repo, options.limits)?
+        };
+        let default_branch = page
+            .items
+            .iter()
+            .find(|entry| entry.is_default)
+            .map(|entry| redact_secrets(&entry.name));
+        let refs: Vec<_> = page
+            .items
+            .iter()
+            .map(|entry| {
+                json!({
+                    "name": redact_secrets(&entry.name),
+                    "kind": entry.kind.as_str(),
+                    "commit": entry.commit,
+                    "is_default": entry.is_default,
+                })
+            })
+            .collect();
+        let revision = (!page.revision.is_empty()).then_some(page.revision);
+        let data = json!({
+            "refs": refs,
+            "default_branch": default_branch,
+            "revision": revision,
+            "truncated": page.truncated,
+            "trust": "untrusted_repository_data",
+        });
+        return Ok((data, Vec::new(), page.truncated));
+    }
+    let reader = RepositoryReader::open(
+        options.repo,
+        options.revision.unwrap_or("HEAD"),
+        options.limits,
+    )?;
     let path = options.path.as_deref();
     let mut raw = Vec::new();
     let (mut data, truncated) = match options.command {
@@ -201,6 +272,37 @@ fn read(options: &Options<'_>) -> Result<(Value, Vec<u8>, bool), forge_git::GitE
                 "author":redact_secrets(&line.author), "summary":redact_secrets(&line.summary), "text":redact_secrets(&line.text),
             })).collect();
             (json!({"lines":items,"next_line":next_line}), page.truncated)
+        }
+        "search" => {
+            let query = options.query.expect("required query");
+            let page = reader.search(
+                query,
+                SearchOptions {
+                    case_sensitive: options.case_sensitive,
+                    path_prefix: path,
+                },
+            )?;
+            let matches: Vec<_> = page
+                .items
+                .iter()
+                .map(|m| {
+                    json!({
+                        "path": redact_secrets(&String::from_utf8_lossy(&m.path)),
+                        "path_hex": hex(&m.path),
+                        "path_utf8": std::str::from_utf8(&m.path).is_ok(),
+                        "line": m.line,
+                        "text": redact_secrets(&m.text),
+                    })
+                })
+                .collect();
+            (
+                json!({
+                    "query": redact_secrets(query),
+                    "case_sensitive": options.case_sensitive,
+                    "matches": matches,
+                }),
+                page.truncated,
+            )
         }
         _ => unreachable!("validated command"),
     };
