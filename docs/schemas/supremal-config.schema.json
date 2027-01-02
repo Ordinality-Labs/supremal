@@ -1,0 +1,201 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://supremal.ordinality.dev/schemas/supremal-config.schema.json",
+  "title": "Supremal Repository Configuration (.supremal.json)",
+  "description": "Strict declarative repository configuration for Supremal derived files, fast trunk checks, and landing policy.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional JSON Schema reference for editor autocomplete and validation."
+    },
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Optional configuration format version. Must be 1 when specified."
+    },
+    "derived_files": {
+      "type": "array",
+      "description": "Rules for numeric derived files resolved during trial merges and refreshes.",
+      "items": {
+        "$ref": "#/$defs/derived_file"
+      }
+    },
+    "trunk_checks": {
+      "type": "array",
+      "description": "Fast checks executed from the pinned trusted trunk ({tool}) against candidate trees ({tree}).",
+      "items": {
+        "$ref": "#/$defs/trunk_check"
+      }
+    },
+    "policy": {
+      "$ref": "#/$defs/policy",
+      "description": "Declarative landing and batching policy settings."
+    }
+  },
+  "$defs": {
+    "safe_command": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Shell-free argv array. Starts with `{tool}/<path>` or a bare non-shell interpreter followed by `{tool}/<path>`."
+    },
+    "derived_file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "rule", "check"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Repository-relative path to the derived file (must not be `.supremal.json`)."
+        },
+        "rule": {
+          "enum": ["regenerate", "add_differences"],
+          "description": "Resolution strategy for the derived file."
+        },
+        "format": {
+          "enum": ["file_size_ratchet"],
+          "description": "Optional structured table format. Omit for a flat JSON object of unsigned integer caps."
+        },
+        "check": {
+          "$ref": "#/$defs/safe_command",
+          "description": "Trusted-trunk verification command run against `{tree}`."
+        },
+        "generate": {
+          "$ref": "#/$defs/safe_command",
+          "description": "Trusted-trunk generator command required for `regenerate` and forbidden for `add_differences`."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "rule": { "const": "regenerate" } },
+            "required": ["rule"]
+          },
+          "then": {
+            "required": ["generate"]
+          }
+        },
+        {
+          "if": {
+            "properties": { "rule": { "const": "add_differences" } },
+            "required": ["rule"]
+          },
+          "then": {
+            "not": { "required": ["generate"] }
+          }
+        }
+      ]
+    },
+    "trunk_check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "run"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Unique identifier for the trunk check."
+        },
+        "run": {
+          "$ref": "#/$defs/safe_command",
+          "description": "Shell-free command referencing a trusted-trunk executable or script under `{tool}/`."
+        },
+        "subject": {
+          "type": "string",
+          "pattern": "^\\{tree\\}(/.*)?$",
+          "description": "Candidate tree target passed as data (`{tree}` or `{tree}/<subpath>`)."
+        },
+        "class": {
+          "enum": ["local", "composable", "whole-tree", "external"],
+          "default": "whole-tree",
+          "description": "Dependency scope class. Defaults to `whole-tree`."
+        },
+        "checker_paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Repository-relative paths belonging to the checker itself. Edits to these paths require a sandbox."
+        },
+        "timeout_secs": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 30,
+          "description": "Hard wall-clock timeout in seconds for each check invocation."
+        },
+        "fast": {
+          "type": "boolean",
+          "default": true,
+          "description": "Whether this check runs during fast cumulative batch rehearsal."
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Declared repository-relative input paths for `local` or `composable` checks."
+        }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "trunk_branch": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the protected trunk branch (e.g. `main`)."
+        },
+        "required_checks": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Checks required before landing."
+        },
+        "priority_labels": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Ordered priority labels, highest priority first (e.g. `trunk-fix`)."
+        },
+        "batch_size_min": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Minimum batch size for landing queue batches."
+        },
+        "batch_size_max": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum batch size for landing queue batches (must be >= `batch_size_min`)."
+        },
+        "solo_paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Repository-relative paths or directory prefixes that must land solo (batch size 1)."
+        },
+        "merge_method": {
+          "enum": ["merge", "squash", "rebase"],
+          "description": "Declarative merge method for landing changes."
+        }
+      }
+    }
+  }
+}

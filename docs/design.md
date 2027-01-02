@@ -100,15 +100,24 @@ The trunk is **broken** if any verdict is a fail, **unknown** if any is not eval
 
 ### Running a check safely
 
-A repository's Supremal configuration names fast checks:
+A repository's `.supremal.json` configuration on trusted trunk names fast checks:
 
-```toml
-[[trunk_check]]
-name = "file-size-ratchet"
-run = ["python", "{tool}/scripts/check-file-size-ratchet.py", "--check-slack"]
-subject = "{tree}"
-class = "whole-tree"
-timeout = "30s"
+```json
+{
+  "$schema": "docs/schemas/supremal-config.schema.json",
+  "schema_version": 1,
+  "trunk_checks": [
+    {
+      "name": "file-size-ratchet",
+      "run": ["python", "{tool}/scripts/check-file-size-ratchet.py", "--check-slack"],
+      "subject": "{tree}",
+      "class": "whole-tree",
+      "checker_paths": ["scripts/check-file-size-ratchet.py"],
+      "timeout_secs": 30,
+      "fast": true
+    }
+  ]
+}
 ```
 
 `{tool}` is a checkout of the last trusted trunk commit. `{tree}` is the tree being judged and is treated as data. A change can therefore not rewrite the checker that judges it. If a check cannot separate the two, or a change edits the checker, it runs only in the sandbox of section 20 and says so. The ratchet has no option for judging another directory yet; adding one is part of the first Ordinality task.

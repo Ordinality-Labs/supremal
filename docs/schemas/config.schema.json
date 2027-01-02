@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sup config",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "command", "ok", "data"],
+  "properties": {
+    "schema": { "const": "ordinality.forge.v1" },
+    "command": { "const": "config" },
+    "ok": { "type": "boolean" },
+    "data": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "valid", "source", "errors"],
+          "properties": {
+            "action": { "const": "validate" },
+            "valid": { "type": "boolean" },
+            "source": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind", "path"],
+                  "properties": {
+                    "kind": { "const": "file" },
+                    "path": { "type": "string", "minLength": 1 }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind", "trunk", "path"],
+                  "properties": {
+                    "kind": { "const": "trunk" },
+                    "trunk": { "type": "string", "minLength": 1 },
+                    "path": { "type": "string", "minLength": 1 }
+                  }
+                }
+              ]
+            },
+            "summary": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["schema_version", "derived_files", "trunk_checks", "has_policy"],
+              "properties": {
+                "schema_version": { "type": ["integer", "null"], "minimum": 1 },
+                "derived_files": { "type": "integer", "minimum": 0 },
+                "trunk_checks": { "type": "integer", "minimum": 0 },
+                "has_policy": { "type": "boolean" }
+              }
+            },
+            "errors": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path", "message"],
+                "properties": {
+                  "path": { "type": "string" },
+                  "message": { "type": "string", "minLength": 1 }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["error"],
+          "properties": {
+            "error": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    }
+  }
+}
