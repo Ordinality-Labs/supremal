@@ -8,6 +8,15 @@ use serde_json::Value;
 
 struct Process(Child);
 
+impl Process {
+    #[cfg(unix)]
+    fn wait_after_signal(mut self, signal: libc::c_int) -> std::process::ExitStatus {
+        let pid = self.0.id() as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        self.0.wait().unwrap()
+    }
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -217,7 +226,7 @@ fn serve_writes_private_discovery_file_under_null_stdout_and_serves_events_once(
     let db = root.join("sup.db");
     let runtime_path = root.join("private").join("custom.runtime.json");
 
-    let mut child = Process(
+    let child = Process(
         Command::new(env!("CARGO_BIN_EXE_sup"))
             .args(["serve", "--bind", "127.0.0.1:0", "--db"])
             .arg(&db)
@@ -264,9 +273,7 @@ fn serve_writes_private_discovery_file_under_null_stdout_and_serves_events_once(
 
     #[cfg(unix)]
     {
-        let pid = child.0.id() as libc::pid_t;
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
-        let status = child.0.wait().unwrap();
+        let status = child.wait_after_signal(libc::SIGTERM);
         assert_eq!(status.code(), Some(0));
         assert!(!runtime_path.exists());
     }
@@ -297,7 +304,7 @@ fn serve_overwrites_stale_runtime_file_and_refuses_live_owner() {
     )
     .unwrap();
 
-    let mut live = Process(
+    let live = Process(
         Command::new(env!("CARGO_BIN_EXE_sup"))
             .args(["serve", "--bind", "127.0.0.1:0", "--db"])
             .arg(&db)
@@ -339,9 +346,7 @@ fn serve_overwrites_stale_runtime_file_and_refuses_live_owner() {
 
     #[cfg(unix)]
     {
-        let pid = live.0.id() as libc::pid_t;
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
-        assert_eq!(live.0.wait().unwrap().code(), Some(0));
+        assert_eq!(live.wait_after_signal(libc::SIGTERM).code(), Some(0));
         assert!(!runtime_path.exists());
     }
     #[cfg(not(unix))]
