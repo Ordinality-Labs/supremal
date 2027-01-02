@@ -839,9 +839,23 @@ fn verify_commit_signature(isolated: &impl Fn(&[&str]) -> Command, oid: &str) ->
         return Some(true);
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if stderr.contains("fatal:")
-        || stderr.contains("cannot exec")
-        || stderr.contains("error: cannot run")
+    classify_verify_commit_failure(&stderr)
+}
+
+fn classify_verify_commit_failure(stderr: &str) -> Option<bool> {
+    let lower = stderr.to_ascii_lowercase();
+    if [
+        "fatal:",
+        "cannot spawn",
+        "cannot run",
+        "cannot exec",
+        "unable to run",
+        "failed to run",
+        "no such file or directory",
+        "cannot find the file",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
     {
         return None;
     }
@@ -1169,4 +1183,54 @@ fn finish_push(
     }
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classify_verify_commit_failure;
+
+    #[test]
+    fn classify_verify_commit_failure_treats_verifier_launch_errors_as_indeterminate() {
+        assert_eq!(
+            classify_verify_commit_failure(
+                "error: cannot spawn /nonexistent-gpg-verifier: No such file or directory\n"
+            ),
+            None
+        );
+        assert_eq!(
+            classify_verify_commit_failure("error: cannot run gpg: No such file or directory\n"),
+            None
+        );
+        assert_eq!(
+            classify_verify_commit_failure("cannot exec gpg: Permission denied\n"),
+            None
+        );
+        assert_eq!(
+            classify_verify_commit_failure("fatal: failed to run gpg\n"),
+            None
+        );
+        assert_eq!(
+            classify_verify_commit_failure("ERROR: Unable To Run verifier\n"),
+            None
+        );
+        assert_eq!(
+            classify_verify_commit_failure("failed to run gpg.exe\n"),
+            None
+        );
+        assert_eq!(
+            classify_verify_commit_failure("The system cannot find the file specified.\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn classify_verify_commit_failure_treats_missing_or_bad_signatures_as_invalid() {
+        assert_eq!(classify_verify_commit_failure(""), Some(false));
+        assert_eq!(
+            classify_verify_commit_failure(
+                "[GNUPG:] ERRSIG 0123456789ABCDEF 1 8 00 1700000000 9\n[GNUPG:] BADSIG 0123456789ABCDEF Test User <test@example.test>\n"
+            ),
+            Some(false)
+        );
+    }
 }

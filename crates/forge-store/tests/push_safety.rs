@@ -1308,14 +1308,16 @@ fn write_policy_fails_closed_when_signature_verifier_or_pack_inspection_fails() 
     writeln!(child.stdin.take().unwrap(), "{signed_oid}\n{tree}").unwrap();
     let pack = child.wait_with_output().unwrap().stdout;
 
+    let missing_verifier = fixture
+        .root
+        .join("nonexistent-gpg-verifier")
+        .to_string_lossy()
+        .replace('\\', "/");
     assert!(
-        command(
-            &repo_dir,
-            &["config", "gpg.program", "/nonexistent-gpg-verifier"]
-        )
-        .status()
-        .unwrap()
-        .success()
+        command(&repo_dir, &["config", "gpg.program", &missing_verifier])
+            .status()
+            .unwrap()
+            .success()
     );
     const REQUIRE_SIG: [RefProtectionRule<'static>; 1] = [RefProtectionRule {
         name: "signed-other",
@@ -1378,7 +1380,19 @@ fn write_policy_fails_closed_when_signature_verifier_or_pack_inspection_fails() 
                         for pack_file in fs::read_dir(path.join("pack"))? {
                             let pack_path = pack_file?.path();
                             if pack_path.extension().is_some_and(|ext| ext == "idx") {
-                                fs::remove_file(pack_path)?;
+                                #[cfg(windows)]
+                                {
+                                    #[allow(clippy::permissions_set_readonly_false)]
+                                    {
+                                        let mut permissions =
+                                            fs::metadata(&pack_path)?.permissions();
+                                        if permissions.readonly() {
+                                            permissions.set_readonly(false);
+                                            fs::set_permissions(&pack_path, permissions)?;
+                                        }
+                                    }
+                                }
+                                fs::remove_file(&pack_path)?;
                             }
                         }
                     }
