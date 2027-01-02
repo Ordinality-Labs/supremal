@@ -359,16 +359,29 @@ fn cmd_trunk(json: bool, fail_on_broken: bool, repo_path: Option<&str>) -> ExitC
     })
 }
 
+fn format_next_output(data: &serde_json::Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(items) = data["items"].as_array() {
+        for item in items {
+            lines.push(rehearsal::format_next_json_item(item));
+        }
+    }
+    lines.push(format!(
+        "Next steps: {} of {} open changes (partial: {}).",
+        data["shown"], data["total"], data["partial"]
+    ));
+    lines
+}
+
 fn cmd_next(json: bool, limit: Option<usize>) -> ExitCode {
     let response = views::next(limit);
     let data = &response["data"];
     if json {
         println!("{response}");
     } else {
-        println!(
-            "Next steps: {} of {} open changes (partial: {}).",
-            data["shown"], data["total"], data["partial"]
-        );
+        for line in format_next_output(data) {
+            println!("{line}");
+        }
     }
     ExitCode::from(if response["ok"] == true {
         EXIT_OK
@@ -473,4 +486,87 @@ fn cmd_report_landing(json: bool) -> ExitCode {
         );
     }
     ExitCode::from(EXIT_OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn format_next_output_prints_only_summary_when_items_empty() {
+        let data = json!({
+            "items": [],
+            "shown": 0,
+            "total": 0,
+            "partial": false,
+        });
+        assert_eq!(
+            format_next_output(&data),
+            vec!["Next steps: 0 of 0 open changes (partial: false)."]
+        );
+    }
+
+    #[test]
+    fn format_next_output_renders_populated_items_before_summary() {
+        let data = json!({
+            "items": [
+                {
+                    "change": "feat/one",
+                    "message": "Required data is missing or too old to decide safely.",
+                    "step": "unknown",
+                    "reason_code": "data_missing_or_stale",
+                    "actor": "none",
+                    "do_not_push": false,
+                    "evidence_age_ms": 1250,
+                    "evidence": {
+                        "kind": "missing_or_stale",
+                        "source": "ci_and_queue",
+                        "since": null,
+                    },
+                    "conflict_paths": [],
+                    "sibling_conflicts": [
+                        {
+                            "change": "feat/two",
+                            "commit": "abc123",
+                            "conflict_paths": ["path.txt"],
+                        }
+                    ],
+                },
+                {
+                    "change": "feat/two",
+                    "message": "Not caused by this change. Do not push; pushing loses its place in the queue.",
+                    "step": "wait",
+                    "reason_code": "open_incident",
+                    "actor": "none",
+                    "do_not_push": true,
+                    "evidence_age_ms": 300,
+                    "evidence": {
+                        "kind": "open_incident",
+                        "incident_id": "inc-7",
+                    },
+                    "conflict_paths": [],
+                    "sibling_conflicts": [],
+                }
+            ],
+            "shown": 2,
+            "total": 2,
+            "partial": false,
+        });
+        let lines = format_next_output(&data);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[0],
+            "feat/one: Required data is missing or too old to decide safely. [step: unknown; reason: data_missing_or_stale; actor: none; age: 1250ms; missing_source: ci_and_queue; sibling conflicts: feat/two (path.txt)]"
+        );
+        assert!(!lines[0].contains("null"));
+        assert_eq!(
+            lines[1],
+            "feat/two: Not caused by this change. Do not push; pushing loses its place in the queue. [step: wait; reason: open_incident; actor: none; age: 300ms; do not push; incident: inc-7]"
+        );
+        assert_eq!(
+            lines[2],
+            "Next steps: 2 of 2 open changes (partial: false)."
+        );
+    }
 }
