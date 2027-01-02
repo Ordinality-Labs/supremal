@@ -130,9 +130,7 @@ fn dispatch_with_replay(
     replay: Option<&WhyReplay>,
 ) -> Result<String, String> {
     match name {
-        "forge_trunk" => Ok(format!(
-            r#"{{"schema":"{SCHEMA}","command":"trunk","ok":true,"data":{{"health":"unknown","host_gate":"unknown","checks":[],"reason":"no_observations"}}}}"#
-        )),
+        "forge_trunk" => Ok(views::trunk().to_string()),
         "forge_next" => dispatch_next(request_json),
         "forge_why" => {
             let request = serde_json::from_str::<Value>(request_json).unwrap_or_default();
@@ -895,8 +893,74 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains(MCP_PROTOCOL_VERSION));
-        assert!(lines[1].contains("ordinality.forge.v1"));
-        assert!(lines[1].contains("trunk"));
+
+        let response: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let envelope: Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(envelope, views::trunk());
+
+        let schema: Value =
+            serde_json::from_str(include_str!("../../../docs/schemas/trunk.schema.json")).unwrap();
+        for key in schema["required"].as_array().unwrap() {
+            let key = key.as_str().unwrap();
+            assert!(envelope.get(key).is_some(), "missing top-level key {key}");
+        }
+        assert_eq!(envelope["schema"], schema["properties"]["schema"]["const"]);
+        assert_eq!(
+            envelope["command"],
+            schema["properties"]["command"]["const"]
+        );
+        assert_eq!(envelope["ok"], true);
+
+        let data = &envelope["data"];
+        for key in schema["properties"]["data"]["required"].as_array().unwrap() {
+            let key = key.as_str().unwrap();
+            assert!(data.get(key).is_some(), "missing data.{key}");
+        }
+        for enum_field in ["health", "host_gate", "data_status"] {
+            let allowed = schema["properties"]["data"]["properties"][enum_field]["enum"]
+                .as_array()
+                .unwrap();
+            assert!(
+                allowed.contains(&data[enum_field]),
+                "invalid data.{enum_field}: {}",
+                data[enum_field]
+            );
+        }
+        assert!(data["checks"].is_array());
+        assert!(data["reason"].is_string());
+        assert!(
+            data["missing_sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(Value::is_string)
+        );
+
+        let exposure = data["exposure"].as_array().unwrap();
+        let item_required =
+            schema["properties"]["data"]["properties"]["exposure"]["items"]["required"]
+                .as_array()
+                .unwrap();
+        for entry in exposure {
+            for key in item_required {
+                let key = key.as_str().unwrap();
+                assert!(entry.get(key).is_some(), "missing exposure.{key}");
+            }
+            assert!(entry["check"].is_string());
+            assert!(
+                entry["skipped_paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(Value::is_string)
+            );
+            assert!(entry["reason"].is_string());
+            assert!(entry["source"].is_string());
+            assert!(entry["age"].is_i64() || entry["age"].is_u64() || entry["age"].is_null());
+        }
     }
 
     #[test]

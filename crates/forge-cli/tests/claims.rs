@@ -321,6 +321,45 @@ fn sup_mcp_without_actor_runs_read_only_without_creating_sqlite_store() {
         ]
     );
     assert_eq!(lines[2]["result"]["isError"], false);
+    let trunk_envelope: Value =
+        serde_json::from_str(lines[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let trunk_schema: Value =
+        serde_json::from_str(include_str!("../../../docs/schemas/trunk.schema.json")).unwrap();
+    for key in trunk_schema["required"].as_array().unwrap() {
+        let key = key.as_str().unwrap();
+        assert!(
+            trunk_envelope.get(key).is_some(),
+            "missing top-level key {key}"
+        );
+    }
+    assert_eq!(
+        trunk_envelope["schema"],
+        trunk_schema["properties"]["schema"]["const"]
+    );
+    assert_eq!(
+        trunk_envelope["command"],
+        trunk_schema["properties"]["command"]["const"]
+    );
+    assert_eq!(trunk_envelope["ok"], true);
+    let trunk_data = &trunk_envelope["data"];
+    for key in trunk_schema["properties"]["data"]["required"]
+        .as_array()
+        .unwrap()
+    {
+        let key = key.as_str().unwrap();
+        assert!(trunk_data.get(key).is_some(), "missing data.{key}");
+    }
+    assert_eq!(trunk_data["health"], "unknown");
+    assert_eq!(trunk_data["host_gate"], "unknown");
+    assert_eq!(trunk_data["checks"], json!([]));
+    assert_eq!(trunk_data["reason"], "no_observations");
+    assert_eq!(trunk_data["data_status"], "partial");
+    assert_eq!(
+        trunk_data["missing_sources"],
+        json!(["rulesets", "historical_checks"])
+    );
+    assert_eq!(trunk_data["exposure"], json!([]));
+
     assert_eq!(lines[3]["result"]["isError"], true);
     assert!(
         lines[3]["result"]["content"][0]["text"]
