@@ -658,6 +658,21 @@ pub fn merge_revisions(existing: &mut Vec<RevisionRecord>, incoming: RevisionRec
     existing.push(incoming);
 }
 
+/// A pending pull request review request (user login or team `org/slug`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewRequestRecord {
+    pub reviewer: String,
+    pub is_team: bool,
+}
+
+/// A submitted pull request review recorded by the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmittedReviewRecord {
+    pub author: String,
+    pub state: String,
+    pub submitted_at: Option<String>,
+}
+
 /// Raw-preserving GitHub pull request / change proposal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProposalRecord {
@@ -673,6 +688,9 @@ pub struct ProposalRecord {
     pub checks: Vec<CheckEntry>,
     pub checks_complete: bool,
     pub revisions: Vec<RevisionRecord>,
+    pub review_decision: Option<String>,
+    pub review_requests: Vec<ReviewRequestRecord>,
+    pub reviews: Vec<SubmittedReviewRecord>,
 }
 
 /// Trunk tip snapshot.

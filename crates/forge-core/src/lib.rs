@@ -13,6 +13,7 @@ pub mod budget;
 pub mod check_class;
 pub mod ci_evidence;
 pub mod claim;
+pub mod codeowners;
 pub mod culprit;
 pub mod derived;
 pub mod diff;

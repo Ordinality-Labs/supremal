@@ -244,53 +244,7 @@ impl ManagedMirror {
         trunk_oid: &str,
         head_oid: &str,
     ) -> Result<Vec<String>, GitError> {
-        // Use three-dot diff so paths changed on trunk after head branched are
-        // not falsely attributed to head. Fall back to two-dot diff if histories
-        // are unrelated.
-        let range = format!("{trunk_oid}...{head_oid}");
-        let out = run_git(
-            Some(&self.mirror_dir),
-            &["diff", "--name-only", "--no-renames", "-z", &range, "--"],
-            None,
-            false,
-        )?;
-        let out = if out.status.success() {
-            out
-        } else {
-            let fallback = run_git(
-                Some(&self.mirror_dir),
-                &[
-                    "diff-tree",
-                    "--no-commit-id",
-                    "--name-only",
-                    "--no-renames",
-                    "-z",
-                    "-r",
-                    trunk_oid,
-                    head_oid,
-                ],
-                None,
-                false,
-            )?;
-            if !fallback.status.success() {
-                return Err(GitError::CommandFailed {
-                    args: vec![
-                        "diff".to_owned(),
-                        "--name-only".to_owned(),
-                        trunk_oid.to_owned(),
-                        head_oid.to_owned(),
-                    ],
-                    stderr: String::from_utf8_lossy(&fallback.stderr).into_owned(),
-                });
-            }
-            fallback
-        };
-
-        Ok(String::from_utf8_lossy(&out.stdout)
-            .split('\0')
-            .filter(|path| !path.is_empty())
-            .map(str::to_owned)
-            .collect())
+        crate::codeowners::changed_paths_from_trunk(&self.mirror_dir, trunk_oid, head_oid)
     }
 }
 

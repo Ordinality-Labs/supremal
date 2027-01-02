@@ -24,7 +24,8 @@ use crate::contract::{
 use crate::credentials::{CredentialStore, SystemSecretStore, transport_error};
 use crate::model::{
     CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
-    RequestPriority, RevisionRecord, TransportError, TrunkTip,
+    RequestPriority, ReviewRequestRecord, RevisionRecord, SubmittedReviewRecord, TransportError,
+    TrunkTip,
 };
 
 /// Resolve a GitHub `pull_request` test merge from the run's checkout
@@ -2396,6 +2397,14 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ParsedProposal>
         })
         .unwrap_or_default();
 
+    let review_decision = node
+        .get("reviewDecision")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
+    let review_requests = parse_review_requests(&node["reviewRequests"]);
+    let reviews = parse_submitted_reviews(&node["reviews"]);
+
     Some(ParsedProposal {
         proposal: ProposalRecord {
             account: None,
@@ -2410,10 +2419,95 @@ fn parse_proposal(node: &Value, page_has_errors: bool) -> Option<ParsedProposal>
             checks,
             checks_complete,
             revisions,
+            review_decision,
+            review_requests,
+            reviews,
         },
         has_next_checks,
         dropped_checks_reason,
     })
+}
+
+fn parse_review_requests(raw: &Value) -> Vec<ReviewRequestRecord> {
+    let Some(nodes) = raw.get("nodes").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut requests = Vec::new();
+    for node in nodes {
+        let Some(reviewer) = node.get("requestedReviewer").filter(|v| v.is_object()) else {
+            continue;
+        };
+        if let Some(combined) = reviewer
+            .get("combinedSlug")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            requests.push(ReviewRequestRecord {
+                reviewer: combined.to_owned(),
+                is_team: true,
+            });
+        } else if let Some(slug) = reviewer
+            .get("slug")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            let reviewer_name = reviewer
+                .get("organization")
+                .and_then(|org| org.get("login"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map_or_else(|| slug.to_owned(), |org| format!("{org}/{slug}"));
+            requests.push(ReviewRequestRecord {
+                reviewer: reviewer_name,
+                is_team: true,
+            });
+        } else if let Some(login) = reviewer
+            .get("login")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            requests.push(ReviewRequestRecord {
+                reviewer: login.to_owned(),
+                is_team: false,
+            });
+        }
+    }
+    requests
+}
+
+fn parse_submitted_reviews(raw: &Value) -> Vec<SubmittedReviewRecord> {
+    let Some(nodes) = raw.get("nodes").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut reviews = Vec::new();
+    for node in nodes {
+        let Some(author) = node
+            .get("author")
+            .and_then(|a| a.get("login"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        let Some(state) = node
+            .get("state")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        let submitted_at = node
+            .get("submittedAt")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned);
+        reviews.push(SubmittedReviewRecord {
+            author: author.to_owned(),
+            state: state.to_owned(),
+            submitted_at,
+        });
+    }
+    reviews
 }
 
 fn after_clause(cursor: Option<&str>) -> String {
@@ -2446,7 +2540,7 @@ fn prs_query(
     cursor: Option<&str>,
 ) -> String {
     format!(
-        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{pullRequests(first:{page_size},states:[{states}],orderBy:{{field:UPDATED_AT,direction:DESC}}{}){{pageInfo{{hasNextPage endCursor}} nodes{{id number title state url baseRefName updatedAt commits(last:1){{nodes{{commit{{oid committedDate statusCheckRollup{{contexts(first:100){{{CONTEXT_FIELDS}}}}}}}}}}}}}}}}}}}",
+        "query{{rateLimit{{cost remaining limit resetAt}} repository(owner:\"{}\",name:\"{}\"){{pullRequests(first:{page_size},states:[{states}],orderBy:{{field:UPDATED_AT,direction:DESC}}{}){{pageInfo{{hasNextPage endCursor}} nodes{{id number title state url baseRefName updatedAt reviewDecision reviewRequests(first:50){{nodes{{requestedReviewer{{__typename ... on User{{login}} ... on Team{{combinedSlug}}}}}}}} reviews(last:50){{nodes{{author{{login}} state submittedAt}}}} commits(last:1){{nodes{{commit{{oid committedDate statusCheckRollup{{contexts(first:100){{{CONTEXT_FIELDS}}}}}}}}}}}}}}}}}}}",
         escape_gql(owner),
         escape_gql(repo),
         after_clause(cursor),

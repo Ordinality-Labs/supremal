@@ -2,7 +2,7 @@
 
 use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 
-use crate::next_step::{ChangeState, NextStep, decide_next_step};
+use crate::next_step::{ChangeState, NextStep, NextStepEvidence, decide_next_step};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimelineKind {
@@ -64,6 +64,7 @@ pub struct ChangeExplanation {
     pub step: NextStep,
     pub reason_code: &'static str,
     pub reason_text: String,
+    pub decision_owner: Option<String>,
     pub do_not_push: bool,
     pub evidence_age_ms: u64,
     pub current_revision: Option<String>,
@@ -106,6 +107,7 @@ pub enum RevisionFact<'a> {
         active: bool,
     },
     NeedsReview(bool),
+    MissingCodeOwners(&'a str),
 }
 
 /// Facts without a proven revision must not be used for a current decision.
@@ -176,6 +178,7 @@ pub fn explain_change(mut evidence: ChangeEvidence<'_>) -> ChangeExplanation {
     let mut attempts = BTreeMap::new();
     let mut conflicts = false;
     let mut needs_review = false;
+    let mut decision_owner: Option<&str> = None;
     for observation in evidence.observations {
         if current_revision.as_deref() != Some(observation.oid)
             || observation.timestamp_ms > evidence.as_of_ms
@@ -196,7 +199,21 @@ pub fn explain_change(mut evidence: ChangeEvidence<'_>) -> ChangeExplanation {
             RevisionFact::QueueAttempt { batch, active } => {
                 attempts.insert(batch, active);
             }
-            RevisionFact::NeedsReview(required) => needs_review = required,
+            RevisionFact::NeedsReview(required) => {
+                needs_review = required;
+                if !required {
+                    decision_owner = None;
+                }
+            }
+            RevisionFact::MissingCodeOwners(owners) => {
+                let trimmed = owners.trim();
+                if trimmed.is_empty() {
+                    decision_owner = None;
+                } else {
+                    needs_review = true;
+                    decision_owner = Some(trimmed);
+                }
+            }
         }
     }
     let own_check_failed = checks
@@ -216,12 +233,21 @@ pub fn explain_change(mut evidence: ChangeEvidence<'_>) -> ChangeExplanation {
         incident_open: evidence.incident_open,
         repairs_open_incident: false,
         needs_decision: needs_review,
+        decision_owner,
         conflicts_with_change_ahead: false,
         queued,
         evidence_age_ms,
         ..ChangeState::EMPTY
     });
     let landed_ms = evidence.landed_ms.filter(|&at| at <= evidence.as_of_ms);
+    let explanation_decision_owner = if landed_ms.is_some() {
+        None
+    } else {
+        match decision.evidence {
+            NextStepEvidence::NeedsDecision { decision_owner } => decision_owner.map(Into::into),
+            _ => None,
+        }
+    };
     let (step, reason_code, reason_text, summary, do_not_push) = if landed_ms.is_some() {
         (
             NextStep::Wait,
@@ -273,6 +299,7 @@ pub fn explain_change(mut evidence: ChangeEvidence<'_>) -> ChangeExplanation {
         step,
         reason_code,
         reason_text: reason_text.into(),
+        decision_owner: explanation_decision_owner,
         do_not_push,
         evidence_age_ms,
         current_revision,
@@ -484,5 +511,57 @@ mod tests {
             unqueued_stale.summary,
             "The current reason is unknown; refresh the evidence before acting."
         );
+    }
+
+    #[test]
+    fn missing_code_owners_populates_decision_owner_in_explanation() {
+        let explanation = explain_change(ChangeEvidence {
+            as_of_ms: 10,
+            timeline: vec![entry("current", 1, 0, TimelineKind::Revision)],
+            observations: vec![RevisionObservation {
+                oid: "current",
+                timestamp_ms: 2,
+                sequence: 1,
+                fact: RevisionFact::MissingCodeOwners("@alice, @org/core"),
+            }],
+            ..ChangeEvidence::default()
+        });
+        assert_eq!(explanation.step, NextStep::Decide);
+        assert_eq!(explanation.reason_code, "needs_decision");
+        assert_eq!(
+            explanation.decision_owner.as_deref(),
+            Some("@alice, @org/core")
+        );
+
+        let cleared = explain_change(ChangeEvidence {
+            as_of_ms: 10,
+            timeline: vec![entry("current", 1, 0, TimelineKind::Revision)],
+            observations: vec![
+                RevisionObservation {
+                    oid: "current",
+                    timestamp_ms: 2,
+                    sequence: 1,
+                    fact: RevisionFact::MissingCodeOwners("@alice"),
+                },
+                RevisionObservation {
+                    oid: "current",
+                    timestamp_ms: 3,
+                    sequence: 2,
+                    fact: RevisionFact::NeedsReview(false),
+                },
+                RevisionObservation {
+                    oid: "current",
+                    timestamp_ms: 4,
+                    sequence: 3,
+                    fact: RevisionFact::QueueAttempt {
+                        batch: 1,
+                        active: true,
+                    },
+                },
+            ],
+            ..ChangeEvidence::default()
+        });
+        assert_eq!(cleared.step, NextStep::Wait);
+        assert_eq!(cleared.decision_owner, None);
     }
 }

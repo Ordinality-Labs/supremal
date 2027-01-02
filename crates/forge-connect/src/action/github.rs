@@ -248,6 +248,48 @@ impl AddLabelAction {
     }
 }
 
+pub struct RequestReviewersAction {
+    pub repository: String,
+    pub pull_number: u64,
+    pub reviewers: Vec<String>,
+}
+
+impl RequestReviewersAction {
+    pub fn preview(
+        &self,
+        account: &str,
+        expected_revision: &str,
+        idempotency_key: &str,
+    ) -> Result<ActionPreview, ActionError> {
+        let (users, teams) = split_reviewers(&self.reviewers)?;
+        if self.pull_number == 0 || (users.is_empty() && teams.is_empty()) {
+            return Err(ActionError::Invalid("incomplete reviewer request action"));
+        }
+        let effect = serde_json::json!({
+            "reviewers": users,
+            "team_reviewers": teams,
+        })
+        .to_string();
+        let preview = ActionPreview {
+            account: account.to_owned(),
+            target: ActionTarget {
+                repository: self.repository.clone(),
+                subject: format!("pull/{}", self.pull_number),
+            },
+            expected_revision: expected_revision.to_owned(),
+            effect,
+            cost: "one GitHub reviewer request".to_owned(),
+            action_class: ActionKind::RequestReviewers.class(),
+            action_kind: ActionKind::RequestReviewers,
+            idempotency_key: idempotency_key.to_owned(),
+        };
+        if !preview.is_complete() {
+            return Err(ActionError::Invalid("incomplete reviewer request action"));
+        }
+        Ok(preview)
+    }
+}
+
 /// GitHub transport restricted to a profile and permanent account identity.
 pub struct GhCliActionTransport {
     account: String,
@@ -277,6 +319,21 @@ impl GhCliActionTransport {
         let (_, number) = subject(&preview.target.subject)?;
         let repo = repository(&preview.target.repository)?;
         Ok(format!("repos/{repo}/issues/{number}/labels"))
+    }
+
+    fn reviewers_endpoint(&self, preview: &ActionPreview) -> Result<String, TransportError> {
+        if preview.action_kind != ActionKind::RequestReviewers
+            || preview.account != self.account
+            || !preview.is_complete()
+        {
+            return Err(failed("unsupported action or account"));
+        }
+        let (is_pull, number) = subject(&preview.target.subject)?;
+        if !is_pull {
+            return Err(failed("reviewer requests require a pull request subject"));
+        }
+        let repo = repository(&preview.target.repository)?;
+        Ok(format!("repos/{repo}/pulls/{number}/requested_reviewers"))
     }
 
     fn api(&self, endpoint: &str, paginate: bool) -> Result<Value, TransportError> {
@@ -329,7 +386,15 @@ impl ActionTransport for GhCliActionTransport {
         if preview.account != self.account {
             return Ok(false);
         }
-        self.label_endpoint(preview)?;
+        match preview.action_kind {
+            ActionKind::AddLabel => {
+                self.label_endpoint(preview)?;
+            }
+            ActionKind::RequestReviewers => {
+                self.reviewers_endpoint(preview)?;
+            }
+            _ => return Err(failed("unsupported action or account")),
+        }
         self.require_account(&preview.target.repository)?;
         let repo = self.api(&format!("repos/{}", preview.target.repository), false)?;
         let permissions = &repo["permissions"];
@@ -339,13 +404,25 @@ impl ActionTransport for GhCliActionTransport {
     }
 
     fn read_effect_applied(&self, preview: &ActionPreview) -> Result<bool, TransportError> {
-        let endpoint = self.label_endpoint(preview)?;
-        self.require_account(&preview.target.repository)?;
-        let response = self.api(&endpoint, true)?;
-        let pages = response
-            .as_array()
-            .ok_or_else(|| failed("invalid GitHub labels response"))?;
-        labels_contain(pages, &preview.effect)
+        match preview.action_kind {
+            ActionKind::AddLabel => {
+                let endpoint = self.label_endpoint(preview)?;
+                self.require_account(&preview.target.repository)?;
+                let response = self.api(&endpoint, true)?;
+                let pages = response
+                    .as_array()
+                    .ok_or_else(|| failed("invalid GitHub labels response"))?;
+                labels_contain(pages, &preview.effect)
+            }
+            ActionKind::RequestReviewers => {
+                let endpoint = self.reviewers_endpoint(preview)?;
+                let (users, teams) = parse_reviewers_effect(&preview.effect)?;
+                self.require_account(&preview.target.repository)?;
+                let response = self.api(&endpoint, false)?;
+                requested_reviewers_contain(&response, &users, &teams)
+            }
+            _ => Err(failed("unsupported action or account")),
+        }
     }
 
     fn send(
@@ -353,25 +430,137 @@ impl ActionTransport for GhCliActionTransport {
         preview: &ActionPreview,
         dispatch: Dispatch<'_>,
     ) -> Result<String, TransportError> {
-        let endpoint = self.label_endpoint(preview)?;
-        self.require_account(&preview.target.repository)?;
-        let mut command = self.command("POST", &endpoint)?;
-        command.args(["--raw-field", &format!("labels[]={}", preview.effect)]);
-        let child = dispatch.start(|| spawn(&mut command))?;
-        let (status, stdout) = dispatch.wait_for_child(child)?;
-        let result = parse_response(status, &stdout)?;
-        let labels = result
-            .as_array()
-            .ok_or_else(|| failed("invalid GitHub labels response"))?;
-        if !labels.iter().any(|label| {
-            label["name"]
-                .as_str()
-                .is_some_and(|name| name.eq_ignore_ascii_case(&preview.effect))
-        }) {
-            return Err(failed("GitHub did not confirm the requested label"));
+        match preview.action_kind {
+            ActionKind::AddLabel => {
+                let endpoint = self.label_endpoint(preview)?;
+                self.require_account(&preview.target.repository)?;
+                let mut command = self.command("POST", &endpoint)?;
+                command.args(["--raw-field", &format!("labels[]={}", preview.effect)]);
+                let child = dispatch.start(|| spawn(&mut command))?;
+                let (status, stdout) = dispatch.wait_for_child(child)?;
+                let result = parse_response(status, &stdout)?;
+                let labels = result
+                    .as_array()
+                    .ok_or_else(|| failed("invalid GitHub labels response"))?;
+                if !labels.iter().any(|label| {
+                    label["name"]
+                        .as_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&preview.effect))
+                }) {
+                    return Err(failed("GitHub did not confirm the requested label"));
+                }
+                Ok(format!("label added: {}", preview.effect))
+            }
+            ActionKind::RequestReviewers => {
+                let endpoint = self.reviewers_endpoint(preview)?;
+                let (users, teams) = parse_reviewers_effect(&preview.effect)?;
+                self.require_account(&preview.target.repository)?;
+                let mut command = self.command("POST", &endpoint)?;
+                for user in &users {
+                    command.args(["--raw-field", &format!("reviewers[]={user}")]);
+                }
+                for team in &teams {
+                    command.args(["--raw-field", &format!("team_reviewers[]={team}")]);
+                }
+                let child = dispatch.start(|| spawn(&mut command))?;
+                let (status, stdout) = dispatch.wait_for_child(child)?;
+                let _ = parse_response(status, &stdout)?;
+                Ok(format!(
+                    "reviewers requested: {}",
+                    users
+                        .iter()
+                        .chain(teams.iter())
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            }
+            _ => Err(failed("unsupported action or account")),
         }
-        Ok(format!("label added: {}", preview.effect))
     }
+}
+
+fn split_reviewers(raw: &[String]) -> Result<(Vec<String>, Vec<String>), ActionError> {
+    let mut users = Vec::new();
+    let mut teams = Vec::new();
+    for entry in raw {
+        let trimmed = entry.trim();
+        let stripped = trimmed.strip_prefix('@').unwrap_or(trimmed);
+        if stripped.is_empty() || stripped.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(ActionError::Invalid("invalid reviewer identifier"));
+        }
+        if let Some((org, slug)) = stripped.split_once('/') {
+            if org.is_empty() || slug.is_empty() || slug.contains('/') {
+                return Err(ActionError::Invalid("invalid team reviewer identifier"));
+            }
+            if !teams
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(slug))
+            {
+                teams.push(slug.to_owned());
+            }
+        } else if !users
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(stripped))
+        {
+            users.push(stripped.to_owned());
+        }
+    }
+    Ok((users, teams))
+}
+
+fn parse_reviewers_effect(effect: &str) -> Result<(Vec<String>, Vec<String>), TransportError> {
+    let value: Value =
+        serde_json::from_str(effect).map_err(|_| failed("invalid reviewer request payload"))?;
+    let parse_list = |key: &str| -> Result<Vec<String>, TransportError> {
+        let Some(arr) = value.get(key).and_then(Value::as_array) else {
+            return Err(failed("missing reviewer list in action payload"));
+        };
+        arr.iter()
+            .map(|item| {
+                item.as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| failed("invalid reviewer entry in action payload"))
+            })
+            .collect()
+    };
+    let users = parse_list("reviewers")?;
+    let teams = parse_list("team_reviewers")?;
+    if users.is_empty() && teams.is_empty() {
+        return Err(failed("empty reviewer request payload"));
+    }
+    Ok((users, teams))
+}
+
+fn requested_reviewers_contain(
+    response: &Value,
+    expected_users: &[String],
+    expected_teams: &[String],
+) -> Result<bool, TransportError> {
+    let users = response
+        .get("users")
+        .and_then(Value::as_array)
+        .ok_or_else(|| failed("invalid GitHub requested_reviewers response"))?;
+    let teams = response
+        .get("teams")
+        .and_then(Value::as_array)
+        .ok_or_else(|| failed("invalid GitHub requested_reviewers response"))?;
+    let all_users = expected_users.iter().all(|expected| {
+        users.iter().any(|user| {
+            user["login"]
+                .as_str()
+                .is_some_and(|login| login.eq_ignore_ascii_case(expected))
+        })
+    });
+    let all_teams = expected_teams.iter().all(|expected| {
+        teams.iter().any(|team| {
+            team["slug"]
+                .as_str()
+                .is_some_and(|slug| slug.eq_ignore_ascii_case(expected))
+        })
+    });
+    Ok(all_users && all_teams)
 }
 
 fn labels_contain(pages: &[Value], expected: &str) -> Result<bool, TransportError> {
@@ -488,5 +677,52 @@ mod tests {
         assert!(transport.label_endpoint(&preview).is_err());
         assert!(repository("owner/../user").is_err());
         assert!(subject("issue/0").is_err());
+    }
+
+    #[test]
+    fn request_reviewers_action_validates_and_checks_existing_requests() {
+        let profile =
+            forge_store::profile::Profile::new(std::path::Path::new("."), "test").unwrap();
+        let account = forge_core::account::AccountId::new("github", "github.com", "1").unwrap();
+        let transport = GhCliActionTransport::new(GhCliTransport::new(profile, account).unwrap());
+
+        assert!(
+            RequestReviewersAction {
+                repository: "owner/repo".to_owned(),
+                pull_number: 12,
+                reviewers: vec![],
+            }
+            .preview("github:github.com:1", "sha", "key")
+            .is_err()
+        );
+
+        let preview = RequestReviewersAction {
+            repository: "owner/repo".to_owned(),
+            pull_number: 12,
+            reviewers: vec!["@alice".to_owned(), "@owner/core-team".to_owned()],
+        }
+        .preview("github:github.com:1", "sha", "key")
+        .unwrap();
+        assert_eq!(preview.action_kind, ActionKind::RequestReviewers);
+        assert_eq!(
+            transport.reviewers_endpoint(&preview).unwrap(),
+            "repos/owner/repo/pulls/12/requested_reviewers"
+        );
+
+        let (users, teams) = parse_reviewers_effect(&preview.effect).unwrap();
+        assert_eq!(users, vec!["alice"]);
+        assert_eq!(teams, vec!["core-team"]);
+
+        let already_requested = json!({
+            "users": [{"login": "Alice"}],
+            "teams": [{"slug": "core-team"}]
+        });
+        assert!(requested_reviewers_contain(&already_requested, &users, &teams).unwrap());
+
+        let partially_requested = json!({
+            "users": [{"login": "Alice"}],
+            "teams": []
+        });
+        assert!(!requested_reviewers_contain(&partially_requested, &users, &teams).unwrap());
     }
 }

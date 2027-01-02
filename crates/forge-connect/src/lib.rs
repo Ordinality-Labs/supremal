@@ -55,6 +55,6 @@ pub use model::{
     DEFAULT_FOREGROUND_RESERVE_PCT, DEFAULT_HISTORY_FLOOR_PCT, DEFAULT_HOURLY_BUDGET, FetchOutcome,
     GraphQlTransport, OPEN_CHANGES_POLL_INTERVAL_MS, ProposalRecord, REMOTE_LOW_THRESHOLD,
     RateBudget, RateBudgetKey, RateBudgetState, RateBudgetStore, RateLimitSnapshot,
-    RequestPriority, RevisionRecord, TRUNK_POLL_INTERVAL_MS, TransportError, TrunkTip,
-    merge_revisions, parse_rfc3339_ms,
+    RequestPriority, ReviewRequestRecord, RevisionRecord, SubmittedReviewRecord,
+    TRUNK_POLL_INTERVAL_MS, TransportError, TrunkTip, merge_revisions, parse_rfc3339_ms,
 };

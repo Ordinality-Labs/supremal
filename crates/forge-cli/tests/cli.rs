@@ -1397,3 +1397,77 @@ fn rehearse_rejects_bad_arguments_and_unreadable_input() {
     let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(body["ok"], false);
 }
+
+#[test]
+fn next_populates_decision_owner_from_trunk_codeowners_and_ignores_branch_edits() {
+    let dir = std::env::temp_dir().join(format!("sup-cli-codeowners-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".github")).unwrap();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    std::fs::write(dir.join(".github/CODEOWNERS"), "/src/ @alice @org/core\n").unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "pub fn init() {}\n").unwrap();
+    std::fs::write(dir.join("README.md"), "readme\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "initial trunk with CODEOWNERS"]);
+
+    // Branch 1 touches owned path AND tries to weaken .github/CODEOWNERS on the branch.
+    git(&["checkout", "-b", "owned-change", "main"]);
+    std::fs::write(dir.join(".github/CODEOWNERS"), "/src/\n").unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "pub fn init() { /* edit */ }\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "touch owned file and edit codeowners"]);
+
+    // Branch 2 touches only an unowned path.
+    git(&["checkout", "-b", "unowned-change", "main"]);
+    std::fs::write(dir.join("README.md"), "updated readme\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "touch unowned file"]);
+
+    let repo_str = dir.to_str().unwrap();
+    let out = run(&[
+        "next",
+        "--repo",
+        repo_str,
+        "--head",
+        "owned-change",
+        "--head",
+        "unowned-change",
+        "--json",
+    ]);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(out.status.code(), Some(0));
+    let payload: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let schema = load_next_schema();
+    validate_against_schema(&schema, &schema, &payload, "$")
+        .expect("next --json output with CODEOWNERS must satisfy next.schema.json");
+
+    let items = payload["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+
+    assert_eq!(items[0]["change"], "owned-change");
+    assert_eq!(items[0]["step"], "decide");
+    assert_eq!(items[0]["reason_code"], "needs_decision");
+    assert_eq!(items[0]["evidence"]["kind"], "needs_decision");
+    assert_eq!(items[0]["evidence"]["decision_owner"], "@alice, @org/core");
+
+    assert_eq!(items[1]["change"], "unowned-change");
+    assert_eq!(items[1]["step"], "wait");
+    assert_eq!(items[1]["reason_code"], "queued_or_running");
+}

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use forge_core::codeowners::{CodeownersFile, format_decision_owner};
 use forge_core::next_step::{Actor, ChangeState, NextStep, NextStepEvidence, decide_next_step};
 use forge_core::vcs::{
     DisagreementKind, GitBackendLoss, PairVerdict, RehearsalDisagreement, RehearsalOutcome,
@@ -173,7 +174,20 @@ fn run_local(
         return failure(command, options.json, EXIT_FAILED, &error.to_string());
     }
     if command == "next" {
-        return output_next(&options, &heads, &labels, &report, backend.as_ref());
+        let codeowners = match forge_git::read_codeowners_from_trunk(git_repo, &trunk) {
+            Ok(found) => found.map(|(_, file)| file),
+            Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
+        };
+        return output_next(
+            &options,
+            git_repo,
+            &trunk,
+            &heads,
+            &labels,
+            &report,
+            codeowners.as_ref(),
+            backend.as_ref(),
+        );
     }
     let ord = match ord_rehearsal(options.repo, &trunk, &heads, &report, ord, remaining()) {
         Ok(ord) => ord,
@@ -681,11 +695,15 @@ fn evidence_json(evidence: NextStepEvidence<'_>) -> Value {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn output_next(
     options: &Options<'_>,
+    git_repo: &Path,
+    trunk_oid: &str,
     heads: &[String],
     labels: &Labels,
     report: &Rehearsal,
+    codeowners: Option<&CodeownersFile>,
     jj: Option<&JujutsuGitBackend>,
 ) -> ExitCode {
     if !options.json
@@ -757,11 +775,20 @@ fn output_next(
             let data_missing_or_stale = !report.coverage.complete()
                 && !conflicts_with_trunk
                 && !conflicts_with_change_ahead;
+            let decision_owner = codeowners.and_then(|rules| {
+                let changed =
+                    forge_git::changed_paths_from_trunk(git_repo, trunk_oid, head).ok()?;
+                let eval = rules.evaluate_paths(changed.iter().map(String::as_str));
+                format_decision_owner(&eval.required_owners).map(|owner| redact_secrets(&owner))
+            });
+            let needs_decision = decision_owner.is_some();
             let decision = decide_next_step(&ChangeState {
                 data_missing_or_stale,
                 missing_source: data_missing_or_stale.then_some("rehearsal"),
                 conflicts_with_trunk,
                 trunk_conflict_paths: &trunk_paths,
+                needs_decision,
+                decision_owner: decision_owner.as_deref(),
                 conflicts_with_change_ahead,
                 blocking_change,
                 sibling_conflict_paths: &sibling_paths,
@@ -771,7 +798,14 @@ fn output_next(
                 ..ChangeState::EMPTY
             });
             if !options.json {
-                println!("{}: {}", labels[head], decision.message);
+                if let NextStepEvidence::NeedsDecision {
+                    decision_owner: Some(owner),
+                } = decision.evidence
+                {
+                    println!("{}: {} (decision owner: {owner})", labels[head], decision.message);
+                } else {
+                    println!("{}: {}", labels[head], decision.message);
+                }
             }
             json!({
                 "change": labels[head],

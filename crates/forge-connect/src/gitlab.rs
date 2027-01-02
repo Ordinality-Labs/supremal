@@ -980,6 +980,9 @@ fn proposal(raw: &Value) -> Option<ProposalRecord> {
         checks: Vec::new(),
         checks_complete: false,
         revisions: Vec::new(),
+        review_decision: None,
+        review_requests: Vec::new(),
+        reviews: Vec::new(),
     })
 }
 

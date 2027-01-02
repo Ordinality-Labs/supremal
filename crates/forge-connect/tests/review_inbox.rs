@@ -398,3 +398,107 @@ fn draft_survives_reopening_and_a_stale_revision_blocks_dispatch() {
     assert_eq!(result.state, ActionState::Confirmed.as_str());
     assert_eq!(host.sent.borrow().len(), 1);
 }
+
+#[test]
+fn request_reviewers_previews_rejects_empty_and_dispatches_idempotently() {
+    use forge_core::action::ActionKind;
+    use forge_core::codeowners::CodeOwner;
+
+    let db = Database::new();
+    let mut store = db.open();
+    let target = target("github.com", "alice");
+
+    // Reject empty or blank reviewer lists.
+    assert!(
+        ReviewAction::RequestReviewers { reviewers: vec![] }
+            .preview(&target, "abc", "empty")
+            .is_err()
+    );
+    assert!(
+        ReviewAction::RequestReviewers {
+            reviewers: vec!["   ".into()]
+        }
+        .preview(&target, "abc", "blank")
+        .is_err()
+    );
+
+    // Filter out already-approved and already-requested code owners.
+    let required = vec![
+        CodeOwner::User("bob".into()),
+        CodeOwner::Team {
+            org: "org".into(),
+            slug: "core".into(),
+        },
+        CodeOwner::User("carol".into()),
+    ];
+    let action = ReviewAction::for_missing_codeowners(&required, ["bob"], ["org/core"])
+        .expect("carol is still missing");
+    assert_eq!(
+        action,
+        ReviewAction::RequestReviewers {
+            reviewers: vec!["@carol".into()],
+        }
+    );
+    assert_eq!(action.kind(), ActionKind::RequestReviewers);
+    assert_eq!(action.kind().class(), ActionClass::A1);
+
+    // When all required owners are already approved or requested, no action is produced.
+    assert!(
+        ReviewAction::for_missing_codeowners(&required, ["bob"], ["org/core", "carol"]).is_none()
+    );
+
+    let preview = action
+        .preview(&target, "abc", "req-reviewers-42")
+        .expect("valid RequestReviewers preview");
+
+    // Without a grant for ActionKind::RequestReviewers, dispatch is refused.
+    let host = Host {
+        source: target.source.clone(),
+        revision: "abc",
+        sent: RefCell::default(),
+        lose_response: true,
+    };
+    let execution = ReviewExecution {
+        target: &target,
+        action: &action,
+        draft_id: None,
+    };
+    let refused = execution
+        .execute(&mut store, &host, &request(preview.clone()), conditions)
+        .unwrap();
+    assert_eq!(refused.state, ActionState::Refused.as_str());
+    assert!(host.sent.borrow().is_empty());
+
+    // Install an A1 grant authorizing RequestReviewers.
+    ActionPipeline::new(&mut store, &GrantOnlyTransport)
+        .create_grant(
+            &Grant {
+                id: "review".into(),
+                actor: "human".into(),
+                repository: preview.target.repository.clone(),
+                max_class: ActionClass::A1,
+                kinds: vec![ActionKind::RequestReviewers],
+                expires_at_ms: 100,
+                rate_limit_count: 5,
+                rate_limit_window_ms: 50,
+                issued_by: "human".into(),
+                issued_by_role: ActorRole::Human,
+            },
+            10,
+        )
+        .unwrap();
+
+    // Replay after lost response confirms via read_effect_applied without duplicate send.
+    let req = request(
+        action
+            .preview(&target, "abc", "req-reviewers-42-granted")
+            .unwrap(),
+    );
+    for _ in 0..2 {
+        let result = execution
+            .execute(&mut store, &host, &req, conditions)
+            .unwrap();
+        assert_eq!(result.state, ActionState::Confirmed.as_str());
+    }
+    assert_eq!(host.sent.borrow().len(), 1);
+}

@@ -98,10 +98,15 @@ pub fn render_change_json(change: &ChangeExplanation) -> String {
         .current_revision
         .as_deref()
         .map(|oid| text_ref("revision_oid", oid));
+    let decision_owner = change
+        .decision_owner
+        .as_deref()
+        .map(|owner| text_ref("decision_owner", owner));
     json!({
         "schema":SCHEMA, "command":"why", "ok":true, "data":{
             "untrusted_context":context,
             "step":step_name(change.step), "reason_code":change.reason_code, "reason_text":change.reason_text,
+            "decision_owner":decision_owner,
             "summary":change.summary, "do_not_push":change.do_not_push, "evidence_age_ms":change.evidence_age_ms,
             "current_revision":current_revision,
             "opened_ms":change.opened_ms, "first_green_ms":change.first_green_ms, "landed_ms":change.landed_ms,
@@ -172,6 +177,9 @@ pub fn render_change_text(change: &ChangeExplanation) -> String {
         change.summary,
         milestones(change)
     );
+    if let Some(owner) = &change.decision_owner {
+        let _ = writeln!(out, "Decision owner: {}", clean(owner));
+    }
     for (label, seconds) in duration_rows(change.state_durations) {
         let _ = writeln!(out, "{label}: {}", duration(seconds));
     }

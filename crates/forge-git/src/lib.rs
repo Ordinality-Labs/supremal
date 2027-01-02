@@ -4,7 +4,11 @@
 //! and submodule recursion, and strip credentials except when fetching.
 
 pub mod browse;
+pub mod codeowners;
 pub mod derived;
+pub use codeowners::{
+    changed_paths_from_trunk, evaluate_codeowners_from_trunk, read_codeowners_from_trunk,
+};
 pub mod diff;
 pub mod jujutsu;
 pub mod mirror;

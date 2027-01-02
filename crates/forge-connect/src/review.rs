@@ -1,4 +1,5 @@
 use forge_core::action::{ActionDenial, ActionKind, ActionPreview, ActionTarget};
+use forge_core::codeowners::{CodeOwner, compute_missing_owners};
 use forge_core::review::{ReviewAccount, ReviewDraft, ReviewInboxItem, ReviewTarget};
 use forge_store::{ActionRecord, SqliteStore, StoreError};
 use serde_json::json;
@@ -36,6 +37,7 @@ pub enum ReviewAction {
     ResolveThread { thread: String },
     Approve,
     RequestChanges { body: String },
+    RequestReviewers { reviewers: Vec<String> },
 }
 
 impl ReviewAction {
@@ -46,7 +48,28 @@ impl ReviewAction {
             Self::ResolveThread { .. } => ActionKind::ResolveThread,
             Self::Approve => ActionKind::ApproveReview,
             Self::RequestChanges { .. } => ActionKind::RequestChanges,
+            Self::RequestReviewers { .. } => ActionKind::RequestReviewers,
         }
+    }
+
+    /// Build a `RequestReviewers` action for only the required code owners who
+    /// have neither approved nor already been requested. Returns `None` when
+    /// no reviewers are missing.
+    pub fn for_missing_codeowners<'a>(
+        required: &[CodeOwner],
+        approved_reviewers: impl IntoIterator<Item = &'a str>,
+        pending_reviewers: impl IntoIterator<Item = &'a str>,
+    ) -> Option<Self> {
+        let status = compute_missing_owners(required, approved_reviewers, pending_reviewers);
+        let reviewers: Vec<String> = status
+            .missing_requests
+            .iter()
+            .filter_map(|owner| match owner {
+                CodeOwner::User(_) | CodeOwner::Team { .. } => Some(owner.to_handle()),
+                CodeOwner::Email(_) => None,
+            })
+            .collect();
+        (!reviewers.is_empty()).then_some(Self::RequestReviewers { reviewers })
     }
 
     fn body(&self) -> Option<&str> {
@@ -65,6 +88,13 @@ impl ReviewAction {
         }
     }
 
+    fn reviewers(&self) -> Option<&[String]> {
+        match self {
+            Self::RequestReviewers { reviewers } => Some(reviewers),
+            _ => None,
+        }
+    }
+
     pub fn preview(
         &self,
         target: &ReviewTarget,
@@ -72,6 +102,13 @@ impl ReviewAction {
         idempotency_key: &str,
     ) -> Result<ActionPreview, ActionError> {
         let kind = self.kind();
+        let effect = match self {
+            Self::RequestReviewers { reviewers } => {
+                json!({"action": kind.as_str(), "reviewers": reviewers}).to_string()
+            }
+            _ => json!({"action": kind.as_str(), "thread": self.thread(), "body": self.body()})
+                .to_string(),
+        };
         let preview = ActionPreview {
             account: target.source.account.clone(),
             target: ActionTarget {
@@ -84,8 +121,7 @@ impl ReviewAction {
                 subject: target.change.clone(),
             },
             expected_revision: revision.to_owned(),
-            effect: json!({"action": kind.as_str(), "thread": self.thread(), "body": self.body()})
-                .to_string(),
+            effect,
             cost: "one host review update".to_owned(),
             action_class: kind.class(),
             action_kind: kind,
@@ -95,6 +131,15 @@ impl ReviewAction {
             || !preview.is_complete()
             || self.body().is_some_and(|body| body.trim().is_empty())
             || self.thread().is_some_and(|thread| thread.trim().is_empty())
+            || self.reviewers().is_some_and(|reviewers| {
+                reviewers.is_empty()
+                    || reviewers.iter().any(|r| {
+                        let trimmed = r.trim();
+                        trimmed.is_empty()
+                            || trimmed == "@"
+                            || trimmed.bytes().any(|b| b.is_ascii_whitespace())
+                    })
+            })
         {
             return Err(ActionError::Invalid("incomplete review action"));
         }

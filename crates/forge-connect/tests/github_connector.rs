@@ -1534,3 +1534,84 @@ fn page_errors_keep_checks_incomplete_even_when_follow_up_check_page_succeeds() 
     assert!(reason.contains("partial error on page 1"));
     assert!(!reason.contains("endCursor"));
 }
+
+#[test]
+fn open_changes_sync_records_review_requests_reviews_and_review_decision() {
+    let response = serde_json::json!({
+        "data": {
+            "rateLimit": {
+                "cost": 1,
+                "remaining": 4999,
+                "limit": 5000,
+                "resetAt": "2027-01-01T01:00:00Z"
+            },
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [{
+                        "id": "PR_kwDO123",
+                        "number": 77,
+                        "title": "Add CODEOWNERS routing",
+                        "state": "OPEN",
+                        "url": "https://github.com/o/r/pull/77",
+                        "baseRefName": "main",
+                        "updatedAt": "2027-01-01T00:10:00Z",
+                        "reviewDecision": "REVIEW_REQUIRED",
+                        "reviewRequests": {
+                            "nodes": [
+                                {"requestedReviewer": {"__typename": "User", "login": "alice"}},
+                                {"requestedReviewer": {"__typename": "Team", "combinedSlug": "org/core"}}
+                            ]
+                        },
+                        "reviews": {
+                            "nodes": [
+                                {"author": {"login": "bob"}, "state": "APPROVED", "submittedAt": "2027-01-01T00:05:00Z"},
+                                {"author": {"login": "carol"}, "state": "COMMENTED", "submittedAt": "2027-01-01T00:06:00Z"}
+                            ]
+                        },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": "abc1234",
+                                    "committedDate": "2027-01-01T00:00:00Z",
+                                    "statusCheckRollup": check_rollup("ci-linux", None)
+                                }
+                            }]
+                        }
+                    }]
+                }
+            }
+        }
+    });
+    let mut connector = GitHubConnector::new(
+        MockTransport::from_responses([Ok(response.to_string())]),
+        RateBudget::default_at(0),
+    );
+    let FetchOutcome::Complete { value, .. } = connector.fetch_open_changes("o", "r", 1_000) else {
+        panic!("expected Complete outcome");
+    };
+    assert_eq!(value.len(), 1);
+    let pr = &value[0];
+    assert_eq!(pr.number, 77);
+    assert_eq!(pr.checks.len(), 1);
+    assert_eq!(pr.checks[0].name, "ci-linux");
+    assert_eq!(pr.review_decision.as_deref(), Some("REVIEW_REQUIRED"));
+    assert_eq!(pr.review_requests.len(), 2);
+    assert_eq!(pr.review_requests[0].reviewer, "alice");
+    assert!(!pr.review_requests[0].is_team);
+    assert_eq!(pr.review_requests[1].reviewer, "org/core");
+    assert!(pr.review_requests[1].is_team);
+    assert_eq!(pr.reviews.len(), 2);
+    assert_eq!(pr.reviews[0].author, "bob");
+    assert_eq!(pr.reviews[0].state, "APPROVED");
+    assert_eq!(pr.reviews[1].author, "carol");
+    assert_eq!(pr.reviews[1].state, "COMMENTED");
+
+    // Verify the GraphQL query includes review fields alongside statusCheckRollup.
+    let queries = connector.into_inner().queries;
+    let query = &queries[0];
+    assert!(query.contains("reviewDecision"));
+    assert!(query.contains("reviewRequests(first:50)"));
+    assert!(query.contains("reviews(last:50)"));
+    assert!(query.contains("statusCheckRollup"));
+}

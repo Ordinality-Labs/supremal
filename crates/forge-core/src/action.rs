@@ -34,6 +34,7 @@ named_enum! {
         AddLabel => "add_label", Comment => "comment", PauseQueue => "pause_queue",
         ReplyReview => "reply_review", ResolveThread => "resolve_thread",
         ApproveReview => "approve_review", RequestChanges => "request_changes",
+        RequestReviewers => "request_reviewers",
         ResumeQueue => "resume_queue", ChangePriority => "change_priority", RerunJob => "rerun_job",
         DispatchJob => "dispatch_job", CancelJob => "cancel_job",
         PushBranch => "push_branch", OpenOrEditPr => "open_or_edit_pr",
@@ -52,6 +53,7 @@ impl ActionKind {
             | Self::ResolveThread
             | Self::ApproveReview
             | Self::RequestChanges
+            | Self::RequestReviewers
             | Self::PauseQueue
             | Self::ResumeQueue
             | Self::ChangePriority
