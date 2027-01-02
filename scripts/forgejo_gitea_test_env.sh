@@ -37,8 +37,53 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+pull_image() {
+  local image=$1
+  local max_retries=${DOCKER_PULL_RETRIES:-3}
+  local delay=${DOCKER_PULL_RETRY_DELAY:-5}
+  local attempt=1
+  local max_attempts status
+
+  if [[ ! $max_retries =~ ^[0-9]+$ ]]; then
+    echo "DOCKER_PULL_RETRIES must be a non-negative integer, got: $max_retries" >&2
+    return 1
+  fi
+  if [[ ! $delay =~ ^[0-9]+$ ]]; then
+    echo "DOCKER_PULL_RETRY_DELAY must be a non-negative integer, got: $delay" >&2
+    return 1
+  fi
+
+  if docker image inspect "$image" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  max_attempts=$((10#$max_retries + 1))
+  delay=$((10#$delay))
+  while true; do
+    status=0
+    if docker pull "$image" >&2; then
+      return 0
+    else
+      status=$?
+    fi
+
+    if (( attempt >= max_attempts )); then
+      echo "Failed to pull $image after $max_attempts attempt(s) (exit $status)" >&2
+      return "$status"
+    fi
+
+    echo "Warning: docker pull $image failed (attempt $attempt/$max_attempts, exit $status); retrying in ${delay}s..." >&2
+    if (( delay > 0 )); then
+      sleep "$delay"
+      delay=$((delay * 2))
+    fi
+    attempt=$((attempt + 1))
+  done
+}
+
 start() {
   local binary=$1 image=$2 container url token port
+  pull_image "$image"
   container=$(docker run --detach --publish 127.0.0.1::3000 \
     --env GITEA__database__DB_TYPE=sqlite3 \
     --env GITEA__security__INSTALL_LOCK=true \
