@@ -62,6 +62,13 @@ fn main() -> ExitCode {
         "budget" => return budget::run(&args[1..]),
         "classify" => return classify::run(&args[1..]),
         "fixture" => return fixture::run(&args[1..]),
+        "internal" => {
+            if args.len() == 2 && args[1] == "pre-receive" {
+                return forge_server::pre_receive::run();
+            }
+            eprintln!("Usage: {NAME} internal pre-receive");
+            return ExitCode::from(EXIT_USAGE);
+        }
         "mirror" => return mirror::run(&args[1..]),
         "profile" => return profile::run(&args[1..]),
         "stop" => return stop::run(&args[1..]),

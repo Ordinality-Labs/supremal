@@ -18,10 +18,16 @@ use forge_core::git_http::{
     GitAccessLogEntry, GitAccessToken, GitAction, GitHttpRoute, GitTransferLimits,
     authorize_git_request, parse_git_http_route, validate_repo_path,
 };
+use forge_core::write_policy::ActorRole;
 use native_tls::{Identity, Protocol, TlsAcceptor};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 
 use self::http::{Fault, RESPONSE_OVERHEAD, RESPONSE_PAYLOAD, RESPONSE_PREFIX, Request, Stream};
+use crate::pre_receive::{
+    ENV_GIT_ACTOR, ENV_GIT_ACTOR_ROLE, ENV_GIT_REPO, ENV_PRE_RECEIVE_BIN, ENV_PRE_RECEIVE_MODE,
+    ENV_WRITE_POLICY_FILE, GitWritePolicyConfig, parse_role, role_to_str,
+};
 
 const MAX_CONNECTIONS: usize = 64;
 const MAX_PRE_AUTH_CONNECTIONS: usize = 16;
@@ -75,6 +81,7 @@ struct Token {
     repo: String,
     secret: String,
     allowed_action: GitAction,
+    role: ActorRole,
     expires_at_ms: u64,
 }
 
@@ -96,6 +103,16 @@ impl Token {
             "read" => GitAction::Read,
             "write" => GitAction::Write,
             _ => return Err(invalid("Git token action must be read or write")),
+        };
+        let role = match fields.remove("role") {
+            None | Some(Value::Null) => match allowed_action {
+                GitAction::Read => ActorRole::Reader,
+                GitAction::Write => ActorRole::Maintainer,
+            },
+            Some(Value::String(value)) => {
+                parse_role(&value).ok_or_else(|| invalid("invalid Git token role"))?
+            }
+            Some(_) => return Err(invalid("Git token role must be a string")),
         };
         let expires_at_ms = fields
             .remove("expires_at_ms")
@@ -119,6 +136,7 @@ impl Token {
             repo,
             secret,
             allowed_action,
+            role,
             expires_at_ms,
         })
     }
@@ -214,6 +232,49 @@ pub fn jsonl_access_writer(writer: impl Write + Send + 'static) -> AccessLogger 
     })
 }
 
+/// Executable invoked by the Supremal-managed `pre-receive` hook.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PreReceiveHook {
+    /// Invoke `<sup_bin> internal pre-receive`.
+    SupCli(PathBuf),
+    /// Invoke a dedicated `pre-receive` hook executable directly.
+    Direct(PathBuf),
+}
+
+impl PreReceiveHook {
+    /// Discover a built `sup-pre-receive` or `sup` executable next to the current process.
+    pub fn discover() -> Option<Self> {
+        let exe = std::env::current_exe().ok()?;
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let direct_name = format!("sup-pre-receive{suffix}");
+        let sup_name = format!("sup{suffix}");
+
+        let mut dirs = Vec::new();
+        if let Some(parent) = exe.parent() {
+            dirs.push(parent.to_path_buf());
+            if let Some(grandparent) = parent.parent() {
+                dirs.push(grandparent.to_path_buf());
+            }
+        }
+        for dir in &dirs {
+            let candidate = dir.join(&direct_name);
+            if candidate.is_file() {
+                return Some(Self::Direct(candidate));
+            }
+        }
+        if exe.file_stem().and_then(|s| s.to_str()) == Some("sup") {
+            return Some(Self::SupCli(exe));
+        }
+        for dir in &dirs {
+            let candidate = dir.join(&sup_name);
+            if candidate.is_file() {
+                return Some(Self::SupCli(candidate));
+            }
+        }
+        None
+    }
+}
+
 pub struct GitHttpConfig {
     pub bind: SocketAddr,
     pub repos_root: PathBuf,
@@ -221,6 +282,56 @@ pub struct GitHttpConfig {
     pub limits: GitTransferLimits,
     pub tokens: Arc<GitTokenStore>,
     pub access_log: Option<AccessLogger>,
+    pub write_policy: GitWritePolicyConfig,
+    pub pre_receive_hook: Option<PreReceiveHook>,
+}
+
+struct ManagedHooks {
+    _root: TempDir,
+    hooks_dir: PathBuf,
+    policy_file: PathBuf,
+    hook: Option<PreReceiveHook>,
+}
+
+impl ManagedHooks {
+    fn create(
+        write_policy: &GitWritePolicyConfig,
+        hook: Option<PreReceiveHook>,
+    ) -> io::Result<Self> {
+        let root = tempfile::Builder::new()
+            .prefix("sup-git-hooks-")
+            .tempdir()?;
+        let hooks_dir = root.path().join("hooks");
+        fs::create_dir(&hooks_dir)?;
+        let policy_file = root.path().join("write-policy.json");
+        fs::write(&policy_file, write_policy.to_json_bytes()?)?;
+
+        let script = concat!(
+            "#!/bin/sh\n",
+            "set -eu\n",
+            "if [ -z \"${SUP_PRE_RECEIVE_BIN:-}\" ]; then\n",
+            "  echo \"refused by rule 'policy-evaluation': pre-receive hook binary is not configured (next step: fix server hook configuration and retry)\" >&2\n",
+            "  exit 1\n",
+            "fi\n",
+            "if [ \"${SUP_PRE_RECEIVE_MODE:-}\" = \"sup\" ]; then\n",
+            "  exec \"$SUP_PRE_RECEIVE_BIN\" internal pre-receive\n",
+            "fi\n",
+            "exec \"$SUP_PRE_RECEIVE_BIN\"\n",
+        );
+        let hook_path = hooks_dir.join("pre-receive");
+        fs::write(&hook_path, script)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(Self {
+            _root: root,
+            hooks_dir,
+            policy_file,
+            hook,
+        })
+    }
 }
 
 pub struct GitHttpServer {
@@ -232,6 +343,7 @@ pub struct GitHttpServer {
 struct State {
     addr: SocketAddr,
     config: GitHttpConfig,
+    managed_hooks: ManagedHooks,
     users: Mutex<HashMap<String, usize>>,
     staged_bytes: AtomicU64,
     stop: Arc<AtomicBool>,
@@ -257,6 +369,11 @@ impl GitHttpServer {
         if !config.repos_root.is_dir() {
             return Err(invalid("Git repository root must be a directory"));
         }
+        let hook = config
+            .pre_receive_hook
+            .clone()
+            .or_else(PreReceiveHook::discover);
+        let managed_hooks = ManagedHooks::create(&config.write_policy, hook)?;
         let listener = TcpListener::bind(config.bind)?;
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -264,6 +381,7 @@ impl GitHttpServer {
         let state = Arc::new(State {
             addr,
             config,
+            managed_hooks,
             users: Mutex::default(),
             staged_bytes: AtomicU64::new(0),
             stop: Arc::clone(&stop),
@@ -636,7 +754,13 @@ fn handle<'a>(
     if action == GitAction::Write {
         check_receive_pack(&path, transfer)?;
     }
-    let mut command = git_command(&path, action, advertise, protocol, limits);
+    let write_context = (action == GitAction::Write).then_some(WriteHookContext {
+        managed_hooks: &state.managed_hooks,
+        actor: scope.user,
+        role: token.role,
+        repo,
+    });
+    let mut command = git_command(&path, action, advertise, protocol, limits, write_context);
     if !advertise {
         if body.expect_continue {
             buffered
@@ -774,11 +898,8 @@ fn repository(root: &Path, repo: &str) -> http::Result<PathBuf> {
 fn repository_git(path: &Path) -> Command {
     let mut git = Command::new("git");
     for (name, _) in std::env::vars_os() {
-        if name
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("GIT_")
-        {
+        let upper = name.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("GIT_") || upper.starts_with("SUP_") {
             git.env_remove(name);
         }
     }
@@ -818,12 +939,20 @@ fn check_receive_pack(path: &Path, transfer: &Transfer) -> http::Result<()> {
     }
 }
 
+struct WriteHookContext<'a> {
+    managed_hooks: &'a ManagedHooks,
+    actor: &'a str,
+    role: ActorRole,
+    repo: &'a str,
+}
+
 fn git_command(
     path: &Path,
     action: GitAction,
     advertise: bool,
     protocol: Option<&str>,
     limits: &GitTransferLimits,
+    write_context: Option<WriteHookContext<'_>>,
 ) -> Command {
     let mut git = repository_git(path);
     let pack_memory = limits.max_memory_bytes / 2;
@@ -834,9 +963,31 @@ fn git_command(
         &format!("core.packedGitLimit={pack_memory}"),
         "-c",
         "pack.threads=1",
-    ])
-    .arg(action.service().trim_start_matches("git-"))
-    .arg("--stateless-rpc");
+    ]);
+    if let Some(ctx) = write_context {
+        let hooks_path = ctx.managed_hooks.hooks_dir.to_string_lossy();
+        #[cfg(windows)]
+        let hooks_path = hooks_path.replace('\\', "/");
+        git.args(["-c", &format!("core.hooksPath={hooks_path}")]);
+        git.env(ENV_GIT_ACTOR, ctx.actor)
+            .env(ENV_GIT_ACTOR_ROLE, role_to_str(ctx.role))
+            .env(ENV_GIT_REPO, ctx.repo)
+            .env(ENV_WRITE_POLICY_FILE, &ctx.managed_hooks.policy_file);
+        if let Some(hook) = &ctx.managed_hooks.hook {
+            match hook {
+                PreReceiveHook::SupCli(bin) => {
+                    git.env(ENV_PRE_RECEIVE_BIN, bin)
+                        .env(ENV_PRE_RECEIVE_MODE, "sup");
+                }
+                PreReceiveHook::Direct(bin) => {
+                    git.env(ENV_PRE_RECEIVE_BIN, bin)
+                        .env(ENV_PRE_RECEIVE_MODE, "direct");
+                }
+            }
+        }
+    }
+    git.arg(action.service().trim_start_matches("git-"))
+        .arg("--stateless-rpc");
     if advertise {
         git.arg("--advertise-refs");
     }

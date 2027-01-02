@@ -13,8 +13,9 @@ use base64::engine::general_purpose::STANDARD;
 use flate2::{Compression, write::GzEncoder};
 use forge_core::git_http::GitTransferLimits;
 use forge_server::git_http::{
-    GitHttpConfig, GitHttpServer, GitTokenStore, TlsConfig, jsonl_access_log,
+    GitHttpConfig, GitHttpServer, GitTokenStore, PreReceiveHook, TlsConfig, jsonl_access_log,
 };
+use forge_server::pre_receive::{GitWritePolicyConfig, RefProtectionRuleConfig};
 use serde_json::{Value, json};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -76,6 +77,10 @@ fn config(root: &Path, tokens: Value) -> GitHttpConfig {
         limits: GitTransferLimits::default(),
         tokens: Arc::new(GitTokenStore::from_reader(tokens.to_string().as_bytes()).unwrap()),
         access_log: None,
+        write_policy: GitWritePolicyConfig::default(),
+        pre_receive_hook: Some(PreReceiveHook::Direct(PathBuf::from(env!(
+            "CARGO_BIN_EXE_sup-pre-receive"
+        )))),
     }
 }
 
@@ -714,4 +719,368 @@ fn loopback_security_guards_reject_cross_origin_rebinding_and_emit_defensive_hea
     let not_found = get(&server, "/not-a-git-route", auth);
     assert!(not_found.starts_with("HTTP/1.1 404 "));
     assert_defensive_headers(&not_found);
+}
+
+#[test]
+fn pushes_with_secrets_from_every_supported_family_are_refused_without_leaks() {
+    let temp = Temp::new();
+    let root = &temp.0;
+    init(root, "sha1");
+    let write = format!("test-w-sec-{}", std::process::id());
+    let mut cfg = config(
+        root,
+        json!([token("writer", "dev", "repo", &write, "write", u64::MAX)]),
+    );
+    let log = root.join("requests.jsonl");
+    cfg.access_log = Some(jsonl_access_log(&log).unwrap());
+    let server = GitHttpServer::bind(cfg).unwrap();
+    let url = format!("http://{}/repo.git", server.local_addr());
+
+    checked(git(root).args(["init", "--initial-branch=main", "source"]));
+    let source = root.join("source");
+    fs::write(source.join("README.md"), "clean baseline\n").unwrap();
+    checked(git(&source).args(["add", "README.md"]));
+    checked(git(&source).args(["commit", "-m", "clean seed"]));
+    checked(client(&source, &write, "2", false).args(["push", &url, "main"]));
+    let baseline_head = checked(git(&root.join("repo.git")).args(["rev-parse", "refs/heads/main"]));
+
+    let samples: &[(&str, &str, &str)] = &[
+        (
+            "aws-akia",
+            concat!("AKIA", "0123456789ABCDEF"),
+            "secret-aws-access-key",
+        ),
+        (
+            "aws-asia",
+            concat!("ASIA", "FEDCBA9876543210"),
+            "secret-aws-access-key",
+        ),
+        (
+            "ghp",
+            concat!("ghp_", "0123456789abcdef"),
+            "secret-github-token",
+        ),
+        (
+            "github-pat",
+            concat!("github_pat_", "0123456789abcdef"),
+            "secret-github-token",
+        ),
+        (
+            "glpat",
+            concat!("glpat-", "mockPersonalToken01234"),
+            "secret-gitlab-token",
+        ),
+        (
+            "glrt",
+            concat!("glrt-", "mockRunnerToken012345"),
+            "secret-gitlab-token",
+        ),
+        (
+            "gldt",
+            concat!("gldt-", "mockDeployToken012345"),
+            "secret-gitlab-token",
+        ),
+        (
+            "glimt",
+            concat!("glimt-", "mockIncomingMail01234"),
+            "secret-gitlab-token",
+        ),
+        (
+            "gloas",
+            concat!("gloas-", "mockOauthSecret012345"),
+            "secret-gitlab-token",
+        ),
+        (
+            "glcbt",
+            concat!("glcbt-", "mockCiBuildToken01234"),
+            "secret-gitlab-token",
+        ),
+        (
+            "glft",
+            concat!("glft-", "mockFeedToken01234567"),
+            "secret-gitlab-token",
+        ),
+        (
+            "glsoat",
+            concat!("glsoat-", "mockServiceToken01234"),
+            "secret-gitlab-token",
+        ),
+        (
+            "gl-legacy",
+            concat!("GR1348941", "mockLegacyRunner0123"),
+            "secret-gitlab-token",
+        ),
+        (
+            "slack",
+            concat!("xoxb-", "0123456789abcdef"),
+            "secret-slack-token",
+        ),
+        (
+            "google",
+            concat!("AIza", "SyMockGoogleApiKey0123456789"),
+            "secret-google-api-key",
+        ),
+        (
+            "npm",
+            concat!("npm_", "mockNpmRegistryToken01234567"),
+            "secret-npm-token",
+        ),
+        (
+            "pypi",
+            concat!("pypi-", "AgEIcHlwaS5vcmc0123456789"),
+            "secret-pypi-token",
+        ),
+        (
+            "stripe-rk",
+            concat!("rk_live_", "mockRestrictedStripeKey01234"),
+            "secret-stripe-key",
+        ),
+        (
+            "stripe-whsec",
+            concat!("whsec_", "mockWebhookSigningSecret0123"),
+            "secret-stripe-key",
+        ),
+        (
+            "openai",
+            concat!("sk-", "demo0123456789abcdef"),
+            "secret-openai-key",
+        ),
+        (
+            "jwt",
+            concat!("eyJMockHeader", ".eyJMockPayload", ".fakeSignature"),
+            "secret-jwt",
+        ),
+        (
+            "jwe",
+            concat!(
+                "eyJhbGciOiJSU0EtT0FFUCJ9",
+                ".encKeyPart.ivPart.cipherPart.tagPart"
+            ),
+            "secret-jwt",
+        ),
+        (
+            "cred-url",
+            "https://alice:s3cr3t@github.com/org/repo.git",
+            "secret-credentialed-url",
+        ),
+        (
+            "pem-dsa",
+            concat!(
+                "-----BEGIN ",
+                "DSA PRIVATE KEY-----\nbody\n-----END DSA PRIVATE KEY-----"
+            ),
+            "secret-private-key",
+        ),
+        (
+            "pem-encrypted",
+            concat!(
+                "-----BEGIN ",
+                "ENCRYPTED PRIVATE KEY-----\nbody\n-----END ENCRYPTED PRIVATE KEY-----"
+            ),
+            "secret-private-key",
+        ),
+    ];
+
+    for (idx, &(label, secret, expected_rule)) in samples.iter().enumerate() {
+        let branch = format!("leak-{idx}-{label}");
+        checked(git(&source).args(["checkout", "-B", &branch, "main"]));
+        fs::write(source.join("secret.txt"), format!("token = {secret}\n")).unwrap();
+        checked(git(&source).args(["add", "secret.txt"]));
+        checked(git(&source).args(["commit", "-m", &format!("add {label}")]));
+
+        let push = client(&source, &write, "2", false)
+            .args(["push", &url, &format!("{branch}:{branch}")])
+            .output()
+            .unwrap();
+        assert!(
+            !push.status.success(),
+            "expected push with {label} secret to be refused"
+        );
+        let stderr = String::from_utf8_lossy(&push.stderr);
+        let stdout = String::from_utf8_lossy(&push.stdout);
+        assert!(
+            stderr.contains(expected_rule),
+            "expected rule '{expected_rule}' in stderr for {label}, got:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("next step:"),
+            "expected remediation step in stderr for {label}, got:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains(secret) && !stdout.contains(secret),
+            "raw secret for {label} leaked in client output"
+        );
+        assert!(
+            !root.join(format!("repo.git/refs/heads/{branch}")).exists(),
+            "ref {branch} must not be created after refusal"
+        );
+    }
+
+    let current_head = checked(git(&root.join("repo.git")).args(["rev-parse", "refs/heads/main"]));
+    assert_eq!(current_head.stdout, baseline_head.stdout);
+
+    server.shutdown().unwrap();
+    let log_text = fs::read_to_string(log).unwrap();
+    for &(_, secret, _) in samples {
+        assert!(
+            !log_text.contains(secret),
+            "raw secret leaked in access log"
+        );
+    }
+}
+
+#[test]
+fn protected_ref_and_size_limits_are_refused_with_refs_unchanged() {
+    let temp = Temp::new();
+    let root = &temp.0;
+    init(root, "sha1");
+    let write = format!("test-w-pol-{}", std::process::id());
+    let mut cfg = config(
+        root,
+        json!([token("writer", "dev", "repo", &write, "write", u64::MAX)]),
+    );
+    cfg.write_policy = GitWritePolicyConfig {
+        rules: vec![RefProtectionRuleConfig {
+            name: "protect-main".into(),
+            pattern: "refs/heads/main".into(),
+            allow_direct_push: false,
+            allow_force_push: false,
+            allow_delete: false,
+            require_signature: false,
+            max_push_bytes: None,
+            max_blob_bytes: None,
+            scan_secrets: true,
+        }],
+        default_max_push_bytes: Some(2_048),
+        default_max_blob_bytes: Some(512),
+        scan_secrets_globally: true,
+        allow_owner_override: false,
+    };
+    let server = GitHttpServer::bind(cfg).unwrap();
+    let url = format!("http://{}/repo.git", server.local_addr());
+
+    checked(git(root).args(["init", "--initial-branch=main", "source"]));
+    let source = root.join("source");
+    fs::write(source.join("small.txt"), "hello world\n").unwrap();
+    checked(git(&source).args(["add", "small.txt"]));
+    checked(git(&source).args(["commit", "-m", "small commit"]));
+
+    // Direct push to protected refs/heads/main is refused.
+    let protected = client(&source, &write, "2", false)
+        .args(["push", &url, "main:refs/heads/main"])
+        .output()
+        .unwrap();
+    assert!(!protected.status.success());
+    let stderr = String::from_utf8_lossy(&protected.stderr);
+    assert!(stderr.contains("protect-main"), "{stderr}");
+    assert!(!root.join("repo.git/refs/heads/main").exists());
+
+    // Clean small push to allowed feature branch succeeds.
+    checked(client(&source, &write, "2", false).args(["push", &url, "main:refs/heads/feature"]));
+    let feature_head =
+        checked(git(&root.join("repo.git")).args(["rev-parse", "refs/heads/feature"]));
+
+    // Blob exceeding default_max_blob_bytes (512) is refused.
+    fs::write(source.join("big.bin"), vec![b'x'; 700]).unwrap();
+    checked(git(&source).args(["add", "big.bin"]));
+    checked(git(&source).args(["commit", "-m", "oversized blob"]));
+    let big_blob = client(&source, &write, "2", false)
+        .args(["push", &url, "main:refs/heads/feature"])
+        .output()
+        .unwrap();
+    assert!(!big_blob.status.success());
+    let stderr = String::from_utf8_lossy(&big_blob.stderr);
+    assert!(stderr.contains("max-blob-bytes"), "{stderr}");
+    assert_eq!(
+        checked(git(&root.join("repo.git")).args(["rev-parse", "refs/heads/feature"])).stdout,
+        feature_head.stdout
+    );
+
+    // Multiple small blobs exceeding default_max_push_bytes (2048) are refused.
+    checked(git(&source).args(["reset", "--hard", "HEAD~1"]));
+    for idx in 0..6 {
+        fs::write(
+            source.join(format!("part-{idx}.txt")),
+            vec![b'a' + idx; 450],
+        )
+        .unwrap();
+    }
+    checked(git(&source).args(["add", "."]));
+    checked(git(&source).args(["commit", "-m", "oversized push"]));
+    let big_push = client(&source, &write, "2", false)
+        .args(["push", &url, "main:refs/heads/feature"])
+        .output()
+        .unwrap();
+    assert!(!big_push.status.success());
+    let stderr = String::from_utf8_lossy(&big_push.stderr);
+    assert!(stderr.contains("max-push-bytes"), "{stderr}");
+    assert_eq!(
+        checked(git(&root.join("repo.git")).args(["rev-parse", "refs/heads/feature"])).stdout,
+        feature_head.stdout
+    );
+}
+
+#[test]
+fn repository_supplied_hooks_are_ignored_and_missing_hook_binary_fails_closed() {
+    let temp = Temp::new();
+    let root = &temp.0;
+    init(root, "sha1");
+
+    // Plant a repository-supplied pre-receive hook that creates a marker file if executed.
+    let sentinel = root.join("repo-hook-ran");
+    let repo_hook = root.join("repo.git/hooks/pre-receive");
+    fs::write(
+        &repo_hook,
+        format!("#!/bin/sh\necho ran > \"{}\"\nexit 0\n", sentinel.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&repo_hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let write = format!("test-w-hook-{}", std::process::id());
+    let server = GitHttpServer::bind(config(
+        root,
+        json!([token("writer", "dev", "repo", &write, "write", u64::MAX)]),
+    ))
+    .unwrap();
+    let url = format!("http://{}/repo.git", server.local_addr());
+
+    checked(git(root).args(["init", "--initial-branch=main", "source"]));
+    let source = root.join("source");
+    fs::write(source.join("hello.txt"), "clean\n").unwrap();
+    checked(git(&source).args(["add", "hello.txt"]));
+    checked(git(&source).args(["commit", "-m", "clean"]));
+    checked(client(&source, &write, "2", false).args(["push", &url, "main"]));
+    assert!(
+        !sentinel.exists(),
+        "repository-supplied pre-receive hook must never be executed"
+    );
+    let baseline = checked(git(&root.join("repo.git")).args(["rev-parse", "refs/heads/main"]));
+    server.shutdown().unwrap();
+
+    // Missing hook binary must fail closed and leave refs unchanged.
+    let mut broken_cfg = config(
+        root,
+        json!([token("writer", "dev", "repo", &write, "write", u64::MAX)]),
+    );
+    broken_cfg.pre_receive_hook = Some(PreReceiveHook::Direct(root.join("does-not-exist")));
+    let broken_server = GitHttpServer::bind(broken_cfg).unwrap();
+    let broken_url = format!("http://{}/repo.git", broken_server.local_addr());
+
+    checked(git(&source).args(["commit", "--allow-empty", "-m", "blocked"]));
+    let denied = client(&source, &write, "2", false)
+        .args(["push", &broken_url, "main"])
+        .output()
+        .unwrap();
+    assert!(
+        !denied.status.success(),
+        "missing hook binary must fail closed"
+    );
+    assert_eq!(
+        checked(git(&root.join("repo.git")).args(["rev-parse", "refs/heads/main"])).stdout,
+        baseline.stdout
+    );
 }

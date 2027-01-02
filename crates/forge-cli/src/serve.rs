@@ -8,8 +8,10 @@ use std::sync::Arc;
 use forge_core::git_http::GitTransferLimits;
 use forge_server::api::{ActionIdentity, Server};
 use forge_server::git_http::{
-    GitHttpConfig, GitHttpServer, GitTokenStore, TlsConfig, jsonl_access_log, jsonl_access_writer,
+    GitHttpConfig, GitHttpServer, GitTokenStore, PreReceiveHook, TlsConfig, jsonl_access_log,
+    jsonl_access_writer,
 };
+use forge_server::pre_receive::GitWritePolicyConfig;
 use forge_store::SqliteStore;
 use serde_json::json;
 
@@ -106,7 +108,7 @@ pub fn run(args: &[String]) -> ExitCode {
 fn run_git(args: &[String]) -> ExitCode {
     let Some(options) = git_options(args) else {
         eprintln!(
-            "Usage: sup serve --git --repos-dir PATH [--bind ADDR] [--tls-cert PATH --tls-key PATH] [--access-log PATH] [--token-file PATH] [--max-concurrent-per-user N] [--transfer-timeout-secs N] [--max-memory-mb N] [--json]"
+            "Usage: sup serve --git --repos-dir PATH [--bind ADDR] [--tls-cert PATH --tls-key PATH] [--access-log PATH] [--token-file PATH] [--write-policy PATH] [--max-concurrent-per-user N] [--transfer-timeout-secs N] [--max-memory-mb N] [--json]"
         );
         return ExitCode::from(EXIT_USAGE);
     };
@@ -149,6 +151,7 @@ struct GitOptions<'a> {
     tls: Option<(&'a str, &'a str)>,
     access_log: Option<&'a str>,
     tokens: Option<&'a str>,
+    write_policy: Option<&'a str>,
     limits: GitTransferLimits,
     json: bool,
 }
@@ -164,11 +167,17 @@ impl GitOptions<'_> {
             .map(GitTokenStore::from_file)
             .transpose()?
             .unwrap_or_default();
+        let write_policy = self
+            .write_policy
+            .map(GitWritePolicyConfig::from_file)
+            .transpose()?
+            .unwrap_or_default();
         let access_log = self
             .access_log
             .map(jsonl_access_log)
             .transpose()?
             .unwrap_or_else(|| jsonl_access_writer(io::stderr()));
+        let hook = PreReceiveHook::SupCli(std::env::current_exe()?);
         GitHttpServer::bind(GitHttpConfig {
             bind: self.bind,
             repos_root: self.root.into(),
@@ -176,6 +185,8 @@ impl GitOptions<'_> {
             limits: self.limits,
             tokens: Arc::new(tokens),
             access_log: Some(access_log),
+            write_policy,
+            pre_receive_hook: Some(hook),
         })
     }
 }
@@ -192,6 +203,7 @@ fn git_options(args: &[String]) -> Option<GitOptions<'_>> {
             | "--tls-key"
             | "--access-log"
             | "--token-file"
+            | "--write-policy"
             | "--max-concurrent-per-user"
             | "--transfer-timeout-secs"
             | "--max-memory-mb" => args
@@ -225,6 +237,7 @@ fn git_options(args: &[String]) -> Option<GitOptions<'_>> {
         tls,
         access_log: value("--access-log"),
         tokens: value("--token-file"),
+        write_policy: value("--write-policy"),
         limits,
         json: value("--json").is_some(),
     })

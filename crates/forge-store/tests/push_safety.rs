@@ -852,3 +852,103 @@ fn ten_thousand_randomized_restart_states() {
     }
     assert!(stops.into_iter().all(|count| count > 0));
 }
+
+#[test]
+fn empty_secret_patterns_still_rejects_all_supported_secret_families() {
+    let fixture = Fixture::new();
+    let src_dir = fixture.root.join("source.git");
+    let src = BareGitDataStore::open(&src_dir).unwrap();
+
+    let samples: &[(&str, &str)] = &[
+        ("aws-akia", concat!("AKIA", "0123456789ABCDEF")),
+        ("aws-asia", concat!("ASIA", "FEDCBA9876543210")),
+        ("github", concat!("ghp_", "0123456789abcdef")),
+        ("gitlab-glrt", concat!("glrt-", "mockRunnerToken012345")),
+        (
+            "gitlab-legacy",
+            concat!("GR1348941", "mockLegacyRunner0123"),
+        ),
+        ("slack", concat!("xoxb-", "0123456789abcdef")),
+        ("google", concat!("AIza", "SyMockGoogleApiKey0123456789")),
+        ("npm", concat!("npm_", "mockNpmRegistryToken01234567")),
+        ("pypi", concat!("pypi-", "AgEIcHlwaS5vcmc0123456789")),
+        (
+            "stripe-rk",
+            concat!("rk_live_", "mockRestrictedStripeKey01234"),
+        ),
+        (
+            "stripe-whsec",
+            concat!("whsec_", "mockWebhookSigningSecret0123"),
+        ),
+        ("openai", concat!("sk-", "demo0123456789abcdef")),
+        (
+            "jwt",
+            concat!("eyJMockHeader", ".eyJMockPayload", ".fakeSignature"),
+        ),
+        (
+            "jwe",
+            concat!(
+                "eyJhbGciOiJSU0EtT0FFUCJ9",
+                ".encKeyPart.ivPart.cipherPart.tagPart"
+            ),
+        ),
+        ("cred-url", "https://alice:s3cr3t@github.com/org/repo.git"),
+        (
+            "pem-dsa",
+            concat!(
+                "-----BEGIN ",
+                "DSA PRIVATE KEY-----\nbody\n-----END DSA PRIVATE KEY-----"
+            ),
+        ),
+        (
+            "pem-encrypted",
+            concat!(
+                "-----BEGIN ",
+                "ENCRYPTED PRIVATE KEY-----\nbody\n-----END ENCRYPTED PRIVATE KEY-----"
+            ),
+        ),
+    ];
+
+    let empty_policy = policy();
+    assert!(empty_policy.secret_patterns.is_empty());
+
+    for (label, secret) in samples {
+        let blob = src
+            .write_object(
+                GitObjectKind::Blob,
+                format!("value = {secret}\n").as_bytes(),
+            )
+            .unwrap();
+        let mut entry = b"100644 secret.txt\0".to_vec();
+        for i in (0..blob.len()).step_by(2) {
+            entry.push(u8::from_str_radix(&blob[i..i + 2], 16).unwrap());
+        }
+        let tree = src.write_object(GitObjectKind::Tree, &entry).unwrap();
+        let commit = src
+            .write_object(GitObjectKind::Commit, &commit_data(&tree, label))
+            .unwrap();
+        let mut child = command(&src_dir, &["pack-objects", "--stdout"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{commit}\n{tree}\n{blob}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+
+        let updates = [change(MAIN, Some(&fixture.commit), Some(&commit))];
+        let err = fixture
+            .repo
+            .push(
+                &Access,
+                &empty_policy,
+                PushRequest::new("allowed", &updates, &output.stdout),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, PushError::Policy(PolicyDenial::Secret)),
+            "expected PolicyDenial::Secret for {label}, got {err:?}"
+        );
+        fixture.assert_unpublished();
+    }
+}

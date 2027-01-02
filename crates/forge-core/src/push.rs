@@ -96,6 +96,12 @@ impl PushPolicy {
     }
 
     pub fn check_content(&self, bytes: &[u8]) -> Result<(), PolicyDenial> {
+        if !matches!(
+            crate::write_policy::scan_blob_for_secrets(bytes),
+            crate::write_policy::SecretScanResult::Clean
+        ) {
+            return Err(PolicyDenial::Secret);
+        }
         if self.secret_patterns.iter().any(|pattern| {
             !pattern.is_empty() && bytes.windows(pattern.len()).any(|window| window == pattern)
         }) {

@@ -38,6 +38,7 @@ pub mod review;
 pub mod routing;
 pub mod runner;
 pub mod runner_report;
+pub mod secrets;
 pub mod sim;
 pub mod trunk;
 pub mod vcs;

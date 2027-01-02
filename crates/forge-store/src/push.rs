@@ -236,6 +236,8 @@ impl PushRepository {
         point(Quarantined)?;
 
         policy.check_refs(&access, request.updates)?;
+        let mut max_object_bytes = 0u64;
+        let mut secret_scan = forge_core::write_policy::SecretScanResult::Clean;
         let mut signature_verified = BTreeSet::new();
         if let Some(index) = pack.files.last() {
             let output = checked(
@@ -277,9 +279,16 @@ impl PushRepository {
                 let size = size
                     .parse()
                     .map_err(|_| backend("invalid object size from Git"))?;
+                max_object_bytes = max_object_bytes.max(size);
                 policy.check_object_size(size)?;
-                if !policy.secret_patterns.is_empty() {
+                if matches!(kind, "blob" | "commit" | "tag") {
                     let bytes = checked(isolated(&["cat-file", kind, oid]).output()?)?;
+                    if matches!(
+                        secret_scan,
+                        forge_core::write_policy::SecretScanResult::Clean
+                    ) {
+                        secret_scan = forge_core::write_policy::scan_blob_for_secrets(&bytes);
+                    }
                     policy.check_content(&bytes)?;
                 }
                 if policy.require_signed_commits && kind == "commit" {
@@ -288,6 +297,14 @@ impl PushRepository {
                 }
             }
         }
+        evaluate_push_write_policy(
+            &access,
+            policy,
+            request.updates,
+            request.pack.len() as u64,
+            max_object_bytes,
+            secret_scan,
+        )?;
         let (conflicts, updates): (Vec<_>, Vec<_>) = request
             .updates
             .iter()
@@ -489,6 +506,80 @@ impl PushRepository {
         }
         Ok(git_refs)
     }
+}
+
+fn evaluate_push_write_policy(
+    access: &PushAccess,
+    policy: &PushPolicy,
+    updates: &[RefUpdate],
+    pack_bytes: u64,
+    max_blob_bytes: u64,
+    secret_scan: forge_core::write_policy::SecretScanResult<'_>,
+) -> Result<(), PushError> {
+    use forge_core::write_policy::{
+        ActorRole, PolicyDecision, RefProtectionRule, RefUpdate as PolicyRefUpdate, WritePath,
+        WritePolicy, evaluate_write,
+    };
+
+    let rules: Vec<RefProtectionRule<'_>> = policy
+        .protected_refs
+        .iter()
+        .map(|pattern| RefProtectionRule {
+            name: "protected-ref",
+            pattern: pattern.as_str(),
+            allow_direct_push: access.can_update_protected_refs,
+            allow_force_push: access.can_update_protected_refs,
+            allow_delete: access.can_update_protected_refs,
+            require_signature: false,
+            max_push_bytes: None,
+            max_blob_bytes: None,
+            scan_secrets: true,
+        })
+        .collect();
+    let write_policy = WritePolicy {
+        rules: &rules,
+        default_max_push_bytes: Some(policy.max_pack_bytes),
+        default_max_blob_bytes: Some(policy.max_object_bytes),
+        scan_secrets_globally: true,
+        allow_owner_override: false,
+    };
+    let role = if access.can_write {
+        ActorRole::Maintainer
+    } else {
+        ActorRole::Reader
+    };
+    for update in updates {
+        let policy_update = PolicyRefUpdate {
+            ref_name: &update.name,
+            old_oid: update.expected.as_deref(),
+            new_oid: update.new.as_deref(),
+            is_force_push: false,
+            push_bytes: Some(pack_bytes),
+            max_blob_bytes: Some(max_blob_bytes),
+            signatures_valid: None,
+            secret_scan,
+            evaluation_error: None,
+        };
+        let (decision, _) = evaluate_write(
+            WritePath::GitPush,
+            &access.actor,
+            role,
+            &write_policy,
+            &policy_update,
+            None,
+        );
+        if let PolicyDecision::Refuse(refusal) = decision {
+            let denial = match refusal.rule {
+                "max-push-bytes" => PolicyDenial::PackTooLarge,
+                "max-blob-bytes" => PolicyDenial::ObjectTooLarge,
+                "required-signature" => PolicyDenial::SignatureRequired,
+                rule if rule.starts_with("secret-") => PolicyDenial::Secret,
+                _ => PolicyDenial::ProtectedRef,
+            };
+            return Err(denial.into());
+        }
+    }
+    Ok(())
 }
 
 fn verify_commit(isolated: &impl Fn(&[&str]) -> Command, oid: &str) -> Result<(), PushError> {

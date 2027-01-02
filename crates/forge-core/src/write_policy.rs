@@ -231,84 +231,25 @@ pub fn evaluate_write<'a>(
     )
 }
 
-/// Scan raw blob bytes for known secret patterns without allocating or echoing secrets.
+/// Scan raw blob bytes for known structured credential patterns without allocating or echoing secrets.
 ///
-/// Matches prefixes used by [`crate::packet::redact_secrets`] plus AWS access keys
-/// and PEM private key headers. Returns [`SecretScanResult::Found`] with only the
-/// rule identifier so callers never leak the matched secret.
+/// Uses the shared [`crate::secrets`] detector with [`crate::secrets::SecretScanOptions::BLOB_DEFAULT`],
+/// keeping high-noise log patterns (such as generic `password=` or `cookie:` headers) off by default
+/// to avoid source-code false positives. Returns [`SecretScanResult::Found`] with only the rule
+/// identifier so callers never leak the matched secret.
 pub fn scan_blob_for_secrets(bytes: &[u8]) -> SecretScanResult<'static> {
-    const PEM_PREFIX: &[u8] = b"-----BEGIN ";
-    const PEM_SUFFIXES: &[&[u8]] = &[
-        b"PRIVATE KEY-----",
-        b"RSA PRIVATE KEY-----",
-        b"EC PRIVATE KEY-----",
-        b"OPENSSH PRIVATE KEY-----",
-        b"PGP PRIVATE KEY BLOCK-----",
-    ];
-    let mut offset = 0;
-    while let Some(rel) = find_bytes(&bytes[offset..], PEM_PREFIX) {
-        let pos = offset + rel;
-        let tail = &bytes[pos + PEM_PREFIX.len()..];
-        if PEM_SUFFIXES.iter().any(|suffix| tail.starts_with(suffix)) {
-            return SecretScanResult::Found {
-                rule: "secret-private-key",
-            };
-        }
-        offset = pos + PEM_PREFIX.len();
-    }
-
-    const PATTERNS: &[(&[u8], &str)] = &[
-        (b"ghp_", "secret-github-token"),
-        (b"gho_", "secret-github-token"),
-        (b"ghs_", "secret-github-token"),
-        (b"ghu_", "secret-github-token"),
-        (b"ghr_", "secret-github-token"),
-        (b"github_pat_", "secret-github-token"),
-        (b"glpat-", "secret-gitlab-token"),
-        (b"xoxb-", "secret-slack-token"),
-        (b"xoxp-", "secret-slack-token"),
-        (b"xoxa-", "secret-slack-token"),
-        (b"xoxr-", "secret-slack-token"),
-        (b"xoxs-", "secret-slack-token"),
-        (b"AKIA", "secret-aws-access-key"),
-    ];
-
-    for (needle, rule) in PATTERNS {
-        let mut offset = 0;
-        while let Some(rel) = find_bytes(&bytes[offset..], needle) {
-            let pos = offset + rel;
-            let tail = &bytes[pos + needle.len()..];
-            if *rule == "secret-aws-access-key" {
-                if tail.len() >= 16
-                    && tail[..16]
-                        .iter()
-                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-                {
-                    return SecretScanResult::Found { rule };
-                }
-            } else {
-                let token_len = tail
-                    .iter()
-                    .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_' || **b == b'-')
-                    .count();
-                if token_len >= 12 {
-                    return SecretScanResult::Found { rule };
-                }
-            }
-            offset = pos + needle.len();
-        }
-    }
-
-    SecretScanResult::Clean
+    scan_blob_for_secrets_with_options(bytes, crate::secrets::SecretScanOptions::BLOB_DEFAULT)
 }
 
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
+/// Scan raw blob bytes using caller-selected [`crate::secrets::SecretScanOptions`].
+pub fn scan_blob_for_secrets_with_options(
+    bytes: &[u8],
+    options: crate::secrets::SecretScanOptions,
+) -> SecretScanResult<'static> {
+    match crate::secrets::find_first_secret(bytes, options) {
+        Some(found) => SecretScanResult::Found { rule: found.rule },
+        None => SecretScanResult::Clean,
     }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
 }
 
 fn check_write<'a>(
@@ -724,6 +665,169 @@ mod tests {
         );
         assert_eq!(
             scan_blob_for_secrets(b"example AKIA_NOT_A_KEY"),
+            SecretScanResult::Clean
+        );
+    }
+
+    #[test]
+    fn secret_scanner_has_parity_with_packet_redaction_across_credential_catalog() {
+        let samples: &[(&str, &str)] = &[
+            (concat!("AKIA", "0123456789ABCDEF"), "secret-aws-access-key"),
+            (concat!("ASIA", "FEDCBA9876543210"), "secret-aws-access-key"),
+            (concat!("ghp_", "0123456789abcdef"), "secret-github-token"),
+            (concat!("gho_", "0123456789abcdef"), "secret-github-token"),
+            (concat!("ghs_", "0123456789abcdef"), "secret-github-token"),
+            (concat!("ghu_", "0123456789abcdef"), "secret-github-token"),
+            (concat!("ghr_", "0123456789abcdef"), "secret-github-token"),
+            (
+                concat!("github_pat_", "0123456789abcdef"),
+                "secret-github-token",
+            ),
+            (
+                concat!("glpat-", "mockPersonalToken01234"),
+                "secret-gitlab-token",
+            ),
+            (
+                concat!("glrt-", "mockRunnerToken012345"),
+                "secret-gitlab-token",
+            ),
+            (
+                concat!("gldt-", "mockDeployToken012345"),
+                "secret-gitlab-token",
+            ),
+            (
+                concat!("glimt-", "mockIncomingMail01234"),
+                "secret-gitlab-token",
+            ),
+            (
+                concat!("gloas-", "mockOauthSecret012345"),
+                "secret-gitlab-token",
+            ),
+            (
+                concat!("glcbt-", "mockCiBuildToken01234"),
+                "secret-gitlab-token",
+            ),
+            (
+                concat!("glft-", "mockFeedToken01234567"),
+                "secret-gitlab-token",
+            ),
+            (
+                concat!("glsoat-", "mockServiceToken01234"),
+                "secret-gitlab-token",
+            ),
+            (
+                concat!("GR1348941", "mockLegacyRunner0123"),
+                "secret-gitlab-token",
+            ),
+            (concat!("xoxb-", "0123456789abcdef"), "secret-slack-token"),
+            (concat!("xoxp-", "0123456789abcdef"), "secret-slack-token"),
+            (concat!("xoxa-", "0123456789abcdef"), "secret-slack-token"),
+            (concat!("xoxr-", "0123456789abcdef"), "secret-slack-token"),
+            (concat!("xoxs-", "0123456789abcdef"), "secret-slack-token"),
+            (
+                concat!("AIza", "SyMockGoogleApiKey0123456789"),
+                "secret-google-api-key",
+            ),
+            (
+                concat!("npm_", "mockNpmRegistryToken01234567"),
+                "secret-npm-token",
+            ),
+            (
+                concat!("pypi-", "AgEIcHlwaS5vcmc0123456789"),
+                "secret-pypi-token",
+            ),
+            (
+                concat!("rk_live_", "mockRestrictedStripeKey01234"),
+                "secret-stripe-key",
+            ),
+            (
+                concat!("whsec_", "mockWebhookSigningSecret0123"),
+                "secret-stripe-key",
+            ),
+            (concat!("sk-", "demo0123456789abcdef"), "secret-openai-key"),
+            (
+                concat!("eyJMockHeader", ".eyJMockPayload", ".fakeSignature"),
+                "secret-jwt",
+            ),
+            (
+                concat!(
+                    "eyJhbGciOiJSU0EtT0FFUCJ9",
+                    ".encKeyPart.ivPart.cipherPart.tagPart"
+                ),
+                "secret-jwt",
+            ),
+            (
+                "https://alice:s3cr3t@github.com/org/repo.git",
+                "secret-credentialed-url",
+            ),
+            (
+                concat!(
+                    "-----BEGIN ",
+                    "PRIVATE KEY-----\nbody\n-----END PRIVATE KEY-----"
+                ),
+                "secret-private-key",
+            ),
+            (
+                concat!("-----BEGIN ", "RSA PRIVATE KEY-----\nbody"),
+                "secret-private-key",
+            ),
+            (
+                concat!("-----BEGIN ", "EC PRIVATE KEY-----\nbody"),
+                "secret-private-key",
+            ),
+            (
+                concat!("-----BEGIN ", "DSA PRIVATE KEY-----\nbody"),
+                "secret-private-key",
+            ),
+            (
+                concat!("-----BEGIN ", "OPENSSH PRIVATE KEY-----\nbody"),
+                "secret-private-key",
+            ),
+            (
+                concat!("-----BEGIN ", "ENCRYPTED PRIVATE KEY-----\nbody"),
+                "secret-private-key",
+            ),
+            (
+                concat!("-----BEGIN ", "PGP PRIVATE KEY BLOCK-----\nbody"),
+                "secret-private-key",
+            ),
+        ];
+
+        for &(sample, expected_rule) in samples {
+            let line = alloc::format!("config = {sample}\n");
+            assert_eq!(
+                scan_blob_for_secrets(line.as_bytes()),
+                SecretScanResult::Found {
+                    rule: expected_rule
+                },
+                "scan_blob_for_secrets missed sample for {expected_rule}"
+            );
+            let redacted = crate::packet::redact_secrets(&line);
+            assert!(
+                redacted.contains("[REDACTED]"),
+                "packet::redact_secrets missed sample for {expected_rule}"
+            );
+        }
+    }
+
+    #[test]
+    fn high_noise_log_patterns_are_opt_in_for_blob_scanning() {
+        let noisy_code = b"const password = get_input();\n// Cookie: theme=dark\n";
+        assert_eq!(scan_blob_for_secrets(noisy_code), SecretScanResult::Clean);
+        assert_eq!(
+            scan_blob_for_secrets_with_options(
+                noisy_code,
+                crate::secrets::SecretScanOptions {
+                    include_log_patterns: true,
+                    ..crate::secrets::SecretScanOptions::BLOB_DEFAULT
+                }
+            ),
+            SecretScanResult::Found {
+                rule: "secret-named-field"
+            }
+        );
+        assert_eq!(
+            scan_blob_for_secrets(b"locales/sk-SK.json and aiza is a name and ASIAN cuisine"),
             SecretScanResult::Clean
         );
     }

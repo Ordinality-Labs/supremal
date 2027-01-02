@@ -192,3 +192,160 @@ fn git_mode_rejects_malformed_options_and_plaintext_remote_bind() {
             .contains("requires TLS")
     );
 }
+
+#[test]
+fn git_mode_enforces_write_policy_and_secret_scanning_via_sup_internal_hook() {
+    let root = std::env::temp_dir().join(format!("sup-cli-git-policy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("NO_PROXY", "127.0.0.1")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    git(
+        &root,
+        &["init", "--bare", "--initial-branch=main", "repo.git"],
+    );
+
+    let secret_token = format!("cli-write-{}", std::process::id());
+    let token_file = root.join("tokens.json");
+    std::fs::write(
+        &token_file,
+        serde_json::json!([{
+            "id": "writer",
+            "user": "dev",
+            "repo": "repo",
+            "secret": secret_token,
+            "allowed_action": "write",
+            "expires_at_ms": u64::MAX
+        }])
+        .to_string(),
+    )
+    .unwrap();
+
+    let policy_file = root.join("policy.json");
+    std::fs::write(
+        &policy_file,
+        serde_json::json!({
+            "rules": [{
+                "name": "protect-main",
+                "pattern": "refs/heads/main",
+                "allow_direct_push": false,
+                "allow_force_push": false,
+                "allow_delete": false,
+                "require_signature": false,
+                "max_push_bytes": null,
+                "max_blob_bytes": null,
+                "scan_secrets": true
+            }],
+            "default_max_push_bytes": null,
+            "default_max_blob_bytes": null,
+            "scan_secrets_globally": true,
+            "allow_owner_override": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let log = root.join("git.jsonl");
+    let mut child = Process(
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(["serve", "--git", "--repos-dir"])
+            .arg(&root)
+            .arg("--token-file")
+            .arg(&token_file)
+            .arg("--write-policy")
+            .arg(&policy_file)
+            .arg("--access-log")
+            .arg(&log)
+            .arg("--json")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(child.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let startup: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(startup["ok"], true);
+    let url = format!("{}/repo.git", startup["data"]["url"].as_str().unwrap());
+
+    git(&root, &["init", "--initial-branch=main", "src"]);
+    let src = root.join("src");
+    std::fs::write(src.join("clean.txt"), "hello\n").unwrap();
+    git(&src, &["add", "clean.txt"]);
+    git(&src, &["commit", "-m", "clean"]);
+
+    let push = |refspec: &str| {
+        Command::new("git")
+            .current_dir(&src)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("NO_PROXY", "127.0.0.1")
+            .args([
+                "-c",
+                &format!("http.extraHeader=Authorization: Bearer {secret_token}"),
+                "push",
+                &url,
+                refspec,
+            ])
+            .output()
+            .unwrap()
+    };
+
+    // Protected ref main is refused.
+    let denied_main = push("main:refs/heads/main");
+    assert!(!denied_main.status.success());
+    assert!(
+        String::from_utf8_lossy(&denied_main.stderr).contains("protect-main"),
+        "{}",
+        String::from_utf8_lossy(&denied_main.stderr)
+    );
+    assert!(!root.join("repo.git/refs/heads/main").exists());
+
+    // Clean push to allowed branch succeeds.
+    let ok_feature = push("main:refs/heads/feature");
+    assert!(
+        ok_feature.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_feature.stderr)
+    );
+
+    // Push containing a secret to allowed branch is refused without echoing the secret.
+    let leaked = concat!("ASIA", "FEDCBA9876543210");
+    std::fs::write(src.join("leak.txt"), format!("aws={leaked}\n")).unwrap();
+    git(&src, &["add", "leak.txt"]);
+    git(&src, &["commit", "-m", "leak"]);
+    let denied_secret = push("main:refs/heads/feature");
+    assert!(!denied_secret.status.success());
+    let stderr = String::from_utf8_lossy(&denied_secret.stderr);
+    assert!(stderr.contains("secret-aws-access-key"), "{stderr}");
+    assert!(!stderr.contains(leaked));
+
+    drop(child);
+    let _ = std::fs::remove_dir_all(root);
+}
