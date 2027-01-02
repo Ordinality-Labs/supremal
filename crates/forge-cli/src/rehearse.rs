@@ -12,33 +12,37 @@ pub(super) fn usage() -> ExitCode {
 }
 
 pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
-    let (changes, graph, config) = if let Some(path) = input {
+    let (changes, graph, config, snapshot_incomplete) = if let Some(path) = input {
         let snapshot = match rehearsal_snapshot::load(path) {
             Ok(snapshot) => snapshot,
             Err(err) => return error(json, &err.message, err.exit_code),
         };
+        let snapshot_incomplete = snapshot.incomplete;
         let (changes, conflicts, config) = snapshot.into_rehearsal();
-        (changes, ConflictGraph::new(conflicts), config)
+        (
+            changes,
+            ConflictGraph::new(conflicts),
+            config,
+            snapshot_incomplete,
+        )
     } else {
         (
             Vec::new(),
             ConflictGraph::default(),
             RehearsalConfig::default(),
+            false,
         )
     };
 
     let advice = advise_rehearsal(&changes, &graph, &config);
-    let exit_code = if advice.incomplete {
-        EXIT_INCOMPLETE
-    } else {
-        EXIT_OK
-    };
+    let incomplete = advice.incomplete || snapshot_incomplete;
+    let exit_code = if incomplete { EXIT_INCOMPLETE } else { EXIT_OK };
 
     if json {
         let data = json!({
             "advisory": advice.advisory,
             "notice": advice.notice,
-            "incomplete": advice.incomplete,
+            "incomplete": incomplete,
             "independent": advice.independent.iter().map(|row| json!({
                 "id": redact_secrets(&row.id),
                 "delay": row.delay,
@@ -77,7 +81,7 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
                 "reason": redact_secrets(&row.reason_text),
             })).collect::<Vec<_>>(),
         });
-        emit_json("rehearse", !advice.incomplete, &data.to_string());
+        emit_json("rehearse", !incomplete, &data.to_string());
     } else {
         println!("{}", advice.notice);
         if changes.is_empty() {
