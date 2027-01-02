@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use forge_core::packet::redact_secrets;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 pub use automation::{AutomationFence, StopStoreSummary};
 pub use error::StoreError;
@@ -46,7 +46,8 @@ pub use migrations::{CURRENT_SCHEMA_VERSION, backup_path_for};
 pub use queue_pauses::{PersistedQueuePause, QueuePauseUpdate, queue_pause_warnings};
 pub use records::{
     ActionLogEntry, ActionRecord, DerivedRecord, GrantRecord, NewAction, NewActionLogEntry,
-    Observation, ObservationInput, RateBudgetRecord, RecordKind, ViewMeta, sha256_hex,
+    Observation, ObservationInput, RateBudgetDelta, RateBudgetRecord, RecordKind, ViewMeta,
+    sha256_hex,
 };
 pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
 pub use sqlite_roles::{SqliteRelationshipStore, SqliteSearchStore};
@@ -247,6 +248,7 @@ impl SqliteStore {
             profile.secure_database_files()?;
         }
         let mut conn = Connection::open(&path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(&format!(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = {};
@@ -735,6 +737,19 @@ impl SqliteStore {
             .collect::<Result<_, _>>()?)
     }
 
+    /// Open a transactional rate-budget handle without acquiring the long-lived
+    /// observation writer lock.
+    ///
+    /// Rate-budget updates run in short `TransactionBehavior::Immediate`
+    /// transactions so multiple processes or connectors can share one SQLite
+    /// database safely. Only schema creation and upgrades acquire the writer lock.
+    pub fn open_rate_budgets(path: impl AsRef<Path>) -> Result<SqliteRateBudgetStore, StoreError> {
+        Self::descriptor().validate()?;
+        Ok(SqliteRateBudgetStore(Self::open_transactional(
+            path.as_ref(),
+        )?))
+    }
+
     /// Load the persisted rate-budget state for a `(provider, instance, account)` key.
     ///
     /// Works on both read-write and read-only (`open_readonly`) handles.
@@ -744,72 +759,27 @@ impl SqliteStore {
         instance: &str,
         account: &str,
     ) -> Result<Option<RateBudgetRecord>, StoreError> {
-        self.conn
-            .query_row(
-                "SELECT provider, instance, account, hourly_limit, window_start_ms,
-                        spent, last_remaining, remote_limit, reset_at_ms, reset_at_raw,
-                        updated_at_ms
-                   FROM rate_budgets
-                  WHERE provider = ?1 AND instance = ?2 AND account = ?3",
-                params![provider, instance, account],
-                |row| {
-                    Ok(RateBudgetRecord {
-                        provider: row.get(0)?,
-                        instance: row.get(1)?,
-                        account: row.get(2)?,
-                        hourly_limit: row.get(3)?,
-                        window_start_ms: row.get(4)?,
-                        spent: row.get(5)?,
-                        last_remaining: row.get(6)?,
-                        remote_limit: row.get(7)?,
-                        reset_at_ms: row.get(8)?,
-                        reset_at_raw: row.get(9)?,
-                        updated_at_ms: row.get(10)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(StoreError::from)
+        load_rate_budget_on_conn(&self.conn, provider, instance, account)
     }
 
     /// Insert or update the persisted rate-budget state for a `(provider, instance, account)` key.
     pub fn upsert_rate_budget(&mut self, record: &RateBudgetRecord) -> Result<(), StoreError> {
-        if record.provider.is_empty() || record.instance.is_empty() || record.account.is_empty() {
-            return Err(StoreError::InvalidInput(
-                "rate budget provider, instance, and account must not be empty".to_owned(),
-            ));
-        }
+        upsert_rate_budget_on_conn(&self.conn, record)
+    }
 
-        self.conn.execute(
-            "INSERT INTO rate_budgets
-                (provider, instance, account, hourly_limit, window_start_ms,
-                 spent, last_remaining, remote_limit, reset_at_ms, reset_at_raw,
-                 updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-             ON CONFLICT(provider, instance, account) DO UPDATE SET
-                hourly_limit = excluded.hourly_limit,
-                window_start_ms = excluded.window_start_ms,
-                spent = excluded.spent,
-                last_remaining = excluded.last_remaining,
-                remote_limit = excluded.remote_limit,
-                reset_at_ms = excluded.reset_at_ms,
-                reset_at_raw = excluded.reset_at_raw,
-                updated_at_ms = excluded.updated_at_ms",
-            params![
-                record.provider,
-                record.instance,
-                record.account,
-                record.hourly_limit,
-                record.window_start_ms,
-                record.spent,
-                record.last_remaining,
-                record.remote_limit,
-                record.reset_at_ms,
-                record.reset_at_raw,
-                record.updated_at_ms,
-            ],
-        )?;
-        Ok(())
+    /// Atomically merge an incremental rate-budget delta into SQLite inside a
+    /// `TransactionBehavior::Immediate` transaction and return the merged row.
+    ///
+    /// Inside the transaction, loads any existing row for `(provider, instance,
+    /// account)`, resets `spent` and stale `last_remaining` when the persisted
+    /// window has expired or `reset_at_ms` advances, adds `cost_delta` to
+    /// `spent`, keeps the lower `last_remaining` within the same window, and
+    /// persists the merged record.
+    pub fn merge_rate_budget(
+        &mut self,
+        delta: &RateBudgetDelta,
+    ) -> Result<RateBudgetRecord, StoreError> {
+        merge_rate_budget_on_conn(&mut self.conn, delta)
     }
 
     /// List all persisted per-account rate-budget records ordered by account identity.
@@ -856,6 +826,219 @@ impl SqliteStore {
             .execute_batch(&format!("PRAGMA max_page_count = {pages};"))?;
         Ok(())
     }
+}
+
+/// Fallback local rate-budget window length (1 hour in milliseconds).
+const RATE_BUDGET_LOCAL_WINDOW_MS: i64 = 3_600_000;
+
+/// Transactional SQLite handle for `rate_budgets` that shares a database across
+/// concurrent processes without holding the long-lived observation writer lock.
+pub struct SqliteRateBudgetStore(Connection);
+
+impl SqliteRateBudgetStore {
+    /// Open a transactional rate-budget store for the SQLite database at `path`.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        SqliteStore::open_rate_budgets(path)
+    }
+
+    /// Load the persisted rate-budget state for a `(provider, instance, account)` key.
+    pub fn load_rate_budget(
+        &self,
+        provider: &str,
+        instance: &str,
+        account: &str,
+    ) -> Result<Option<RateBudgetRecord>, StoreError> {
+        load_rate_budget_on_conn(&self.0, provider, instance, account)
+    }
+
+    /// Insert or update the persisted rate-budget state for a `(provider, instance, account)` key.
+    pub fn upsert_rate_budget(&mut self, record: &RateBudgetRecord) -> Result<(), StoreError> {
+        upsert_rate_budget_on_conn(&self.0, record)
+    }
+
+    /// Atomically merge an incremental rate-budget delta inside an immediate transaction.
+    pub fn merge_rate_budget(
+        &mut self,
+        delta: &RateBudgetDelta,
+    ) -> Result<RateBudgetRecord, StoreError> {
+        merge_rate_budget_on_conn(&mut self.0, delta)
+    }
+}
+
+fn validate_rate_budget_identity(
+    provider: &str,
+    instance: &str,
+    account: &str,
+) -> Result<(), StoreError> {
+    if provider.is_empty() || instance.is_empty() || account.is_empty() {
+        return Err(StoreError::InvalidInput(
+            "rate budget provider, instance, and account must not be empty".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn load_rate_budget_on_conn(
+    conn: &Connection,
+    provider: &str,
+    instance: &str,
+    account: &str,
+) -> Result<Option<RateBudgetRecord>, StoreError> {
+    conn.query_row(
+        "SELECT provider, instance, account, hourly_limit, window_start_ms,
+                spent, last_remaining, remote_limit, reset_at_ms, reset_at_raw,
+                updated_at_ms
+           FROM rate_budgets
+          WHERE provider = ?1 AND instance = ?2 AND account = ?3",
+        params![provider, instance, account],
+        |row| {
+            Ok(RateBudgetRecord {
+                provider: row.get(0)?,
+                instance: row.get(1)?,
+                account: row.get(2)?,
+                hourly_limit: row.get(3)?,
+                window_start_ms: row.get(4)?,
+                spent: row.get(5)?,
+                last_remaining: row.get(6)?,
+                remote_limit: row.get(7)?,
+                reset_at_ms: row.get(8)?,
+                reset_at_raw: row.get(9)?,
+                updated_at_ms: row.get(10)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn upsert_rate_budget_on_conn(
+    conn: &Connection,
+    record: &RateBudgetRecord,
+) -> Result<(), StoreError> {
+    validate_rate_budget_identity(&record.provider, &record.instance, &record.account)?;
+    conn.execute(
+        "INSERT INTO rate_budgets
+            (provider, instance, account, hourly_limit, window_start_ms,
+             spent, last_remaining, remote_limit, reset_at_ms, reset_at_raw,
+             updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(provider, instance, account) DO UPDATE SET
+            hourly_limit = excluded.hourly_limit,
+            window_start_ms = excluded.window_start_ms,
+            spent = excluded.spent,
+            last_remaining = excluded.last_remaining,
+            remote_limit = excluded.remote_limit,
+            reset_at_ms = excluded.reset_at_ms,
+            reset_at_raw = excluded.reset_at_raw,
+            updated_at_ms = excluded.updated_at_ms",
+        params![
+            record.provider,
+            record.instance,
+            record.account,
+            record.hourly_limit,
+            record.window_start_ms,
+            record.spent,
+            record.last_remaining,
+            record.remote_limit,
+            record.reset_at_ms,
+            record.reset_at_raw,
+            record.updated_at_ms,
+        ],
+    )?;
+    Ok(())
+}
+
+fn merge_rate_budget_on_conn(
+    conn: &mut Connection,
+    delta: &RateBudgetDelta,
+) -> Result<RateBudgetRecord, StoreError> {
+    validate_rate_budget_identity(&delta.provider, &delta.instance, &delta.account)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing = load_rate_budget_on_conn(&tx, &delta.provider, &delta.instance, &delta.account)?;
+    let merged = match existing {
+        None => RateBudgetRecord {
+            provider: delta.provider.clone(),
+            instance: delta.instance.clone(),
+            account: delta.account.clone(),
+            hourly_limit: delta.hourly_limit,
+            window_start_ms: delta.reset_at_ms.map_or(delta.window_start_ms, |r| {
+                r.saturating_sub(RATE_BUDGET_LOCAL_WINDOW_MS)
+            }),
+            spent: delta.cost_delta,
+            last_remaining: delta.last_remaining,
+            remote_limit: delta.remote_limit,
+            reset_at_ms: delta.reset_at_ms,
+            reset_at_raw: delta.reset_at_raw.clone(),
+            updated_at_ms: delta.now_ms,
+        },
+        Some(existing) => {
+            let persisted_expired = match existing.reset_at_ms {
+                Some(reset_at_ms) => delta.now_ms >= reset_at_ms,
+                None => {
+                    delta.now_ms.saturating_sub(existing.window_start_ms)
+                        >= RATE_BUDGET_LOCAL_WINDOW_MS
+                }
+            };
+            let reset_advanced = match (existing.reset_at_ms, delta.reset_at_ms) {
+                (Some(prev_reset), Some(new_reset)) => new_reset > prev_reset,
+                _ => false,
+            };
+
+            if persisted_expired || reset_advanced {
+                RateBudgetRecord {
+                    provider: delta.provider.clone(),
+                    instance: delta.instance.clone(),
+                    account: delta.account.clone(),
+                    hourly_limit: delta.hourly_limit,
+                    window_start_ms: delta.reset_at_ms.map_or(delta.now_ms, |r| {
+                        r.saturating_sub(RATE_BUDGET_LOCAL_WINDOW_MS)
+                    }),
+                    spent: delta.cost_delta,
+                    last_remaining: delta.last_remaining,
+                    remote_limit: delta.remote_limit.or(existing.remote_limit),
+                    reset_at_ms: delta.reset_at_ms,
+                    reset_at_raw: delta.reset_at_raw.clone(),
+                    updated_at_ms: delta.now_ms,
+                }
+            } else {
+                let (window_start_ms, reset_at_ms, reset_at_raw) =
+                    match (existing.reset_at_ms, delta.reset_at_ms) {
+                        (None, Some(new_reset)) => (
+                            new_reset.saturating_sub(RATE_BUDGET_LOCAL_WINDOW_MS),
+                            Some(new_reset),
+                            delta.reset_at_raw.clone().or(existing.reset_at_raw),
+                        ),
+                        (existing_reset, _) => (
+                            existing.window_start_ms,
+                            existing_reset,
+                            existing.reset_at_raw.or_else(|| delta.reset_at_raw.clone()),
+                        ),
+                    };
+                let last_remaining = match (existing.last_remaining, delta.last_remaining) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                RateBudgetRecord {
+                    provider: delta.provider.clone(),
+                    instance: delta.instance.clone(),
+                    account: delta.account.clone(),
+                    hourly_limit: delta.hourly_limit,
+                    window_start_ms,
+                    spent: existing.spent.saturating_add(delta.cost_delta),
+                    last_remaining,
+                    remote_limit: delta.remote_limit.or(existing.remote_limit),
+                    reset_at_ms,
+                    reset_at_raw,
+                    updated_at_ms: delta.now_ms,
+                }
+            }
+        }
+    };
+    upsert_rate_budget_on_conn(&tx, &merged)?;
+    tx.commit()?;
+    Ok(merged)
 }
 
 fn validate_observation(obs: &ObservationInput) -> Result<(), StoreError> {
@@ -1747,6 +1930,221 @@ mod tests {
         assert_eq!(store.count_grant_actions_since("grant-1", 100).unwrap(), 2);
         assert_eq!(store.count_grant_actions_since("grant-2", 50).unwrap(), 1);
 
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn merge_rate_budget_accumulates_deltas_and_keeps_lower_remaining_in_same_window() {
+        let db = temp_db("budget-merge-same-window");
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
+        let reset_ms = 1_767_153_600_000_i64;
+        let t1 = reset_ms - 1_200_000;
+        let t2 = t1 + 5_000;
+
+        let first = store
+            .merge_rate_budget(&RateBudgetDelta {
+                provider: "github".to_owned(),
+                instance: "github.com".to_owned(),
+                account: "acct-1".to_owned(),
+                hourly_limit: 1_000,
+                window_start_ms: t1,
+                cost_delta: 12,
+                last_remaining: Some(4_900),
+                remote_limit: Some(5_000),
+                reset_at_ms: Some(reset_ms),
+                reset_at_raw: Some("2026-12-31T04:00:00Z".to_owned()),
+                now_ms: t1,
+            })
+            .unwrap();
+        assert_eq!(first.spent, 12);
+        assert_eq!(first.last_remaining, Some(4_900));
+        assert_eq!(
+            first.window_start_ms,
+            reset_ms - RATE_BUDGET_LOCAL_WINDOW_MS
+        );
+
+        // Concurrent/out-of-order writer reports higher remaining (4_950) and cost 8:
+        // spent must sum to 20, while last_remaining keeps the lower 4_900.
+        let second = store
+            .merge_rate_budget(&RateBudgetDelta {
+                provider: "github".to_owned(),
+                instance: "github.com".to_owned(),
+                account: "acct-1".to_owned(),
+                hourly_limit: 1_000,
+                window_start_ms: t2,
+                cost_delta: 8,
+                last_remaining: Some(4_950),
+                remote_limit: Some(5_000),
+                reset_at_ms: Some(reset_ms),
+                reset_at_raw: Some("2026-12-31T04:00:00Z".to_owned()),
+                now_ms: t2,
+            })
+            .unwrap();
+        assert_eq!(second.spent, 20);
+        assert_eq!(second.last_remaining, Some(4_900));
+
+        // Lower remaining (4_880) replaces 4_900 and accumulates cost 5 -> 25.
+        let third = store
+            .merge_rate_budget(&RateBudgetDelta {
+                provider: "github".to_owned(),
+                instance: "github.com".to_owned(),
+                account: "acct-1".to_owned(),
+                hourly_limit: 1_000,
+                window_start_ms: t2 + 1_000,
+                cost_delta: 5,
+                last_remaining: Some(4_880),
+                remote_limit: Some(5_000),
+                reset_at_ms: Some(reset_ms),
+                reset_at_raw: Some("2026-12-31T04:00:00Z".to_owned()),
+                now_ms: t2 + 1_000,
+            })
+            .unwrap();
+        assert_eq!(third.spent, 25);
+        assert_eq!(third.last_remaining, Some(4_880));
+        assert_eq!(
+            store
+                .load_rate_budget("github", "github.com", "acct-1")
+                .unwrap(),
+            Some(third)
+        );
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn merge_rate_budget_resets_when_window_expires_or_reset_at_advances() {
+        let db = temp_db("budget-merge-rollover");
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
+        let reset_1 = 1_767_153_600_000_i64;
+        let reset_2 = reset_1 + RATE_BUDGET_LOCAL_WINDOW_MS;
+        let reset_3 = reset_2 + RATE_BUDGET_LOCAL_WINDOW_MS;
+        let t1 = reset_1 - 60_000;
+
+        store
+            .merge_rate_budget(&RateBudgetDelta {
+                provider: "github".to_owned(),
+                instance: "github.com".to_owned(),
+                account: "acct-1".to_owned(),
+                hourly_limit: 1_000,
+                window_start_ms: t1,
+                cost_delta: 750,
+                last_remaining: Some(120),
+                remote_limit: Some(5_000),
+                reset_at_ms: Some(reset_1),
+                reset_at_raw: Some("2026-12-31T04:00:00Z".to_owned()),
+                now_ms: t1,
+            })
+            .unwrap();
+
+        // Advancing reset_at_ms before local clock reaches reset_1 starts a fresh window.
+        let rolled_by_reset = store
+            .merge_rate_budget(&RateBudgetDelta {
+                provider: "github".to_owned(),
+                instance: "github.com".to_owned(),
+                account: "acct-1".to_owned(),
+                hourly_limit: 1_000,
+                window_start_ms: t1 + 1_000,
+                cost_delta: 3,
+                last_remaining: Some(4_997),
+                remote_limit: Some(5_000),
+                reset_at_ms: Some(reset_2),
+                reset_at_raw: Some("2026-12-31T05:00:00Z".to_owned()),
+                now_ms: t1 + 1_000,
+            })
+            .unwrap();
+        assert_eq!(rolled_by_reset.spent, 3);
+        assert_eq!(rolled_by_reset.last_remaining, Some(4_997));
+        assert_eq!(rolled_by_reset.reset_at_ms, Some(reset_2));
+
+        // Passing reset_2 expires the persisted window and clears stale last_remaining.
+        let rolled_by_expiry = store
+            .merge_rate_budget(&RateBudgetDelta {
+                provider: "github".to_owned(),
+                instance: "github.com".to_owned(),
+                account: "acct-1".to_owned(),
+                hourly_limit: 1_000,
+                window_start_ms: reset_2,
+                cost_delta: 0,
+                last_remaining: None,
+                remote_limit: None,
+                reset_at_ms: Some(reset_3),
+                reset_at_raw: Some("2026-12-31T06:00:00Z".to_owned()),
+                now_ms: reset_2,
+            })
+            .unwrap();
+        assert_eq!(rolled_by_expiry.spent, 0);
+        assert_eq!(rolled_by_expiry.last_remaining, None);
+        assert_eq!(rolled_by_expiry.remote_limit, Some(5_000));
+        assert_eq!(rolled_by_expiry.reset_at_ms, Some(reset_3));
+
+        // Empty identity fields are rejected.
+        let err = store
+            .merge_rate_budget(&RateBudgetDelta {
+                provider: String::new(),
+                instance: "github.com".to_owned(),
+                account: "acct-1".to_owned(),
+                hourly_limit: 1_000,
+                window_start_ms: reset_2,
+                cost_delta: 1,
+                last_remaining: None,
+                remote_limit: None,
+                reset_at_ms: None,
+                reset_at_raw: None,
+                now_ms: reset_2,
+            })
+            .unwrap_err();
+        assert!(matches!(err, StoreError::InvalidInput(_)), "got {err:?}");
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn concurrent_rate_budget_merges_retain_total_spend() {
+        let db = temp_db("budget-merge-concurrent");
+        let seed_store = SqliteStore::open(&db).unwrap();
+        drop(seed_store);
+
+        let reset_ms = 1_767_153_600_000_i64;
+        let now_ms = reset_ms - 600_000;
+        let workers = 4u32;
+        let iters = 15u32;
+
+        std::thread::scope(|scope| {
+            for worker in 0..workers {
+                let db_path = db.clone();
+                scope.spawn(move || {
+                    let mut handle = SqliteRateBudgetStore::open(&db_path).unwrap();
+                    for i in 0..iters {
+                        handle
+                            .merge_rate_budget(&RateBudgetDelta {
+                                provider: "github".to_owned(),
+                                instance: "github.com".to_owned(),
+                                account: "acct-shared".to_owned(),
+                                hourly_limit: 1_000,
+                                window_start_ms: now_ms,
+                                cost_delta: 2,
+                                last_remaining: Some(5_000 - (worker * iters + i + 1)),
+                                remote_limit: Some(5_000),
+                                reset_at_ms: Some(reset_ms),
+                                reset_at_raw: Some("2026-12-31T04:00:00Z".to_owned()),
+                                now_ms: now_ms + i64::from(i),
+                            })
+                            .unwrap();
+                    }
+                });
+            }
+        });
+
+        let store = SqliteStore::open_readonly(&db).unwrap();
+        let row = store
+            .load_rate_budget("github", "github.com", "acct-shared")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.spent, workers * iters * 2);
+        assert_eq!(row.last_remaining, Some(5_000 - workers * iters));
         drop(store);
         cleanup(&db);
     }

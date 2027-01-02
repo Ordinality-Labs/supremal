@@ -1,5 +1,6 @@
 //! GitHub GraphQL connector using an isolated `gh` CLI environment.
 //!
+use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -23,8 +24,9 @@ use crate::contract::{
 };
 use crate::credentials::{CredentialStore, SystemSecretStore, transport_error};
 use crate::model::{
-    CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
-    RequestPriority, RevisionRecord, TransportError, TrunkTip,
+    CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateBudgetKey,
+    RateBudgetState, RateBudgetStore, RateBudgetUpdate, RateLimitSnapshot, RequestPriority,
+    RevisionRecord, TransportError, TrunkTip, parse_rfc3339_ms,
 };
 
 /// Resolve a GitHub `pull_request` test merge from the run's checkout
@@ -768,12 +770,43 @@ impl GitHubViewerIdentity {
     }
 }
 
+trait DynRateBudgetStore: Send {
+    fn merge_budget(
+        &mut self,
+        key: &RateBudgetKey,
+        update: &RateBudgetUpdate,
+        now_ms: i64,
+    ) -> Result<RateBudgetState, String>;
+}
+
+impl<S> DynRateBudgetStore for S
+where
+    S: RateBudgetStore + Send,
+    S::Error: fmt::Debug,
+{
+    fn merge_budget(
+        &mut self,
+        key: &RateBudgetKey,
+        update: &RateBudgetUpdate,
+        now_ms: i64,
+    ) -> Result<RateBudgetState, String> {
+        RateBudgetStore::merge_budget(self, key, update, now_ms).map_err(|err| format!("{err:?}"))
+    }
+}
+
+struct BudgetPersistence {
+    store: Box<dyn DynRateBudgetStore>,
+    key: RateBudgetKey,
+}
+
 /// Read-only GitHub GraphQL connector with pagination, outcome classification,
 /// raw status preservation, permanent viewer identity verification, and
 /// rate-budget enforcement.
 pub struct GitHubConnector<T: GraphQlTransport> {
     transport: T,
     pub budget: RateBudget,
+    budget_store: Option<BudgetPersistence>,
+    last_budget_persist_error: Option<String>,
     expected_account: Option<AccountIdentity>,
     verified_viewer: Option<GitHubViewerIdentity>,
 }
@@ -783,9 +816,37 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         Self {
             transport,
             budget,
+            budget_store: None,
+            last_budget_persist_error: None,
             expected_account: None,
             verified_viewer: None,
         }
+    }
+
+    /// Construct a connector backed by a persistent [`RateBudgetStore`], loading
+    /// initial budget state for `key` via [`RateBudget::load_or_default`].
+    pub fn with_budget_store<S>(
+        transport: T,
+        store: S,
+        key: RateBudgetKey,
+        now_ms: i64,
+    ) -> Result<Self, S::Error>
+    where
+        S: RateBudgetStore + Send + 'static,
+        S::Error: fmt::Debug,
+    {
+        let budget = RateBudget::load_or_default(&store, &key, now_ms)?;
+        Ok(Self {
+            transport,
+            budget,
+            budget_store: Some(BudgetPersistence {
+                store: Box::new(store),
+                key,
+            }),
+            last_budget_persist_error: None,
+            expected_account: None,
+            verified_viewer: None,
+        })
     }
 
     /// Construct a connector bound to a specific [`AccountIdentity`].
@@ -797,8 +858,92 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         Self {
             transport,
             budget,
+            budget_store: None,
+            last_budget_persist_error: None,
             expected_account: Some(account),
             verified_viewer: None,
+        }
+    }
+
+    /// Attach a persistent [`RateBudgetStore`] and [`RateBudgetKey`] to this
+    /// connector, loading initial budget state via [`RateBudget::load_or_default`].
+    pub fn attach_budget_store<S>(
+        mut self,
+        store: S,
+        key: RateBudgetKey,
+        now_ms: i64,
+    ) -> Result<Self, S::Error>
+    where
+        S: RateBudgetStore + Send + 'static,
+        S::Error: fmt::Debug,
+    {
+        let budget = RateBudget::load_or_default(&store, &key, now_ms)?;
+        self.budget = budget;
+        self.budget_store = Some(BudgetPersistence {
+            store: Box::new(store),
+            key,
+        });
+        self.last_budget_persist_error = None;
+        Ok(self)
+    }
+
+    /// Bound rate-budget persistence key, if configured.
+    pub fn budget_key(&self) -> Option<&RateBudgetKey> {
+        self.budget_store.as_ref().map(|p| &p.key)
+    }
+
+    /// Most recent transient rate-budget persistence error, if the last save failed.
+    pub fn last_budget_persist_error(&self) -> Option<&str> {
+        self.last_budget_persist_error.as_deref()
+    }
+
+    fn record_rate_limit(&mut self, snapshot: &RateLimitSnapshot, now_ms: i64) {
+        self.budget.record(snapshot, now_ms);
+        let parsed_reset_ms = snapshot.reset_at.as_deref().and_then(parse_rfc3339_ms);
+        let update = RateBudgetUpdate {
+            hourly_limit: self.budget.hourly_limit(),
+            window_start_ms: self.budget.window_start_ms(),
+            cost_delta: snapshot.cost,
+            last_remaining: Some(snapshot.remaining),
+            remote_limit: Some(snapshot.limit),
+            reset_at_ms: parsed_reset_ms,
+            reset_at_raw: snapshot.reset_at.clone(),
+        };
+        self.persist_budget_update(&update, now_ms);
+    }
+
+    fn record_remote_exhausted(&mut self, remaining: u32, reset_at: Option<&str>, now_ms: i64) {
+        self.budget
+            .record_remote_exhausted(remaining, reset_at, now_ms);
+        let parsed_reset_ms = reset_at.and_then(parse_rfc3339_ms);
+        let update = RateBudgetUpdate {
+            hourly_limit: self.budget.hourly_limit(),
+            window_start_ms: self.budget.window_start_ms(),
+            cost_delta: 0,
+            last_remaining: Some(remaining),
+            remote_limit: self.budget.remote_limit(),
+            reset_at_ms: parsed_reset_ms,
+            reset_at_raw: reset_at.map(ToOwned::to_owned),
+        };
+        self.persist_budget_update(&update, now_ms);
+    }
+
+    fn persist_budget_update(&mut self, update: &RateBudgetUpdate, now_ms: i64) {
+        let Some(ref mut persistence) = self.budget_store else {
+            return;
+        };
+        match persistence
+            .store
+            .merge_budget(&persistence.key, update, now_ms)
+        {
+            Ok(merged) => {
+                self.budget.sync_from_state(merged);
+                self.last_budget_persist_error = None;
+            }
+            Err(err) => {
+                // Keep in-memory RateBudget intact on transient persistence failures.
+                self.last_budget_persist_error = Some(err);
+            }
         }
     }
 
@@ -867,7 +1012,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             ParsedEnvelope::Ok { data, rate } => (data, rate),
             ParsedEnvelope::PartialWithError { rate, reason, .. } => {
                 if let Some(ref snapshot) = rate {
-                    self.budget.record(snapshot, now_ms);
+                    self.record_rate_limit(snapshot, now_ms);
                 }
                 return FetchOutcome::Denied {
                     message: format!("failed to verify GitHub viewer identity: {reason}"),
@@ -880,7 +1025,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         };
 
         if let Some(ref snapshot) = rate {
-            self.budget.record(snapshot, now_ms);
+            self.record_rate_limit(snapshot, now_ms);
         }
 
         let Some(viewer) = parse_viewer(&data) else {
@@ -976,8 +1121,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 message,
                 fetched_at_ms,
             } => {
-                self.budget
-                    .record_remote_exhausted(remaining, reset_at.as_deref(), now_ms);
+                self.record_remote_exhausted(remaining, reset_at.as_deref(), now_ms);
                 FetchOutcome::RateLimited {
                     remaining,
                     reset_at: reset_at
@@ -1159,7 +1303,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             };
 
             if let Some(ref snapshot) = rate {
-                self.budget.record(snapshot, now_ms);
+                self.record_rate_limit(snapshot, now_ms);
             }
 
             let repo_val = &data["repository"];
@@ -1381,7 +1525,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             };
 
             if let Some(ref snapshot) = rate {
-                self.budget.record(snapshot, now_ms);
+                self.record_rate_limit(snapshot, now_ms);
             }
 
             let repo_val = &data["repository"];
@@ -1524,18 +1668,19 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 ParsedEnvelope::Ok { data, rate } => (data, rate),
                 ParsedEnvelope::PartialWithError { data, rate, reason } => {
                     if let Some(ref snap) = rate {
-                        self.budget.record(snap, now_ms);
+                        self.record_rate_limit(snap, now_ms);
                     }
                     let contexts = &data["repository"]["object"]["statusCheckRollup"]["contexts"];
                     let _ = extend_checks(contexts, &mut collected);
                     return (collected, Some(reason));
                 }
                 ParsedEnvelope::Terminal(outcome) => {
+                    let outcome = self.handle_terminal_outcome(outcome, now_ms);
                     return (collected, Some(terminal_reason(outcome)));
                 }
             };
             if let Some(ref snap) = rate {
-                self.budget.record(snap, now_ms);
+                self.record_rate_limit(snap, now_ms);
             }
             let contexts = &data["repository"]["object"]["statusCheckRollup"]["contexts"];
             if contexts["nodes"].is_null() {
@@ -2075,18 +2220,25 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 fetched_at_ms: now_ms,
             });
         }
-        let raw = execute_scoped_graphql(&mut self.transport, scope, query)
-            .map_err(|error| outcome_from_transport(error, now_ms))?;
+        let raw = match execute_scoped_graphql(&mut self.transport, scope, query) {
+            Ok(raw) => raw,
+            Err(error) => {
+                let outcome = outcome_from_transport(error, now_ms);
+                return Err(self.handle_terminal_outcome(outcome, now_ms));
+            }
+        };
         let root = serde_json::from_str::<Value>(&raw)
             .map_err(|_| denied_read("invalid JSON response from GitHub GraphQL", now_ms))?;
         let target = scope.repository.as_deref().unwrap_or(&scope.host);
         let (payload, rate, reason) = match parse_envelope_root(&root, target, now_ms, true) {
             ParsedEnvelope::Ok { data, rate } => (data, rate, None),
             ParsedEnvelope::PartialWithError { data, rate, reason } => (data, rate, Some(reason)),
-            ParsedEnvelope::Terminal(outcome) => return Err(outcome),
+            ParsedEnvelope::Terminal(outcome) => {
+                return Err(self.handle_terminal_outcome(outcome, now_ms));
+            }
         };
         if let Some(rate) = rate {
-            self.budget.record(&rate, now_ms);
+            self.record_rate_limit(&rate, now_ms);
         }
         if self.transport.account_id().is_none()
             && let Some(account) = &scope.account

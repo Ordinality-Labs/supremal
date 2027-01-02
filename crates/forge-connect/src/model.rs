@@ -145,6 +145,18 @@ pub struct RateBudgetState {
     pub reset_at_raw: Option<String>,
 }
 
+/// Incremental update merged atomically into persisted [`RateBudgetState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateBudgetUpdate {
+    pub hourly_limit: u32,
+    pub window_start_ms: i64,
+    pub cost_delta: u32,
+    pub last_remaining: Option<u32>,
+    pub remote_limit: Option<u32>,
+    pub reset_at_ms: Option<i64>,
+    pub reset_at_raw: Option<String>,
+}
+
 /// Storage contract for persisting [`RateBudgetState`] without coupling
 /// `forge-connect` to SQLite or any specific backend.
 pub trait RateBudgetStore {
@@ -158,6 +170,237 @@ pub trait RateBudgetStore {
         state: &RateBudgetState,
         updated_at_ms: i64,
     ) -> Result<(), Self::Error>;
+
+    /// Atomically merge an incremental budget update into storage and return
+    /// the merged [`RateBudgetState`].
+    ///
+    /// Backends that support transactional read-modify-write (such as
+    /// [`forge_store::SqliteStore`]) override this to run inside an immediate
+    /// transaction.
+    fn merge_budget(
+        &mut self,
+        key: &RateBudgetKey,
+        update: &RateBudgetUpdate,
+        now_ms: i64,
+    ) -> Result<RateBudgetState, Self::Error> {
+        let merged = merge_budget_state(self.load_budget(key)?, update, now_ms);
+        self.save_budget(key, &merged, now_ms)?;
+        Ok(merged)
+    }
+}
+
+fn merge_budget_state(
+    existing: Option<RateBudgetState>,
+    update: &RateBudgetUpdate,
+    now_ms: i64,
+) -> RateBudgetState {
+    match existing {
+        None => RateBudgetState {
+            hourly_limit: update.hourly_limit,
+            window_start_ms: update.reset_at_ms.map_or(update.window_start_ms, |r| {
+                r.saturating_sub(LOCAL_WINDOW_MS)
+            }),
+            spent: update.cost_delta,
+            last_remaining: update.last_remaining,
+            remote_limit: update.remote_limit,
+            reset_at_ms: update.reset_at_ms,
+            reset_at_raw: update.reset_at_raw.clone(),
+        },
+        Some(existing) => {
+            let persisted_expired = match existing.reset_at_ms {
+                Some(reset_at_ms) => now_ms >= reset_at_ms,
+                None => now_ms.saturating_sub(existing.window_start_ms) >= LOCAL_WINDOW_MS,
+            };
+            let reset_advanced = match (existing.reset_at_ms, update.reset_at_ms) {
+                (Some(prev_reset), Some(new_reset)) => new_reset > prev_reset,
+                _ => false,
+            };
+
+            if persisted_expired || reset_advanced {
+                RateBudgetState {
+                    hourly_limit: update.hourly_limit,
+                    window_start_ms: update
+                        .reset_at_ms
+                        .map_or(now_ms, |r| r.saturating_sub(LOCAL_WINDOW_MS)),
+                    spent: update.cost_delta,
+                    last_remaining: update.last_remaining,
+                    remote_limit: update.remote_limit.or(existing.remote_limit),
+                    reset_at_ms: update.reset_at_ms,
+                    reset_at_raw: update.reset_at_raw.clone(),
+                }
+            } else {
+                let (window_start_ms, reset_at_ms, reset_at_raw) =
+                    match (existing.reset_at_ms, update.reset_at_ms) {
+                        (None, Some(new_reset)) => (
+                            new_reset.saturating_sub(LOCAL_WINDOW_MS),
+                            Some(new_reset),
+                            update.reset_at_raw.clone().or(existing.reset_at_raw),
+                        ),
+                        (existing_reset, _) => (
+                            existing.window_start_ms,
+                            existing_reset,
+                            existing
+                                .reset_at_raw
+                                .or_else(|| update.reset_at_raw.clone()),
+                        ),
+                    };
+                let last_remaining = match (existing.last_remaining, update.last_remaining) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                RateBudgetState {
+                    hourly_limit: update.hourly_limit,
+                    window_start_ms,
+                    spent: existing.spent.saturating_add(update.cost_delta),
+                    last_remaining,
+                    remote_limit: update.remote_limit.or(existing.remote_limit),
+                    reset_at_ms,
+                    reset_at_raw,
+                }
+            }
+        }
+    }
+}
+
+fn state_from_record(record: forge_store::RateBudgetRecord) -> RateBudgetState {
+    RateBudgetState {
+        hourly_limit: record.hourly_limit,
+        window_start_ms: record.window_start_ms,
+        spent: record.spent,
+        last_remaining: record.last_remaining,
+        remote_limit: record.remote_limit,
+        reset_at_ms: record.reset_at_ms,
+        reset_at_raw: record.reset_at_raw,
+    }
+}
+
+fn record_from_state(
+    key: &RateBudgetKey,
+    state: &RateBudgetState,
+    updated_at_ms: i64,
+) -> forge_store::RateBudgetRecord {
+    forge_store::RateBudgetRecord {
+        provider: key.provider.clone(),
+        instance: key.instance.clone(),
+        account: key.account.clone(),
+        hourly_limit: state.hourly_limit,
+        window_start_ms: state.window_start_ms,
+        spent: state.spent,
+        last_remaining: state.last_remaining,
+        remote_limit: state.remote_limit,
+        reset_at_ms: state.reset_at_ms,
+        reset_at_raw: state.reset_at_raw.clone(),
+        updated_at_ms,
+    }
+}
+
+fn delta_from_update(
+    key: &RateBudgetKey,
+    update: &RateBudgetUpdate,
+    now_ms: i64,
+) -> forge_store::RateBudgetDelta {
+    forge_store::RateBudgetDelta {
+        provider: key.provider.clone(),
+        instance: key.instance.clone(),
+        account: key.account.clone(),
+        hourly_limit: update.hourly_limit,
+        window_start_ms: update.window_start_ms,
+        cost_delta: update.cost_delta,
+        last_remaining: update.last_remaining,
+        remote_limit: update.remote_limit,
+        reset_at_ms: update.reset_at_ms,
+        reset_at_raw: update.reset_at_raw.clone(),
+        now_ms,
+    }
+}
+
+impl RateBudgetStore for forge_store::SqliteStore {
+    type Error = forge_store::StoreError;
+
+    fn load_budget(&self, key: &RateBudgetKey) -> Result<Option<RateBudgetState>, Self::Error> {
+        Ok(self
+            .load_rate_budget(&key.provider, &key.instance, &key.account)?
+            .map(state_from_record))
+    }
+
+    fn save_budget(
+        &mut self,
+        key: &RateBudgetKey,
+        state: &RateBudgetState,
+        updated_at_ms: i64,
+    ) -> Result<(), Self::Error> {
+        self.upsert_rate_budget(&record_from_state(key, state, updated_at_ms))
+    }
+
+    fn merge_budget(
+        &mut self,
+        key: &RateBudgetKey,
+        update: &RateBudgetUpdate,
+        now_ms: i64,
+    ) -> Result<RateBudgetState, Self::Error> {
+        self.merge_rate_budget(&delta_from_update(key, update, now_ms))
+            .map(state_from_record)
+    }
+}
+
+impl RateBudgetStore for forge_store::SqliteRateBudgetStore {
+    type Error = forge_store::StoreError;
+
+    fn load_budget(&self, key: &RateBudgetKey) -> Result<Option<RateBudgetState>, Self::Error> {
+        Ok(self
+            .load_rate_budget(&key.provider, &key.instance, &key.account)?
+            .map(state_from_record))
+    }
+
+    fn save_budget(
+        &mut self,
+        key: &RateBudgetKey,
+        state: &RateBudgetState,
+        updated_at_ms: i64,
+    ) -> Result<(), Self::Error> {
+        self.upsert_rate_budget(&record_from_state(key, state, updated_at_ms))
+    }
+
+    fn merge_budget(
+        &mut self,
+        key: &RateBudgetKey,
+        update: &RateBudgetUpdate,
+        now_ms: i64,
+    ) -> Result<RateBudgetState, Self::Error> {
+        self.merge_rate_budget(&delta_from_update(key, update, now_ms))
+            .map(state_from_record)
+    }
+}
+
+impl<S: RateBudgetStore> RateBudgetStore for std::sync::Arc<std::sync::Mutex<S>> {
+    type Error = S::Error;
+
+    fn load_budget(&self, key: &RateBudgetKey) -> Result<Option<RateBudgetState>, Self::Error> {
+        let guard = self.lock().unwrap_or_else(|err| err.into_inner());
+        guard.load_budget(key)
+    }
+
+    fn save_budget(
+        &mut self,
+        key: &RateBudgetKey,
+        state: &RateBudgetState,
+        updated_at_ms: i64,
+    ) -> Result<(), Self::Error> {
+        let mut guard = self.lock().unwrap_or_else(|err| err.into_inner());
+        guard.save_budget(key, state, updated_at_ms)
+    }
+
+    fn merge_budget(
+        &mut self,
+        key: &RateBudgetKey,
+        update: &RateBudgetUpdate,
+        now_ms: i64,
+    ) -> Result<RateBudgetState, Self::Error> {
+        let mut guard = self.lock().unwrap_or_else(|err| err.into_inner());
+        guard.merge_budget(key, update, now_ms)
+    }
 }
 
 /// Parse an RFC 3339 timestamp (e.g. `"2026-12-31T04:00:00Z"` or with fractional
@@ -414,6 +657,26 @@ impl RateBudget {
             reset_at_ms: self.reset_at_ms,
             reset_at_raw: self.reset_at_raw.clone(),
         }
+    }
+
+    /// Synchronize in-memory persisted fields from a merged [`RateBudgetState`]
+    /// returned by storage while preserving configured remote floors and
+    /// priority reserves when `hourly_limit` is unchanged.
+    pub fn sync_from_state(&mut self, state: RateBudgetState) {
+        let reset_at_ms = state
+            .reset_at_ms
+            .or_else(|| state.reset_at_raw.as_deref().and_then(parse_rfc3339_ms));
+        if self.hourly_limit != state.hourly_limit {
+            self.hourly_limit = state.hourly_limit;
+            self.foreground_reserve = pct_of(state.hourly_limit, DEFAULT_FOREGROUND_RESERVE_PCT);
+            self.history_floor = pct_of(state.hourly_limit, DEFAULT_HISTORY_FLOOR_PCT);
+        }
+        self.window_start_ms = state.window_start_ms;
+        self.spent = state.spent;
+        self.last_remaining = state.last_remaining;
+        self.remote_limit = state.remote_limit;
+        self.reset_at_ms = reset_at_ms;
+        self.reset_at_raw = state.reset_at_raw;
     }
 
     /// Load persisted budget state for `key`, or initialize a fresh default

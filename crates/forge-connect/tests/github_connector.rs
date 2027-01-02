@@ -1534,3 +1534,373 @@ fn page_errors_keep_checks_incomplete_even_when_follow_up_check_page_succeeds() 
     assert!(reason.contains("partial error on page 1"));
     assert!(!reason.contains("endCursor"));
 }
+
+fn temp_budget_db(label: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "supremal-connect-budget-{label}-{}-{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("supremal.db")
+}
+
+fn cleanup_budget_db(db: &std::path::Path) {
+    if let Some(parent) = db.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+fn trunk_response_with_rate(cost: u32, remaining: u32, limit: u32, reset_at: &str) -> String {
+    serde_json::json!({
+        "data": {
+            "rateLimit": {
+                "cost": cost,
+                "remaining": remaining,
+                "limit": limit,
+                "resetAt": reset_at
+            },
+            "repository": {
+                "ref": {
+                    "target": {
+                        "oid": "trunk-sha-1",
+                        "committedDate": "2026-12-31T03:00:00Z",
+                        "statusCheckRollup": {
+                            "contexts": {
+                                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                "nodes": []
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .to_string()
+}
+
+fn viewer_response_with_rate(cost: u32, remaining: u32, limit: u32, reset_at: &str) -> String {
+    serde_json::json!({
+        "data": {
+            "rateLimit": {
+                "cost": cost,
+                "remaining": remaining,
+                "limit": limit,
+                "resetAt": reset_at
+            },
+            "viewer": {
+                "databaseId": 42,
+                "id": "U_42",
+                "login": "octocat"
+            }
+        }
+    })
+    .to_string()
+}
+
+#[test]
+fn sqlite_rate_budget_persists_across_connector_restarts_and_rollover() {
+    let db = temp_budget_db("restart");
+    let reset_raw = "2026-12-31T04:00:00Z";
+    let reset_ms = parse_rfc3339_ms(reset_raw).unwrap();
+    let next_reset_raw = "2026-12-31T05:00:00Z";
+    let t1 = reset_ms - 1_200_000;
+    let t2 = t1 + 300_000;
+    let key = RateBudgetKey::new("github", "github.com", "acct-42");
+
+    // Process 1: spends 650 (trunk) + 150 (viewer) = 800 points.
+    {
+        let store = forge_store::SqliteStore::open(&db).unwrap();
+        let mut connector = GitHubConnector::with_budget_store(
+            MockTransport::from_responses([
+                Ok(trunk_response_with_rate(650, 4_350, 5_000, reset_raw)),
+                Ok(viewer_response_with_rate(150, 4_200, 5_000, reset_raw)),
+            ]),
+            store,
+            key.clone(),
+            t1,
+        )
+        .unwrap();
+        assert_eq!(connector.budget_key(), Some(&key));
+        assert!(
+            connector
+                .fetch_trunk_tip("o", "r", "main", t1)
+                .is_complete()
+        );
+        assert!(connector.verify_viewer_identity(t1 + 1_000).is_complete());
+        assert_eq!(connector.budget.spent(), 800);
+        assert_eq!(connector.budget.last_remaining(), Some(4_200));
+        assert_eq!(connector.budget.remote_limit(), Some(5_000));
+        assert_eq!(connector.budget.reset_at_raw(), Some(reset_raw));
+        assert_eq!(connector.last_budget_persist_error(), None);
+    }
+
+    // Process 2: restarts in the same window; restores spent=800 so background
+    // requests are blocked by the 200-pt foreground reserve, while foreground works.
+    {
+        let store = forge_store::SqliteStore::open(&db).unwrap();
+        let mut connector = GitHubConnector::with_budget_store(
+            MockTransport::from_responses([Ok(trunk_response_with_rate(
+                10, 450, 5_000, reset_raw,
+            ))]),
+            store,
+            key.clone(),
+            t2,
+        )
+        .unwrap();
+        assert_eq!(connector.budget.spent(), 800);
+        assert_eq!(connector.budget.last_remaining(), Some(4_200));
+        assert_eq!(connector.budget.remote_limit(), Some(5_000));
+        assert_eq!(connector.budget.reset_at_raw(), Some(reset_raw));
+
+        assert!(matches!(
+            connector.fetch_trunk_tip("o", "r", "main", t2),
+            FetchOutcome::RateLimited { .. }
+        ));
+        assert!(
+            connector
+                .fetch_trunk_tip_with_priority("o", "r", "main", RequestPriority::Foreground, t2)
+                .is_complete()
+        );
+        assert_eq!(connector.budget.spent(), 810);
+        assert_eq!(connector.budget.last_remaining(), Some(450));
+    }
+
+    // Process 3: starts at reset_at_ms -> window rolls over, clearing spent and stale last_remaining.
+    {
+        let store = forge_store::SqliteStore::open(&db).unwrap();
+        let mut connector = GitHubConnector::with_budget_store(
+            MockTransport::from_responses([Ok(trunk_response_with_rate(
+                2,
+                4_998,
+                5_000,
+                next_reset_raw,
+            ))]),
+            store,
+            key.clone(),
+            reset_ms,
+        )
+        .unwrap();
+        assert_eq!(connector.budget.spent(), 0);
+        assert_eq!(connector.budget.last_remaining(), None);
+        assert!(
+            connector
+                .fetch_trunk_tip("o", "r", "main", reset_ms)
+                .is_complete()
+        );
+        assert_eq!(connector.budget.spent(), 2);
+        assert_eq!(connector.budget.last_remaining(), Some(4_998));
+        assert_eq!(connector.budget.reset_at_raw(), Some(next_reset_raw));
+    }
+
+    let ro = forge_store::SqliteStore::open_readonly(&db).unwrap();
+    let persisted = ro.load_budget(&key).unwrap().unwrap();
+    assert_eq!(persisted.spent, 2);
+    assert_eq!(persisted.last_remaining, Some(4_998));
+    assert_eq!(persisted.reset_at_raw.as_deref(), Some(next_reset_raw));
+
+    drop(ro);
+    cleanup_budget_db(&db);
+}
+
+#[test]
+fn concurrent_connectors_sharing_sqlite_db_retain_sum_of_spend_deltas() {
+    let db = temp_budget_db("concurrent-connectors");
+    // Ensure schema is initialized before opening independent transactional handles.
+    drop(forge_store::SqliteStore::open(&db).unwrap());
+
+    let reset_raw = "2026-12-31T04:00:00Z";
+    let reset_ms = parse_rfc3339_ms(reset_raw).unwrap();
+    let now_ms = reset_ms - 600_000;
+    let key = RateBudgetKey::new("github", "github.com", "acct-shared");
+
+    let store_a = forge_store::SqliteRateBudgetStore::open(&db).unwrap();
+    let store_b = forge_store::SqliteRateBudgetStore::open(&db).unwrap();
+
+    let mut conn_a = GitHubConnector::with_budget_store(
+        MockTransport::from_responses([
+            Ok(trunk_response_with_rate(15, 4_985, 5_000, reset_raw)),
+            Ok(trunk_response_with_rate(7, 4_980, 5_000, reset_raw)),
+        ]),
+        store_a,
+        key.clone(),
+        now_ms,
+    )
+    .unwrap();
+    let mut conn_b = GitHubConnector::with_budget_store(
+        MockTransport::from_responses([Ok(trunk_response_with_rate(25, 4_960, 5_000, reset_raw))]),
+        store_b,
+        key.clone(),
+        now_ms,
+    )
+    .unwrap();
+
+    assert!(
+        conn_a
+            .fetch_trunk_tip("o", "r", "main", now_ms)
+            .is_complete()
+    );
+    assert_eq!(conn_a.budget.spent(), 15);
+    assert_eq!(conn_a.budget.last_remaining(), Some(4_985));
+
+    // Connector B started with spent=0 in memory; its merge must add 25 to SQLite's 15 -> 40.
+    assert!(
+        conn_b
+            .fetch_trunk_tip("o", "r", "main", now_ms + 1_000)
+            .is_complete()
+    );
+    assert_eq!(conn_b.budget.spent(), 40);
+    assert_eq!(conn_b.budget.last_remaining(), Some(4_960));
+
+    // Connector A's next request reports a higher remaining (4_980) and cost 7:
+    // SQLite merges to spent=47 and preserves the lower remaining 4_960, and syncs conn_a.
+    assert!(
+        conn_a
+            .fetch_trunk_tip("o", "r", "main", now_ms + 2_000)
+            .is_complete()
+    );
+    assert_eq!(conn_a.budget.spent(), 47);
+    assert_eq!(conn_a.budget.last_remaining(), Some(4_960));
+
+    // Also verify Arc<Mutex<SqliteStore>> sharing in-process.
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(
+        forge_store::SqliteStore::open(&db).unwrap(),
+    ));
+    let mut conn_c = GitHubConnector::with_budget_store(
+        MockTransport::from_responses([Ok(trunk_response_with_rate(3, 4_957, 5_000, reset_raw))]),
+        std::sync::Arc::clone(&shared),
+        key.clone(),
+        now_ms + 3_000,
+    )
+    .unwrap();
+    assert_eq!(conn_c.budget.spent(), 47);
+    assert!(
+        conn_c
+            .fetch_trunk_tip("o", "r", "main", now_ms + 3_000)
+            .is_complete()
+    );
+    assert_eq!(conn_c.budget.spent(), 50);
+    assert_eq!(conn_c.budget.last_remaining(), Some(4_957));
+
+    let persisted = shared.load_budget(&key).unwrap().unwrap();
+    assert_eq!(persisted.spent, 50);
+    assert_eq!(persisted.last_remaining, Some(4_957));
+
+    drop(conn_a);
+    drop(conn_b);
+    drop(conn_c);
+    drop(shared);
+    cleanup_budget_db(&db);
+}
+
+#[test]
+fn contract_query_persists_rate_limit_and_terminal_rate_limited_exhaustion() {
+    let db = temp_budget_db("contract-query-budget");
+    let reset_raw = "2026-12-31T04:00:00Z";
+    let reset_ms = parse_rfc3339_ms(reset_raw).unwrap();
+    let now_ms = reset_ms - 600_000;
+    let key = RateBudgetKey::new("github", "github.com", "acct-contract");
+    let scope = ConnectorScope {
+        host: "github.com".to_owned(),
+        account: None,
+        repository: None,
+    };
+
+    let rate_limited_error = serde_json::json!({
+        "errors": [
+            {
+                "type": "RATE_LIMITED",
+                "message": "API rate limit exceeded"
+            }
+        ]
+    })
+    .to_string();
+
+    {
+        let store = forge_store::SqliteStore::open(&db).unwrap();
+        let mut connector = GitHubConnector::with_budget_store(
+            MockTransport::from_responses([
+                Ok(viewer_response_with_rate(7, 4_993, 5_000, reset_raw)),
+                Ok(rate_limited_error),
+            ]),
+            store,
+            key.clone(),
+            now_ms,
+        )
+        .unwrap();
+
+        assert!(connector.identify(&scope, now_ms).is_complete());
+        assert_eq!(connector.budget.spent(), 7);
+        assert_eq!(connector.budget.last_remaining(), Some(4_993));
+
+        // Second contract_query hits terminal RATE_LIMITED -> recorded and persisted.
+        let outcome = connector.identify(&scope, now_ms + 1_000);
+        assert!(matches!(
+            outcome,
+            FetchOutcome::RateLimited {
+                remaining: 0,
+                reset_at: Some(ref raw),
+                ..
+            } if raw == reset_raw
+        ));
+        assert_eq!(connector.budget.spent(), 7);
+        assert_eq!(connector.budget.last_remaining(), Some(0));
+    }
+
+    // Restarted connector sees persisted remote exhaustion and stays gated.
+    let store = forge_store::SqliteStore::open(&db).unwrap();
+    let mut restarted = GitHubConnector::with_budget_store(
+        MockTransport::from_responses([]),
+        store,
+        key.clone(),
+        now_ms + 2_000,
+    )
+    .unwrap();
+    assert_eq!(restarted.budget.spent(), 7);
+    assert_eq!(restarted.budget.last_remaining(), Some(0));
+    assert!(matches!(
+        restarted.fetch_trunk_tip("o", "r", "main", now_ms + 2_000),
+        FetchOutcome::RateLimited { .. }
+    ));
+
+    drop(restarted);
+    cleanup_budget_db(&db);
+}
+
+#[test]
+fn transient_sqlite_write_failure_preserves_in_memory_budget_without_panicking() {
+    let db = temp_budget_db("readonly-write-fail");
+    // Create the database first, then open read-only so writes fail cleanly.
+    drop(forge_store::SqliteStore::open(&db).unwrap());
+
+    let reset_raw = "2026-12-31T04:00:00Z";
+    let reset_ms = parse_rfc3339_ms(reset_raw).unwrap();
+    let now_ms = reset_ms - 600_000;
+    let key = RateBudgetKey::new("github", "github.com", "acct-ro");
+
+    let ro_store = forge_store::SqliteStore::open_readonly(&db).unwrap();
+    let mut connector = GitHubConnector::with_budget_store(
+        MockTransport::from_responses([Ok(trunk_response_with_rate(9, 4_991, 5_000, reset_raw))]),
+        ro_store,
+        key,
+        now_ms,
+    )
+    .unwrap();
+
+    // Fetch still succeeds, in-memory budget is updated, and error is recorded without panicking.
+    assert!(
+        connector
+            .fetch_trunk_tip("o", "r", "main", now_ms)
+            .is_complete()
+    );
+    assert_eq!(connector.budget.spent(), 9);
+    assert_eq!(connector.budget.last_remaining(), Some(4_991));
+    assert_eq!(connector.budget.remote_limit(), Some(5_000));
+    assert!(connector.last_budget_persist_error().is_some());
+
+    drop(connector);
+    cleanup_budget_db(&db);
+}
