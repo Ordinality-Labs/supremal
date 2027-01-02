@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 
 use flate2::read::GzDecoder;
+use forge_core::failure_class::ExitReason;
 use forge_core::incident::{
     Attribution, AttributionInput, AttributionReason, FailureSignature, attribute_batch,
     parse_failure_signature,
@@ -117,6 +118,7 @@ fn replays_60_hand_labelled_batches_with_full_agreement_and_zero_false_blames() 
 
         let member_refs: Vec<&str> = meta.members.iter().map(String::as_str).collect();
         let decision = attribute_batch(&AttributionInput {
+            exit_reason: ExitReason::Failed,
             diagnostics: &diagnostics,
             batch_signatures: &batch_signatures,
             batch_members: &member_refs,

@@ -5,7 +5,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::ci_evidence::ReporterTrust;
-use crate::incident::{FailureSignature, parse_failure_signature};
+use crate::incident::{
+    FailureSignature, InfrastructureKind, is_structured_code_signature, match_infrastructure_line,
+    parse_failure_signature,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitReason {
@@ -134,31 +137,11 @@ impl Evidence<'_> {
 }
 
 fn provider_class(diagnostic: &str) -> Option<FailureClass> {
-    let normalized = diagnostic.to_ascii_lowercase();
-    if [
-        "quota exceeded",
-        "rate limit exceeded",
-        "usage limit exceeded",
-    ]
-    .iter()
-    .any(|marker| normalized.contains(marker))
-    {
-        Some(FailureClass::Quota)
-    } else if [
-        "no space left on device",
-        "connection timed out",
-        "connection reset",
-        "connection refused",
-        "could not resolve host",
-        "runner lost",
-        "lost communication with the runner",
-    ]
-    .iter()
-    .any(|marker| normalized.contains(marker))
-    {
-        Some(FailureClass::Infrastructure)
-    } else {
-        None
+    match match_infrastructure_line(diagnostic)? {
+        InfrastructureKind::QuotaExhausted => Some(FailureClass::Quota),
+        InfrastructureKind::RunnerLoss
+        | InfrastructureKind::NetworkFailure
+        | InfrastructureKind::ResourceExhausted => Some(FailureClass::Infrastructure),
     }
 }
 
@@ -179,14 +162,8 @@ fn evidence<'a>(attempt: &Attempt<'a>) -> Vec<Evidence<'a>> {
             continue;
         }
         let signature = parse_failure_signature(attempt.check, diagnostic);
-        let test = !signature.subject.is_empty()
-            && matches!(signature.kind, "nextest-fail" | "unittest-fail");
-        if test
-            || matches!(
-                signature.kind,
-                "over-baseline" | "cap-too-high" | "compile-error" | "clippy"
-            )
-        {
+        if is_structured_code_signature(&signature) {
+            let test = matches!(signature.kind, "nextest-fail" | "unittest-fail");
             entries.push(Evidence {
                 class: FailureClass::Code,
                 signature: Some(signature),
