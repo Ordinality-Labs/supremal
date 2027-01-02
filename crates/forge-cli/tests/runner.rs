@@ -65,6 +65,10 @@ fn lifecycle_fork_policy_and_fenced_runner_commands() {
         "trunk.json",
         json!({
             "id": "job", "repository": "owner/repo", "is_fork": true,
+            "commit_oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "tree_oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "base_oid": "cccccccccccccccccccccccccccccccccccccccc",
+            "workflow_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
             "policy": {
                 "checks": ["build"], "trust_class": "trusted", "secrets": ["build-token"],
                 "runner": {"platform": "linux", "arch": "x86_64", "tools": ["cargo"]},
@@ -120,6 +124,8 @@ fn lifecycle_fork_policy_and_fenced_runner_commands() {
     let complete = run(&["result", "r", "job", "1", "passed", "result.txt"]);
     assert_eq!(complete["status"], "completed");
     assert!(complete["lease"].is_null());
+    assert_eq!(complete["completed_runner_id"], "r");
+    assert_eq!(complete["completed_fence"], 1);
     assert_eq!(
         complete["result"]["artifacts"][0]["sha256"],
         forge_store::sha256_hex(b"verified")
@@ -144,6 +150,10 @@ fn status_expires_build_leases_and_marks_expired_publishes_uncertain() {
         run(&["approve", id]);
         fixture.write_json("trunk.json", json!({
             "id": id, "repository": "owner/repo", "publishes": publishes, "protected_approved": publishes,
+            "commit_oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "tree_oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "base_oid": "cccccccccccccccccccccccccccccccccccccccc",
+            "workflow_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
             "policy": {
                 "checks": ["build"], "trust_class": trust,
                 "runner": {"platform": "linux", "arch": "x86_64"},

@@ -22,6 +22,18 @@ pub struct RunnerConstraints {
     pub tools: Vec<String>,
 }
 
+impl RunnerConstraints {
+    pub fn environment_label(&self) -> String {
+        if self.tools.is_empty() {
+            return format!("{}/{}", self.platform, self.arch);
+        }
+        let mut tools = self.tools.clone();
+        tools.sort();
+        tools.dedup();
+        format!("{}/{}:{}", self.platform, self.arch, tools.join(","))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunnerRecord {
     pub id: String,
@@ -156,6 +168,9 @@ pub enum JobStatus {
     Leased,
     Completed,
     Failed,
+    Infrastructure,
+    Quota,
+    Canceled,
     Uncertain,
 }
 
@@ -163,6 +178,10 @@ pub enum JobStatus {
 pub struct JobSpec {
     pub id: String,
     pub repository: String,
+    pub commit_oid: String,
+    pub tree_oid: String,
+    pub base_oid: String,
+    pub workflow_digest: String,
     pub policy: ResolvedJobPolicy,
     pub publishes: bool,
     pub protected_approved: bool,
@@ -419,6 +438,11 @@ mod tests {
         let mut job = JobSpec {
             id: "test".into(),
             repository: "repo".into(),
+            commit_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            tree_oid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            base_oid: "cccccccccccccccccccccccccccccccccccccccc".into(),
+            workflow_digest: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+                .into(),
             publishes: true,
             protected_approved: false,
             policy: resolve_job_policy(&trunk, &ChangeRequest::default(), false),

@@ -26,17 +26,23 @@ Example target:
   "git_dir": "/path/to/trusted/mirror",
   "current_ref": "refs/remotes/origin/proposal",
   "store": "/path/to/profile/supremal.db",
+  "job_id": "job-1",
   "trust_class": "trusted",
   "check": "build"
 }
 ```
 
-The result provides the full tested `commit` and `tree` OIDs, a positive
-`attempt` (increasing for re-executions), a `conclusion` of `success`,
-`failure`, or `cancelled`, and an HTTP(S) `log_url`. Use a log URL suitable
-for disclosure on the host, not a signed URL or one containing credentials.
-If either OID differs from the target ref, Supremal refuses to send the result.
-Every report explicitly targets the tested commit, never a moving ref.
+`sup runner report` requires a verified `job_id` in the local SQLite store and
+derives the authoritative `trust_class`, `check`, revision bindings (`commit`,
+`tree`, `base`, `workflow_digest`, `environment`), executing runner identity,
+`attempt`, and `conclusion` (`success`, `failure`, `cancelled`,
+`infrastructure`, or `quota`) from `runner_jobs`, `runners`, and `ci_results`.
+Caller-supplied fields that conflict with the verified SQLite job or runner
+records are rejected, and passing reports must satisfy `RunnerReport::satisfies`.
+The result provides an HTTP(S) `log_url` suitable for disclosure on the host,
+not a signed URL or one containing credentials. If either OID differs from the
+target ref, Supremal refuses to send the result. Every report explicitly targets
+the tested commit, never a moving ref.
 
 ## Credentials and host behavior
 

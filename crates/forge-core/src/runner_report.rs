@@ -17,6 +17,8 @@ pub enum Conclusion {
     Success,
     Failure,
     Cancelled,
+    Infrastructure,
+    Quota,
 }
 
 impl Conclusion {
@@ -25,6 +27,8 @@ impl Conclusion {
             Self::Success => "success",
             Self::Failure => "failure",
             Self::Cancelled => "cancelled",
+            Self::Infrastructure => "infrastructure",
+            Self::Quota => "quota",
         }
     }
 }
@@ -34,6 +38,7 @@ pub enum InvalidReport {
     CheckName,
     Revision,
     ReplacedRevision,
+    Binding,
     Attempt,
     LogLink,
 }
@@ -44,6 +49,7 @@ impl core::fmt::Display for InvalidReport {
             Self::CheckName => "invalid runner check name",
             Self::Revision => "invalid tested commit or tree OID",
             Self::ReplacedRevision => "tested commit or tree is not the current revision",
+            Self::Binding => "invalid runner base, workflow digest, environment, or reporter",
             Self::Attempt => "runner attempt must be positive",
             Self::LogLink => "runner log link must be an HTTP(S) URL without credentials",
         })
@@ -55,6 +61,10 @@ impl core::error::Error for InvalidReport {}
 #[derive(Debug, Clone, Copy)]
 pub struct RunnerResult<'a> {
     pub tested: Revision<'a>,
+    pub base: &'a str,
+    pub workflow_digest: &'a str,
+    pub environment: &'a str,
+    pub reporter: &'a str,
     pub check: &'a str,
     pub attempt: u32,
     pub conclusion: Conclusion,
@@ -95,6 +105,13 @@ impl<'a> RunnerReport<'a> {
         }
         if result.tested != current {
             return Err(InvalidReport::ReplacedRevision);
+        }
+        if !binding_field(result.base)
+            || !binding_field(result.workflow_digest)
+            || !binding_field(result.environment)
+            || !binding_field(result.reporter)
+        {
+            return Err(InvalidReport::Binding);
         }
         if result.attempt == 0 {
             return Err(InvalidReport::Attempt);
@@ -141,6 +158,10 @@ impl<'a> RunnerReport<'a> {
             && self.result.conclusion == Conclusion::Success
             && evidence.binding.commit.as_deref() == Some(self.result.tested.commit)
             && evidence.binding.tree.as_deref() == Some(self.result.tested.tree)
+            && evidence.binding.base.as_deref() == Some(self.result.base)
+            && evidence.binding.workflow_digest.as_deref() == Some(self.result.workflow_digest)
+            && evidence.binding.environment.as_deref() == Some(self.result.environment)
+            && evidence.binding.reporter.as_deref() == Some(self.result.reporter)
             && evidence.binding.check.as_deref() == Some(self.result.check)
             && evidence.attempt == Some(self.result.attempt)
             && evidence.compare(expected).satisfies()
@@ -153,6 +174,10 @@ fn trust_label(trust: TrustClass) -> &'static str {
         TrustClass::Trusted => "trusted",
         TrustClass::Protected => "protected",
     }
+}
+
+fn binding_field(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic())
 }
 
 fn oid(value: &str) -> bool {
@@ -174,6 +199,10 @@ mod tests {
 
     const RESULT: RunnerResult<'_> = RunnerResult {
         tested: REVISION,
+        base: "base",
+        workflow_digest: "workflow",
+        environment: "linux/x86_64",
+        reporter: "runner-1",
         check: "build.linux",
         attempt: 1,
         conclusion: Conclusion::Success,
@@ -186,10 +215,10 @@ mod tests {
                 commit: Some(REVISION.commit.into()),
                 tree: Some(REVISION.tree.into()),
                 check: Some(RESULT.check.into()),
-                base: Some("base".into()),
-                workflow_digest: Some("workflow".into()),
-                environment: Some("linux".into()),
-                reporter: Some("controller".into()),
+                base: Some(RESULT.base.into()),
+                workflow_digest: Some(RESULT.workflow_digest.into()),
+                environment: Some(RESULT.environment.into()),
+                reporter: Some(RESULT.reporter.into()),
             },
             reporter_trust: ReporterTrust::Trusted,
             attempt: Some(RESULT.attempt),
@@ -281,22 +310,53 @@ mod tests {
                 },
                 InvalidReport::Revision,
             ),
+            (RunnerResult { base: "", ..RESULT }, InvalidReport::Binding),
+            (
+                RunnerResult {
+                    workflow_digest: "bad workflow",
+                    ..RESULT
+                },
+                InvalidReport::Binding,
+            ),
+            (
+                RunnerResult {
+                    environment: "",
+                    ..RESULT
+                },
+                InvalidReport::Binding,
+            ),
+            (
+                RunnerResult {
+                    reporter: "runner\n1",
+                    ..RESULT
+                },
+                InvalidReport::Binding,
+            ),
         ] {
             assert_eq!(
                 RunnerReport::new(result, REVISION, TrustClass::Trusted).unwrap_err(),
                 error
             );
         }
-        let failed = RunnerReport::new(
-            RunnerResult {
-                conclusion: Conclusion::Failure,
-                ..RESULT
-            },
-            REVISION,
-            TrustClass::Trusted,
-        )
-        .unwrap();
-        let evidence = trusted_evidence();
-        assert!(!failed.satisfies(&evidence, &evidence.binding, TrustClass::Trusted));
+        for conclusion in [
+            Conclusion::Failure,
+            Conclusion::Cancelled,
+            Conclusion::Infrastructure,
+            Conclusion::Quota,
+        ] {
+            let non_passing = RunnerReport::new(
+                RunnerResult {
+                    conclusion,
+                    ..RESULT
+                },
+                REVISION,
+                TrustClass::Trusted,
+            )
+            .unwrap();
+            let evidence = trusted_evidence();
+            assert!(!non_passing.satisfies(&evidence, &evidence.binding, TrustClass::Trusted));
+        }
+        assert_eq!(Conclusion::Infrastructure.as_str(), "infrastructure");
+        assert_eq!(Conclusion::Quota.as_str(), "quota");
     }
 }

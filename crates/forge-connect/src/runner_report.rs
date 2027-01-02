@@ -137,7 +137,7 @@ impl Destination {
     }
 
     pub fn stream_id(&self, report: &RunnerReport<'_>) -> String {
-        let tested = report.result().tested;
+        let result = report.result();
         let host = match self.host {
             Host::GitHub => "github",
             Host::GitLab => "gitlab",
@@ -147,8 +147,11 @@ impl Destination {
             host,
             &self.origin,
             &self.repository,
-            tested.commit,
-            tested.tree,
+            result.tested.commit,
+            result.tested.tree,
+            result.base,
+            result.workflow_digest,
+            result.environment,
             report.name(),
         ])
     }
@@ -172,6 +175,7 @@ pub fn publish(
         &stream,
         &result.attempt.to_string(),
         result.conclusion.as_str(),
+        result.reporter,
         result.log_url,
     ]);
     match store
@@ -183,14 +187,22 @@ pub fn publish(
         StartDelivery::Send => {}
     }
     let delivery = send(transport, destination, authorization, report, &stream);
-    let recorded = store.finish_runner_delivery(
-        &stream,
-        result.attempt,
-        delivery.as_ref().err().map(ToString::to_string).as_deref(),
-    );
+    let recorded = match &delivery {
+        Ok(Outcome::Delivered | Outcome::AlreadyDelivered) => {
+            store.finish_runner_delivery(&stream, result.attempt, None)
+        }
+        Ok(Outcome::Superseded) => store.finish_runner_delivery(
+            &stream,
+            result.attempt,
+            Some("superseded by remote check run"),
+        ),
+        Err(error) => {
+            store.finish_runner_delivery(&stream, result.attempt, Some(&error.to_string()))
+        }
+    };
     match (delivery, recorded) {
-        (Ok(()), Ok(())) => Ok(Outcome::Delivered),
-        (Ok(()), Err(error)) => Err(ReportError::Store(error)),
+        (Ok(outcome), Ok(())) => Ok(outcome),
+        (Ok(_), Err(error)) => Err(ReportError::Store(error)),
         (Err(error), Ok(())) => Err(ReportError::Delivery(error)),
         (Err(delivery), Err(store)) => Err(ReportError::DeliveryAndStore(delivery, store)),
     }
@@ -202,12 +214,17 @@ fn send(
     auth: Authorization<'_>,
     report: &RunnerReport<'_>,
     stream: &str,
-) -> Result<(), TransportError> {
+) -> Result<Outcome, TransportError> {
     let result = report.result();
     let summary = format!(
-        "tree={} trust={} attempt={}",
+        "tree={} base={} workflow={} env={} trust={} reporter={} outcome={} attempt={}",
         result.tested.tree,
+        result.base,
+        result.workflow_digest,
+        result.environment,
         report.trust_label(),
+        result.reporter,
+        result.conclusion.as_str(),
         result.attempt
     );
     match (dest.host, auth) {
@@ -273,15 +290,33 @@ fn send(
                         .filter(|id| *id != 0)
                         .ok_or_else(|| failed("matched GitHub check run has no ID"))?;
                     let fields = json!({
-                        "name": report.name(), "status": "completed", "conclusion": result.conclusion.as_str(),
+                        "name": report.name(), "status": "completed", "conclusion": github_conclusion(result.conclusion),
                         "details_url": result.log_url, "output": {"title": "Supremal runner result", "summary": summary},
                     });
+                    let remote_attempt = run["output"]["summary"]
+                        .as_str()
+                        .and_then(parse_summary_attempt);
+                    if let Some(remote) = remote_attempt {
+                        if remote > result.attempt {
+                            return Ok(Outcome::Superseded);
+                        }
+                        if remote == result.attempt {
+                            if run["status"] == fields["status"]
+                                && run["conclusion"] == fields["conclusion"]
+                                && run["details_url"] == fields["details_url"]
+                                && run["output"]["summary"] == fields["output"]["summary"]
+                            {
+                                return Ok(Outcome::Delivered);
+                            }
+                            return Ok(Outcome::Superseded);
+                        }
+                    }
                     if run["status"] == fields["status"]
                         && run["conclusion"] == fields["conclusion"]
                         && run["details_url"] == fields["details_url"]
                         && run["output"]["summary"] == fields["output"]["summary"]
                     {
-                        return Ok(());
+                        return Ok(Outcome::Delivered);
                     }
                     request(
                         transport,
@@ -290,7 +325,7 @@ fn send(
                         &auth,
                         Some(&fields),
                     )?;
-                    return Ok(());
+                    return Ok(Outcome::Delivered);
                 }
                 if runs.len() < 100 {
                     break;
@@ -298,7 +333,7 @@ fn send(
             }
             let fields = json!({
                 "name": report.name(), "head_sha": result.tested.commit, "external_id": stream,
-                "status": "completed", "conclusion": result.conclusion.as_str(),
+                "status": "completed", "conclusion": github_conclusion(result.conclusion),
                 "details_url": result.log_url, "output": {"title": "Supremal runner result", "summary": summary},
             });
             request(
@@ -318,7 +353,7 @@ fn send(
                 "name": report.name(),
                 "state": match result.conclusion {
                     Conclusion::Success => "success",
-                    Conclusion::Failure => "failed",
+                    Conclusion::Failure | Conclusion::Infrastructure | Conclusion::Quota => "failed",
                     Conclusion::Cancelled => "canceled",
                 },
                 "description": summary,
@@ -340,7 +375,7 @@ fn send(
             }) && status["status"] == wanted["state"]
                 && same_details(status, &wanted)
             {
-                return Ok(());
+                return Ok(Outcome::Delivered);
             }
             request(
                 transport,
@@ -359,7 +394,7 @@ fn send(
                 "state": match result.conclusion {
                     Conclusion::Success => "success",
                     Conclusion::Failure => "failure",
-                    Conclusion::Cancelled => "error",
+                    Conclusion::Cancelled | Conclusion::Infrastructure | Conclusion::Quota => "error",
                 },
                 "description": summary,
                 "target_url": result.log_url,
@@ -380,7 +415,7 @@ fn send(
                     .find(|status| status["context"] == wanted["context"])
                 {
                     if status["status"] == wanted["state"] && same_details(status, &wanted) {
-                        return Ok(());
+                        return Ok(Outcome::Delivered);
                     }
                     break;
                 }
@@ -402,7 +437,23 @@ fn send(
             ));
         }
     }
-    Ok(())
+    Ok(Outcome::Delivered)
+}
+
+fn github_conclusion(conclusion: Conclusion) -> &'static str {
+    match conclusion {
+        Conclusion::Success => "success",
+        Conclusion::Failure | Conclusion::Infrastructure | Conclusion::Quota => "failure",
+        Conclusion::Cancelled => "cancelled",
+    }
+}
+
+fn parse_summary_attempt(summary: &str) -> Option<u32> {
+    summary
+        .split_ascii_whitespace()
+        .find_map(|token| token.strip_prefix("attempt="))
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|attempt| *attempt > 0)
 }
 
 fn same_details(status: &Value, wanted: &Value) -> bool {

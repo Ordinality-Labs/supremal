@@ -29,7 +29,8 @@ labels!(trust, parse_trust, TrustClass, {
 });
 labels!(job_status, parse_job_status, JobStatus, {
     Queued => "queued", Leased => "leased", Completed => "completed",
-    Failed => "failed", Uncertain => "uncertain",
+    Failed => "failed", Infrastructure => "infrastructure", Quota => "quota",
+    Canceled => "canceled", Uncertain => "uncertain",
 });
 labels!(outcome, parse_outcome, JobOutcome, {
     Passed => "passed", Failed => "failed", Infrastructure => "infrastructure",
@@ -187,8 +188,12 @@ pub fn job(value: &RunnerJob) -> Value {
         forge_core::runner::IsolationKind::DedicatedContainerOrVm => "dedicated_container_or_vm",
     };
     json!({
-        "id": value.spec.id, "repository": value.spec.repository, "status": job_status(value.status),
+        "id": value.spec.id, "repository": value.spec.repository,
+        "commit_oid": value.spec.commit_oid, "tree_oid": value.spec.tree_oid,
+        "base_oid": value.spec.base_oid, "workflow_digest": value.spec.workflow_digest,
+        "status": job_status(value.status),
         "current_fence": value.current_fence, "lease": value.lease.as_ref().map(lease),
+        "completed_runner_id": value.completed_runner_id, "completed_fence": value.completed_fence,
         "publishes": value.spec.publishes, "protected_approved": value.spec.protected_approved,
         "policy": resolved_policy(&value.spec.policy), "result": value.result.as_ref().map(result),
         "isolation": {

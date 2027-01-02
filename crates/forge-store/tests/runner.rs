@@ -2,13 +2,15 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use forge_core::ci_evidence::{CheckBinding, ReporterTrust};
 use forge_core::routing::TrustClass;
 use forge_core::runner::{
     CacheLookupOutcome, ChangeRequest, HashedBlobRef, JobBudget, JobLease, JobOutcome,
     JobResultSubmission, JobSpec, JobStatus, LogChunk, LogStream, RunnerConstraints, RunnerError,
     RunnerRecord, RunnerStatus, TrunkPolicy, resolve_job_policy,
 };
-use forge_store::runner::{LeaseClaim, RunnerStoreError};
+use forge_store::ci_evidence::CiScope;
+use forge_store::runner::{LeaseClaim, RUNNER_CI_INSTANCE, RUNNER_CI_PROVIDER, RunnerStoreError};
 use forge_store::{SqliteStore, sha256_hex};
 
 struct Fixture(PathBuf);
@@ -69,10 +71,19 @@ fn runner(store: &mut SqliteStore, id: &str, trust: TrustClass) {
     store.approve_runner(id).unwrap();
 }
 
+const COMMIT_OID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const TREE_OID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const BASE_OID: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const WORKFLOW_DIGEST: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
 fn job(id: &str, publishes: bool) -> JobSpec {
     JobSpec {
         id: id.into(),
         repository: "owner/repo".into(),
+        commit_oid: COMMIT_OID.into(),
+        tree_oid: TREE_OID.into(),
+        base_oid: BASE_OID.into(),
+        workflow_digest: WORKFLOW_DIGEST.into(),
         publishes,
         protected_approved: publishes,
         policy: resolve_job_policy(
@@ -504,4 +515,131 @@ fn corrupt_cache_is_removed_and_recomputation_produces_the_same_result() {
         store.submit_runner_result((&lease).into(), 2, pass(vec![reference])),
         Err(RunnerStoreError::Domain(RunnerError::InvalidBlob))
     ));
+}
+
+#[test]
+fn enqueue_rejects_unbound_jobs_and_submit_records_provenance_outcomes_and_ci_results() {
+    let fixture = Fixture::new();
+    let mut store = fixture.store();
+    runner(&mut store, "r-untrusted", TrustClass::Untrusted);
+
+    for invalid in [
+        JobSpec {
+            commit_oid: String::new(),
+            ..job("missing-commit", false)
+        },
+        JobSpec {
+            tree_oid: String::new(),
+            ..job("missing-tree", false)
+        },
+        JobSpec {
+            base_oid: " ".into(),
+            ..job("missing-base", false)
+        },
+        JobSpec {
+            workflow_digest: "bad digest".into(),
+            ..job("bad-workflow", false)
+        },
+    ] {
+        assert!(matches!(
+            store.enqueue_runner_job(invalid),
+            Err(RunnerStoreError::Domain(RunnerError::InvalidJob))
+        ));
+    }
+
+    for (job_id, outcome, expected_status, expected_conclusion) in [
+        (
+            "job-pass",
+            JobOutcome::Passed,
+            JobStatus::Completed,
+            "success",
+        ),
+        (
+            "job-infra",
+            JobOutcome::Infrastructure,
+            JobStatus::Infrastructure,
+            "infrastructure",
+        ),
+        ("job-quota", JobOutcome::Quota, JobStatus::Quota, "quota"),
+        (
+            "job-cancel",
+            JobOutcome::Canceled,
+            JobStatus::Canceled,
+            "cancelled",
+        ),
+    ] {
+        store.enqueue_runner_job(job(job_id, false)).unwrap();
+        let active = lease(&mut store, "r-untrusted", 1);
+        assert_eq!(active.job_id, job_id);
+        let finished = store
+            .submit_runner_result(
+                (&active).into(),
+                2,
+                JobResultSubmission {
+                    outcome,
+                    artifacts: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(finished.status, expected_status);
+        assert!(finished.lease.is_none());
+        assert_eq!(finished.completed_runner_id.as_deref(), Some("r-untrusted"));
+        assert_eq!(finished.completed_fence, Some(active.fence));
+        let reloaded = store.get_runner_job(job_id).unwrap().unwrap();
+        assert_eq!(reloaded, finished);
+        assert_eq!(reloaded.result.as_ref().unwrap().outcome, outcome);
+        assert_eq!(
+            expected_conclusion,
+            match outcome {
+                JobOutcome::Passed => "success",
+                JobOutcome::Infrastructure => "infrastructure",
+                JobOutcome::Quota => "quota",
+                JobOutcome::Canceled => "cancelled",
+                JobOutcome::Failed => "failure",
+            }
+        );
+    }
+
+    let results = store
+        .list_ci_results(CiScope {
+            provider: RUNNER_CI_PROVIDER,
+            instance: RUNNER_CI_INSTANCE,
+            repository: "owner/repo",
+        })
+        .unwrap();
+    assert_eq!(results.len(), 4);
+    assert_eq!(
+        results
+            .iter()
+            .map(|r| r.conclusion.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["success", "infrastructure", "quota", "cancelled"]
+    );
+    let expected = CheckBinding {
+        tree: Some(TREE_OID.into()),
+        commit: Some(COMMIT_OID.into()),
+        base: Some(BASE_OID.into()),
+        check: Some("test".into()),
+        workflow_digest: Some(WORKFLOW_DIGEST.into()),
+        environment: Some(constraints().environment_label()),
+        reporter: Some("r-untrusted".into()),
+    };
+    assert_eq!(results[0].reporter_trust, ReporterTrust::Trusted);
+    assert!(results[0].compare(&expected).satisfies());
+    for mutate in [
+        |b: &mut CheckBinding| b.tree = Some("0".repeat(40)),
+        |b: &mut CheckBinding| b.commit = Some("0".repeat(40)),
+        |b: &mut CheckBinding| b.base = Some("0".repeat(40)),
+        |b: &mut CheckBinding| b.check = Some("other".into()),
+        |b: &mut CheckBinding| b.workflow_digest = Some("0".repeat(64)),
+        |b: &mut CheckBinding| b.environment = Some("macos/aarch64".into()),
+        |b: &mut CheckBinding| b.reporter = Some("other-runner".into()),
+    ] {
+        let mut differing = expected.clone();
+        mutate(&mut differing);
+        assert!(!results[0].compare(&differing).satisfies());
+    }
+    assert!(!results[1].compare(&expected).satisfies());
+    assert!(!results[2].compare(&expected).satisfies());
+    assert!(!results[3].compare(&expected).satisfies());
 }

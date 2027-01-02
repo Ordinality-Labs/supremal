@@ -241,6 +241,14 @@ fn enqueue(
             .map(String::from)
             .ok_or_else(invalid)
     };
+    let field_either = |primary, fallback| {
+        input
+            .get(primary)
+            .or_else(|| input.get(fallback))
+            .and_then(Value::as_str)
+            .map(String::from)
+            .ok_or_else(invalid)
+    };
     let flag = |name| match input.get(name) {
         Some(value) => value.as_bool().ok_or_else(invalid),
         None => Ok(false),
@@ -254,6 +262,10 @@ fn enqueue(
     let spec = JobSpec {
         id: field("id")?,
         repository: field("repository")?,
+        commit_oid: field_either("commit_oid", "commit")?,
+        tree_oid: field_either("tree_oid", "tree")?,
+        base_oid: field_either("base_oid", "base")?,
+        workflow_digest: field("workflow_digest")?,
         policy: resolve_job_policy(&trunk, &change, flag("is_fork")?),
         publishes: flag("publishes")?,
         protected_approved: flag("protected_approved")?,

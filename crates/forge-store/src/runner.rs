@@ -3,14 +3,20 @@
 mod blobs;
 pub mod wire;
 
+use forge_core::ci_evidence::{CheckBinding, CiResult, ReporterTrust};
 use forge_core::runner::{
-    HashedBlobRef, JobLease, JobResultSubmission, JobSpec, JobStatus, LogChunk, RunnerError,
-    RunnerRecord, RunnerStatus, expired_job_status, lease_deadline, lease_eligible, validate_lease,
+    HashedBlobRef, JobLease, JobOutcome, JobResultSubmission, JobSpec, JobStatus, LogChunk,
+    RunnerError, RunnerRecord, RunnerStatus, expired_job_status, lease_deadline, lease_eligible,
+    validate_lease,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 pub use self::blobs::IsolatedBlobStore;
+use crate::ci_evidence::{CiScope, insert_ci_result};
 use crate::{SqliteStore, StoreError};
+
+pub const RUNNER_CI_PROVIDER: &str = "supremal-runner";
+pub const RUNNER_CI_INSTANCE: &str = "local";
 
 #[derive(Debug)]
 pub enum RunnerStoreError {
@@ -60,6 +66,8 @@ pub struct RunnerJob {
     pub current_fence: u64,
     pub lease: Option<JobLease>,
     pub result: Option<JobResultSubmission>,
+    pub completed_runner_id: Option<String>,
+    pub completed_fence: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -150,6 +158,10 @@ impl SqliteStore {
         let policy = &spec.policy.effective;
         if spec.id.is_empty()
             || spec.repository.is_empty()
+            || !valid_binding_token(&spec.commit_oid)
+            || !valid_binding_token(&spec.tree_oid)
+            || !valid_binding_token(&spec.base_oid)
+            || !valid_binding_token(&spec.workflow_digest)
             || policy.checks.is_empty()
             || policy.checks.iter().any(String::is_empty)
             || !valid_constraints(&policy.runner)
@@ -161,9 +173,22 @@ impl SqliteStore {
             return Err(RunnerError::InvalidJob.into());
         }
         let inserted = self.conn.execute(
-            "INSERT INTO runner_jobs (id, repository, policy, publishes, protected_approved, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'queued') ON CONFLICT (id) DO NOTHING",
-            params![spec.id, spec.repository, wire::resolved_policy(&spec.policy).to_string(), spec.publishes, spec.protected_approved],
+            "INSERT INTO runner_jobs (
+                id, repository, commit_oid, tree_oid, base_oid, workflow_digest,
+                policy, publishes, protected_approved, status
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'queued') ON CONFLICT (id) DO NOTHING",
+            params![
+                spec.id,
+                spec.repository,
+                spec.commit_oid,
+                spec.tree_oid,
+                spec.base_oid,
+                spec.workflow_digest,
+                wire::resolved_policy(&spec.policy).to_string(),
+                spec.publishes,
+                spec.protected_approved,
+            ],
         )?;
         if inserted == 0 {
             return Err(RunnerError::DuplicateJob.into());
@@ -174,6 +199,8 @@ impl SqliteStore {
             current_fence: 0,
             lease: None,
             result: None,
+            completed_runner_id: None,
+            completed_fence: None,
         })
     }
 
@@ -335,7 +362,6 @@ impl SqliteStore {
         now_ms: u64,
         result: JobResultSubmission,
     ) -> Result<RunnerJob> {
-        use forge_core::runner::JobOutcome;
         let root = self.runner_blob_root();
         let tx = self.conn.transaction()?;
         let (mut job, lease) = active_lease(&tx, claim, now_ms)?;
@@ -343,23 +369,64 @@ impl SqliteStore {
         for artifact in &result.artifacts {
             blobs.read_artifact(artifact)?;
         }
+        let attempt = u32::try_from(lease.fence)
+            .ok()
+            .filter(|attempt| *attempt > 0)
+            .ok_or(RunnerError::StaleFence)?;
         job.status = match result.outcome {
             JobOutcome::Passed => JobStatus::Completed,
             JobOutcome::Failed => JobStatus::Failed,
             _ if job.spec.publishes => JobStatus::Uncertain,
-            _ => JobStatus::Failed,
+            JobOutcome::Infrastructure => JobStatus::Infrastructure,
+            JobOutcome::Quota => JobStatus::Quota,
+            JobOutcome::Canceled => JobStatus::Canceled,
         };
         tx.execute(
             "UPDATE runner_jobs SET status = ?1, result = ?2, runner_id = NULL,
-                    leased_at_ms = NULL, expires_at_ms = NULL WHERE id = ?3",
+                    leased_at_ms = NULL, expires_at_ms = NULL,
+                    completed_runner_id = ?3, completed_fence = ?4 WHERE id = ?5",
             params![
                 wire::job_status(job.status),
                 wire::result(&result).to_string(),
+                lease.runner_id,
+                signed_fence(lease.fence)?,
                 claim.job_id
             ],
         )?;
+        let conclusion = match result.outcome {
+            JobOutcome::Passed => "success",
+            JobOutcome::Failed => "failure",
+            JobOutcome::Infrastructure => "infrastructure",
+            JobOutcome::Quota => "quota",
+            JobOutcome::Canceled => "cancelled",
+        };
+        let environment = job.spec.policy.effective.runner.environment_label();
+        let scope = CiScope {
+            provider: RUNNER_CI_PROVIDER,
+            instance: RUNNER_CI_INSTANCE,
+            repository: &job.spec.repository,
+        };
+        for check in &job.spec.policy.effective.checks {
+            let ci_result = CiResult {
+                binding: CheckBinding {
+                    tree: non_empty(&job.spec.tree_oid),
+                    commit: non_empty(&job.spec.commit_oid),
+                    base: non_empty(&job.spec.base_oid),
+                    check: non_empty(check),
+                    workflow_digest: non_empty(&job.spec.workflow_digest),
+                    environment: non_empty(&environment),
+                    reporter: non_empty(&lease.runner_id),
+                },
+                reporter_trust: ReporterTrust::Trusted,
+                attempt: Some(attempt),
+                conclusion: Some(conclusion.into()),
+            };
+            insert_ci_result(&tx, scope, &ci_result)?;
+        }
         tx.commit()?;
         job.result = Some(result);
+        job.completed_runner_id = Some(lease.runner_id);
+        job.completed_fence = Some(lease.fence);
         Ok(job)
     }
 
@@ -395,6 +462,15 @@ fn valid_constraints(constraints: &forge_core::runner::RunnerConstraints) -> boo
         && !constraints.tools.iter().any(String::is_empty)
 }
 
+fn valid_binding_token(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.into())
+}
+
 fn sql_ms(ms: u64) -> Result<i64> {
     i64::try_from(ms).map_err(|_| RunnerError::InvalidDuration.into())
 }
@@ -405,7 +481,14 @@ fn signed_fence(fence: u64) -> Result<i64> {
 
 fn finished_job(conn: &Connection, id: &str) -> Result<RunnerJob> {
     let job = get_job(conn, id)?.ok_or(RunnerError::UnknownJob)?;
-    if !matches!(job.status, JobStatus::Completed | JobStatus::Failed) {
+    if !matches!(
+        job.status,
+        JobStatus::Completed
+            | JobStatus::Failed
+            | JobStatus::Infrastructure
+            | JobStatus::Quota
+            | JobStatus::Canceled
+    ) {
         return Err(RunnerError::JobNotFinished.into());
     }
     Ok(job)
@@ -459,7 +542,9 @@ fn active_lease(
 }
 
 const SELECT_JOBS: &str = "SELECT id, repository, policy, publishes, protected_approved, status,
-    current_fence, runner_id, leased_at_ms, expires_at_ms, result FROM runner_jobs";
+    current_fence, runner_id, leased_at_ms, expires_at_ms, result,
+    commit_oid, tree_oid, base_oid, workflow_digest,
+    completed_runner_id, completed_fence FROM runner_jobs";
 
 fn get_job(conn: &Connection, id: &str) -> Result<Option<RunnerJob>> {
     Ok(conn
@@ -509,10 +594,20 @@ fn read_job(row: &Row<'_>) -> rusqlite::Result<RunnerJob> {
             wire::parse_result(&serde_json::from_str(raw).ok()?)
         })?)
     };
+    let completed_runner_id: Option<String> = row.get(15)?;
+    let completed_fence = if row.get_ref(16)?.data_type() == rusqlite::types::Type::Null {
+        None
+    } else {
+        Some(unsigned_integer(row, 16)?)
+    };
     Ok(RunnerJob {
         spec: JobSpec {
             id,
             repository: row.get(1)?,
+            commit_oid: row.get::<_, Option<String>>(11)?.unwrap_or_default(),
+            tree_oid: row.get::<_, Option<String>>(12)?.unwrap_or_default(),
+            base_oid: row.get::<_, Option<String>>(13)?.unwrap_or_default(),
+            workflow_digest: row.get::<_, Option<String>>(14)?.unwrap_or_default(),
             policy: parse_text(row, 2, |raw| {
                 wire::parse_resolved_policy(&serde_json::from_str(raw).ok()?)
             })?,
@@ -523,6 +618,8 @@ fn read_job(row: &Row<'_>) -> rusqlite::Result<RunnerJob> {
         current_fence,
         lease,
         result,
+        completed_runner_id,
+        completed_fence,
     })
 }
 

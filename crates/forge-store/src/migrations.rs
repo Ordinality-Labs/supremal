@@ -9,8 +9,9 @@ use crate::error::StoreError;
 use crate::records::{RecordKind, sha256_hex};
 
 /// Current schema version understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = RUNNER_JOB_BINDINGS_SCHEMA_VERSION;
 
+pub(crate) const RUNNER_JOB_BINDINGS_SCHEMA_VERSION: u32 = 25;
 pub(crate) const CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION: u32 = 24;
 pub const HOSTED_REPOS_SCHEMA_VERSION: u32 = 23;
 pub const MIRROR_SCHEMA_VERSION: u32 = 22;
@@ -714,6 +715,7 @@ pub(crate) fn apply_migration(conn: &mut Connection, version: u32) -> Result<(),
             tx.commit()
         }
         CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION => migrate_claim_targets(conn),
+        RUNNER_JOB_BINDINGS_SCHEMA_VERSION => migrate_runner_job_bindings(conn),
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unknown migration version {other}"
         ))),
@@ -798,6 +800,83 @@ fn migrate_claim_targets(conn: &mut Connection) -> rusqlite::Result<()> {
          PRAGMA user_version = 24;",
     )?;
     tx.commit()
+}
+
+fn migrate_runner_job_bindings(conn: &mut Connection) -> rusqlite::Result<()> {
+    let fk_was_on: bool = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+    if fk_was_on {
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    }
+    let result = (|| {
+        let tx = conn.transaction()?;
+        let existing_columns = {
+            let mut stmt = tx.prepare("PRAGMA table_info(runner_jobs)")?;
+            stmt.query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let has_col = |name: &str| existing_columns.iter().any(|col| col == name);
+        let select_or_null =
+            |name: &'static str| -> &'static str { if has_col(name) { name } else { "NULL" } };
+
+        tx.execute_batch(
+            "CREATE TABLE runner_jobs_v25 (
+                seq INTEGER PRIMARY KEY,
+                id TEXT NOT NULL UNIQUE,
+                repository TEXT NOT NULL,
+                policy TEXT NOT NULL,
+                publishes INTEGER NOT NULL,
+                protected_approved INTEGER NOT NULL,
+                status TEXT NOT NULL CHECK (status IN (
+                    'queued', 'leased', 'completed', 'failed',
+                    'infrastructure', 'quota', 'canceled', 'uncertain'
+                )),
+                current_fence INTEGER NOT NULL DEFAULT 0,
+                runner_id TEXT REFERENCES runners(id),
+                leased_at_ms INTEGER,
+                expires_at_ms INTEGER,
+                result TEXT,
+                commit_oid TEXT,
+                tree_oid TEXT,
+                base_oid TEXT,
+                workflow_digest TEXT,
+                completed_runner_id TEXT REFERENCES runners(id),
+                completed_fence INTEGER
+            );",
+        )?;
+        let copy_sql = format!(
+            "INSERT INTO runner_jobs_v25 (
+                seq, id, repository, policy, publishes, protected_approved, status,
+                current_fence, runner_id, leased_at_ms, expires_at_ms, result,
+                commit_oid, tree_oid, base_oid, workflow_digest,
+                completed_runner_id, completed_fence
+             )
+             SELECT
+                seq, id, repository, policy, publishes, protected_approved, status,
+                current_fence, runner_id, leased_at_ms, expires_at_ms, result,
+                {commit_oid}, {tree_oid}, {base_oid}, {workflow_digest},
+                {completed_runner_id}, {completed_fence}
+             FROM runner_jobs;",
+            commit_oid = select_or_null("commit_oid"),
+            tree_oid = select_or_null("tree_oid"),
+            base_oid = select_or_null("base_oid"),
+            workflow_digest = select_or_null("workflow_digest"),
+            completed_runner_id = select_or_null("completed_runner_id"),
+            completed_fence = select_or_null("completed_fence"),
+        );
+        tx.execute_batch(&copy_sql)?;
+        tx.execute_batch(
+            "DROP TABLE runner_jobs;
+             ALTER TABLE runner_jobs_v25 RENAME TO runner_jobs;
+             CREATE INDEX runner_jobs_status ON runner_jobs (status, current_fence, seq);
+             INSERT OR IGNORE INTO schema_migrations (version) VALUES (25);
+             PRAGMA user_version = 25;",
+        )?;
+        tx.commit()
+    })();
+    if fk_was_on {
+        let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    }
+    result
 }
 
 fn create_api_events(conn: &Connection) -> rusqlite::Result<()> {
@@ -1359,6 +1438,73 @@ mod tests {
         assert_eq!(rows, vec![("inc-42".into(), 2), ("inc-99".into(), 1)]);
         drop(stmt);
         drop(store);
+        crate::tests::cleanup(&db);
+    }
+
+    #[test]
+    fn migration_twenty_five_preserves_v24_runner_and_ci_data_and_backs_up() {
+        let db = crate::tests::temp_db("migration-runner-bindings");
+        let mut conn = Connection::open(&db).unwrap();
+        for version in 1..=9 {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        migrate_credential_keys(&mut conn, &std::fs::canonicalize(&db).unwrap()).unwrap();
+        for version in 11..=CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION {
+            apply_migration(&mut conn, version).unwrap();
+        }
+        conn.execute_batch(
+            r#"INSERT INTO runners (id, status, trust_class, capabilities)
+               VALUES ('runner-legacy', 'approved', 'trusted', '{"platform":"linux","arch":"x86_64","tools":["cargo"]}');
+               INSERT INTO runner_jobs (id, repository, policy, publishes, protected_approved, status, current_fence, result)
+               VALUES ('job-legacy', 'owner/repo', '{"effective":{"checks":["build"],"trust_class":"trusted","runner":{"platform":"linux","arch":"x86_64","tools":["cargo"]},"budget":{"max_duration_secs":60,"max_cost_micro_usd":10},"secrets":[]},"ignored_overrides":[]}', 0, 0, 'completed', 1, '{"outcome":"passed","artifacts":[]}');
+               INSERT INTO runner_job_logs (job_id, fence, stream, text)
+               VALUES ('job-legacy', 1, 'stdout', 'legacy ok');
+               INSERT INTO ci_results (provider, instance, repository, reporter_trust, attempt, conclusion)
+               VALUES ('github', 'github.com', 'owner/repo', 'trusted', 1, 'success');
+               INSERT INTO runner_report_deliveries (stream_id, attempt, payload_id, tries, delivered)
+               VALUES ('stream-legacy', 1, 'payload-legacy', 1, 1);"#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = crate::SqliteStore::open_for_test(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let backup = Connection::open(backup_path_for(
+            &db,
+            CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION,
+        ))
+        .unwrap();
+        assert_eq!(
+            read_user_version(&backup).unwrap(),
+            CLAIM_TARGET_NORMALIZATION_SCHEMA_VERSION
+        );
+        assert_eq!(store.list_runners().unwrap().len(), 1);
+        let job = store.get_runner_job("job-legacy").unwrap().unwrap();
+        assert_eq!(job.spec.id, "job-legacy");
+        assert!(job.spec.commit_oid.is_empty());
+        assert_eq!(job.completed_runner_id, None);
+        assert_eq!(job.completed_fence, None);
+        assert_eq!(
+            store.list_finished_runner_logs("job-legacy").unwrap().len(),
+            1
+        );
+        assert_eq!(
+            store
+                .conn
+                .query_row("SELECT count(*) FROM ci_results", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .latest_runner_delivery("stream-legacy")
+                .unwrap()
+                .unwrap()
+                .payload_id,
+            "payload-legacy"
+        );
+        drop((store, backup));
         crate::tests::cleanup(&db);
     }
 }
