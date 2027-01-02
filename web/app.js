@@ -22,7 +22,7 @@ const VERDICTS = new Map([
 const SECTIONS = [
   ["trunkState", "openIncident", "changes"],
   ["verdicts", "breakages", "exposure"],
-  ["reviewFile", "unshownComments", "outdatedComments"],
+  ["changedFiles", "reviewComments", "reviewFile", "unshownComments", "outdatedComments"],
   [],
 ];
 const LOCAL_TIME = new Intl.DateTimeFormat(undefined, {
@@ -325,19 +325,32 @@ function diffPath(file, format) {
   return { old: format(file.old_path), path: format(file.path), similarity: file.similarity ?? 0 };
 }
 
+function commentCountLabel(count) {
+  return t(count === 1 ? "commentCountOne" : "commentCountMany", { count });
+}
+
+function fileCommandLabel(file, count) {
+  const path = file.old_path ? t("renamedPath", diffPath(file, isolatedPlainText)) : plainText(file.path);
+  return count > 0 ? t("openFileCommandWithComments", { path, comments: commentCountLabel(count) }) : t("openFileCommand", { path });
+}
+
 function renderReviews(root, diff) {
   root.replaceChildren();
   if (!diff) {
     node(root, "p", "muted", t("noReviewDiff"));
-    return;
-  }
-  appendMessage(node(root, "p", "review-revisions"), "revisions", { base: diff.base_rev, head: diff.head_rev });
-  const sinceReview = diff.trunk_changes_removed || diff.compared_against_rev;
-  if (sinceReview) {
-    node(root, "p", "review-badge", t(diff.trunk_changes_removed ? "sinceReviewWithoutTrunk" : "sinceReview"));
+    return { commands: () => [] };
   }
 
   const files = list(diff.files).filter(file => typeof file?.path === "string");
+  const fileIndexByPath = new Map();
+  for (const [index, file] of files.entries()) {
+    if (!fileIndexByPath.has(file.path)) fileIndexByPath.set(file.path, index);
+  }
+  for (const [index, file] of files.entries()) {
+    if (typeof file.old_path === "string" && !fileIndexByPath.has(file.old_path)) {
+      fileIndexByPath.set(file.old_path, index);
+    }
+  }
   const visibleAnchors = new Map();
   for (const file of files) {
     const keys = anchorKeys(file);
@@ -347,17 +360,14 @@ function renderReviews(root, diff) {
     else visibleAnchors.set(file.path, keys);
   }
   const comments = new Map();
-  let unshown;
-  let outdated;
+  const fileCommentCounts = new Map();
+  const inlineComments = [];
+  const unshownItems = [];
+  const outdatedItems = [];
   for (const comment of list(diff.comments)) {
     const placement = comment?.placement;
     if (placement?.kind === "outdated") {
-      outdated ??= commentCard(root, "outdatedComments");
-      appendMessage(node(outdated, "p", "meta"), "outdatedLocation", {
-        revision: placement.original_revision ?? "", path: placement.original_path ?? "",
-        line: placement.original_line ?? "", reason: placement.reason ?? "",
-      });
-      appendComment(node(outdated, "p", "review-comment"), comment);
+      outdatedItems.push(comment);
     } else if (placement?.kind === "current") {
       const key = `${placement.side}:${placement.line}`;
       if (typeof placement.path === "string" && (placement.side === "old" || placement.side === "new")
@@ -366,60 +376,185 @@ function renderReviews(root, diff) {
         if (!byLine.has(key)) byLine.set(key, []);
         byLine.get(key).push(comment);
         comments.set(placement.path, byLine);
+        fileCommentCounts.set(placement.path, (fileCommentCounts.get(placement.path) ?? 0) + 1);
+        const fileIndex = fileIndexByPath.get(placement.path);
+        if (fileIndex !== undefined) {
+          inlineComments.push({ fileIndex, file: files[fileIndex], side: placement.side, line: placement.line, comment });
+        }
       } else {
-        unshown ??= commentCard(root, "unshownComments");
-        appendMessage(node(unshown, "p", "meta"), "unshownLocation", {
-          path: placement.path || t("unknown"),
-          side: placement.side || t("unknown"),
-          line: placement.line == null || placement.line === "" ? t("unknown") : placement.line,
-        });
-        appendComment(node(unshown, "p", "review-comment"), comment);
+        unshownItems.push(comment);
       }
     }
   }
-  if (!files.length) {
-    node(root, "p", "muted", t(sinceReview ? "noChangesSinceReview" : "noChangedFiles"));
-    if (unshown) root.append(unshown);
-    if (outdated) root.append(outdated);
-    return;
+
+  function buildCommentCard(id, items, formatMeta, getPath, onJump) {
+    if (!items.length) return null;
+    const card = commentCard(root, id);
+    for (const comment of items) {
+      const entry = node(card, "div", "review-card-entry");
+      const header = node(entry, "div", "review-card-entry-header");
+      formatMeta(node(header, "p", "meta"), comment);
+      const path = getPath(comment);
+      const targetIndex = onJump && typeof path === "string" ? fileIndexByPath.get(path) : undefined;
+      if (targetIndex !== undefined) {
+        const jump = node(header, "button", "review-jump-button", t("jumpToFile"));
+        jump.type = "button";
+        jump.onclick = () => onJump(targetIndex);
+      }
+      appendComment(node(entry, "p", "review-comment"), comment);
+    }
+    return card;
   }
 
-  const controls = node(root, "div", "review-controls");
+  const sinceReview = diff.trunk_changes_removed || diff.compared_against_rev;
+  if (!files.length) {
+    appendMessage(node(root, "p", "review-revisions"), "revisions", { base: diff.base_rev, head: diff.head_rev });
+    if (sinceReview) {
+      node(root, "p", "review-badge", t(diff.trunk_changes_removed ? "sinceReviewWithoutTrunk" : "sinceReview"));
+    }
+    node(root, "p", "muted", t(sinceReview ? "noChangesSinceReview" : "noChangedFiles"));
+    const unshown = buildCommentCard("unshownComments", unshownItems, formatUnshownMeta, c => c.placement?.path);
+    const outdated = buildCommentCard("outdatedComments", outdatedItems, formatOutdatedMeta, c => c.placement?.original_path);
+    if (unshown) root.append(unshown);
+    if (outdated) root.append(outdated);
+    return { commands: () => [] };
+  }
+
+  const header = node(root, "div", "review-header");
+  const headerMeta = node(header, "div", "review-header-meta");
+  appendMessage(node(headerMeta, "p", "review-revisions"), "revisions", { base: diff.base_rev, head: diff.head_rev });
+  if (sinceReview) {
+    node(headerMeta, "p", "review-badge", t(diff.trunk_changes_removed ? "sinceReviewWithoutTrunk" : "sinceReview"));
+  }
+  const controls = node(header, "div", "review-controls");
   const modes = node(controls, "div", "review-controls");
   modes.setAttribute("role", "group");
   modes.setAttribute("aria-label", t("diffMode"));
   const unified = node(modes, "button", "", t("unified"));
   const split = node(modes, "button", "", t("split"));
-  const fileLabel = node(controls, "label", "", t("fileLabel"));
-  const fileSelect = node(fileLabel, "select", "");
-  fileSelect.setAttribute("aria-label", t("fileLabel").trim());
-  for (const [index, file] of files.entries()) {
-    const option = node(fileSelect, "option", "", file.old_path ? t("renamedPath", diffPath(file, isolatedPlainText)) : plainText(file.path));
-    if (!file.old_path) option.setAttribute("dir", "auto");
-    option.value = String(index);
+  const nav = node(controls, "div", "review-controls");
+  nav.setAttribute("role", "group");
+  nav.setAttribute("aria-label", t("fileNavigation"));
+  const prevButton = node(nav, "button", "", t("previousFile"));
+  const position = node(nav, "span", "review-position");
+  const nextButton = node(nav, "button", "", t("nextFile"));
+  for (const button of [unified, split, prevButton, nextButton]) button.type = "button";
+
+  const workspace = node(root, "div", "review-workspace");
+  const sidebar = node(workspace, "aside", "card review-sidebar");
+  sidebar.setAttribute("aria-labelledby", "changedFiles-heading");
+  const sidebarHeader = node(sidebar, "div", "review-sidebar-header");
+  reviewHeading(sidebarHeader, "changedFiles", t("changedFilesHeading", { count: files.length }));
+  const fileList = node(sidebar, "ul", "review-file-list");
+  fileList.setAttribute("role", "list");
+  const fileButtons = files.map((file, index) => {
+    const item = node(fileList, "li", "");
+    const button = node(item, "button", "review-file-item");
+    button.type = "button";
+    const top = node(button, "span", "review-file-item-top");
+    const pathEl = node(top, "span", "review-file-item-path");
+    if (file.old_path) appendMessage(pathEl, "renamedPath", diffPath(file, value => value));
+    else isolated(file.path)(pathEl);
+    if (file.file_kind !== "binary" && file.file_kind !== "image") {
+      const stats = node(top, "span", "review-file-stats");
+      node(stats, "span", "review-stat-add", `+${file.additions ?? 0}`);
+      node(stats, "span", "review-stat-del", `−${file.deletions ?? 0}`);
+    }
+    const count = fileCommentCounts.get(file.path) ?? 0;
+    if (file.collapsed_by_default || count > 0) {
+      const meta = node(button, "span", "review-file-item-meta");
+      if (file.collapsed_by_default) node(meta, "span", "review-pill review-pill-derived", t("derivedShort"));
+      if (count > 0) node(meta, "span", "review-pill review-pill-comments", commentCountLabel(count));
+    }
+    button.onclick = () => selectFile(index);
+    return button;
+  });
+
+  const main = node(workspace, "div", "review-main");
+  if (inlineComments.length) {
+    const indexCard = node(main, "div", "card review-comment-index");
+    const indexToggle = node(indexCard, "button", "review-comment-index-toggle");
+    indexToggle.type = "button";
+    indexToggle.id = "reviewComments-heading";
+    indexToggle.setAttribute("aria-expanded", "true");
+    node(indexToggle, "span", "", t("reviewCommentsHeading", { count: inlineComments.length }));
+    const chevron = node(indexToggle, "span", "", "▾");
+    chevron.setAttribute("aria-hidden", "true");
+    const indexList = node(indexCard, "ul", "review-comment-index-list");
+    indexList.setAttribute("role", "list");
+    let indexOpen = true;
+    indexToggle.onclick = () => {
+      indexOpen = !indexOpen;
+      indexToggle.setAttribute("aria-expanded", String(indexOpen));
+      indexList.hidden = !indexOpen;
+      chevron.textContent = indexOpen ? "▾" : "▸";
+    };
+    for (const entry of inlineComments) {
+      const row = node(indexList, "li", "review-comment-entry");
+      const entryMain = node(row, "div", "review-comment-entry-main");
+      const location = node(entryMain, "span", "review-comment-entry-location");
+      appendMessage(location, entry.file.collapsed_by_default ? "commentIndexLocationDerived" : "commentIndexLocation", {
+        path: entry.file.path, side: entry.side, line: entry.line,
+      });
+      const jump = node(entryMain, "button", "review-jump-button", t("jumpToComment"));
+      jump.type = "button";
+      jump.onclick = () => jumpToComment(entry.fileIndex, entry.comment);
+      isolated(entry.comment.author ?? t("reviewer"))(node(row, "span", "review-comment-entry-author"));
+    }
   }
-  const body = node(root, "section", "card review-file");
+
+  const body = node(main, "section", "card review-file");
   body.setAttribute("aria-labelledby", "reviewFile-heading");
-  if (unshown) root.append(unshown);
-  if (outdated) root.append(outdated);
+  let selectedIndex = 0;
   let mode = "unified";
   const expanded = new Set();
-  for (const button of [unified, split]) button.type = "button";
+
+  function selectFile(index, options) {
+    if (index < 0 || index >= files.length) return;
+    selectedIndex = index;
+    paintFile(options);
+  }
+
+  function jumpToComment(fileIndex, comment) {
+    if (fileIndex < 0 || fileIndex >= files.length) return;
+    selectedIndex = fileIndex;
+    const file = files[selectedIndex];
+    if (file.collapsed_by_default) expanded.add(file);
+    paintFile({ targetComment: comment });
+  }
+
+  const unshown = buildCommentCard("unshownComments", unshownItems, formatUnshownMeta, c => c.placement?.path,
+    index => selectFile(index, { focusHeading: true }));
+  const outdated = buildCommentCard("outdatedComments", outdatedItems, formatOutdatedMeta, c => c.placement?.original_path,
+    index => selectFile(index, { focusHeading: true }));
+  if (unshown) main.append(unshown);
+  if (outdated) main.append(outdated);
+
   unified.onclick = () => { mode = "unified"; paintFile(); };
   split.onclick = () => { mode = "split"; paintFile(); };
-  fileSelect.onchange = paintFile;
+  prevButton.onclick = () => selectFile(selectedIndex - 1);
+  nextButton.onclick = () => selectFile(selectedIndex + 1);
 
-  function paintFile() {
+  function paintFile({ focusHeading = false, targetComment = null } = {}) {
     unified.setAttribute("aria-pressed", String(mode === "unified"));
     split.setAttribute("aria-pressed", String(mode === "split"));
-    const file = files[Number(fileSelect.value)] ?? files[0];
+    prevButton.disabled = selectedIndex <= 0;
+    nextButton.disabled = selectedIndex >= files.length - 1;
+    position.textContent = t("filePosition", { current: selectedIndex + 1, total: files.length });
+    fileButtons.forEach((button, index) => {
+      if (index === selectedIndex) button.setAttribute("aria-current", "true");
+      else if (typeof button.removeAttribute === "function") button.removeAttribute("aria-current");
+      else button.setAttribute("aria-current", "false");
+    });
+    const file = files[selectedIndex] ?? files[0];
     body.replaceChildren();
     const heading = reviewHeading(body, "reviewFile", undefined, "review-path");
     if (file.old_path) appendMessage(heading, "renamedPath", diffPath(file, value => value));
     else isolated(file.path)(heading);
     if (file.collapsed_by_default) {
       appendMessage(node(body, "p", "review-badge"), "derived", { rule: file.derived_rule ?? t("configuredRule") });
-      const toggle = node(body, "button", "", t(expanded.has(file) ? "collapse" : "expand"));
+      const derivedActions = node(body, "div", "review-derived-actions");
+      const toggle = node(derivedActions, "button", "", t(expanded.has(file) ? "collapse" : "expand"));
       toggle.type = "button";
       toggle.setAttribute("aria-expanded", String(expanded.has(file)));
       toggle.onclick = () => {
@@ -428,7 +563,14 @@ function renderReviews(root, diff) {
         paintFile();
         body.querySelector("button").focus();
       };
-      if (!expanded.has(file)) return;
+      const count = fileCommentCounts.get(file.path) ?? 0;
+      if (!expanded.has(file) && count > 0) {
+        node(derivedActions, "span", "review-pill review-pill-comments", commentCountLabel(count));
+      }
+      if (!expanded.has(file)) {
+        if (focusHeading) heading.focus();
+        return;
+      }
     }
     if (file.truncated && file.truncation_reason) {
       isolated(file.truncation_reason)(node(body, "p", "muted"));
@@ -447,11 +589,37 @@ function renderReviews(root, diff) {
       const deletions = file.deletions ?? 0;
       node(body, "p", "", t("diffSummary", { additions, deletions }));
       const rows = reviewRows(file, mode, comments.get(file.path));
-      if (rows.length) windowRows(body, rows, mode);
+      if (rows.length) windowRows(body, rows, mode, targetComment);
       else node(body, "p", "muted", t("noTextChanges"));
     }
+    if (focusHeading && !targetComment) heading.focus();
   }
   paintFile();
+  return {
+    commands: () => files.map((file, index) => ({
+      label: fileCommandLabel(file, fileCommentCounts.get(file.path) ?? 0),
+      run: () => selectFile(index, { focusHeading: true }),
+    })),
+  };
+}
+
+function formatUnshownMeta(parent, comment) {
+  const placement = comment.placement;
+  appendMessage(parent, "unshownLocation", {
+    path: placement.path || t("unknown"),
+    side: placement.side || t("unknown"),
+    line: placement.line == null || placement.line === "" ? t("unknown") : placement.line,
+  });
+}
+
+function formatOutdatedMeta(parent, comment) {
+  const placement = comment.placement;
+  appendMessage(parent, "outdatedLocation", {
+    revision: placement.original_revision ?? "",
+    path: placement.original_path ?? "",
+    line: placement.original_line ?? "",
+    reason: placement.reason ?? "",
+  });
 }
 
 function commentCard(root, id) {
@@ -558,7 +726,7 @@ function reviewRows(file, mode, comments) {
   return rows;
 }
 
-function windowRows(parent, rows, mode) {
+function windowRows(parent, rows, mode, targetComment = null) {
   const scroller = node(parent, "div", "diff-scroll");
   scroller.tabIndex = 0;
   scroller.setAttribute("role", "region");
@@ -566,6 +734,8 @@ function windowRows(parent, rows, mode) {
   const before = node(scroller, "div", "");
   const mounted = node(scroller, "div", mode === "split" ? "diff-split" : "");
   const after = node(scroller, "div", "");
+  const targetIndex = targetComment ? rows.findIndex(row => row.comment === targetComment) : -1;
+  let targetElement = null;
   let start = -1;
   function update() {
     const next = Math.max(0, Math.min(rows.length - 1, Math.floor(scroller.scrollTop / ROW_HEIGHT) - OVERSCAN));
@@ -578,10 +748,17 @@ function windowRows(parent, rows, mode) {
     for (let i = start; i < end; i++) {
       const row = rows[i];
       if ("header" in row) isolated(row.header)(node(window, "h3", "diff-row diff-heading"));
-      else if (row.comment) appendMessage(node(window, "div", "diff-row review-comment"), "anchoredComment", {
-        anchor: row.anchor, comment: parent => appendComment(parent, row.comment),
-      });
-      else {
+      else if (row.comment) {
+        const isTarget = i === targetIndex;
+        const commentRow = node(window, "div", isTarget ? "diff-row review-comment review-comment-target" : "diff-row review-comment");
+        if (isTarget) {
+          commentRow.tabIndex = -1;
+          targetElement = commentRow;
+        }
+        appendMessage(commentRow, "anchoredComment", {
+          anchor: row.anchor, comment: parent => appendComment(parent, row.comment),
+        });
+      } else {
         const line = node(window, "div", "diff-row diff-lines");
         for (const [side, entry] of row.pair.entries()) {
           const marker = LINE_LABELS.get(entry?.kind);
@@ -612,7 +789,9 @@ function windowRows(parent, rows, mode) {
     mounted.replaceChildren(window);
   }
   scroller.addEventListener("scroll", update, { passive: true });
+  if (targetIndex >= 0) scroller.scrollTop = Math.max(0, (targetIndex - 2) * ROW_HEIGHT);
   update();
+  if (targetElement) targetElement.focus();
 }
 
 const REPO_STATES = { active: "repoStateActive", archived: "repoStateArchived", deleted: "repoStateDeleted" };
@@ -694,6 +873,7 @@ function start() {
   let repositoryRequestPending = false;
   let renderedReview = Symbol();
   let cachedReviewSnapshot;
+  let reviewCommands = () => [];
   let active = 0;
   let showUtc = false;
   try {
@@ -731,7 +911,8 @@ function start() {
     if (reviews) {
       if (renderedReview !== data) {
         const focused = content.contains(document.activeElement) ? document.activeElement : null;
-        renderReviews(content, data);
+        const reviewState = renderReviews(content, data);
+        reviewCommands = reviewState?.commands ?? (() => []);
         renderedReview = data;
         if (focused) (document.getElementById(focused.id) ?? panel).focus();
       }
@@ -893,7 +1074,8 @@ function start() {
         run: () => document.getElementById(id)?.focus(),
       }] : [];
     });
-    return [...views, ...sections,
+    const reviewFiles = tabs[active].dataset.view === "reviews" ? reviewCommands() : [];
+    return [...views, ...sections, ...reviewFiles,
       { label: t("refresh"), run: () => load(active, true) },
       { label: t("toggleUtc"), run: toggleUtc },
     ];

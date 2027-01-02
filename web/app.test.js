@@ -686,9 +686,9 @@ test("refresh preserves the Reviews workspace when the comparison has not change
   const root = { get children() { return content.children; }, className: "" };
   key(get("landing-tab"), "3");
   await settle();
-  const select = nodes(root, el => el.tagName === "select")[0];
-  select.value = "1";
-  select.onchange();
+  const firstButton = withClass(root, "review-file-item")[0];
+  const derivedButton = withClass(root, "review-file-item")[1];
+  derivedButton.onclick();
   button(root, "Split").onclick();
   button(root, "Expand").onclick();
   const scroller = withClass(root, "diff-scroll")[0];
@@ -697,8 +697,9 @@ test("refresh preserves the Reviews workspace when the comparison has not change
   await settle();
   assert.equal(calls.at(-1), "/api/v1/views/reviews");
   assert.equal(get("live-announcer").textContent, "Reviews observations refreshed.");
-  assert.equal(nodes(root, el => el.tagName === "select")[0], select);
-  assert.equal(select.value, "1");
+  assert.equal(withClass(root, "review-file-item")[0], firstButton);
+  assert.equal(withClass(root, "review-file-item")[1], derivedButton);
+  assert.equal(derivedButton.attributes.get("aria-current"), "true");
   assert.equal(button(root, "Split").attributes.get("aria-pressed"), "true");
   assert.equal(button(root, "Collapse").attributes.get("aria-expanded"), "true");
   assert.equal(withClass(root, "diff-scroll")[0], scroller);
@@ -740,6 +741,8 @@ class Element {
   set innerHTML(_) { assert.fail("Reviews must not parse HTML"); }
   insertAdjacentHTML() { assert.fail("Reviews must not parse HTML"); }
   setAttribute(name, value) { this.attributes.set(name, String(value)); }
+  getAttribute(name) { return this.attributes.get(name) ?? null; }
+  removeAttribute(name) { this.attributes.delete(name); }
   set src(value) { this.setAttribute("src", value); }
   get src() { return this.attributes.get("src"); }
   addEventListener(name, callback) { this.listeners.set(name, callback); }
@@ -781,9 +784,7 @@ const textFile = (path, lines, extra = {}) => ({
 });
 
 function selectFile(root, index) {
-  const select = root.querySelector("select");
-  select.value = String(index);
-  select.onchange();
+  withClass(root, "review-file-item")[index].onclick();
 }
 
 test("Reviews switches between unified and split rows, shows moves and renames, and expands derived files", () => {
@@ -976,17 +977,19 @@ test("Reviews labels real diff sections and lines, and isolates bidi controls in
     { kind: "added", new_line: 5, text: "العربية\u2066" },
   ], { additions: 1, deletions: 1 })]));
   assert.equal(root.querySelector("section").attributes.get("aria-labelledby"), "reviewFile-heading");
-  assert.equal(root.querySelector("h2").id, "reviewFile-heading");
+  assert.equal(nodes(root, el => el.id === "reviewFile-heading")[0].tagName, "h2");
   assert.equal(root.querySelector("h3").textContent, "@@ -3 +5 @@");
   assert.match(root.textContent, /Additions: 1 · Deletions: 1/);
   assert.deepEqual(withClass(root, "diff-number").map(el => el.attributes.get("aria-hidden")), ["true", "true"]);
   assert.match(withClass(root, "diff-removed")[0].textContent, /^Removed line 3:/);
   assert.match(withClass(root, "diff-added")[0].textContent, /^Added line 5:/);
-  assert.match(root.querySelector("option").textContent, /ملف\[Bidirectional control character U\+202E \(RLO\)\]/);
+  assert.equal(withClass(root, "review-file-item-path")[0].querySelector("bdi").attributes.get("dir"), "auto");
   assert.equal(root.querySelector("code").querySelector("bdi").attributes.get("dir"), "auto");
   const marks = withClass(root, "bidi-mark");
   const expected = [
-    "Bidirectional control character U+202E (RLO)", "Bidirectional control character U+200F (RLM)",
+    "Bidirectional control character U+202E (RLO)",
+    "Bidirectional control character U+202E (RLO)",
+    "Bidirectional control character U+200F (RLM)",
     "Bidirectional control character U+2066 (LRI)",
   ];
   assert.ok(marks.every(el => !el.attributes.has("aria-label")));
@@ -1001,9 +1004,9 @@ test("Reviews badges zero-width, C0/C1, separator, and astral-plane tag controls
     { kind: "added", new_line: 1, text: "\tindented\u0000\u0085\u2028\u{E0001}\n" },
     { kind: "context", old_line: 1, new_line: 2, text: "plain\ttext\r\n" },
   ])]));
-  assert.equal(root.querySelector("option").textContent, "file[Invisible control character U+200B (ZWSP)].rs");
   const marks = withClass(root, "bidi-mark");
   const expected = [
+    ["U+200B", "Invisible control character U+200B (ZWSP)"],
     ["U+200B", "Invisible control character U+200B (ZWSP)"],
     ["U+0000", "Invisible control character U+0000 (NUL)"],
     ["U+0085", "Invisible control character U+0085 (C1)"],
@@ -1033,9 +1036,10 @@ test("Reviews announces both sides of unified context and the corresponding spli
   assert.deepEqual(labels().slice(0, 2), ["Context line 3: ", "Context line 5: "]);
 });
 
-test("Reviews target sizing, bidi isolate wrapping on renamed options, and path-aware image alt labels", () => {
+test("Reviews target sizing, bidi isolation on sidebar renamed paths, and path-aware image alt labels", () => {
   assert.match(index, /<label class="command-toggle"><input id="character-shortcuts" type="checkbox" checked>/);
-  assert.match(css, /\.review-controls select\s*\{[^}]*min-height:\s*2\.75rem;[^}]*padding:[^}]*border:\s*1px solid var\(--border\);[^}]*border-radius:\s*var\(--corner\);/s);
+  assert.match(css, /\.review-file-item\s*\{[^}]*min-height:\s*2\.75rem;/s);
+  assert.match(css, /\.review-controls button,\s*\.review-file button,\s*\.review-jump-button\s*\{[^}]*min-height:\s*2\.75rem;/s);
   assert.match(css, /#command-palette label\.command-toggle\s*\{[^}]*min-height:\s*2\.75rem;/s);
   assert.match(css, /#character-shortcuts\s*\{[^}]*width:\s*1\.5rem;[^}]*height:\s*1\.5rem;/s);
 
@@ -1048,14 +1052,13 @@ test("Reviews target sizing, bidi isolate wrapping on renamed options, and path-
     { path: "assets/same.png", file_kind: "image", image_old: png, image_new: png },
   ]));
 
-  const options = nodes(root, el => el.tagName === "option");
-  assert.equal(options[0].attributes.get("dir"), undefined);
-  assert.equal(options[0].textContent, "\u2068قديم/ملف[Bidirectional control character U+202E (RLO)].rs\u2069 → \u2068src/new.rs\u2069 (88%)");
-  assert.doesNotMatch(options[0].textContent, /\u202E/);
-  assert.equal(options[1].attributes.get("dir"), "auto");
-  assert.equal(options[1].textContent, "plain.rs");
-  assert.doesNotMatch(options[1].textContent, /[\u2068\u2069]/);
-  assert.deepEqual(nodes(root.querySelector("h2"), el => el.tagName === "bdi").map(el => el.attributes.get("dir")), ["auto", "auto", "auto"]);
+  const sidebarPaths = withClass(root, "review-file-item-path");
+  assert.deepEqual(nodes(sidebarPaths[0], el => el.tagName === "bdi").map(el => el.attributes.get("dir")), ["auto", "auto", "auto"]);
+  assert.doesNotMatch(sidebarPaths[0].textContent, /\u202E/);
+  assert.equal(sidebarPaths[1].querySelector("bdi").attributes.get("dir"), "auto");
+  assert.equal(sidebarPaths[1].textContent, "plain.rs");
+  const fileHeading = nodes(root, el => el.id === "reviewFile-heading")[0];
+  assert.deepEqual(nodes(fileHeading, el => el.tagName === "bdi").map(el => el.attributes.get("dir")), ["auto", "auto", "auto"]);
 
   selectFile(root, 2);
   const renamedFigures = withClass(root, "review-image");
@@ -1089,7 +1092,8 @@ test("500 files and 10,000 lines mount bounded windows in under one second p95",
       renderReviews(root, diff);
       const elapsed = performance.now() - start;
       assert.ok(withClass(root, "diff-row").length <= 120);
-      assert.ok(nodes(root).length < 1000);
+      assert.ok(nodes(withClass(root, "review-file")[0]).length < 1000);
+      if (diff.files.length === 1) assert.ok(nodes(root).length < 1000);
       if (diff.files.length > 1) {
         selectFile(root, 499);
         assert.match(withClass(root, "review-path")[0].textContent, /file-499/);
@@ -1107,4 +1111,190 @@ test("500 files and 10,000 lines mount bounded windows in under one second p95",
     t.diagnostic(`${name} DOM projection p95: ${p95.toFixed(1)} ms`);
     assert.ok(p95 < 1000);
   }
+});
+
+test("Reviews sidebar shows diff stats, derived badges, comment counts, and sequential navigation", () => {
+  const root = dom.createElement("main");
+  renderReviews(root, comparison([
+    textFile("src/diff.rs", movedLines, { additions: 24, deletions: 8 }),
+    textFile("src/rows.rs", movedLines, { additions: 12, deletions: 4 }),
+    textFile("caps.json", movedLines, { additions: 5, deletions: 2, collapsed_by_default: true, derived_rule: "add_differences" }),
+    textFile("web/app.js", movedLines, { additions: 18, deletions: 6 }),
+  ], {
+    comments: [
+      { author: "Maintainer", body: "diff comment", placement: { kind: "current", path: "src/diff.rs", side: "new", line: 5 } },
+      { author: "Reviewer", body: "first row comment", placement: { kind: "current", path: "src/rows.rs", side: "old", line: 3 } },
+      { author: "Reviewer", body: "second row comment", placement: { kind: "current", path: "src/rows.rs", side: "new", line: 5 } },
+      { author: "Derived reviewer", body: "derived comment", placement: { kind: "current", path: "caps.json", side: "new", line: 5 } },
+    ],
+  }));
+
+  assert.equal(nodes(root, el => el.id === "changedFiles-heading")[0].textContent, "Changed files (4)");
+  const items = withClass(root, "review-file-item");
+  assert.equal(items.length, 4);
+  assert.equal(items[0].attributes.get("aria-current"), "true");
+  assert.equal(items[1].attributes.get("aria-current"), undefined);
+  assert.match(items[0].textContent, /src\/diff\.rs\+24−81 comment/);
+  assert.match(items[1].textContent, /src\/rows\.rs\+12−42 comments/);
+  assert.match(items[2].textContent, /caps\.json\+5−2Derived1 comment/);
+  assert.equal(items[3].textContent, "web/app.js+18−6");
+
+  const prev = button(root, "Previous file");
+  const next = button(root, "Next file");
+  const pos = withClass(root, "review-position")[0];
+  assert.equal(prev.disabled, true);
+  assert.equal(next.disabled, false);
+  assert.equal(pos.textContent, "File 1 of 4");
+
+  next.onclick();
+  assert.equal(items[0].attributes.get("aria-current"), undefined);
+  assert.equal(items[1].attributes.get("aria-current"), "true");
+  assert.equal(prev.disabled, false);
+  assert.equal(pos.textContent, "File 2 of 4");
+  assert.equal(withClass(root, "review-path")[0].textContent, "src/rows.rs");
+
+  next.onclick();
+  assert.equal(pos.textContent, "File 3 of 4");
+  const derivedActions = withClass(root, "review-derived-actions")[0];
+  assert.ok(derivedActions);
+  assert.match(derivedActions.textContent, /Expand1 comment/);
+  button(root, "Expand").onclick();
+  assert.doesNotMatch(withClass(root, "review-derived-actions")[0].textContent, /1 comment/);
+  assert.match(withClass(root, "review-file")[0].textContent, /new line 5 · Derived reviewer: derived comment/);
+
+  next.onclick();
+  assert.equal(next.disabled, true);
+  assert.equal(pos.textContent, "File 4 of 4");
+  prev.onclick();
+  assert.equal(pos.textContent, "File 3 of 4");
+});
+
+test("Reviews collapsible comment index jumps to unselected, collapsed derived, and deep virtualized rows", () => {
+  const manyLines = Array.from({ length: 600 }, (_, i) => ({ kind: "added", new_line: i + 1, text: `line ${i + 1}` }));
+  const root = dom.createElement("main");
+  renderReviews(root, comparison([
+    textFile("first.rs", movedLines),
+    textFile("caps.json", movedLines, { collapsed_by_default: true, derived_rule: "add_differences" }),
+    textFile("large.rs", manyLines),
+  ], {
+    comments: [
+      { author: "Reviewer", body: "derived note", placement: { kind: "current", path: "caps.json", side: "new", line: 5 } },
+      { author: "Maintainer", body: "deep note", placement: { kind: "current", path: "large.rs", side: "new", line: 450 } },
+    ],
+  }));
+
+  const toggle = withClass(root, "review-comment-index-toggle")[0];
+  const indexList = withClass(root, "review-comment-index-list")[0];
+  assert.equal(toggle.attributes.get("aria-expanded"), "true");
+  assert.match(toggle.textContent, /Review comments \(2\)/);
+  const entries = withClass(root, "review-comment-entry");
+  assert.equal(entries.length, 2);
+  assert.match(entries[0].textContent, /caps\.json · new line 5 \(Derived\)/);
+  assert.match(entries[1].textContent, /large\.rs · new line 450/);
+
+  toggle.onclick();
+  assert.equal(toggle.attributes.get("aria-expanded"), "false");
+  assert.equal(indexList.hidden, true);
+  toggle.onclick();
+  assert.equal(toggle.attributes.get("aria-expanded"), "true");
+  assert.equal(indexList.hidden, false);
+
+  button(entries[0], "Jump to comment").onclick();
+  assert.equal(withClass(root, "review-path")[0].textContent, "caps.json");
+  assert.equal(button(root, "Collapse").attributes.get("aria-expanded"), "true");
+  const derivedTarget = withClass(root, "review-comment-target")[0];
+  assert.ok(derivedTarget);
+  assert.equal(derivedTarget.textContent, "new line 5 · Reviewer: derived note");
+  assert.equal(dom.activeElement, derivedTarget);
+
+  button(entries[1], "Jump to comment").onclick();
+  assert.equal(withClass(root, "review-path")[0].textContent, "large.rs");
+  const scroller = withClass(root, "diff-scroll")[0];
+  assert.ok(scroller.scrollTop > 0);
+  assert.ok(withClass(root, "diff-row").length <= 120);
+  const deepTarget = withClass(root, "review-comment-target")[0];
+  assert.ok(deepTarget);
+  assert.equal(deepTarget.textContent, "new line 450 · Maintainer: deep note");
+  assert.equal(dom.activeElement, deepTarget);
+});
+
+test("Reviews unshown and outdated comment cards jump to matching files in diff.files", () => {
+  const root = dom.createElement("main");
+  renderReviews(root, comparison([
+    textFile("src/new.rs", movedLines, { old_path: "src/old.rs", similarity: 90 }),
+    { path: "plain.bin", file_kind: "binary", byte_size: 19 },
+  ], {
+    comments: [
+      { author: "Binary reviewer", body: "binary note", placement: { kind: "current", path: "plain.bin", side: "new", line: 1 } },
+      { author: "Missing reviewer", body: "missing note", placement: { kind: "current", path: "missing.rs", side: "new", line: 2 } },
+      { author: "Old reviewer", body: "old note", placement: { kind: "outdated", original_revision: "abc", original_path: "src/old.rs", original_line: 3, reason: "moved" } },
+      { author: "Gone reviewer", body: "gone note", placement: { kind: "outdated", original_revision: "abc", original_path: "gone.rs", original_line: 4, reason: "deleted" } },
+    ],
+  }));
+
+  const unshownSection = nodes(root, el => el.tagName === "section" && el.attributes.get("aria-labelledby") === "unshownComments-heading")[0];
+  const unshownEntries = withClass(unshownSection, "review-card-entry");
+  assert.equal(unshownEntries.length, 2);
+  assert.ok(button(unshownEntries[0], "Jump to file"));
+  assert.equal(button(unshownEntries[1], "Jump to file"), undefined);
+
+  button(unshownEntries[0], "Jump to file").onclick();
+  assert.equal(withClass(root, "review-path")[0].textContent, "plain.bin");
+  assert.equal(dom.activeElement, nodes(root, el => el.id === "reviewFile-heading")[0]);
+
+  const outdatedSection = nodes(root, el => el.tagName === "section" && el.attributes.get("aria-labelledby") === "outdatedComments-heading")[0];
+  const outdatedEntries = withClass(outdatedSection, "review-card-entry");
+  assert.equal(outdatedEntries.length, 2);
+  assert.ok(button(outdatedEntries[0], "Jump to file"));
+  assert.equal(button(outdatedEntries[1], "Jump to file"), undefined);
+
+  button(outdatedEntries[0], "Jump to file").onclick();
+  assert.match(withClass(root, "review-path")[0].textContent, /src\/old\.rs → src\/new\.rs/);
+  assert.equal(dom.activeElement, nodes(root, el => el.id === "reviewFile-heading")[0]);
+});
+
+test("Reviews registers changed files with comment counts in command palette and opens selected file on Enter", async t => {
+  const views = {
+    landing,
+    trunk,
+    reviews: comparison([
+      textFile("src/diff.rs", movedLines),
+      textFile("src/rows.rs", movedLines),
+      textFile("caps\u202E.json", movedLines, { collapsed_by_default: true }),
+    ], {
+      comments: [
+        { author: "Reviewer", body: "check row", placement: { kind: "current", path: "src/rows.rs", side: "old", line: 3 } },
+        { author: "Reviewer", body: "check row 2", placement: { kind: "current", path: "src/rows.rs", side: "new", line: 5 } },
+        { author: "Reviewer", body: "check derived", placement: { kind: "current", path: "caps\u202E.json", side: "new", line: 5 } },
+      ],
+    }),
+  };
+  const { get, key, settle } = keyboardFixture(t, views);
+  const content = get("reviews-panel").querySelector(".content");
+  const root = { get children() { return content.children; }, className: "" };
+  await settle();
+
+  key(get("landing-tab"), "3");
+  await settle();
+
+  key(get("reviews-tab"), "k", { ctrlKey: true });
+  const search = get("command-search");
+  const options = get("command-options");
+  const labels = () => options.children.map(option => option.textContent);
+  assert.ok(labels().includes("Open file src/diff.rs"));
+  assert.ok(labels().includes("Open file src/rows.rs (2 comments)"));
+  assert.ok(labels().includes("Open file caps[Bidirectional control character U+202E (RLO)].json (1 comment)"));
+  assert.ok(labels().every(label => !/\u202E/.test(label)));
+
+  search.value = "rows.rs";
+  search.dispatch("input");
+  assert.deepEqual(labels(), ["Open file src/rows.rs (2 comments)"]);
+  key(search, "Enter");
+  assert.equal(get("command-palette").open, false);
+  assert.equal(withClass(root, "review-path")[0].textContent, "src/rows.rs");
+  assert.equal(withClass(root, "review-file-item")[1].attributes.get("aria-current"), "true");
+
+  key(get("reviews-tab"), "1");
+  key(get("landing-tab"), "k", { ctrlKey: true });
+  assert.ok(!labels().some(label => label.startsWith("Open file ")));
 });
