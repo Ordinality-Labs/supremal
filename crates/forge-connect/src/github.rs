@@ -291,6 +291,7 @@ impl GraphQlTransport for GhCliConfigTransport {
 }
 
 /// Uses the profile's OS keyring credential, not the active `gh` account.
+#[derive(Clone)]
 pub struct GhCliTransport {
     profile: Profile,
     account: AccountId,
@@ -322,6 +323,17 @@ impl GhCliTransport {
 
     pub(crate) fn account(&self) -> &AccountId {
         &self.account
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_backend(
+        mut self,
+        executable: PathBuf,
+        credentials: Arc<dyn CredentialStore>,
+    ) -> Self {
+        self.executable = executable;
+        self.credentials = credentials;
+        self
     }
 
     pub(crate) fn command(&self, args: &[&str]) -> Result<Command, TransportError> {
@@ -497,7 +509,15 @@ impl GhCliTransport {
         self.verify_token(&self.token()?)
     }
 
+    pub(crate) fn verified_user_login(&self) -> Result<String, TransportError> {
+        self.verify_token_login(&self.token()?)
+    }
+
     fn verify_token(&self, token: &str) -> Result<(), TransportError> {
+        self.verify_token_login(token).map(|_| ())
+    }
+
+    fn verify_token_login(&self, token: &str) -> Result<String, TransportError> {
         let mut command = Command::new(&self.executable);
         command.args(["api", "--hostname", self.account.instance(), "user"]);
         self.configure_token(&mut command, token);
@@ -514,7 +534,11 @@ impl GhCliTransport {
                 "isolated gh login does not match the selected permanent GitHub user ID".into(),
             ));
         }
-        Ok(())
+        Ok(user["login"]
+            .as_str()
+            .filter(|login| !login.trim().is_empty())
+            .unwrap_or_default()
+            .to_owned())
     }
 
     fn api(&self, endpoint: &str) -> Result<Value, TransportError> {
@@ -532,7 +556,7 @@ impl GhCliTransport {
         Ok(value)
     }
 
-    fn run_read(
+    pub(crate) fn run_read(
         &self,
         command: &mut Command,
         body: Option<&[u8]>,
@@ -591,7 +615,7 @@ fn valid_token(token: &str) -> bool {
     !token.is_empty() && token.len() < 8192 && token.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
-fn parse_api_response(output: std::process::Output) -> Result<Value, TransportError> {
+pub(crate) fn parse_api_response(output: std::process::Output) -> Result<Value, TransportError> {
     if !output.status.success() {
         if is_offline_message(&String::from_utf8_lossy(&output.stderr)) {
             return Err(TransportError::Offline(

@@ -349,6 +349,7 @@ fn reply(
             });
             views::envelope("reviews", true, page.expect("reviews page").apply(items))
         }
+        SyncReviews => return actions::sync_reviews(state),
         ReviewDrafts => {
             let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
             let drafts = store.list_review_drafts().map_err(Fault::store)?;

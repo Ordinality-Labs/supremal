@@ -289,6 +289,7 @@ fn openapi_matches_served_spec_and_every_dispatched_operation() {
                 status,
                 match (method.as_str(), path.as_str()) {
                     ("post", "/api/v1/actions") | ("delete", "/api/v1/reviews/drafts") => 400,
+                    ("post", "/api/v1/reviews/sync") => 403,
                     ("post", "/api/v1/reviews/drafts") => 415,
                     ("post", "/v1/repos" | "/v1/repos/local/missing/rename") => 415,
                     (_, path) if path.starts_with("/v1/repos/") => 404,
@@ -890,4 +891,286 @@ fn claims_endpoint_reads_readonly_and_writer_locked_databases() {
             }
         }
     }
+}
+
+struct MockInbox {
+    account: ReviewAccount,
+    outcome: Arc<std::sync::Mutex<forge_connect::FetchOutcome<Vec<ReviewInboxItem>>>>,
+}
+
+impl forge_connect::review::ReviewInboxSource for MockInbox {
+    fn account(&self) -> &ReviewAccount {
+        &self.account
+    }
+
+    fn review_inbox(&mut self) -> forge_connect::FetchOutcome<Vec<ReviewInboxItem>> {
+        self.outcome.lock().unwrap().clone()
+    }
+}
+
+struct MockReviewHost {
+    account: ReviewAccount,
+    revision: String,
+    sent: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    lose_first: Arc<AtomicBool>,
+}
+
+impl forge_connect::review::ReviewTransport for MockReviewHost {
+    fn account(&self) -> &ReviewAccount {
+        &self.account
+    }
+
+    fn read_revision(&self, _: &ReviewTarget) -> std::result::Result<String, TransportError> {
+        Ok(self.revision.clone())
+    }
+
+    fn permission_allowed(
+        &self,
+        _: &ReviewTarget,
+        _: &forge_connect::review::ReviewAction,
+    ) -> std::result::Result<bool, TransportError> {
+        Ok(true)
+    }
+
+    fn read_effect_applied(
+        &self,
+        _: &ReviewTarget,
+        action: &forge_connect::review::ReviewAction,
+        preview: &ActionPreview,
+    ) -> std::result::Result<bool, TransportError> {
+        Ok(self.sent.lock().unwrap().contains(&(
+            action.kind().as_str().to_owned(),
+            preview.idempotency_key.clone(),
+        )))
+    }
+
+    fn send(
+        &self,
+        _: &ReviewTarget,
+        action: &forge_connect::review::ReviewAction,
+        preview: &ActionPreview,
+        dispatch: Dispatch<'_>,
+    ) -> std::result::Result<String, TransportError> {
+        dispatch.start(|| {
+            self.sent.lock().unwrap().push((
+                action.kind().as_str().to_owned(),
+                preview.idempotency_key.clone(),
+            ));
+            if self.lose_first.swap(false, Ordering::AcqRel) {
+                Err(TransportError::Offline("response lost".into()))
+            } else {
+                Ok("confirmed".into())
+            }
+        })
+    }
+}
+
+#[test]
+fn review_sync_and_all_five_review_actions_work_over_http_api() {
+    use forge_connect::FetchOutcome;
+    use forge_core::review::ReviewDraft;
+
+    let db = Database::new();
+    let account = ReviewAccount {
+        provider: "github".into(),
+        instance: "github.com".into(),
+        account: "42".into(),
+    };
+    let inbox_item = ReviewInboxItem {
+        id: "review-request:org/repo#42".into(),
+        kind: ReviewItemKind::ReviewRequest,
+        target: ReviewTarget {
+            source: account.clone(),
+            repository: "org/repo".into(),
+            change: "42".into(),
+        },
+        title: "Wire review sync".into(),
+        facts: FourFacts {
+            host_says: HostSays {
+                approval_state: Some("review_required".into()),
+                approval_rules: None,
+            },
+            supremal_saw: SupremalSaw {
+                revision: "sha-live".into(),
+                trunk: Some("sha-base".into()),
+                rehearsal: None,
+                observed_at_ms: 100,
+            },
+            proof_verifies: ProofVerifies::Unknown,
+            allowed_now: AllowedNow {
+                actions: vec![ActionKind::Comment, ActionKind::ApproveReview],
+            },
+        },
+        approvals: vec![],
+    };
+    let outcome = Arc::new(std::sync::Mutex::new(FetchOutcome::Complete {
+        value: vec![inbox_item],
+        fetched_at_ms: 100,
+    }));
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let lose_first = Arc::new(AtomicBool::new(true));
+    let server = Server::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        Some(actions::Actions::with_reviews(
+            ActionIdentity {
+                actor: "reviewer".into(),
+                account: "github:github.com:42".into(),
+            },
+            account.clone(),
+            Box::new(Mock(Arc::new(AtomicUsize::new(0)))),
+            Box::new(MockReviewHost {
+                account: account.clone(),
+                revision: "sha-live".into(),
+                sent: Arc::clone(&sent),
+                lose_first: Arc::clone(&lose_first),
+            }),
+            Box::new(MockInbox {
+                account: account.clone(),
+                outcome: Arc::clone(&outcome),
+            }),
+        )),
+    )
+    .unwrap();
+
+    // 1. POST /api/v1/reviews/sync populates SQLite and GET /api/v1/reviews returns it.
+    let (status, _, body) = request(
+        &server,
+        &format!("{}\r\n", head(&server, "POST", "/api/v1/reviews/sync")),
+    );
+    assert_eq!(status, 200, "{body}");
+    let synced: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(synced["data"]["outcome"], "complete");
+    assert_eq!(synced["data"]["count"], 1);
+    assert_eq!(
+        get(&server, "/api/v1/reviews")["data"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Partial sync must return 503 and preserve existing SQLite items.
+    *outcome.lock().unwrap() = FetchOutcome::Partial {
+        value: vec![],
+        reason: "incomplete page".into(),
+        fetched_at_ms: 101,
+    };
+    let (status, _, _) = request(
+        &server,
+        &format!("{}\r\n", head(&server, "POST", "/api/v1/reviews/sync")),
+    );
+    assert_eq!(status, 503);
+    assert_eq!(
+        get(&server, "/api/v1/reviews")["data"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 2. Install grant for all 5 review action kinds.
+    let mut store = SqliteStore::open(&db.0).unwrap();
+    let review_repo = json!(["github", "github.com", "org/repo"]).to_string();
+    forge_connect::action::ActionPipeline::new(&mut store, &Mock(Arc::new(AtomicUsize::new(0))))
+        .create_grant(
+            &Grant {
+                id: "review-grant".into(),
+                actor: "reviewer".into(),
+                repository: review_repo,
+                max_class: ActionClass::A1,
+                kinds: vec![
+                    ActionKind::Comment,
+                    ActionKind::ReplyReview,
+                    ActionKind::ResolveThread,
+                    ActionKind::ApproveReview,
+                    ActionKind::RequestChanges,
+                ],
+                expires_at_ms: i64::MAX,
+                rate_limit_count: 20,
+                rate_limit_window_ms: 60000,
+                issued_by: "admin".into(),
+                issued_by_role: ActorRole::Human,
+            },
+            claims::now_ms(),
+        )
+        .unwrap();
+    store
+        .save_review_draft(&ReviewDraft {
+            id: "stale-1".into(),
+            target: ReviewTarget {
+                source: account,
+                repository: "org/repo".into(),
+                change: "42".into(),
+            },
+            revision: "sha-old".into(),
+            body: "draft comment".into(),
+        })
+        .unwrap();
+    drop(store);
+
+    let post_action = |key: &str, body: &Value| {
+        let body = body.to_string();
+        request(
+            &server,
+            &format!(
+                "{}Idempotency-Key: {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                head(&server, "POST", "/api/v1/actions"),
+                body.len()
+            ),
+        )
+    };
+
+    // 3. Stale draft is blocked with 409 before contacting host.
+    let stale_req = json!({
+        "kind": "comment",
+        "repository": "org/repo",
+        "subject": "pull/42",
+        "expected_revision": "sha-old",
+        "draft_id": "stale-1",
+        "grant_id": "review-grant"
+    });
+    let stale_resp = post_action("k-stale", &stale_req);
+    assert_eq!(stale_resp.0, 409, "{}", stale_resp.2);
+    assert!(sent.lock().unwrap().is_empty());
+
+    // 4. Submit all 5 review actions (first one loses response and recovers via read-back).
+    let payloads = [
+        (
+            "k-comment",
+            json!({"kind": "comment", "repository": "org/repo", "subject": "pull/42", "expected_revision": "sha-live", "body": "looks good", "grant_id": "review-grant"}),
+        ),
+        (
+            "k-reply",
+            json!({"kind": "reply_review", "repository": "org/repo", "subject": "pull/42", "expected_revision": "sha-live", "thread": "PRRT_1", "body": "addressed", "grant_id": "review-grant"}),
+        ),
+        (
+            "k-resolve",
+            json!({"kind": "resolve_thread", "repository": "org/repo", "subject": "pull/42", "expected_revision": "sha-live", "thread": "PRRT_1", "grant_id": "review-grant"}),
+        ),
+        (
+            "k-approve",
+            json!({"kind": "approve_review", "repository": "org/repo", "subject": "pull/42", "expected_revision": "sha-live", "grant_id": "review-grant"}),
+        ),
+        (
+            "k-changes",
+            json!({"kind": "request_changes", "repository": "org/repo", "subject": "pull/42", "expected_revision": "sha-live", "body": "needs test", "grant_id": "review-grant"}),
+        ),
+    ];
+    for (key, payload) in &payloads {
+        let first = post_action(key, payload);
+        assert_eq!(first.0, 200, "{key}: {}", first.2);
+        // Replay with same Idempotency-Key returns same confirmed result without re-sending.
+        let replay = post_action(key, payload);
+        assert_eq!(replay, first);
+    }
+    assert_eq!(sent.lock().unwrap().len(), 5);
+
+    // 5. Conflicting intent under an existing key returns 409.
+    let conflict = post_action(
+        "k-comment",
+        &json!({"kind": "comment", "repository": "org/repo", "subject": "pull/42", "expected_revision": "sha-live", "body": "different", "grant_id": "review-grant"}),
+    );
+    assert_eq!(conflict.0, 409);
+    server.shutdown().unwrap();
 }

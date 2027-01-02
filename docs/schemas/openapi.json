@@ -86,6 +86,17 @@
         "responses": { "200": { "$ref": "#/components/responses/Page" }, "default": { "$ref": "#/components/responses/Error" } }
       }
     },
+    "/api/v1/reviews/sync": {
+      "post": {
+        "operationId": "syncReviews",
+        "description": "Fetches review requests, open review threads, and mentions for the launch-time session account and replaces that account's local SQLite inbox snapshot only when authoritative.",
+        "responses": {
+          "200": { "$ref": "#/components/responses/Envelope" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/api/v1/reviews/drafts": {
       "get": {
         "operationId": "reviewDrafts",
@@ -222,13 +233,16 @@
       "ActionRequest": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["kind", "repository", "subject", "expected_revision", "label"],
+        "required": ["kind", "repository", "subject", "expected_revision"],
         "properties": {
-          "kind": { "const": "add_label" },
+          "kind": { "type": "string", "enum": ["add_label", "comment", "reply_review", "resolve_thread", "approve_review", "request_changes"] },
           "repository": { "type": "string", "example": "owner/repo" },
-          "subject": { "type": "string", "pattern": "^(issue|pull)/[1-9][0-9]*$" },
+          "subject": { "type": "string", "pattern": "^((issue|pull)/)?[1-9][0-9]*$", "description": "Use issue/<N> or pull/<N> for add_label, and pull/<N> or <N> for review actions" },
           "expected_revision": { "type": "string", "description": "PR head SHA or issue updated_at value" },
-          "label": { "type": "string", "minLength": 1 },
+          "label": { "type": "string", "minLength": 1, "description": "Required when kind is add_label" },
+          "body": { "type": ["string", "null"], "minLength": 1, "description": "Required for comment, reply_review, and request_changes unless draft_id is supplied" },
+          "thread": { "type": ["string", "null"], "minLength": 1, "description": "Required for reply_review and resolve_thread" },
+          "draft_id": { "type": ["string", "null"], "minLength": 1, "description": "Optional saved local review draft id for comment, reply_review, or request_changes; stale drafts return 409" },
           "grant_id": { "type": ["string", "null"], "description": "Matching locally issued grant; no grant means the action is refused" }
         }
       }

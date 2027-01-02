@@ -1,3 +1,5 @@
+mod github;
+
 use forge_core::action::{ActionDenial, ActionKind, ActionPreview, ActionTarget};
 use forge_core::review::{ReviewAccount, ReviewDraft, ReviewInboxItem, ReviewTarget};
 use forge_store::{ActionRecord, SqliteStore, StoreError};
@@ -7,6 +9,8 @@ use crate::action::{
     ActionConditions, ActionError, ActionPipeline, ActionRequest, ActionTransport, Dispatch,
 };
 use crate::{FetchOutcome, TransportError};
+
+pub use github::{GhCliReviewInboxSource, GhCliReviewTransport};
 
 pub trait ReviewInboxSource {
     fn account(&self) -> &ReviewAccount;

@@ -14,15 +14,23 @@ For `GET /api/v1/events`, reconnect using the last received event ID as the
 `Last-Event-ID` header or `after` query argument. Use `once=1` to replay a
 finite snapshot of committed events and close the stream.
 
-The authenticated API can save and delete local review drafts without
-contacting a host. To enable host actions, start the API with
+The authenticated API can list synced review items (`GET /api/v1/reviews`) and
+save or delete local review drafts (`GET`/`POST`/`DELETE /api/v1/reviews/drafts`)
+without contacting a host. To enable host sync and actions, start the API with
 `--actor NAME --account github:HOST:USER-ID`
 and point `--db` to that account's profile database.
-The supported action is `add_label`; it requires a matching, unexpired
-grant for that actor and repository, an active account selected by the
-profile's repository binding rules, Supremal's credential with host
-permissions, and the expected revision. Retries use the same
-`Idempotency-Key` and intent.
+`POST /api/v1/reviews/sync` refreshes GitHub review requests, open review
+threads, and mentions for the bound session account, preserving existing SQLite
+items if the fetch is partial or fails.
+`POST /api/v1/actions` supports `add_label`, `comment`, `reply_review`,
+`resolve_thread`, `approve_review`, and `request_changes` (with optional
+`draft_id`, `thread`, and `body` fields for review actions). Every mutation
+requires a matching, unexpired grant for that actor and repository, an active
+account selected by the profile's repository binding rules, Supremal's
+credential with host permissions, and the expected revision. Submitting a stale
+saved draft returns HTTP `409` before contacting the host. Retries use the same
+`Idempotency-Key` and intent to replay terminal outcomes or reconcile
+unconfirmed sends via host read-back.
 
 The background service design also calls for:
 

@@ -262,6 +262,34 @@ Disconnecting invalidates the profile cache and deletes Supremal's copy of
 the credential. It does not log out of `gh`, change its active account,
 or remove a credential used outside the profile.
 
+## Sync and submit reviews
+
+`sup reviews` reads the local SQLite review inbox and manages local review
+drafts. Use `sup reviews sync` with an explicit profile and permanent GitHub
+account ID to refresh review requests, open review threads, and mentions from
+GitHub; partial or failed fetches leave existing local inbox items intact.
+
+```sh
+sup reviews sync --profile work --account github:github.com:123
+sup reviews --store .supremal/profiles/profile-work/supremal.db
+sup reviews draft save --id pr-42 --provider github --instance github.com --account 123 \
+  --repository owner/repo --change 42 --revision HEAD_SHA --body "Looks good"
+sup reviews draft check --id pr-42 --revision CURRENT_SHA
+sup reviews draft send --id pr-42 --actor alice --profile work --account github:github.com:123 \
+  --idempotency-key review-42-1 --grant-id GRANT_ID --preview
+sup reviews send --kind approve_review --repository owner/repo --change 42 --revision HEAD_SHA \
+  --actor alice --profile work --account github:github.com:123 --idempotency-key approve-42-1 \
+  --grant-id GRANT_ID
+```
+
+`sup reviews draft send` supports `comment` (default), `reply_review` (with
+`--thread`), and `request_changes`. `sup reviews send` also supports
+`resolve_thread` (with `--thread`) and `approve_review`. Pass `--preview` to
+inspect the exact `ActionPreview` without contacting the host. Every live
+submission flows through `ActionPipeline` and `ReviewExecution`, enforcing
+grants, automation-stop fences, stale-revision rejection, and idempotent
+read-back recovery on `--idempotency-key` retries.
+
 ## Explain a change
 
 `sup why <change> --events PATH` explains a pull request from a local JSONL
