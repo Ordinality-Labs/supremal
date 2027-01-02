@@ -81,11 +81,19 @@ pub enum InfrastructureKind {
     ResourceExhausted,
 }
 
+/// Verdict observed or evaluated for a single named check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckVerdictEntry<'a> {
+    pub check: &'a str,
+    pub verdict: CheckVerdict,
+}
+
 /// Isolated evaluation evidence for a single batch member merged onto trunk alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberVerdict<'a> {
     pub change_id: &'a str,
-    pub verdict: CheckVerdict,
+    /// Per-check verdicts observed when this member was evaluated alone.
+    pub verdicts: &'a [CheckVerdictEntry<'a>],
     /// Failure signatures observed when this member was evaluated alone.
     pub signatures: &'a [FailureSignature<'a>],
 }
@@ -94,6 +102,8 @@ pub struct MemberVerdict<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoricalBatch<'a> {
     pub members: &'a [&'a str],
+    /// Checks actually evaluated during this batch.
+    pub evaluated_checks: &'a [&'a str],
     pub signatures: &'a [FailureSignature<'a>],
     pub finished: bool,
 }
@@ -107,8 +117,9 @@ pub struct AttributionInput<'a> {
     pub batch_signatures: &'a [FailureSignature<'a>],
     /// Change IDs of the members included in the failed batch.
     pub batch_members: &'a [&'a str],
-    /// Verdict of the failing check on the trunk commit under the batch.
-    pub trunk_verdict: CheckVerdict,
+    /// Per-check verdicts on the trunk commit under the batch.
+    /// Any check absent from this slice is treated as `CheckVerdict::NotEvaluated`.
+    pub trunk_verdicts: &'a [CheckVerdictEntry<'a>],
     /// Failure signatures observed on the trunk commit under the batch.
     pub trunk_signatures: &'a [FailureSignature<'a>],
     /// Isolated per-member evaluation results when Supremal can run the check.
@@ -193,27 +204,45 @@ pub fn detect_infrastructure_failure(diagnostics: &[&str]) -> Option<Infrastruct
     None
 }
 
-/// Return `true` only when the trunk verdict is [`CheckVerdict::Fail`] and at least
-/// one batch failure signature matches a failure signature observed on the trunk
-/// (Design §5 rule 2).
+fn verdict_for_check(entries: &[CheckVerdictEntry<'_>], check: &str) -> CheckVerdict {
+    let mut saw_pass = false;
+    let mut saw_fail = false;
+    for entry in entries.iter().filter(|entry| entry.check == check) {
+        match entry.verdict {
+            CheckVerdict::Pass => saw_pass = true,
+            CheckVerdict::Fail => saw_fail = true,
+            CheckVerdict::NotEvaluated => return CheckVerdict::NotEvaluated,
+        }
+    }
+    match (saw_pass, saw_fail) {
+        (true, false) => CheckVerdict::Pass,
+        (false, true) => CheckVerdict::Fail,
+        _ => CheckVerdict::NotEvaluated,
+    }
+}
+
+/// Return `true` only when at least one batch failure signature matches a
+/// failure signature observed on the trunk and the trunk verdict for that
+/// signature's check is [`CheckVerdict::Fail`] (Design §5 rule 2).
 pub fn matches_trunk_signature(
-    trunk_verdict: CheckVerdict,
+    trunk_verdicts: &[CheckVerdictEntry<'_>],
     trunk_signatures: &[FailureSignature<'_>],
     batch_signatures: &[FailureSignature<'_>],
 ) -> bool {
-    trunk_verdict == CheckVerdict::Fail
-        && batch_signatures.iter().any(|batch_sig| {
-            trunk_signatures
+    batch_signatures.iter().any(|batch_sig| {
+        verdict_for_check(trunk_verdicts, batch_sig.check) == CheckVerdict::Fail
+            && trunk_signatures
                 .iter()
                 .any(|trunk_sig| trunk_sig == batch_sig)
-        })
+    })
 }
 
 /// Evaluate per-member isolated check results against the batch's failure signatures
 /// (Design §5 rules 3 and 4).
 ///
-/// Missing or `CheckVerdict::NotEvaluated` verdicts for any batch member block
-/// attribution and return `Attribution::Unknown`.
+/// Missing, conflicting, or `CheckVerdict::NotEvaluated` verdicts for any batch
+/// member on any failing check in `batch_signatures` block attribution and return
+/// `Attribution::Unknown`.
 pub fn evaluate_isolated_members<'a>(
     batch_members: &[&'a str],
     batch_signatures: &[FailureSignature<'a>],
@@ -227,48 +256,71 @@ pub fn evaluate_isolated_members<'a>(
         }
     }
 
-    if distinct_members.is_empty() {
+    if distinct_members.is_empty() || batch_signatures.is_empty() {
         return AttributionDecision {
             attribution: Attribution::Unknown,
             reason: AttributionReason::InsufficientBatchEvidence,
         };
     }
 
+    let mut failing_checks = Vec::new();
+    let mut seen_checks = BTreeSet::new();
+    for sig in batch_signatures {
+        if seen_checks.insert(sig.check) {
+            failing_checks.push(sig.check);
+        }
+    }
+
     let mut failing_members: Vec<(&'a str, bool)> = Vec::new();
     for &member in &distinct_members {
-        let mut saw_pass = false;
-        let mut saw_fail = false;
-        let mut saw_not_evaluated = false;
+        let mut member_failed = false;
         let mut matches_batch_sig = false;
 
-        for entry in isolated_verdicts
-            .iter()
-            .filter(|entry| entry.change_id == member)
-        {
-            match entry.verdict {
-                CheckVerdict::Pass => saw_pass = true,
-                CheckVerdict::Fail => {
-                    saw_fail = true;
-                    if entry.signatures.iter().any(|member_sig| {
-                        batch_signatures
-                            .iter()
-                            .any(|batch_sig| batch_sig == member_sig)
-                    }) {
-                        matches_batch_sig = true;
+        for &check in &failing_checks {
+            let mut saw_pass = false;
+            let mut saw_fail = false;
+            let mut saw_not_evaluated = false;
+
+            for entry in isolated_verdicts
+                .iter()
+                .filter(|entry| entry.change_id == member)
+            {
+                for check_entry in entry.verdicts.iter().filter(|v| v.check == check) {
+                    match check_entry.verdict {
+                        CheckVerdict::Pass => saw_pass = true,
+                        CheckVerdict::Fail => saw_fail = true,
+                        CheckVerdict::NotEvaluated => saw_not_evaluated = true,
                     }
                 }
-                CheckVerdict::NotEvaluated => saw_not_evaluated = true,
+            }
+
+            if saw_not_evaluated || (!saw_pass && !saw_fail) || (saw_pass && saw_fail) {
+                return AttributionDecision {
+                    attribution: Attribution::Unknown,
+                    reason: AttributionReason::IncompleteMemberVerdicts,
+                };
+            }
+
+            if saw_fail {
+                member_failed = true;
+                if isolated_verdicts
+                    .iter()
+                    .filter(|entry| entry.change_id == member)
+                    .any(|entry| {
+                        entry.signatures.iter().any(|member_sig| {
+                            member_sig.check == check
+                                && batch_signatures
+                                    .iter()
+                                    .any(|batch_sig| batch_sig == member_sig)
+                        })
+                    })
+                {
+                    matches_batch_sig = true;
+                }
             }
         }
 
-        if saw_not_evaluated || (!saw_pass && !saw_fail) || (saw_pass && saw_fail) {
-            return AttributionDecision {
-                attribution: Attribution::Unknown,
-                reason: AttributionReason::IncompleteMemberVerdicts,
-            };
-        }
-
-        if saw_fail {
+        if member_failed {
             failing_members.push((member, matches_batch_sig));
         }
     }
@@ -305,12 +357,13 @@ pub fn evaluate_isolated_members<'a>(
 /// Infer a single historical culprit when isolated evaluation is unavailable
 /// (Design §5 rule 3 fallback).
 ///
-/// Considers only finished batches. A candidate change qualifies for a batch
-/// signature only when:
-/// - at least one finished batch contains the candidate and every finished batch
-///   containing it shows the signature;
-/// - zero finished batches without the candidate show the signature; and
-/// - at least two finished batches without the candidate omit the signature.
+/// Considers only finished batches whose `evaluated_checks` include
+/// `target_sig.check`. A candidate change qualifies for a batch signature only
+/// when:
+/// - at least one such finished batch contains the candidate and every such
+///   finished batch containing it shows the signature;
+/// - zero such finished batches without the candidate show the signature; and
+/// - at least two such finished batches without the candidate omit the signature.
 ///
 /// Returns `Some(change_id)` only when a unique candidate change qualifies.
 pub fn find_historical_culprit<'a>(
@@ -339,7 +392,9 @@ pub fn find_historical_culprit<'a>(
             let mut without_candidate_omitting_sig = 0_usize;
             let mut without_candidate_showing_sig = 0_usize;
 
-            for batch in history.iter().filter(|batch| batch.finished) {
+            for batch in history.iter().filter(|batch| {
+                batch.finished && batch.evaluated_checks.contains(&target_sig.check)
+            }) {
                 let has_candidate = batch.members.contains(&candidate);
                 let shows_sig = batch.signatures.iter().any(|sig| sig == target_sig);
 
@@ -378,8 +433,9 @@ pub fn find_historical_culprit<'a>(
 /// Infrastructure -> Trunk -> OneChange -> Combination -> Unknown.
 ///
 /// A change is never blamed for a failure that reproduces on the trunk alone,
-/// when the trunk verdict is missing or failing, when sibling verdicts are
-/// incomplete, or when stale history conflicts with direct isolated results.
+/// when any failing check's trunk verdict is missing or failing, when sibling
+/// verdicts are incomplete, or when stale history conflicts with direct isolated
+/// results.
 pub fn attribute_batch<'a>(input: &AttributionInput<'a>) -> AttributionDecision<'a> {
     if detect_infrastructure_failure(input.diagnostics).is_some() {
         return AttributionDecision {
@@ -389,7 +445,7 @@ pub fn attribute_batch<'a>(input: &AttributionInput<'a>) -> AttributionDecision<
     }
 
     if matches_trunk_signature(
-        input.trunk_verdict,
+        input.trunk_verdicts,
         input.trunk_signatures,
         input.batch_signatures,
     ) {
@@ -399,20 +455,34 @@ pub fn attribute_batch<'a>(input: &AttributionInput<'a>) -> AttributionDecision<
         };
     }
 
-    match input.trunk_verdict {
-        CheckVerdict::NotEvaluated => {
-            return AttributionDecision {
-                attribution: Attribution::Unknown,
-                reason: AttributionReason::TrunkVerdictNotEvaluated,
-            };
+    if input.batch_signatures.is_empty() {
+        return AttributionDecision {
+            attribution: Attribution::Unknown,
+            reason: AttributionReason::InsufficientBatchEvidence,
+        };
+    }
+
+    let mut saw_trunk_fail = false;
+    let mut saw_trunk_not_evaluated = false;
+    for batch_sig in input.batch_signatures {
+        match verdict_for_check(input.trunk_verdicts, batch_sig.check) {
+            CheckVerdict::Pass => {}
+            CheckVerdict::Fail => saw_trunk_fail = true,
+            CheckVerdict::NotEvaluated => saw_trunk_not_evaluated = true,
         }
-        CheckVerdict::Fail => {
-            return AttributionDecision {
-                attribution: Attribution::Unknown,
-                reason: AttributionReason::TrunkFailedWithUnmatchedSignature,
-            };
-        }
-        CheckVerdict::Pass => {}
+    }
+
+    if saw_trunk_fail {
+        return AttributionDecision {
+            attribution: Attribution::Unknown,
+            reason: AttributionReason::TrunkFailedWithUnmatchedSignature,
+        };
+    }
+    if saw_trunk_not_evaluated {
+        return AttributionDecision {
+            attribution: Attribution::Unknown,
+            reason: AttributionReason::TrunkVerdictNotEvaluated,
+        };
     }
 
     if let Some(isolated_verdicts) = input.isolated_verdicts {
@@ -1884,27 +1954,35 @@ FAILED: static guardrail unit tests";
         let batch_sigs = [sig.clone()];
         let trunk_sigs = [sig.clone()];
         let members = ["pr-101", "pr-102"];
+        let ratchet_fail = [CheckVerdictEntry {
+            check: "file-size-ratchet",
+            verdict: CheckVerdict::Fail,
+        }];
+        let ratchet_pass = [CheckVerdictEntry {
+            check: "file-size-ratchet",
+            verdict: CheckVerdict::Pass,
+        }];
         let one_culprit = [
             MemberVerdict {
                 change_id: "pr-101",
-                verdict: CheckVerdict::Fail,
+                verdicts: &ratchet_fail,
                 signatures: &batch_sigs,
             },
             MemberVerdict {
                 change_id: "pr-102",
-                verdict: CheckVerdict::Pass,
+                verdicts: &ratchet_pass,
                 signatures: &[],
             },
         ];
         let all_pass = [
             MemberVerdict {
                 change_id: "pr-101",
-                verdict: CheckVerdict::Pass,
+                verdicts: &ratchet_pass,
                 signatures: &[],
             },
             MemberVerdict {
                 change_id: "pr-102",
-                verdict: CheckVerdict::Pass,
+                verdicts: &ratchet_pass,
                 signatures: &[],
             },
         ];
@@ -1914,7 +1992,7 @@ FAILED: static guardrail unit tests";
             diagnostics: &["Lost communication with the runner"],
             batch_signatures: &batch_sigs,
             batch_members: &members,
-            trunk_verdict: CheckVerdict::Fail,
+            trunk_verdicts: &ratchet_fail,
             trunk_signatures: &trunk_sigs,
             isolated_verdicts: Some(&one_culprit),
             history: &[],
@@ -1930,7 +2008,7 @@ FAILED: static guardrail unit tests";
             diagnostics: &["ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900"],
             batch_signatures: &batch_sigs,
             batch_members: &members,
-            trunk_verdict: CheckVerdict::Fail,
+            trunk_verdicts: &ratchet_fail,
             trunk_signatures: &trunk_sigs,
             isolated_verdicts: Some(&one_culprit),
             history: &[],
@@ -1944,7 +2022,7 @@ FAILED: static guardrail unit tests";
             diagnostics: &["ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900"],
             batch_signatures: &batch_sigs,
             batch_members: &members,
-            trunk_verdict: CheckVerdict::Pass,
+            trunk_verdicts: &ratchet_pass,
             trunk_signatures: &[],
             isolated_verdicts: Some(&one_culprit),
             history: &[],
@@ -1962,7 +2040,7 @@ FAILED: static guardrail unit tests";
             diagnostics: &["ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900"],
             batch_signatures: &batch_sigs,
             batch_members: &members,
-            trunk_verdict: CheckVerdict::Pass,
+            trunk_verdicts: &ratchet_pass,
             trunk_signatures: &[],
             isolated_verdicts: Some(&all_pass),
             history: &[],
@@ -1978,7 +2056,7 @@ FAILED: static guardrail unit tests";
             diagnostics: &["ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900"],
             batch_signatures: &batch_sigs,
             batch_members: &members,
-            trunk_verdict: CheckVerdict::Pass,
+            trunk_verdicts: &ratchet_pass,
             trunk_signatures: &[],
             isolated_verdicts: None,
             history: &[],
@@ -2000,19 +2078,34 @@ FAILED: static guardrail unit tests";
         let batch_sigs = [sig.clone()];
         let trunk_sigs = [other_trunk_sig];
         let members = ["pr-201", "pr-202"];
+        let linux_pass = [CheckVerdictEntry {
+            check: "check (linux)",
+            verdict: CheckVerdict::Pass,
+        }];
+        let linux_fail = [CheckVerdictEntry {
+            check: "check (linux)",
+            verdict: CheckVerdict::Fail,
+        }];
+        let linux_not_evaluated = [CheckVerdictEntry {
+            check: "check (linux)",
+            verdict: CheckVerdict::NotEvaluated,
+        }];
         let history = [
             HistoricalBatch {
                 members: &["pr-201", "pr-203"],
+                evaluated_checks: &["check (linux)"],
                 signatures: &batch_sigs,
                 finished: true,
             },
             HistoricalBatch {
                 members: &["pr-204"],
+                evaluated_checks: &["check (linux)"],
                 signatures: &[],
                 finished: true,
             },
             HistoricalBatch {
                 members: &["pr-205"],
+                evaluated_checks: &["check (linux)"],
                 signatures: &[],
                 finished: true,
             },
@@ -2022,12 +2115,12 @@ FAILED: static guardrail unit tests";
         let isolated_one = [
             MemberVerdict {
                 change_id: "pr-201",
-                verdict: CheckVerdict::Fail,
+                verdicts: &linux_fail,
                 signatures: &batch_sigs,
             },
             MemberVerdict {
                 change_id: "pr-202",
-                verdict: CheckVerdict::Pass,
+                verdicts: &linux_pass,
                 signatures: &[],
             },
         ];
@@ -2035,7 +2128,7 @@ FAILED: static guardrail unit tests";
             diagnostics: &["error[E0425]: cannot find value `x`"],
             batch_signatures: &batch_sigs,
             batch_members: &members,
-            trunk_verdict: CheckVerdict::NotEvaluated,
+            trunk_verdicts: &linux_not_evaluated,
             trunk_signatures: &[],
             isolated_verdicts: Some(&isolated_one),
             history: &history,
@@ -2049,12 +2142,12 @@ FAILED: static guardrail unit tests";
         let all_pass = [
             MemberVerdict {
                 change_id: "pr-201",
-                verdict: CheckVerdict::Pass,
+                verdicts: &linux_pass,
                 signatures: &[],
             },
             MemberVerdict {
                 change_id: "pr-202",
-                verdict: CheckVerdict::Pass,
+                verdicts: &linux_pass,
                 signatures: &[],
             },
         ];
@@ -2062,7 +2155,7 @@ FAILED: static guardrail unit tests";
             diagnostics: &["error[E0425]: cannot find value `x`"],
             batch_signatures: &batch_sigs,
             batch_members: &members,
-            trunk_verdict: CheckVerdict::NotEvaluated,
+            trunk_verdicts: &linux_not_evaluated,
             trunk_signatures: &[],
             isolated_verdicts: Some(&all_pass),
             history: &[],
@@ -2080,12 +2173,12 @@ FAILED: static guardrail unit tests";
         let sibling_unevaluated = [
             MemberVerdict {
                 change_id: "pr-201",
-                verdict: CheckVerdict::Fail,
+                verdicts: &linux_fail,
                 signatures: &batch_sigs,
             },
             MemberVerdict {
                 change_id: "pr-202",
-                verdict: CheckVerdict::NotEvaluated,
+                verdicts: &linux_not_evaluated,
                 signatures: &[],
             },
         ];
@@ -2093,7 +2186,7 @@ FAILED: static guardrail unit tests";
             diagnostics: &["error[E0425]: cannot find value `x`"],
             batch_signatures: &batch_sigs,
             batch_members: &members,
-            trunk_verdict: CheckVerdict::Pass,
+            trunk_verdicts: &linux_pass,
             trunk_signatures: &[],
             isolated_verdicts: Some(&sibling_unevaluated),
             history: &history,
@@ -2109,12 +2202,12 @@ FAILED: static guardrail unit tests";
         let both_fail = [
             MemberVerdict {
                 change_id: "pr-201",
-                verdict: CheckVerdict::Fail,
+                verdicts: &linux_fail,
                 signatures: &batch_sigs,
             },
             MemberVerdict {
                 change_id: "pr-202",
-                verdict: CheckVerdict::Fail,
+                verdicts: &linux_fail,
                 signatures: &batch_sigs,
             },
         ];
@@ -2122,7 +2215,7 @@ FAILED: static guardrail unit tests";
             diagnostics: &["error[E0425]: cannot find value `x`"],
             batch_signatures: &batch_sigs,
             batch_members: &members,
-            trunk_verdict: CheckVerdict::Pass,
+            trunk_verdicts: &linux_pass,
             trunk_signatures: &[],
             isolated_verdicts: Some(&both_fail),
             history: &history,
@@ -2139,7 +2232,7 @@ FAILED: static guardrail unit tests";
             diagnostics: &["error[E0425]: cannot find value `x`"],
             batch_signatures: &batch_sigs,
             batch_members: &members,
-            trunk_verdict: CheckVerdict::Fail,
+            trunk_verdicts: &linux_fail,
             trunk_signatures: &trunk_sigs,
             isolated_verdicts: Some(&isolated_one),
             history: &history,
@@ -2175,26 +2268,47 @@ FAILED: static guardrail unit tests";
             None
         );
 
-        // Trunk signature matcher requires Fail verdict AND matching signature.
+        // Trunk signature matcher requires Fail verdict on that check AND matching signature.
         let sig_a = parse_failure_signature("linux", "error[E0425]: cannot find value `x`");
         let sig_b = parse_failure_signature("linux", "error[E0308]: mismatched types");
+        let linux_fail = [CheckVerdictEntry {
+            check: "linux",
+            verdict: CheckVerdict::Fail,
+        }];
+        let linux_pass = [CheckVerdictEntry {
+            check: "linux",
+            verdict: CheckVerdict::Pass,
+        }];
+        let linux_not_evaluated = [CheckVerdictEntry {
+            check: "linux",
+            verdict: CheckVerdict::NotEvaluated,
+        }];
+        let other_check_fail = [CheckVerdictEntry {
+            check: "other",
+            verdict: CheckVerdict::Fail,
+        }];
         assert!(matches_trunk_signature(
-            CheckVerdict::Fail,
+            &linux_fail,
             core::slice::from_ref(&sig_a),
             core::slice::from_ref(&sig_a),
         ));
         assert!(!matches_trunk_signature(
-            CheckVerdict::Pass,
+            &linux_pass,
             core::slice::from_ref(&sig_a),
             core::slice::from_ref(&sig_a),
         ));
         assert!(!matches_trunk_signature(
-            CheckVerdict::NotEvaluated,
+            &linux_not_evaluated,
             core::slice::from_ref(&sig_a),
             core::slice::from_ref(&sig_a),
         ));
         assert!(!matches_trunk_signature(
-            CheckVerdict::Fail,
+            &other_check_fail,
+            core::slice::from_ref(&sig_a),
+            core::slice::from_ref(&sig_a),
+        ));
+        assert!(!matches_trunk_signature(
+            &linux_fail,
             core::slice::from_ref(&sig_b),
             core::slice::from_ref(&sig_a),
         ));
@@ -2206,12 +2320,12 @@ FAILED: static guardrail unit tests";
             &[
                 MemberVerdict {
                     change_id: "pr-1",
-                    verdict: CheckVerdict::Fail,
+                    verdicts: &linux_fail,
                     signatures: core::slice::from_ref(&sig_b),
                 },
                 MemberVerdict {
                     change_id: "pr-2",
-                    verdict: CheckVerdict::Pass,
+                    verdicts: &linux_pass,
                     signatures: &[],
                 },
             ],
@@ -2227,7 +2341,7 @@ FAILED: static guardrail unit tests";
             core::slice::from_ref(&sig_a),
             &[MemberVerdict {
                 change_id: "pr-1",
-                verdict: CheckVerdict::Pass,
+                verdicts: &linux_pass,
                 signatures: &[],
             }],
         );
@@ -2241,27 +2355,32 @@ FAILED: static guardrail unit tests";
         let valid_history = [
             HistoricalBatch {
                 members: &["pr-1", "pr-2"],
+                evaluated_checks: &["linux"],
                 signatures: core::slice::from_ref(&sig_a),
                 finished: true,
             },
             HistoricalBatch {
                 members: &["pr-1", "pr-3"],
+                evaluated_checks: &["linux"],
                 signatures: core::slice::from_ref(&sig_a),
                 finished: true,
             },
             HistoricalBatch {
                 members: &["pr-2", "pr-4"],
+                evaluated_checks: &["linux"],
                 signatures: &[],
                 finished: true,
             },
             HistoricalBatch {
                 members: &["pr-3", "pr-5"],
+                evaluated_checks: &["linux"],
                 signatures: &[],
                 finished: true,
             },
             // Unfinished batch without signature must be ignored.
             HistoricalBatch {
                 members: &["pr-1"],
+                evaluated_checks: &["linux"],
                 signatures: &[],
                 finished: false,
             },
@@ -2270,7 +2389,7 @@ FAILED: static guardrail unit tests";
             diagnostics: &["error[E0425]: cannot find value `x`"],
             batch_signatures: core::slice::from_ref(&sig_a),
             batch_members: &["pr-1", "pr-2"],
-            trunk_verdict: CheckVerdict::Pass,
+            trunk_verdicts: &linux_pass,
             trunk_signatures: &[],
             isolated_verdicts: None,
             history: &valid_history,
@@ -2298,16 +2417,19 @@ FAILED: static guardrail unit tests";
         let ambiguous_history = [
             HistoricalBatch {
                 members: &["pr-1", "pr-2"],
+                evaluated_checks: &["linux"],
                 signatures: core::slice::from_ref(&sig_a),
                 finished: true,
             },
             HistoricalBatch {
                 members: &["pr-3"],
+                evaluated_checks: &["linux"],
                 signatures: &[],
                 finished: true,
             },
             HistoricalBatch {
                 members: &["pr-4"],
+                evaluated_checks: &["linux"],
                 signatures: &[],
                 finished: true,
             },
@@ -2319,6 +2441,223 @@ FAILED: static guardrail unit tests";
                 &ambiguous_history,
             ),
             None
+        );
+    }
+
+    #[test]
+    fn skipped_check_history_and_multi_check_verdicts_prevent_false_blame() {
+        let ratchet_sig = parse_failure_signature(
+            "check (linux static)",
+            "ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900",
+        );
+        let clippy_sig = parse_failure_signature(
+            "check (linux static)",
+            "error[E0425]: cannot find value `x`",
+        );
+        let members = ["pr-1", "pr-2"];
+
+        // 1. Finished historical batches that skipped `file-size-ratchet` must not
+        //    count as negative evidence to blame a candidate as OneChange.
+        let skipped_check_history = [
+            HistoricalBatch {
+                members: &["pr-1", "pr-2"],
+                evaluated_checks: &["file-size-ratchet"],
+                signatures: core::slice::from_ref(&ratchet_sig),
+                finished: true,
+            },
+            HistoricalBatch {
+                members: &["pr-3"],
+                evaluated_checks: &["check (linux site)"],
+                signatures: &[],
+                finished: true,
+            },
+            HistoricalBatch {
+                members: &["pr-4"],
+                evaluated_checks: &[],
+                signatures: &[],
+                finished: true,
+            },
+        ];
+        assert_eq!(
+            find_historical_culprit(
+                &members,
+                core::slice::from_ref(&ratchet_sig),
+                &skipped_check_history,
+            ),
+            None
+        );
+        let history_decision = attribute_batch(&AttributionInput {
+            diagnostics: &["ERROR: docs/prototypes/app.js: 912 lines exceeds allowlist cap 900"],
+            batch_signatures: core::slice::from_ref(&ratchet_sig),
+            batch_members: &members,
+            trunk_verdicts: &[CheckVerdictEntry {
+                check: "file-size-ratchet",
+                verdict: CheckVerdict::Pass,
+            }],
+            trunk_signatures: &[],
+            isolated_verdicts: None,
+            history: &skipped_check_history,
+        });
+        assert_eq!(history_decision.attribution, Attribution::Unknown);
+        assert_eq!(
+            history_decision.reason,
+            AttributionReason::InsufficientHistoricalEvidence
+        );
+
+        // 2. Multi-check batch: passing trunk verdict on `file-size-ratchet` must not
+        //    authorize blame when `check (linux static)` is absent (NotEvaluated) or
+        //    failing without a matching signature on trunk.
+        let multi_sigs = [ratchet_sig.clone(), clippy_sig.clone()];
+        let isolated_one = [
+            MemberVerdict {
+                change_id: "pr-1",
+                verdicts: &[
+                    CheckVerdictEntry {
+                        check: "file-size-ratchet",
+                        verdict: CheckVerdict::Fail,
+                    },
+                    CheckVerdictEntry {
+                        check: "check (linux static)",
+                        verdict: CheckVerdict::Pass,
+                    },
+                ],
+                signatures: core::slice::from_ref(&ratchet_sig),
+            },
+            MemberVerdict {
+                change_id: "pr-2",
+                verdicts: &[
+                    CheckVerdictEntry {
+                        check: "file-size-ratchet",
+                        verdict: CheckVerdict::Pass,
+                    },
+                    CheckVerdictEntry {
+                        check: "check (linux static)",
+                        verdict: CheckVerdict::Pass,
+                    },
+                ],
+                signatures: &[],
+            },
+        ];
+
+        let missing_second_trunk = attribute_batch(&AttributionInput {
+            diagnostics: &[],
+            batch_signatures: &multi_sigs,
+            batch_members: &members,
+            trunk_verdicts: &[CheckVerdictEntry {
+                check: "file-size-ratchet",
+                verdict: CheckVerdict::Pass,
+            }],
+            trunk_signatures: &[],
+            isolated_verdicts: Some(&isolated_one),
+            history: &[],
+        });
+        assert_eq!(missing_second_trunk.attribution, Attribution::Unknown);
+        assert_eq!(
+            missing_second_trunk.reason,
+            AttributionReason::TrunkVerdictNotEvaluated
+        );
+
+        let failed_second_trunk = attribute_batch(&AttributionInput {
+            diagnostics: &[],
+            batch_signatures: &multi_sigs,
+            batch_members: &members,
+            trunk_verdicts: &[
+                CheckVerdictEntry {
+                    check: "file-size-ratchet",
+                    verdict: CheckVerdict::Pass,
+                },
+                CheckVerdictEntry {
+                    check: "check (linux static)",
+                    verdict: CheckVerdict::Fail,
+                },
+            ],
+            trunk_signatures: &[],
+            isolated_verdicts: Some(&isolated_one),
+            history: &[],
+        });
+        assert_eq!(failed_second_trunk.attribution, Attribution::Unknown);
+        assert_eq!(
+            failed_second_trunk.reason,
+            AttributionReason::TrunkFailedWithUnmatchedSignature
+        );
+
+        // 3. Multi-check isolated evaluation: missing a failing check's verdict on any
+        //    member returns IncompleteMemberVerdicts.
+        let incomplete_member = [
+            MemberVerdict {
+                change_id: "pr-1",
+                verdicts: &[
+                    CheckVerdictEntry {
+                        check: "file-size-ratchet",
+                        verdict: CheckVerdict::Fail,
+                    },
+                    CheckVerdictEntry {
+                        check: "check (linux static)",
+                        verdict: CheckVerdict::Pass,
+                    },
+                ],
+                signatures: core::slice::from_ref(&ratchet_sig),
+            },
+            MemberVerdict {
+                change_id: "pr-2",
+                verdicts: &[CheckVerdictEntry {
+                    check: "file-size-ratchet",
+                    verdict: CheckVerdict::Pass,
+                }],
+                signatures: &[],
+            },
+        ];
+        let incomplete_decision =
+            evaluate_isolated_members(&members, &multi_sigs, &incomplete_member);
+        assert_eq!(incomplete_decision.attribution, Attribution::Unknown);
+        assert_eq!(
+            incomplete_decision.reason,
+            AttributionReason::IncompleteMemberVerdicts
+        );
+
+        // 4. Empty batch_signatures must never return Combination even when all
+        //    isolated members pass.
+        let all_pass = [
+            MemberVerdict {
+                change_id: "pr-1",
+                verdicts: &[CheckVerdictEntry {
+                    check: "file-size-ratchet",
+                    verdict: CheckVerdict::Pass,
+                }],
+                signatures: &[],
+            },
+            MemberVerdict {
+                change_id: "pr-2",
+                verdicts: &[CheckVerdictEntry {
+                    check: "file-size-ratchet",
+                    verdict: CheckVerdict::Pass,
+                }],
+                signatures: &[],
+            },
+        ];
+        let empty_isolated = evaluate_isolated_members(&members, &[], &all_pass);
+        assert_eq!(empty_isolated.attribution, Attribution::Unknown);
+        assert_eq!(
+            empty_isolated.reason,
+            AttributionReason::InsufficientBatchEvidence
+        );
+
+        let empty_batch = attribute_batch(&AttributionInput {
+            diagnostics: &[],
+            batch_signatures: &[],
+            batch_members: &members,
+            trunk_verdicts: &[CheckVerdictEntry {
+                check: "file-size-ratchet",
+                verdict: CheckVerdict::Pass,
+            }],
+            trunk_signatures: &[],
+            isolated_verdicts: Some(&all_pass),
+            history: &[],
+        });
+        assert_eq!(empty_batch.attribution, Attribution::Unknown);
+        assert_eq!(
+            empty_batch.reason,
+            AttributionReason::InsufficientBatchEvidence
         );
     }
 
