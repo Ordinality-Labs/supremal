@@ -114,9 +114,27 @@ impl SynchronousMode {
     }
 }
 
+/// RAII guard for an OS file lock that explicitly unlocks on drop.
+pub(crate) struct FileLockGuard(File);
+
+impl FileLockGuard {
+    pub(crate) fn new(file: File) -> Self {
+        Self(file)
+    }
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        // A process spawned by another thread can briefly inherit this open
+        // file description before exec closes it. Closing only our handle would
+        // leave that copy holding the lock after the guard is gone.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Exclusive OS file lock held for the lifetime of a writer [`SqliteStore`].
 struct WriterLock {
-    _file: File,
+    _lock: FileLockGuard,
     _path: PathBuf,
 }
 
@@ -140,7 +158,7 @@ impl WriterLock {
             .open(&lock_path)?;
         match file.try_lock() {
             Ok(()) => Ok(Self {
-                _file: file,
+                _lock: FileLockGuard::new(file),
                 _path: lock_path,
             }),
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -1155,6 +1173,43 @@ mod tests {
 
         drop(reader);
         drop(writer);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn file_lock_guard_and_writer_lock_unlock_even_with_cloned_handle_open() {
+        let db = temp_db("cloned-lock");
+
+        let lock_path = db.with_file_name("cloned-guard.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        file.try_lock().unwrap();
+        let leaked_guard_fd = file.try_clone().unwrap();
+        let guard = FileLockGuard::new(file);
+        drop(guard);
+
+        let reacquired = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        reacquired.try_lock().unwrap();
+        drop(FileLockGuard::new(reacquired));
+        drop(leaked_guard_fd);
+
+        let writer_lock = WriterLock::acquire(&db).unwrap();
+        let leaked_writer_fd = writer_lock._lock.0.try_clone().unwrap();
+        drop(writer_lock);
+
+        let reacquired_writer = WriterLock::acquire(&db).unwrap();
+        drop(reacquired_writer);
+        drop(leaked_writer_fd);
+
         cleanup(&db);
     }
 

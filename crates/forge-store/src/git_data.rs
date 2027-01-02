@@ -194,7 +194,7 @@ impl GitDataStore for BareGitDataStore {
     }
 }
 
-pub(crate) fn lock_repository(path: &Path) -> Result<File, StoreError> {
+pub(crate) fn lock_repository(path: &Path) -> Result<crate::FileLockGuard, StoreError> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -202,7 +202,7 @@ pub(crate) fn lock_repository(path: &Path) -> Result<File, StoreError> {
         .write(true)
         .open(path.join("supremal-push.lock"))?;
     file.lock()?;
-    Ok(file)
+    Ok(crate::FileLockGuard::new(file))
 }
 
 pub(crate) fn sync_file(path: &Path) -> std::io::Result<()> {

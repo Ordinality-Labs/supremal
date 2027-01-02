@@ -6,15 +6,13 @@ use std::time::{Duration, Instant};
 use forge_core::action::{ActorRole, validate_automation_resume};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
-use crate::{ActionRecord, NewActionLogEntry, QueuePauseUpdate, SqliteStore, StoreError};
+use crate::{
+    ActionRecord, FileLockGuard, NewActionLogEntry, QueuePauseUpdate, SqliteStore, StoreError,
+};
 
 /// Held only through local dispatch, never while waiting for a host response.
-pub struct AutomationFence(File);
-
-impl Drop for AutomationFence {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
+pub struct AutomationFence {
+    _lock: FileLockGuard,
 }
 
 #[derive(Debug, Default)]
@@ -49,7 +47,11 @@ fn exclusive_fence(path: &Path) -> Result<AutomationFence, StoreError> {
     let deadline = Instant::now() + Duration::from_millis(500);
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(AutomationFence(file)),
+            Ok(()) => {
+                return Ok(AutomationFence {
+                    _lock: FileLockGuard::new(file),
+                });
+            }
             Err(TryLockError::Error(error)) => return Err(error.into()),
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(5));
@@ -195,10 +197,13 @@ impl SqliteStore {
             Err(TryLockError::WouldBlock) => return Err(StoreError::AutomationStopped),
             Err(TryLockError::Error(err)) => return Err(err.into()),
         }
+        let fence = AutomationFence {
+            _lock: FileLockGuard::new(file),
+        };
         if self.is_automation_stopped()? || self.automation_generation()? != generation {
             return Err(StoreError::AutomationStopped);
         }
-        Ok(AutomationFence(file))
+        Ok(fence)
     }
 
     /// Latch first, then synchronize with local dispatch. SQLite's own short

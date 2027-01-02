@@ -626,7 +626,7 @@ fn create_private_file(path: &Path) -> Result<File, StoreError> {
 }
 
 struct BackupStateLock {
-    _file: File,
+    _lock: crate::FileLockGuard,
 }
 
 impl BackupStateLock {
@@ -644,7 +644,9 @@ impl BackupStateLock {
             .truncate(false)
             .open(&path)?;
         file.lock()?;
-        Ok(Self { _file: file })
+        Ok(Self {
+            _lock: crate::FileLockGuard::new(file),
+        })
     }
 }
 
