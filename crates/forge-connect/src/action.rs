@@ -1,6 +1,7 @@
 //! Durable authorization, execution, and read-back of host actions.
 
 mod github;
+mod mirror;
 
 use std::fmt;
 use std::io::Read;
@@ -19,6 +20,7 @@ use forge_store::{
 use crate::TransportError;
 
 pub use github::{AddLabelAction, GhCliActionTransport, GitHubRefresh, GitHubSubject};
+pub use mirror::{MirrorActionTransport, parse_effect_desired_digest, refs_digest};
 
 #[cfg(test)]
 mod stop_tests;

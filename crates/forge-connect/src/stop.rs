@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use forge_core::account::AccountId;
 use forge_core::action::{ActionKind, ActionPreview, ActionState, ActionTarget};
+use forge_core::mirror::MirrorConfig;
 use forge_store::profile::Profile;
 use forge_store::{
     ActionRecord, PersistedQueuePause, QueuePauseUpdate, SqliteStore, StopStoreSummary, StoreError,
@@ -13,7 +14,9 @@ use forge_store::{
 use serde_json::Value;
 
 use crate::TransportError;
-use crate::action::{ActionTransport, GhCliActionTransport};
+use crate::action::{
+    ActionTransport, GhCliActionTransport, parse_effect_desired_digest, refs_digest,
+};
 use crate::github::GhCliTransport;
 use crate::mergify::{HostPause, read_configured_queue_pause};
 use crate::queue_control::valid_repository;
@@ -55,8 +58,9 @@ pub fn stop_all_automation(
     reason: &str,
 ) -> Result<StopReport, StoreError> {
     let profile = Profile::from_database(path);
+    let db_path = path.to_path_buf();
     stop_with_reader(path, now_ms, reason, move |preview| {
-        read_configured_effect(preview, profile.as_ref())
+        read_configured_effect(preview, profile.as_ref(), &db_path)
     })
 }
 
@@ -91,6 +95,7 @@ fn observed_effect(applied: bool) -> Result<ReadBack, TransportError> {
 fn read_configured_effect(
     preview: &ActionPreview,
     profile: Option<&Profile>,
+    db_path: &Path,
 ) -> Result<ReadBack, TransportError> {
     match preview.action_kind {
         ActionKind::AddLabel => {
@@ -106,7 +111,31 @@ fn read_configured_effect(
             let pause = read_configured_queue_pause(&preview.target.repository)?;
             read_queue_effect(preview.action_kind, &preview.effect, pause)
         }
+        ActionKind::PushMirror => read_mirror_effect(preview, db_path),
         _ => Err(unknown()),
+    }
+}
+
+fn read_mirror_effect(preview: &ActionPreview, db_path: &Path) -> Result<ReadBack, TransportError> {
+    let desired_digest = parse_effect_desired_digest(&preview.effect).ok_or_else(unknown)?;
+    let store = SqliteStore::open_stop_report(db_path).map_err(|_| unknown())?;
+    let mirror = store
+        .get_mirror(&preview.target.repository)
+        .map_err(|_| unknown())?
+        .ok_or_else(unknown)?;
+    let MirrorConfig::Outgoing { destination } = &mirror.config else {
+        return Err(unknown());
+    };
+    let actual =
+        forge_git::mirror::read_outgoing_remote_refs(Path::new(&mirror.local_path), destination)
+            .map_err(|_| unknown())?;
+    let actual_digest = refs_digest(&actual);
+    if actual_digest == desired_digest {
+        Ok(ReadBack::from(true))
+    } else if actual_digest == preview.expected_revision {
+        Ok(ReadBack::from(false))
+    } else {
+        Err(unknown())
     }
 }
 

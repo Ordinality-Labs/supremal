@@ -4,7 +4,7 @@ use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::process::{Output, Stdio};
+use std::process::{Command, Output, Stdio};
 
 use forge_core::mirror::{Refs, differing_refs, incoming_change, outgoing_conflicts};
 use forge_core::packet::redact_secrets;
@@ -400,79 +400,164 @@ fn has_namespace_conflict(name: &str, refs: &Refs) -> bool {
             .any(|(index, _)| refs.contains_key(&name[..index]))
 }
 
-pub fn sync_outgoing(
+#[derive(Debug, Clone)]
+pub struct OutgoingPlan {
+    remote: String,
+    actual: Refs,
+    desired: Refs,
+    unblock: Vec<String>,
+    remaining: Vec<String>,
+    conflicts: Vec<String>,
+    updated_refs: usize,
+    source_commit_at_ms: Option<i64>,
+}
+
+impl OutgoingPlan {
+    pub fn remote(&self) -> &str {
+        &self.remote
+    }
+
+    pub fn actual_refs(&self) -> &Refs {
+        &self.actual
+    }
+
+    pub fn desired_refs(&self) -> &Refs {
+        &self.desired
+    }
+
+    pub fn unblock_refs(&self) -> &[String] {
+        &self.unblock
+    }
+
+    pub fn remaining_refs(&self) -> &[String] {
+        &self.remaining
+    }
+
+    pub fn conflicts(&self) -> &[String] {
+        &self.conflicts
+    }
+
+    pub fn conflict_detail(&self) -> Option<String> {
+        (!self.conflicts.is_empty()).then(|| {
+            format!(
+                "destination diverged; refusing to overwrite: {}",
+                self.conflicts.join(", ")
+            )
+        })
+    }
+
+    pub fn updated_refs(&self) -> usize {
+        self.updated_refs
+    }
+
+    pub fn source_commit_at_ms(&self) -> Option<i64> {
+        self.source_commit_at_ms
+    }
+
+    pub fn is_noop(&self) -> bool {
+        self.unblock.is_empty() && self.remaining.is_empty()
+    }
+
+    pub fn into_summary(self) -> SyncSummary {
+        SyncSummary {
+            updated_refs: self.updated_refs,
+            retained: Vec::new(),
+            remote_refs: self.desired,
+            source_commit_at_ms: self.source_commit_at_ms,
+        }
+    }
+}
+
+/// Read-only outgoing mirror plan: inspects local and remote refs without mutating the remote.
+pub fn plan_outgoing(
     path: &Path,
     remote: &str,
     expected: &Refs,
-) -> Result<SyncSummary, MirrorError> {
+) -> Result<OutgoingPlan, MirrorError> {
     let remote = resolve_remote(remote)?;
     ensure_bare(path)?;
     reject_same_repository(path, &remote)?;
     let _lock = lock_mirror(path)?;
     let (actual, _) = remote_refs(path, &remote, &["refs/heads/", "refs/tags/"], false)?;
     let desired = local_refs(path, &["refs/heads/", "refs/tags/"])?;
-    let conflicts: Vec<_> = outgoing_conflicts(expected, &actual)
+    let conflicts: Vec<String> = outgoing_conflicts(expected, &actual)
         .into_iter()
         .filter(|conflict| conflict.actual != desired.get(conflict.name).map(String::as_str))
+        .map(|conflict| {
+            format!(
+                "{} (expected {}, found {})",
+                conflict.name,
+                conflict.expected.unwrap_or("absent"),
+                conflict.actual.unwrap_or("absent")
+            )
+        })
         .collect();
     let changes = differing_refs(&actual, &desired);
-    if !conflicts.is_empty() {
-        let detail = conflicts
-            .iter()
-            .map(|conflict| {
-                format!(
-                    "{} (expected {}, found {})",
-                    conflict.name,
-                    conflict.expected.unwrap_or("absent"),
-                    conflict.actual.unwrap_or("absent")
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(MirrorError::new(format!(
-            "destination diverged; refusing to overwrite: {detail}"
-        ))
-        .behind(changes.len()));
-    }
+    let updated_refs = changes.len();
     let source_commit_at_ms = latest_commit_time(path, "refs/")?;
     let (unblock, remaining): (Vec<_>, Vec<_>) = changes
         .iter()
         .copied()
         .partition(|name| !desired.contains_key(*name) && has_namespace_conflict(name, &desired));
-    push_refs(path, &remote, &actual, &desired, &unblock)
-        .map_err(|err| err.behind(changes.len()))?;
-    push_refs(path, &remote, &actual, &desired, &remaining)
-        .map_err(|err| err.behind(remaining.len()))?;
-    Ok(SyncSummary {
-        updated_refs: changes.len(),
-        retained: Vec::new(),
-        remote_refs: desired,
+    let unblock = unblock.into_iter().map(str::to_owned).collect();
+    let remaining = remaining.into_iter().map(str::to_owned).collect();
+    Ok(OutgoingPlan {
+        remote,
+        actual,
+        desired,
+        unblock,
+        remaining,
+        conflicts,
+        updated_refs,
         source_commit_at_ms,
     })
 }
 
-fn push_refs(
+/// Acquire the local bare mirror lock around fenced outgoing pushes.
+pub fn lock_outgoing_mirror(path: &Path) -> Result<fs::File, MirrorError> {
+    ensure_bare(path)?;
+    lock_mirror(path)
+}
+
+/// Read current remote refs (`refs/heads/*`, `refs/tags/*`) for revision checks and stop read-back.
+pub fn read_outgoing_remote_refs(path: &Path, remote: &str) -> Result<Refs, MirrorError> {
+    let remote = resolve_remote(remote)?;
+    ensure_bare(path)?;
+    reject_same_repository(path, &remote)?;
+    let (actual, _) = remote_refs(path, &remote, &["refs/heads/", "refs/tags/"], false)?;
+    Ok(actual)
+}
+
+/// Verify whether the remote mirror refs match `desired`.
+pub fn verify_outgoing_refs(
+    path: &Path,
+    remote: &str,
+    desired: &Refs,
+) -> Result<bool, MirrorError> {
+    let actual = read_outgoing_remote_refs(path, remote)?;
+    Ok(&actual == desired)
+}
+
+/// Build an atomic `--force-with-lease` `git push` command for a planned batch of refs.
+pub fn build_push_command(
     path: &Path,
     remote: &str,
     actual: &Refs,
     desired: &Refs,
-    changes: &[&str],
-) -> Result<(), MirrorError> {
-    if changes.is_empty() {
-        return Ok(());
-    }
+    changes: &[String],
+) -> Command {
     let leases: Vec<_> = changes
         .iter()
         .map(|name| {
             format!(
                 "--force-with-lease={name}:{}",
-                actual.get(*name).map_or("", String::as_str)
+                actual.get(name).map_or("", String::as_str)
             )
         })
         .collect();
     let refspecs: Vec<_> = changes
         .iter()
-        .map(|name| format!("{}:{name}", desired.get(*name).map_or("", String::as_str)))
+        .map(|name| format!("{}:{name}", desired.get(name).map_or("", String::as_str)))
         .collect();
     let mut args = vec![
         "push",
@@ -488,8 +573,58 @@ fn push_refs(
     args.extend(leases.iter().map(String::as_str));
     args.extend(["--", remote]);
     args.extend(refspecs.iter().map(String::as_str));
-    checked(Some(path), &args, true)
-        .map_err(|error| MirrorError::new(format!("destination push failed: {error}")))?;
+    let mut command = safe_git_command(Some(path), &args, None, true);
+    command.env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh");
+    command
+}
+
+pub fn sync_outgoing(
+    path: &Path,
+    remote: &str,
+    expected: &Refs,
+) -> Result<SyncSummary, MirrorError> {
+    let plan = plan_outgoing(path, remote, expected)?;
+    if let Some(detail) = plan.conflict_detail() {
+        return Err(MirrorError::new(detail).behind(plan.updated_refs()));
+    }
+    let _lock = lock_mirror(path)?;
+    push_refs(
+        path,
+        plan.remote(),
+        plan.actual_refs(),
+        plan.desired_refs(),
+        plan.unblock_refs(),
+    )
+    .map_err(|err| err.behind(plan.updated_refs()))?;
+    push_refs(
+        path,
+        plan.remote(),
+        plan.actual_refs(),
+        plan.desired_refs(),
+        plan.remaining_refs(),
+    )
+    .map_err(|err| err.behind(plan.remaining_refs().len()))?;
+    Ok(plan.into_summary())
+}
+
+fn push_refs(
+    path: &Path,
+    remote: &str,
+    actual: &Refs,
+    desired: &Refs,
+    changes: &[String],
+) -> Result<(), MirrorError> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let mut command = build_push_command(path, remote, actual, desired, changes);
+    let output = command.output()?;
+    if !output.status.success() {
+        return Err(MirrorError::new(format!(
+            "destination push failed: {}",
+            command_error("push", &output)
+        )));
+    }
     Ok(())
 }
 
