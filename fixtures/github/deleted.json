@@ -1,1 +1,25 @@
-{"data":{"rateLimit":{"cost":1,"remaining":4998,"limit":5000,"resetAt":"2026-12-31T04:00:00Z"},"repository":null},"errors":[{"type":"NOT_FOUND","message":"Could not resolve to a Repository with the name 'Ordinality-Labs/removed'."}]}
+{
+  "data": {
+    "rateLimit": {
+      "cost": 1,
+      "remaining": 4998,
+      "limit": 5000,
+      "resetAt": "2026-12-31T04:00:00Z"
+    },
+    "viewer": {
+      "id": "MDQ6VXNlcjE=",
+      "databaseId": 1,
+      "login": "supremal-fixture"
+    },
+    "repository": null
+  },
+  "errors": [
+    {
+      "type": "NOT_FOUND",
+      "path": [
+        "repository"
+      ],
+      "message": "Could not resolve to a Repository with the name 'Ordinality-Labs/removed'."
+    }
+  ]
+}

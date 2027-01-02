@@ -1,0 +1,11 @@
+{
+  "status": 429,
+  "headers": {
+    "content-type": "application/json",
+    "mergify-version": "2026-11-16",
+    "retry-after": "60"
+  },
+  "body": {
+    "message": "API rate limit exceeded"
+  }
+}
