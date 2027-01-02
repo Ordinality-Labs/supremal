@@ -152,3 +152,74 @@ fn reports_do_not_include_sensitive_provider_error_details() {
     assert!(!json.contains("password="));
     assert!(!report.passed());
 }
+
+#[test]
+fn git_suite_redacts_write_object_provider_errors() {
+    struct FailingGitStore {
+        error_detail: String,
+    }
+
+    impl crate::roles::GitDataStore for FailingGitStore {
+        fn write_object(
+            &self,
+            _kind: crate::roles::GitObjectKind,
+            _bytes: &[u8],
+        ) -> Result<String, StoreError> {
+            Err(StoreError::Backend {
+                backend: "stub-git".into(),
+                message: self.error_detail.clone(),
+            })
+        }
+
+        fn read_object(&self, _id: &str) -> Result<crate::roles::GitObject, StoreError> {
+            Err(StoreError::Backend {
+                backend: "stub-git".into(),
+                message: self.error_detail.clone(),
+            })
+        }
+
+        fn read_ref(&self, _name: &str) -> Result<Option<String>, StoreError> {
+            Ok(None)
+        }
+
+        fn update_ref_if_expected(
+            &self,
+            _name: &str,
+            _expected: Option<&str>,
+            _id: &str,
+        ) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        fn list_refs(&self) -> Result<Vec<(String, String)>, StoreError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let credential_ref = format!("{}-{}", "seeded-git-credential", 42);
+    let store = FailingGitStore {
+        error_detail: format!("push failed: auth_param={credential_ref}"),
+    };
+    let report = git_suite(
+        &store,
+        BackendInfo {
+            name: "stub-git".into(),
+            version: "test-version".into(),
+            settings: vec!["test-settings".into()],
+        },
+        42,
+    );
+    let json = report.to_json().to_string();
+    assert!(!report.passed());
+    assert!(!json.contains(&credential_ref));
+    assert!(!json.contains("auth_param="));
+    for check_name in ["durable_objects_before_refs", "ref_expected_values"] {
+        assert!(
+            report.checks.iter().any(|check| {
+                check.name == check_name
+                    && check.error.as_deref() == Some("backend operation failed")
+            }),
+            "expected redacted error for {check_name}: {json}"
+        );
+    }
+}

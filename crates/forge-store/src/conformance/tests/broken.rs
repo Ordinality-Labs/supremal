@@ -356,3 +356,296 @@ fn both_rebuildable_roles_reject_each_broken_guarantee() {
         );
     }
 }
+
+#[derive(Clone, Copy)]
+enum CorruptedReadFault {
+    ServeCorruptedGet,
+    ServeCorruptedReadRange,
+}
+
+struct CorruptedReadFilesFixture {
+    local: LocalFiles,
+    fault: CorruptedReadFault,
+    corrupted: Arc<Mutex<Option<FileDigest>>>,
+}
+
+impl FilesFixture for CorruptedReadFilesFixture {
+    fn info(&self) -> BackendInfo {
+        self.local.info()
+    }
+    fn open(&self) -> Result<Box<dyn FileStore>, StoreError> {
+        Ok(Box::new(CorruptedReadFiles {
+            inner: self.local.open()?,
+            fault: self.fault,
+            corrupted: self.corrupted.clone(),
+        }))
+    }
+    fn interrupt_put(&self, bytes: &[u8], fault: Fault) -> Result<(), StoreError> {
+        self.local.interrupt_put(bytes, fault)
+    }
+    fn restore(&self) -> Result<(), StoreError> {
+        self.local.restore()
+    }
+    fn corrupt(&self, digest: &FileDigest) -> Result<(), StoreError> {
+        *self.corrupted.lock().unwrap() = Some(digest.clone());
+        self.local.corrupt(digest)
+    }
+}
+
+struct CorruptedReadFiles {
+    inner: Box<dyn FileStore>,
+    fault: CorruptedReadFault,
+    corrupted: Arc<Mutex<Option<FileDigest>>>,
+}
+
+impl FileStore for CorruptedReadFiles {
+    fn put_once(&self, bytes: &[u8]) -> Result<FileDigest, StoreError> {
+        self.inner.put_once(bytes)
+    }
+    fn get(&self, digest: &FileDigest) -> Result<Vec<u8>, StoreError> {
+        if matches!(self.fault, CorruptedReadFault::ServeCorruptedGet)
+            && self.corrupted.lock().unwrap().as_ref() == Some(digest)
+        {
+            return Ok(b"corrupted bytes".to_vec());
+        }
+        self.inner.get(digest)
+    }
+    fn read_range(
+        &self,
+        digest: &FileDigest,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, StoreError> {
+        if matches!(self.fault, CorruptedReadFault::ServeCorruptedReadRange)
+            && self.corrupted.lock().unwrap().as_ref() == Some(digest)
+        {
+            return Ok(b"corr".to_vec());
+        }
+        self.inner.read_range(digest, offset, len)
+    }
+    fn verify_checksum(&self, digest: &FileDigest) -> Result<bool, StoreError> {
+        self.inner.verify_checksum(digest)
+    }
+    fn exists(&self, digest: &FileDigest) -> Result<bool, StoreError> {
+        self.inner.exists(digest)
+    }
+}
+
+#[test]
+fn corrupted_file_reads_in_get_and_read_range_refuse_admission() {
+    for fault in [
+        CorruptedReadFault::ServeCorruptedGet,
+        CorruptedReadFault::ServeCorruptedReadRange,
+    ] {
+        let fixture = CorruptedReadFilesFixture {
+            local: LocalFiles::new(),
+            fault,
+            corrupted: Arc::new(Mutex::new(None)),
+        };
+        rejected(
+            files_suite(&fixture, 42),
+            FilesystemFileStore::descriptor(),
+            Guarantee::Checksums,
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ActionFault {
+    AcceptDuplicateIdempotencyKey,
+    FailRecordAction,
+    FailAppendActionLog,
+}
+
+struct BrokenActionRecordsFixture {
+    local: LocalRecords,
+    fault: ActionFault,
+}
+
+impl RecordsFixture for BrokenActionRecordsFixture {
+    fn info(&self) -> BackendInfo {
+        self.local.info()
+    }
+    fn open(&self) -> Result<Box<dyn RecordsStore>, StoreError> {
+        Ok(Box::new(BrokenActionRecords {
+            inner: self.local.open()?,
+            fault: self.fault,
+        }))
+    }
+    fn interrupt_append(&self, input: &ObservationInput, fault: Fault) -> Result<(), StoreError> {
+        self.local.interrupt_append(input, fault)
+    }
+    fn interrupt_commit(
+        &self,
+        expected: &ViewMeta,
+        next: &ViewMeta,
+        rows: &[DerivedRecord],
+    ) -> Result<(), StoreError> {
+        self.local.interrupt_commit(expected, next, rows)
+    }
+    fn restore(&self) -> Result<(), StoreError> {
+        self.local.restore()
+    }
+}
+
+struct BrokenActionRecords {
+    inner: Box<dyn RecordsStore>,
+    fault: ActionFault,
+}
+
+impl RecordsStore for BrokenActionRecords {
+    fn append_observation(&mut self, input: &ObservationInput) -> Result<Option<i64>, StoreError> {
+        self.inner.append_observation(input)
+    }
+    fn observations_after(&self, after: i64) -> Result<Vec<Observation>, StoreError> {
+        self.inner.observations_after(after)
+    }
+    fn upsert_view(&mut self, row: &DerivedRecord) -> Result<(), StoreError> {
+        self.inner.upsert_view(row)
+    }
+    fn view_meta(&self) -> Result<Option<ViewMeta>, StoreError> {
+        self.inner.view_meta()
+    }
+    fn get_derived(&self, kind: RecordKind, id: &str) -> Result<Option<DerivedRecord>, StoreError> {
+        self.inner.get_derived(kind, id)
+    }
+    fn record_action(&mut self, action: &NewAction) -> Result<(), StoreError> {
+        match self.fault {
+            ActionFault::AcceptDuplicateIdempotencyKey => {
+                let _ = self.inner.record_action(action);
+                Ok(())
+            }
+            ActionFault::FailRecordAction => Err(StoreError::Backend {
+                backend: "broken-records".into(),
+                message: "record_action failed".into(),
+            }),
+            ActionFault::FailAppendActionLog => self.inner.record_action(action),
+        }
+    }
+    fn append_action_log(&mut self, entry: &NewActionLogEntry) -> Result<(), StoreError> {
+        if matches!(self.fault, ActionFault::FailAppendActionLog) {
+            return Err(StoreError::Backend {
+                backend: "broken-records".into(),
+                message: "append_action_log failed".into(),
+            });
+        }
+        self.inner.append_action_log(entry)
+    }
+    fn commit_derived_if_revision(
+        &mut self,
+        expected: Option<&ViewMeta>,
+        next: &ViewMeta,
+        rows: &[DerivedRecord],
+    ) -> Result<bool, StoreError> {
+        self.inner.commit_derived_if_revision(expected, next, rows)
+    }
+}
+
+#[test]
+fn broken_record_action_and_append_action_log_refuse_admission() {
+    for fault in [
+        ActionFault::AcceptDuplicateIdempotencyKey,
+        ActionFault::FailRecordAction,
+        ActionFault::FailAppendActionLog,
+    ] {
+        let fixture = BrokenActionRecordsFixture {
+            local: LocalRecords::new(),
+            fault,
+        };
+        let report = records_suite(&fixture, 42);
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|c| c.name == "action_ledger_and_log" && c.error.is_some()),
+            "{}",
+            report.to_json()
+        );
+        assert!(!report.passed());
+        assert!(
+            report
+                .admit(SqliteStore::descriptor(), &report.backend)
+                .is_err()
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ListRefsFault {
+    EmptyList,
+    WrongTargetId,
+    IncludeUnpublishedRef,
+}
+
+struct BrokenListRefsGit {
+    inner: BareGitDataStore,
+    fault: ListRefsFault,
+    seed: u64,
+}
+
+impl GitDataStore for BrokenListRefsGit {
+    fn write_object(&self, kind: GitObjectKind, bytes: &[u8]) -> Result<String, StoreError> {
+        self.inner.write_object(kind, bytes)
+    }
+    fn read_object(&self, id: &str) -> Result<GitObject, StoreError> {
+        self.inner.read_object(id)
+    }
+    fn read_ref(&self, name: &str) -> Result<Option<String>, StoreError> {
+        self.inner.read_ref(name)
+    }
+    fn update_ref_if_expected(
+        &self,
+        name: &str,
+        expected: Option<&str>,
+        id: &str,
+    ) -> Result<(), StoreError> {
+        self.inner.update_ref_if_expected(name, expected, id)
+    }
+    fn list_refs(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let mut refs = self.inner.list_refs()?;
+        match self.fault {
+            ListRefsFault::EmptyList => Ok(Vec::new()),
+            ListRefsFault::WrongTargetId => {
+                for (_, id) in &mut refs {
+                    *id = "0".repeat(id.len());
+                }
+                Ok(refs)
+            }
+            ListRefsFault::IncludeUnpublishedRef => {
+                let target = format!("refs/tags/conformance-{}", self.seed);
+                if !refs.iter().any(|(name, _)| name == &target) {
+                    refs.push((target, "0".repeat(40)));
+                }
+                Ok(refs)
+            }
+        }
+    }
+}
+
+#[test]
+fn broken_git_list_refs_refuses_admission() {
+    for fault in [
+        ListRefsFault::EmptyList,
+        ListRefsFault::WrongTargetId,
+        ListRefsFault::IncludeUnpublishedRef,
+    ] {
+        let root = Root::new();
+        let store = BrokenListRefsGit {
+            inner: BareGitDataStore::open(root.0.join("repo.git")).unwrap(),
+            fault,
+            seed: 42,
+        };
+        let info = BackendInfo {
+            name: "bare-git".into(),
+            version: "negative-control".into(),
+            settings: vec!["intentionally broken list_refs".into()],
+        };
+        let report = git_suite(&store, info, 42);
+        assert!(!report.passed(), "{}", report.to_json());
+        assert!(
+            report
+                .admit(BareGitDataStore::descriptor(), &report.backend)
+                .is_err()
+        );
+    }
+}

@@ -2,7 +2,8 @@ use std::sync::Barrier;
 
 use crate::roles::{Guarantee, RecordsStore, StorageRole};
 use crate::{
-    DerivedRecord, Observation, ObservationInput, RecordKind, StoreError, ViewMeta, sha256_hex,
+    DerivedRecord, NewAction, NewActionLogEntry, Observation, ObservationInput, RecordKind,
+    StoreError, ViewMeta, sha256_hex,
 };
 
 use super::{BackendInfo, Fault, Random, Report, ensure, error};
@@ -135,6 +136,49 @@ pub fn records_suite(fixture: &dyn RecordsFixture, seed: u64) -> Report {
                 )?;
             }
             audit(fixture, &accepted)
+        })(),
+    );
+    report.check(
+        "action_ledger_and_log",
+        Some(UniqueKeys),
+        (|| {
+            let mut store = fixture.open().map_err(error)?;
+            let action = NewAction {
+                id: format!("conformance-action-{seed}"),
+                idempotency_key: format!("conformance-key-{seed}"),
+                action_class: "local".into(),
+                state: "queued".into(),
+                actor: "conformance".into(),
+                account: "test".into(),
+                grant_id: None,
+                payload: format!("{{\"seed\":{seed}}}"),
+                outcome: None,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            };
+            store.record_action(&action).map_err(error)?;
+            let duplicate = NewAction {
+                id: format!("conformance-action-{seed}-dup"),
+                ..action.clone()
+            };
+            ensure(
+                store.record_action(&duplicate).is_err(),
+                "duplicate action idempotency key was accepted",
+            )?;
+            let entry = NewActionLogEntry {
+                action_id: action.id,
+                idempotency_key: action.idempotency_key,
+                event_kind: "queued".into(),
+                state: "queued".into(),
+                initiator: "conformance".into(),
+                agent: None,
+                executor: "local".into(),
+                account: action.account,
+                grant_id: None,
+                detail: format!("conformance seed {seed}"),
+                created_at_ms: 1,
+            };
+            store.append_action_log(&entry).map_err(error)
         })(),
     );
     let row = DerivedRecord {

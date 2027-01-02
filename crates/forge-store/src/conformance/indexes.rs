@@ -114,12 +114,14 @@ pub fn search_suite(store: &mut dyn SearchStore, info: BackendInfo, seed: u64) -
 pub fn git_suite(store: &(dyn GitDataStore + Sync), info: BackendInfo, seed: u64) -> Report {
     let mut report = Report::new(StorageRole::GitData, info, seed);
     let name = format!("refs/tags/conformance-{seed}");
-    let first = store.write_object(GitObjectKind::Blob, b"first");
+    let first = store
+        .write_object(GitObjectKind::Blob, b"first")
+        .map_err(error);
     report.check(
         "durable_objects_before_refs",
         Some(Guarantee::ObjectsDurableBeforeRefs),
         (|| {
-            let first = first.as_ref().map_err(|err| err.to_string())?;
+            let first = first.as_ref().map_err(Clone::clone)?;
             ensure(
                 store.read_object(first).map_err(error)?.bytes == b"first",
                 "acknowledged object is missing",
@@ -132,6 +134,14 @@ pub fn git_suite(store: &(dyn GitDataStore + Sync), info: BackendInfo, seed: u64
             ensure(
                 store.read_ref(&name).map_err(error)?.is_none(),
                 "invalid ref was published",
+            )?;
+            ensure(
+                !store
+                    .list_refs()
+                    .map_err(error)?
+                    .iter()
+                    .any(|(ref_name, _)| ref_name == &name),
+                "unpublished ref appeared in list_refs",
             )
         })(),
     );
@@ -139,7 +149,7 @@ pub fn git_suite(store: &(dyn GitDataStore + Sync), info: BackendInfo, seed: u64
         "ref_expected_values",
         Some(Guarantee::AtomicRefUpdatesWithExpectedValues),
         (|| {
-            let first = first.as_ref().map_err(|err| err.to_string())?;
+            let first = first.as_ref().map_err(Clone::clone)?;
             let second = store
                 .write_object(GitObjectKind::Blob, b"second")
                 .map_err(error)?;
@@ -160,6 +170,16 @@ pub fn git_suite(store: &(dyn GitDataStore + Sync), info: BackendInfo, seed: u64
             ensure(
                 store.read_ref(&name).map_err(error)?.as_ref() == Some(&second),
                 "accepted ref update was lost",
+            )?;
+            let listed: Vec<_> = store
+                .list_refs()
+                .map_err(error)?
+                .into_iter()
+                .filter(|(ref_name, _)| ref_name == &name)
+                .collect();
+            ensure(
+                listed == [(name.clone(), second)],
+                "accepted ref update was missing or mismatched in list_refs",
             )
         })(),
     );
@@ -195,9 +215,20 @@ pub fn git_suite(store: &(dyn GitDataStore + Sync), info: BackendInfo, seed: u64
                 a != b,
                 "competing ref writes did not have exactly one winner",
             )?;
+            let winner = if a { left } else { right };
             ensure(
-                store.read_ref(&name).map_err(error)? == Some(if a { left } else { right }),
+                store.read_ref(&name).map_err(error)?.as_ref() == Some(&winner),
                 "ref does not name the accepted winner",
+            )?;
+            let listed: Vec<_> = store
+                .list_refs()
+                .map_err(error)?
+                .into_iter()
+                .filter(|(ref_name, _)| ref_name == &name)
+                .collect();
+            ensure(
+                listed == [(name.clone(), winner)],
+                "list_refs does not name the accepted winner",
             )
         })(),
     );

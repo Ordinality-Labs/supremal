@@ -175,6 +175,14 @@ pub fn files_suite(fixture: &dyn FilesFixture, seed: u64) -> Report {
             ensure(
                 !files.verify_checksum(&digest).map_err(error)?,
                 "corruption was reported as a valid checksum",
+            )?;
+            ensure(
+                files.get(&digest).is_err(),
+                "corrupted file was returned by get",
+            )?;
+            ensure(
+                files.read_range(&digest, 0, 4).is_err(),
+                "corrupted file was returned by read_range",
             )
         })(),
     );
