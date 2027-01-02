@@ -172,6 +172,8 @@ sys.exit(1)
 #[test]
 fn wrapper_passes_tree_and_tool_literals_in_recorded_command_unchanged() {
     let scratch = Scratch::new().unwrap();
+    // Spaces ensure Rust's Windows `Command` quotes each argument so MSYS2
+    // `sh.exe` does not brace-glob `{...}` before `WRAPPER` runs.
     let output = wrap(
         &scratch.0,
         1,
@@ -179,10 +181,10 @@ fn wrapper_passes_tree_and_tool_literals_in_recorded_command_unchanged() {
         "sh",
         &[
             "-c",
-            "test \"$1\" = '{tree}/src/main.rs' && test \"$2\" = '--tool={tool}' && printf 'literal-args-ok\\n'; exit 1",
+            "test \"$1\" = 'path {tree}/src/main.rs' && test \"$2\" = 'flag --tool={tool}' && printf 'literal-args-ok\\n'; exit 1",
             "_",
-            "{tree}/src/main.rs",
-            "--tool={tool}",
+            "path {tree}/src/main.rs",
+            "flag --tool={tool}",
         ],
     );
     assert_eq!(output.status.code(), Some(0), "{output:?}");
