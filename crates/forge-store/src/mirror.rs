@@ -104,13 +104,13 @@ impl SqliteStore {
             "UPDATE repository_mirrors SET state = 'active', stopped_reason = NULL, lag_reason = NULL,
                 refs_behind = 0, last_attempt_at_ms = ?2, last_success_at_ms = ?2,
                 last_source_commit_at_ms = ?3, updated_at_ms = ?2
-             WHERE repo_id = ?1 AND direction = ?4",
+             WHERE repo_id = ?1 AND direction = ?4 AND state != 'stopped'",
             params![repo_id, now_ms, source_commit_at_ms,
                 if outgoing_remote_refs.is_some() { "outgoing" } else { "incoming" }],
         )?;
         if updated != 1 {
             return Err(StoreError::InvalidInput(
-                "mirror not found or sync outcome direction does not match".into(),
+                "mirror not found, is stopped, or sync outcome direction does not match".into(),
             ));
         }
         for commit in retained {
@@ -159,6 +159,27 @@ impl SqliteStore {
         )?;
         if count != 1 {
             return Err(StoreError::InvalidInput("mirror not found".into()));
+        }
+        Ok(())
+    }
+
+    pub fn resume_mirror(&self, repo_id: &str, now_ms: i64) -> Result<(), StoreError> {
+        if self.is_automation_stopped()? {
+            return Err(StoreError::AutomationStopped);
+        }
+        let count = self.conn.execute(
+            "UPDATE repository_mirrors
+             SET state = CASE WHEN last_success_at_ms IS NOT NULL THEN 'active' ELSE 'never_synced' END,
+                 stopped_reason = NULL,
+                 lag_reason = CASE WHEN last_success_at_ms IS NOT NULL THEN NULL ELSE 'mirror has never synced' END,
+                 updated_at_ms = ?2
+             WHERE repo_id = ?1 AND state = 'stopped'",
+            params![repo_id, now_ms],
+        )?;
+        if count != 1 {
+            return Err(StoreError::InvalidInput(
+                "mirror not found or is not stopped".into(),
+            ));
         }
         Ok(())
     }
@@ -363,13 +384,127 @@ mod tests {
             .unwrap();
         assert_eq!(store.mirror_remote_refs("a").unwrap(), refs);
         assert_eq!(store.get_mirror("a").unwrap().unwrap().refs_behind, Some(2));
+        assert!(matches!(
+            store.record_mirror_success("a", 3, None, &[], Some(&Refs::new())),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert_eq!(store.mirror_remote_refs("a").unwrap(), refs);
+        assert_eq!(
+            store.get_mirror("a").unwrap().unwrap().state,
+            MirrorState::Stopped {
+                reason: "diverged".into()
+            }
+        );
+        store.resume_mirror("a", 3).unwrap();
+        assert_eq!(
+            store.get_mirror("a").unwrap().unwrap().state,
+            MirrorState::Active
+        );
         store
-            .record_mirror_success("a", 3, None, &[], Some(&Refs::new()))
+            .record_mirror_success("a", 4, None, &[], Some(&Refs::new()))
             .unwrap();
         assert!(store.mirror_remote_refs("a").unwrap().is_empty());
         assert_eq!(
             store.get_mirror("a").unwrap().unwrap().state,
             MirrorState::Active
         );
+    }
+
+    #[test]
+    fn resume_mirror_restores_state_and_enforces_preconditions() {
+        let db = crate::tests::temp_db("mirror-resume");
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
+        store
+            .create_mirror(
+                "never",
+                &MirrorConfig::Outgoing {
+                    destination: "remote-never".into(),
+                },
+                "path-never",
+                10,
+                0,
+            )
+            .unwrap();
+        store
+            .create_mirror(
+                "active",
+                &MirrorConfig::Outgoing {
+                    destination: "remote-active".into(),
+                },
+                "path-active",
+                10,
+                0,
+            )
+            .unwrap();
+        store
+            .record_mirror_success("active", 1, None, &[], Some(&Refs::new()))
+            .unwrap();
+
+        // Resuming a non-stopped or missing mirror fails with InvalidInput.
+        assert!(matches!(
+            store.resume_mirror("never", 2),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.resume_mirror("active", 2),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.resume_mirror("missing", 2),
+            Err(StoreError::InvalidInput(_))
+        ));
+
+        // Stopping a never-synced mirror and resuming it restores never_synced and lag_reason.
+        store
+            .record_mirror_stop("never", 3, "paused before first sync", None)
+            .unwrap();
+        store.resume_mirror("never", 4).unwrap();
+        let never = store.get_mirror("never").unwrap().unwrap();
+        assert_eq!(never.state, MirrorState::NeverSynced);
+        assert_eq!(never.last_success_at_ms, None);
+        let (stopped_reason, lag_reason): (Option<String>, Option<String>) = store
+            .conn
+            .query_row(
+                "SELECT stopped_reason, lag_reason FROM repository_mirrors WHERE repo_id = 'never'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stopped_reason, None);
+        assert_eq!(lag_reason.as_deref(), Some("mirror has never synced"));
+
+        // Global automation stop pauses outgoing mirrors and blocks resume_mirror until automation resumes.
+        SqliteStore::stop_at_path(&db, 5, "operator", "incident")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            store.resume_mirror("active", 6),
+            Err(StoreError::AutomationStopped)
+        ));
+        assert_eq!(
+            store.get_mirror("active").unwrap().unwrap().state,
+            MirrorState::Stopped {
+                reason: "incident".into()
+            }
+        );
+
+        store
+            .resume_automation(forge_core::action::ActorRole::Human)
+            .unwrap();
+        store.resume_mirror("active", 7).unwrap();
+        assert_eq!(
+            store.get_mirror("active").unwrap().unwrap().state,
+            MirrorState::Active
+        );
+        let (active_stopped_reason, active_lag_reason): (Option<String>, Option<String>) = store
+            .conn
+            .query_row(
+                "SELECT stopped_reason, lag_reason FROM repository_mirrors WHERE repo_id = 'active'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(active_stopped_reason, None);
+        assert_eq!(active_lag_reason, None);
     }
 }

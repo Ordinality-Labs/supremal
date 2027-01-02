@@ -25,6 +25,7 @@ const DEFAULT_ACCOUNT: &str = "local:mirror:operator";
 const USAGE: &str = "Usage: sup mirror <command> [--db PATH] [--json]
   add --repo ID --direction incoming|outgoing --remote ADDRESS [--path BARE_PATH] [--retention-days N]
   sync --repo ID [--grant-id ID] [--initiator NAME] [--agent NAME] [--executor NAME] [--account ID] [--idempotency-key KEY]
+  resume --repo ID
   status [--repo ID]
   push-check --repo ID
   prune-retained --repo ID [--now-ms MS]";
@@ -100,7 +101,7 @@ fn parse(args: &[String]) -> Option<(&str, Options<'_>)> {
     let command = command.as_str();
     if !matches!(
         command,
-        "add" | "sync" | "status" | "push-check" | "prune-retained"
+        "add" | "sync" | "resume" | "status" | "push-check" | "prune-retained"
     ) {
         return None;
     }
@@ -273,6 +274,21 @@ fn execute(command: &str, options: &Options<'_>) -> Result<Reply, Box<dyn std::e
             }
         },
         "sync" => sync(&mut store, &mirror, options, time),
+        "resume" => match store.resume_mirror(repo, time) {
+            Ok(()) => {
+                let mirror = store.get_mirror(repo)?.ok_or("mirror was not found")?;
+                Ok(Reply::ok(
+                    format!("Resumed {}", status_text(&mirror)),
+                    status_data(&mirror),
+                ))
+            }
+            Err(StoreError::AutomationStopped) => Ok(Reply::error(
+                EXIT_FAILED,
+                ActionDenial::AutomationStopped.reason(),
+            )),
+            Err(StoreError::InvalidInput(reason)) => Ok(Reply::error(EXIT_FAILED, reason)),
+            Err(err) => Err(err.into()),
+        },
         "prune-retained" => {
             if store.is_automation_stopped()? {
                 return Ok(Reply::error(
@@ -305,6 +321,20 @@ fn sync(
     }
 }
 
+fn stopped_mirror_reply(mirror: &RepositoryMirror) -> Option<Reply> {
+    let MirrorState::Stopped { reason } = &mirror.state else {
+        return None;
+    };
+    let repo = redact_secrets(&mirror.repo_id);
+    let reason = redact_secrets(reason);
+    Some(Reply::error(
+        EXIT_FAILED,
+        format!(
+            "mirror {repo} is stopped ({reason}); run `sup mirror resume --repo {repo}` before syncing"
+        ),
+    ))
+}
+
 fn sync_incoming(
     store: &mut SqliteStore,
     mirror: &RepositoryMirror,
@@ -316,6 +346,9 @@ fn sync_incoming(
             EXIT_FAILED,
             ActionDenial::AutomationStopped.reason(),
         ));
+    }
+    if let Some(reply) = stopped_mirror_reply(mirror) {
+        return Ok(reply);
     }
     let repo = &mirror.repo_id;
     let path = Path::new(&mirror.local_path);
@@ -390,6 +423,9 @@ fn sync_outgoing(
             ActionDenial::AutomationStopped.reason(),
         ));
     }
+    if let Some(reply) = stopped_mirror_reply(mirror) {
+        return Ok(reply);
+    }
 
     let expected = store.mirror_remote_refs(repo)?;
     let plan = match git::plan_outgoing(path, destination, &expected) {
@@ -422,7 +458,7 @@ fn sync_outgoing(
         Ok(ActionConditions {
             now_ms: time,
             permission_allowed: true,
-            policy_allowed: true,
+            policy_allowed: !matches!(mirror.state, MirrorState::Stopped { .. }),
         })
     });
 

@@ -848,3 +848,251 @@ fn emergency_stop_pauses_outgoing_mirrors_and_blocks_all_mirror_mutations() {
             .contains("automation is stopped")
     );
 }
+
+#[test]
+fn stopped_mirror_blocks_sync_until_explicit_mirror_resume() {
+    let dir = Sandbox::new();
+    dir.git(&["init", "--bare", "-b", "parking", "source.git"]);
+    dir.git(&["init", "--bare", "destination.git"]);
+    dir.git(&["init", "--bare", "never-dest.git"]);
+    dir.git(&["init", "-b", "main", "work"]);
+    dir.git(&[
+        "-C",
+        "work",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "one",
+    ]);
+    dir.git(&["-C", "work", "push", "../source.git", "main"]);
+
+    json(
+        dir.sup(&[
+            "add",
+            "--repo",
+            "in",
+            "--direction",
+            "incoming",
+            "--remote",
+            "source.git",
+            "--path",
+            "local-in.git",
+            "--json",
+        ]),
+        true,
+    );
+    json(dir.sup(&["sync", "--repo", "in", "--json"]), true);
+
+    json(
+        dir.sup(&[
+            "add",
+            "--repo",
+            "out",
+            "--direction",
+            "outgoing",
+            "--remote",
+            "destination.git",
+            "--path",
+            "local-out.git",
+            "--json",
+        ]),
+        true,
+    );
+    json(
+        dir.sup(&[
+            "add",
+            "--repo",
+            "never",
+            "--direction",
+            "outgoing",
+            "--remote",
+            "never-dest.git",
+            "--path",
+            "local-never.git",
+            "--json",
+        ]),
+        true,
+    );
+    dir.git(&["-C", "work", "push", "../local-out.git", "main"]);
+    let db_path = dir.0.join("mirror.db");
+    save_mirror_grant(
+        &db_path,
+        "grant-before-stop",
+        "local-operator",
+        "out",
+        "push_mirror",
+        i64::MAX,
+    );
+    json(
+        dir.sup(&[
+            "sync",
+            "--repo",
+            "out",
+            "--grant-id",
+            "grant-before-stop",
+            "--json",
+        ]),
+        true,
+    );
+
+    // Emergency stop pauses both outgoing mirrors.
+    let stop_out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env("SUP_STORE_PATH", &db_path)
+        .args(["stop", "--reason", "incident", "--json"])
+        .output()
+        .unwrap();
+    assert!(stop_out.status.success());
+
+    // sup mirror resume is refused while global automation is stopped.
+    let resume_while_stopped = json(dir.sup(&["resume", "--repo", "out", "--json"]), false);
+    assert!(
+        resume_while_stopped["error"]
+            .as_str()
+            .unwrap()
+            .contains("automation is stopped")
+    );
+
+    // Resume global automation and issue a new grant (sup stop revoked previous grants).
+    forge_store::SqliteStore::resume_at_path(&db_path, forge_core::action::ActorRole::Human)
+        .unwrap();
+    save_mirror_grant(
+        &db_path,
+        "grant-after-resume",
+        "local-operator",
+        "out",
+        "push_mirror",
+        i64::MAX,
+    );
+
+    // Advance local outgoing mirror and verify sync is still refused while mirror is stopped.
+    dir.git(&[
+        "-C",
+        "work",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "two",
+    ]);
+    let dest_before = human(
+        Command::new("git")
+            .current_dir(&dir.0)
+            .args(["-C", "destination.git", "rev-parse", "refs/heads/main"])
+            .output()
+            .unwrap(),
+        true,
+    );
+    dir.git(&["-C", "work", "push", "../local-out.git", "main"]);
+    let local_head = human(
+        Command::new("git")
+            .current_dir(&dir.0)
+            .args(["-C", "local-out.git", "rev-parse", "refs/heads/main"])
+            .output()
+            .unwrap(),
+        true,
+    );
+    assert_ne!(dest_before, local_head);
+
+    let blocked_sync = json(
+        dir.sup(&[
+            "sync",
+            "--repo",
+            "out",
+            "--grant-id",
+            "grant-after-resume",
+            "--json",
+        ]),
+        false,
+    );
+    let blocked_msg = blocked_sync["error"].as_str().unwrap();
+    assert!(blocked_msg.contains("incident"), "{blocked_msg}");
+    assert!(
+        blocked_msg.contains("sup mirror resume --repo out"),
+        "{blocked_msg}"
+    );
+    let dest_after_blocked = human(
+        Command::new("git")
+            .current_dir(&dir.0)
+            .args(["-C", "destination.git", "rev-parse", "refs/heads/main"])
+            .output()
+            .unwrap(),
+        true,
+    );
+    assert_eq!(dest_before, dest_after_blocked);
+
+    // Stopped incoming mirror is also refused with a redacted stop reason and resume guidance.
+    {
+        let store = forge_store::SqliteStore::open(&db_path).unwrap();
+        store
+            .record_mirror_stop(
+                "in",
+                10,
+                "lost access to https://user:embedded-password@example.invalid/repo.git",
+                None,
+            )
+            .unwrap();
+    }
+    let blocked_in = json(dir.sup(&["sync", "--repo", "in", "--json"]), false);
+    let blocked_in_msg = blocked_in["error"].as_str().unwrap();
+    assert!(!blocked_in_msg.contains("embedded-password"));
+    assert!(
+        blocked_in_msg.contains("sup mirror resume --repo in"),
+        "{blocked_in_msg}"
+    );
+
+    // Resuming a never-synced stopped mirror restores never_synced state.
+    let resumed_never = json(dir.sup(&["resume", "--repo", "never", "--json"]), true);
+    assert_eq!(resumed_never["state"], "never_synced");
+    assert_eq!(resumed_never["reason"], "mirror has never synced");
+
+    // Resuming the previously synced outgoing mirror restores active state and allows sync.
+    let resumed_out_text = human(dir.sup(&["resume", "--repo", "out"]), true);
+    assert!(resumed_out_text.contains("Resumed out"));
+    assert!(resumed_out_text.contains("active"));
+
+    // Resuming an already active mirror fails.
+    let resume_again = json(dir.sup(&["resume", "--repo", "out", "--json"]), false);
+    assert!(
+        resume_again["error"]
+            .as_str()
+            .unwrap()
+            .contains("not stopped")
+    );
+
+    // Outgoing sync succeeds after both sup resume and sup mirror resume.
+    let synced = json(
+        dir.sup(&[
+            "sync",
+            "--repo",
+            "out",
+            "--grant-id",
+            "grant-after-resume",
+            "--json",
+        ]),
+        true,
+    );
+    assert_eq!(synced["updated_refs"], 1);
+    let dest_after_sync = human(
+        Command::new("git")
+            .current_dir(&dir.0)
+            .args(["-C", "destination.git", "rev-parse", "refs/heads/main"])
+            .output()
+            .unwrap(),
+        true,
+    );
+    assert_eq!(dest_after_sync, local_head);
+
+    // Incoming mirror also syncs after explicit resume.
+    let resumed_in = json(dir.sup(&["resume", "--repo", "in", "--json"]), true);
+    assert_eq!(resumed_in["state"], "active");
+    assert_eq!(resumed_in["reason"], Value::Null);
+    json(dir.sup(&["sync", "--repo", "in", "--json"]), true);
+}
