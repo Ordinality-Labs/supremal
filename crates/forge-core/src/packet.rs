@@ -1,5 +1,6 @@
 //! Read-only repair packets for exact revisions.
 
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -256,11 +257,9 @@ pub fn build_packet(input: &PacketInput, max_log_bytes: usize) -> Result<WorkPac
 }
 
 fn exact(value: &str) -> Result<String, PacketError> {
-    let scrubbed = redact_secrets(value);
-    if scrubbed == value {
-        Ok(scrubbed)
-    } else {
-        Err(PacketError::SensitiveReproductionData)
+    match redact_secrets_cow(value) {
+        Cow::Borrowed(_) => Ok(value.into()),
+        Cow::Owned(_) => Err(PacketError::SensitiveReproductionData),
     }
 }
 
@@ -268,7 +267,7 @@ fn exact_list(values: &[String]) -> Result<Vec<String>, PacketError> {
     values.iter().map(|value| exact(value)).collect()
 }
 
-pub use crate::secrets::redact_secrets;
+pub use crate::secrets::{redact_secrets, redact_secrets_cow};
 
 #[cfg(test)]
 mod tests {
@@ -733,5 +732,26 @@ mod tests {
                 "reproduction_command must reject `{secret_line}`"
             );
         }
+    }
+
+    #[test]
+    fn redact_secrets_cow_borrows_clean_strings_without_allocating() {
+        for clean in [
+            "",
+            "context",
+            "src/lib.rs",
+            "fn main() { let count = 42; }",
+            "https://github.com/org/repo.git",
+            "Supremal will not save a token without it.",
+            "aiza is a name",
+            "🦀 ordinary utf8 text ψ",
+        ] {
+            assert!(
+                matches!(redact_secrets_cow(clean), Cow::Borrowed(s) if core::ptr::eq(s, clean)),
+                "expected Cow::Borrowed for `{clean}`"
+            );
+        }
+        let secret = concat!("ghp_", "mockToken0123456789");
+        assert!(matches!(redact_secrets_cow(secret), Cow::Owned(_)));
     }
 }

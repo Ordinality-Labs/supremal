@@ -4,6 +4,7 @@
 //! single rule definitions in this module so prefix lists, AWS key boundary checks, `sk-` API
 //! key checks, and generic PEM private key header matching cannot drift apart.
 
+use alloc::borrow::Cow;
 use alloc::string::String;
 
 /// Static rule identifier for PEM private key headers.
@@ -259,74 +260,307 @@ fn ends_with_ignore_ascii_case(bytes: &[u8], suffix: &[u8]) -> bool {
     bytes.len() >= suffix.len() && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
-/// Redact known secret tokens, credentials, headers, and private key blocks in `input`.
-pub fn redact_secrets(input: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    let orig_bytes = input.as_bytes();
-    let mut out = String::new();
-    let mut copied = 0;
-    for (start, ch) in lower.char_indices() {
-        if start < copied {
-            continue;
-        }
-        let rest = &lower[start..];
-        let orig = &input[start..];
-        let orig_tail = &orig_bytes[start..];
-        let boundary = is_word_boundary_before(orig_bytes, start);
-        let header_boundary = boundary && !lower[..start].ends_with('-');
-        let span = if ch == '-' && rest.starts_with("-----begin ") {
-            pem_end(rest).map(|len| (start, start + len))
-        } else if ch.is_ascii_alphabetic()
-            && !lower[..start].ends_with(|ch: char| {
-                ch.is_ascii_alphanumeric() || matches!(ch, '_' | '+' | '-' | '.')
-            })
-            && let Some((rel_start, rel_end)) = credentialed_url_span(orig)
-        {
-            Some((start + rel_start, start + rel_end))
-        } else if header_boundary
-            && let Some((rel_start, rel_end)) = sensitive_header_span(rest, orig)
-        {
-            Some((start + rel_start, start + rel_end))
-        } else if boundary
-            && let Some((rel_start, rel_end)) = secret_field_span(&lower[..start], rest, orig)
-        {
-            Some((start + rel_start, start + rel_end))
-        } else if boundary && (ch == 'b' || ch == 't') {
-            auth_scheme_end(&lower[..start], rest, input.len()).map(|end| (start, end))
-        } else if boundary && orig.starts_with("eyJ") {
-            jwt_len(orig).map(|len| (start, start + len))
-        } else if boundary && let Some(len) = aws_access_key_len(orig_tail) {
-            Some((start, start + len))
-        } else if PREFIX_RULES
-            .iter()
-            .any(|rule| starts_with_prefix(orig_tail, rule))
-            || (boundary && matches_sk_key(orig_tail))
-        {
-            let len = rest
-                .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
-                .unwrap_or(rest.len());
-            Some((start, start + len))
-        } else {
-            None
-        };
-        if let Some((redact_start, redact_end)) = span {
-            out.push_str(&input[copied..redact_start]);
-            out.push_str("[REDACTED]");
-            copied = redact_end;
-        }
+const HAS_COLON: u8 = 1 << 0;
+const HAS_EQ: u8 = 1 << 1;
+const HAS_AT: u8 = 1 << 2;
+const HAS_DASH: u8 = 1 << 3;
+const HAS_UNDERSCORE: u8 = 1 << 4;
+const HAS_DOT: u8 = 1 << 5;
+const HAS_UPPER_A_OR_G: u8 = 1 << 6;
+const HAS_WS: u8 = 1 << 7;
+
+const BYTE_CLASS: [u8; 256] = {
+    let mut table = [0u8; 256];
+    table[b':' as usize] = HAS_COLON;
+    table[b'=' as usize] = HAS_EQ;
+    table[b'@' as usize] = HAS_AT;
+    table[b'-' as usize] = HAS_DASH;
+    table[b'_' as usize] = HAS_UNDERSCORE;
+    table[b'.' as usize] = HAS_DOT;
+    table[b'A' as usize] = HAS_UPPER_A_OR_G;
+    table[b'G' as usize] = HAS_UPPER_A_OR_G;
+    table[b' ' as usize] = HAS_WS;
+    table[b'\t' as usize] = HAS_WS;
+    table
+};
+
+const RULE_PEM: u16 = 1 << 0;
+const RULE_URL: u16 = 1 << 1;
+const RULE_HEADER: u16 = 1 << 2;
+const RULE_FIELD_NAMED: u16 = 1 << 3;
+const RULE_FIELD_PASSWORD: u16 = 1 << 4;
+const RULE_FIELD_QUERY: u16 = 1 << 5;
+const RULE_AUTH_B: u16 = 1 << 6;
+const RULE_AUTH_T: u16 = 1 << 7;
+const RULE_JWT: u16 = 1 << 8;
+const RULE_AWS: u16 = 1 << 9;
+const RULE_PREFIX_UNDERSCORE: u16 = 1 << 10;
+const RULE_PREFIX_DASH: u16 = 1 << 11;
+const RULE_CASE_SENSITIVE: u16 = 1 << 12;
+
+const fn set_ci(table: &mut [u16; 256], bytes: &[u8], bit: u16) {
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        table[ch as usize] |= bit;
+        table[(ch - 32) as usize] |= bit;
+        i += 1;
     }
-    out.push_str(&input[copied..]);
-    out
 }
 
-fn auth_scheme_end(prefix: &str, rest: &str, input_len: usize) -> Option<usize> {
+const FIRST_BYTE_MASK: [u16; 256] = {
+    let mut table = [0u16; 256];
+
+    // All ASCII letters can start a credentialed URL scheme.
+    let mut b = b'a';
+    while b <= b'z' {
+        table[b as usize] |= RULE_URL;
+        table[(b - 32) as usize] |= RULE_URL;
+        b += 1;
+    }
+
+    // PEM header: "-----begin "
+    table[b'-' as usize] |= RULE_PEM;
+
+    // Sensitive HTTP headers: private-token, x-api-key, x-auth-token, x-access-token, set-cookie, cookie
+    set_ci(&mut table, b"pxsc", RULE_HEADER);
+
+    // Secret named fields with underscore: aws_secret_access_key, refresh_token, client_secret, access_token, id_token
+    set_ci(&mut table, b"arci", RULE_FIELD_NAMED);
+    // Secret named field without underscore: password
+    set_ci(&mut table, b"p", RULE_FIELD_PASSWORD);
+    // Secret query fields: token, sig
+    set_ci(&mut table, b"ts", RULE_FIELD_QUERY);
+
+    // Auth schemes: bearer, basic, token
+    set_ci(&mut table, b"b", RULE_AUTH_B);
+    set_ci(&mut table, b"t", RULE_AUTH_T);
+
+    // JWT / JWE: "eyJ" (case-sensitive)
+    table[b'e' as usize] |= RULE_JWT;
+
+    // AWS access key: "AKIA", "ASIA" (case-sensitive)
+    table[b'A' as usize] |= RULE_AWS;
+
+    // Underscore prefixes: ghp_, gho_, ghs_, ghu_, ghr_, github_pat_, npm_, rk_live_, whsec_
+    set_ci(&mut table, b"gnrw", RULE_PREFIX_UNDERSCORE);
+
+    // Dash prefixes: glpat-, glrt-, gldt-, glimt-, gloas-, glcbt-, glft-, glsoat-, xoxb-..xoxs-, pypi-, sk-
+    set_ci(&mut table, b"gxps", RULE_PREFIX_DASH);
+
+    // Case-sensitive prefixes: GR1348941, AIza
+    table[b'G' as usize] |= RULE_CASE_SENSITIVE;
+    table[b'A' as usize] |= RULE_CASE_SENSITIVE;
+
+    table
+};
+
+#[inline]
+fn starts_with_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    h.len() >= n.len() && h[..n.len()].eq_ignore_ascii_case(n)
+}
+
+#[inline]
+fn strip_prefix_ignore_ascii_case<'a>(haystack: &'a str, needle_lower: &str) -> Option<&'a str> {
+    starts_with_ignore_ascii_case(haystack, needle_lower).then(|| &haystack[needle_lower.len()..])
+}
+
+/// Redact known secret tokens, credentials, headers, and private key blocks in `input`.
+pub fn redact_secrets(input: &str) -> String {
+    redact_secrets_cow(input).into_owned()
+}
+
+/// Redact known secret tokens, credentials, headers, and private key blocks in `input`,
+/// borrowing `input` without allocating when no secret matches.
+pub fn redact_secrets_cow(input: &str) -> Cow<'_, str> {
+    let bytes = input.as_bytes();
+    let mut present = 0u8;
+    for &byte in bytes {
+        present |= BYTE_CLASS[byte as usize];
+    }
+    if present == 0 {
+        return Cow::Borrowed(input);
+    }
+
+    let mut active_rules = 0u16;
+    if (present & (HAS_DASH | HAS_WS)) == (HAS_DASH | HAS_WS) {
+        active_rules |= RULE_PEM;
+    }
+    if (present & (HAS_COLON | HAS_AT)) == (HAS_COLON | HAS_AT) && input.contains("://") {
+        active_rules |= RULE_URL;
+    }
+    if (present & HAS_COLON) != 0 {
+        active_rules |= RULE_HEADER;
+    }
+    if (present & (HAS_EQ | HAS_COLON)) != 0 {
+        active_rules |= RULE_FIELD_PASSWORD;
+        if (present & HAS_UNDERSCORE) != 0 {
+            active_rules |= RULE_FIELD_NAMED;
+        }
+    }
+    if (present & HAS_EQ) != 0 {
+        active_rules |= RULE_FIELD_QUERY;
+    }
+    if (present & HAS_WS) != 0 {
+        active_rules |= RULE_AUTH_B;
+        if (present & HAS_COLON) != 0 {
+            active_rules |= RULE_AUTH_T;
+        }
+    }
+    if (present & HAS_DOT) != 0 {
+        active_rules |= RULE_JWT;
+    }
+    if (present & HAS_UPPER_A_OR_G) != 0 {
+        active_rules |= RULE_AWS | RULE_CASE_SENSITIVE;
+    }
+    if (present & HAS_UNDERSCORE) != 0 {
+        active_rules |= RULE_PREFIX_UNDERSCORE;
+    }
+    if (present & HAS_DASH) != 0 {
+        active_rules |= RULE_PREFIX_DASH;
+    }
+
+    let mut out: Option<String> = None;
+    let mut copied = 0;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let byte = bytes[i];
+        let mask = FIRST_BYTE_MASK[byte as usize] & active_rules;
+        if mask == 0 {
+            i += 1;
+            continue;
+        }
+
+        let span = match_secret_at(input, bytes, i, mask);
+        if let Some((redact_start, redact_end)) = span {
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[copied..redact_start]);
+            buf.push_str("[REDACTED]");
+            copied = redact_end;
+            i = redact_end.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+
+    match out {
+        None => Cow::Borrowed(input),
+        Some(mut buf) => {
+            buf.push_str(&input[copied..]);
+            Cow::Owned(buf)
+        }
+    }
+}
+
+fn match_secret_at(input: &str, bytes: &[u8], start: usize, mask: u16) -> Option<(usize, usize)> {
+    let byte = bytes[start];
+    let orig = &input[start..];
+    let orig_tail = &bytes[start..];
+
+    if (mask & RULE_PEM) != 0
+        && bytes.get(start + 1) == Some(&b'-')
+        && starts_with_ignore_ascii_case(orig, "-----begin ")
+    {
+        return pem_end(orig).map(|len| (start, start + len));
+    }
+
+    if (mask & RULE_URL) != 0
+        && (start == 0
+            || !(bytes[start - 1].is_ascii_alphanumeric()
+                || matches!(bytes[start - 1], b'_' | b'+' | b'-' | b'.')))
+        && let Some((rel_start, rel_end)) = credentialed_url_span(orig)
+    {
+        return Some((start + rel_start, start + rel_end));
+    }
+
+    let boundary = is_word_boundary_before(bytes, start);
+
+    if (mask & RULE_HEADER) != 0
+        && boundary
+        && (start == 0 || bytes[start - 1] != b'-')
+        && let Some((rel_start, rel_end)) = sensitive_header_span(orig)
+    {
+        return Some((start + rel_start, start + rel_end));
+    }
+
+    if (mask & (RULE_FIELD_NAMED | RULE_FIELD_PASSWORD | RULE_FIELD_QUERY)) != 0
+        && boundary
+        && let Some((rel_start, rel_end)) = secret_field_span(&input[..start], orig)
+    {
+        return Some((start + rel_start, start + rel_end));
+    }
+
+    if (mask & (RULE_AUTH_B | RULE_AUTH_T)) != 0 && boundary {
+        let next = bytes.get(start + 1).map(u8::to_ascii_lowercase);
+        if matches!(
+            (byte.to_ascii_lowercase(), next),
+            (b'b', Some(b'e' | b'a')) | (b't', Some(b'o'))
+        ) {
+            return auth_scheme_end(&input[..start], orig, input.len()).map(|end| (start, end));
+        }
+    }
+
+    if (mask & RULE_JWT) != 0 && boundary && orig.starts_with("eyJ") {
+        return jwt_len(orig).map(|len| (start, start + len));
+    }
+
+    if (mask & RULE_AWS) != 0
+        && boundary
+        && matches!(bytes.get(start + 1), Some(b'K' | b'S'))
+        && let Some(len) = aws_access_key_len(orig_tail)
+    {
+        return Some((start, start + len));
+    }
+
+    let lower_b = byte.to_ascii_lowercase();
+    let next_lower = bytes.get(start + 1).map(u8::to_ascii_lowercase);
+    let prefix_candidate = ((mask & RULE_PREFIX_UNDERSCORE) != 0
+        && matches!(
+            (lower_b, next_lower),
+            (b'g', Some(b'h' | b'i'))
+                | (b'n', Some(b'p'))
+                | (b'r', Some(b'k'))
+                | (b'w', Some(b'h'))
+        ))
+        || ((mask & RULE_PREFIX_DASH) != 0
+            && matches!(
+                (lower_b, next_lower),
+                (b'g', Some(b'l')) | (b'x', Some(b'o')) | (b'p', Some(b'y'))
+            ))
+        || ((mask & RULE_CASE_SENSITIVE) != 0
+            && matches!(
+                (byte, bytes.get(start + 1)),
+                (b'G', Some(b'R')) | (b'A', Some(b'I'))
+            ));
+
+    let matched_prefix = (prefix_candidate
+        && PREFIX_RULES
+            .iter()
+            .any(|rule| starts_with_prefix(orig_tail, rule)))
+        || ((mask & RULE_PREFIX_DASH) != 0
+            && boundary
+            && matches!((lower_b, next_lower), (b's', Some(b'k')))
+            && matches_sk_key(orig_tail));
+
+    if matched_prefix {
+        let len = token_tail_len(orig_tail);
+        return Some((start, start + len));
+    }
+
+    None
+}
+
+fn auth_scheme_end(prefix: &str, orig: &str, input_len: usize) -> Option<usize> {
     let schemes: &[&str] = if preceded_by_authorization(prefix) {
         &["bearer", "basic", "token"]
     } else {
         &["bearer", "basic"]
     };
     schemes.iter().find_map(|scheme| {
-        let after_scheme = rest.strip_prefix(scheme)?;
+        let after_scheme = strip_prefix_ignore_ascii_case(orig, scheme)?;
         if !after_scheme.starts_with([' ', '\t']) {
             return None;
         }
@@ -344,9 +578,13 @@ fn preceded_by_authorization(prefix: &str) -> bool {
         return false;
     };
     let header = before_colon.trim_end_matches([' ', '\t']);
-    let Some(before_auth) = header.strip_suffix("authorization") else {
+    let auth = "authorization";
+    if header.len() < auth.len()
+        || !header.as_bytes()[header.len() - auth.len()..].eq_ignore_ascii_case(auth.as_bytes())
+    {
         return false;
-    };
+    }
+    let before_auth = &header[..header.len() - auth.len()];
     !before_auth.ends_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
@@ -383,19 +621,29 @@ fn credentialed_url_span(orig: &str) -> Option<(usize, usize)> {
     Some((authority_start, authority_start + at_pos))
 }
 
-fn sensitive_header_span(rest: &str, orig: &str) -> Option<(usize, usize)> {
-    const HEADERS: &[&str] = &[
-        "private-token",
-        "x-api-key",
-        "x-auth-token",
-        "x-access-token",
-        "set-cookie",
-        "cookie",
-    ];
-    let header_len = HEADERS
-        .iter()
-        .find_map(|header| rest.starts_with(header).then_some(header.len()))?;
-    let after_header = &rest[header_len..];
+fn sensitive_header_span(orig: &str) -> Option<(usize, usize)> {
+    let bytes = orig.as_bytes();
+    let header_len = match (
+        bytes.first()?.to_ascii_lowercase(),
+        bytes.get(1)?.to_ascii_lowercase(),
+    ) {
+        (b'p', b'r') if starts_with_ignore_ascii_case(orig, "private-token") => 13,
+        (b'x', b'-') => {
+            if starts_with_ignore_ascii_case(orig, "x-api-key") {
+                9
+            } else if starts_with_ignore_ascii_case(orig, "x-auth-token") {
+                12
+            } else if starts_with_ignore_ascii_case(orig, "x-access-token") {
+                14
+            } else {
+                return None;
+            }
+        }
+        (b's', b'e') if starts_with_ignore_ascii_case(orig, "set-cookie") => 10,
+        (b'c', b'o') if starts_with_ignore_ascii_case(orig, "cookie") => 6,
+        _ => return None,
+    };
+    let after_header = &orig[header_len..];
     let ws_before_colon = after_header
         .bytes()
         .take_while(|byte| matches!(byte, b' ' | b'\t'))
@@ -418,46 +666,40 @@ fn sensitive_header_span(rest: &str, orig: &str) -> Option<(usize, usize)> {
     Some((val_start, val_start + trimmed.len()))
 }
 
-fn secret_field_span(prefix: &str, rest: &str, orig: &str) -> Option<(usize, usize)> {
-    const NAMED_FIELDS: &[&str] = &[
-        "aws_secret_access_key",
-        "refresh_token",
-        "client_secret",
-        "access_token",
-        "id_token",
-        "password",
-    ];
-    const QUERY_FIELDS: &[&str] = &["token", "sig"];
-
-    let (field_len, require_equals) = if let Some(len) = NAMED_FIELDS
-        .iter()
-        .find_map(|field| rest.starts_with(field).then_some(field.len()))
-    {
-        (len, false)
-    } else {
-        let len = QUERY_FIELDS
-            .iter()
-            .find_map(|field| rest.starts_with(field).then_some(field.len()))?;
-        (len, true)
+fn secret_field_span(prefix: &str, orig: &str) -> Option<(usize, usize)> {
+    let bytes = orig.as_bytes();
+    let (field_len, require_equals) = match (
+        bytes.first()?.to_ascii_lowercase(),
+        bytes.get(1)?.to_ascii_lowercase(),
+    ) {
+        (b'a', b'w') if starts_with_ignore_ascii_case(orig, "aws_secret_access_key") => (21, false),
+        (b'a', b'c') if starts_with_ignore_ascii_case(orig, "access_token") => (12, false),
+        (b'r', b'e') if starts_with_ignore_ascii_case(orig, "refresh_token") => (13, false),
+        (b'c', b'l') if starts_with_ignore_ascii_case(orig, "client_secret") => (13, false),
+        (b'i', b'd') if starts_with_ignore_ascii_case(orig, "id_token") => (8, false),
+        (b'p', b'a') if starts_with_ignore_ascii_case(orig, "password") => (8, false),
+        (b't', b'o') if starts_with_ignore_ascii_case(orig, "token") => (5, true),
+        (b's', b'i') if starts_with_ignore_ascii_case(orig, "sig") => (3, true),
+        _ => return None,
     };
 
     let mut pos = field_len;
     if !require_equals {
-        if prefix.ends_with("\\\"") && rest[pos..].starts_with("\\\"") {
+        if prefix.ends_with("\\\"") && orig[pos..].starts_with("\\\"") {
             pos += 2;
-        } else if (prefix.ends_with('"') && rest[pos..].starts_with('"'))
-            || (prefix.ends_with('\'') && rest[pos..].starts_with('\''))
+        } else if (prefix.ends_with('"') && orig[pos..].starts_with('"'))
+            || (prefix.ends_with('\'') && orig[pos..].starts_with('\''))
         {
             pos += 1;
         }
     }
 
-    pos += rest[pos..]
+    pos += orig[pos..]
         .bytes()
         .take_while(|byte| matches!(byte, b' ' | b'\t'))
         .count();
 
-    let delim = *rest.as_bytes().get(pos)?;
+    let delim = *bytes.get(pos)?;
     if require_equals {
         if delim != b'=' {
             return None;
@@ -467,7 +709,7 @@ fn secret_field_span(prefix: &str, rest: &str, orig: &str) -> Option<(usize, usi
     }
     pos += 1;
 
-    pos += rest[pos..]
+    pos += orig[pos..]
         .bytes()
         .take_while(|byte| matches!(byte, b' ' | b'\t'))
         .count();
@@ -579,9 +821,14 @@ fn jwt_len(input: &str) -> Option<usize> {
     None
 }
 
-fn pem_end(rest: &str) -> Option<usize> {
-    let (marker_start, marker_end) = pem_private_key_header_marker_range(rest.as_bytes())?;
-    let marker = &rest[marker_start..marker_end];
-    let end = alloc::format!("-----end {marker}-----");
-    Some(rest.find(&end).map_or(rest.len(), |pos| pos + end.len()))
+fn pem_end(orig: &str) -> Option<usize> {
+    let (marker_start, marker_end) = pem_private_key_header_marker_range(orig.as_bytes())?;
+    let marker_lower = orig[marker_start..marker_end].to_ascii_lowercase();
+    let end = alloc::format!("-----end {marker_lower}-----");
+    let orig_lower = orig.to_ascii_lowercase();
+    Some(
+        orig_lower
+            .find(&end)
+            .map_or(orig.len(), |pos| pos + end.len()),
+    )
 }

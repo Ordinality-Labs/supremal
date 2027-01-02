@@ -250,9 +250,9 @@ impl Views {
     pub fn to_json(&self) -> Value {
         let mut value = json!({ "landing": self.landing.to_json(), "trunk": self.trunk.to_json() });
         if let Some(diff) = &self.diff {
-            value["diff"] = diff.clone();
+            value["diff"] = redaction::redacted(diff.clone());
         }
-        redaction::redacted(value)
+        value
     }
 }
 

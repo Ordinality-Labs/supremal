@@ -77,8 +77,17 @@ impl SynchronousMode {
 
 /// Exclusive OS file lock held for the lifetime of a writer [`SqliteStore`].
 struct WriterLock {
-    _file: File,
+    file: File,
     _path: PathBuf,
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        // A process spawned by another thread can briefly inherit this open
+        // description before exec closes it. Closing only our handle would
+        // leave that copy holding the exclusive lock after the guard drops.
+        let _ = self.file.unlock();
+    }
 }
 
 impl WriterLock {
@@ -101,7 +110,7 @@ impl WriterLock {
             .open(&lock_path)?;
         match file.try_lock() {
             Ok(()) => Ok(Self {
-                _file: file,
+                file,
                 _path: lock_path,
             }),
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -1119,6 +1128,27 @@ mod tests {
 
         drop(reader);
         drop(writer);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn writer_lock_drop_unlocks_even_with_cloned_handle() {
+        let db = temp_db("lock-drop-cloned");
+        let lock = WriterLock::acquire(&db).unwrap();
+        let inherited = lock.file.try_clone().unwrap();
+
+        let err = match WriterLock::acquire(&db) {
+            Ok(_) => panic!("second lock should fail while first is held"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, StoreError::WriterLocked { .. }));
+
+        drop(lock);
+
+        let reacquired = WriterLock::acquire(&db)
+            .expect("dropping WriterLock should unlock even while a cloned handle stays open");
+        drop(reacquired);
+        drop(inherited);
         cleanup(&db);
     }
 
