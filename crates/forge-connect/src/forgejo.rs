@@ -987,6 +987,10 @@ fn check(v: &Value) -> Option<CheckEntry> {
         conclusion: None,
         started_at: field(v, "created_at"),
         completed_at: None,
+        tested_commit_sha: None,
+        tested_base_sha: None,
+        reporter_project_id: None,
+        reporter_trust: forge_core::ci_evidence::ReporterTrust::Unknown,
     })
 }
 

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use forge_core::account::AccountId;
 use forge_core::action::ActionKind;
+use forge_core::ci_evidence::ReporterTrust;
 use serde_json::Value;
 
 use crate::contract::{
@@ -39,6 +40,8 @@ pub struct GitLabMergeRequest {
 pub struct GitLabPipeline {
     pub raw_provider: Value,
     pub jobs: Vec<Value>,
+    pub project_id: Option<u64>,
+    pub reporter_trust: ReporterTrust,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,6 +239,7 @@ impl<T: GitLabHttpTransport> GitLabConnector<T> {
         rows.into_iter()
             .map(|raw_provider| {
                 let owner = raw_provider["project_id"].as_u64();
+                let reporter_trust = pipeline_reporter_trust(owner, project_id);
                 let jobs = if let Some(id) = raw_provider["id"].as_u64() {
                     let jobs_project = match owner {
                         Some(owner)
@@ -261,9 +265,55 @@ impl<T: GitLabHttpTransport> GitLabConnector<T> {
                     issues.push("pipeline is missing its ID".into());
                     Vec::new()
                 };
-                GitLabPipeline { raw_provider, jobs }
+                GitLabPipeline {
+                    raw_provider,
+                    jobs,
+                    project_id: owner,
+                    reporter_trust,
+                }
             })
             .collect()
+    }
+
+    fn verify_merged_result_commit(
+        &mut self,
+        project: &str,
+        raw_provider: &Value,
+        pipeline_sha: &str,
+        head_oid: &str,
+    ) -> Result<String, String> {
+        if !valid_identifier(pipeline_sha) || matches!(pipeline_sha, "." | "..") {
+            return Err("head_pipeline SHA is invalid".into());
+        }
+        let diff_refs = &raw_provider["diff_refs"];
+        let Some(expected_base) =
+            field(diff_refs, "start_sha").or_else(|| field(diff_refs, "base_sha"))
+        else {
+            return Err(
+                "head_pipeline commit cannot be verified without diff_refs base SHA".into(),
+            );
+        };
+        let commit_path = format!("{project}/repository/commits/{}", segment(pipeline_sha));
+        let commit = self
+            .object(&commit_path)
+            .map_err(|error| format!("head_pipeline commit: {}", error.message()))?;
+        if field(&commit, "id").is_some_and(|id| id != pipeline_sha) {
+            return Err("head_pipeline commit ID does not match pipeline SHA".into());
+        }
+        let Some(parent_values) = commit["parent_ids"].as_array() else {
+            return Err("head_pipeline commit is missing parent_ids".into());
+        };
+        let parents: Vec<&str> = parent_values
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|parent| !parent.is_empty())
+            .collect();
+        if parents.len() < 2 || !parents.contains(&expected_base) || !parents.contains(&head_oid) {
+            return Err(
+                "head_pipeline commit parents do not match merge request base and head".into(),
+            );
+        }
+        Ok(expected_base.to_owned())
     }
 
     pub fn read_merge_request(
@@ -292,8 +342,13 @@ impl<T: GitLabHttpTransport> GitLabConnector<T> {
             }
         };
         let before_checks = issues.len();
-        let head_pipeline = raw_provider.get("head_pipeline");
+        let head_pipeline = raw_provider
+            .get("head_pipeline")
+            .filter(|value| !value.is_null());
         let head_pipeline_id = head_pipeline.and_then(|head| head["id"].as_u64());
+        if head_pipeline.is_some() && head_pipeline_id.is_none() {
+            issues.push("head_pipeline is missing its ID".into());
+        }
         let pipelines = self.pipelines(
             &project,
             data["id"].as_u64(),
@@ -303,13 +358,49 @@ impl<T: GitLabHttpTransport> GitLabConnector<T> {
             &mut issues,
         );
         let latest = latest_pipelines(&pipelines, true, head_pipeline_id, &mut issues);
-        let head_pipeline_sha = head_pipeline_id.and_then(|id| {
-            pipelines
-                .iter()
-                .map(|pipeline| &pipeline.raw_provider)
-                .find(|row| row["id"].as_u64() == Some(id))
-                .and_then(|row| field(row, "sha"))
-        });
+        let head_checks = if let Some(oid) = proposal.head_oid.as_deref() {
+            if let Some(head) = head_pipeline {
+                let head_sha = head_pipeline_id
+                    .and_then(|id| {
+                        pipelines
+                            .iter()
+                            .map(|pipeline| &pipeline.raw_provider)
+                            .find(|row| row["id"].as_u64() == Some(id))
+                            .and_then(|row| field(row, "sha"))
+                    })
+                    .or_else(|| field(head, "sha"))
+                    .map(str::to_owned);
+                match head_sha.as_deref() {
+                    Some(sha) if sha == oid => latest.get(oid).cloned().unwrap_or_default(),
+                    Some(sha) => {
+                        match self.verify_merged_result_commit(&project, &raw_provider, sha, oid) {
+                            Ok(verified_base) => {
+                                let mut checks = latest.get(sha).cloned().unwrap_or_default();
+                                for entry in &mut checks {
+                                    entry.tested_commit_sha = Some(sha.to_owned());
+                                    entry.tested_base_sha = Some(verified_base.clone());
+                                }
+                                checks
+                            }
+                            Err(reason) => {
+                                issues.push(reason);
+                                Vec::new()
+                            }
+                        }
+                    }
+                    None => {
+                        if head_pipeline_id.is_some() && before_checks == issues.len() {
+                            issues.push("head_pipeline is missing its SHA".into());
+                        }
+                        Vec::new()
+                    }
+                }
+            } else {
+                latest.get(oid).cloned().unwrap_or_default()
+            }
+        } else {
+            Vec::new()
+        };
         let checks_complete = before_checks == issues.len();
         let mut ordered_versions: Vec<_> = versions.iter().collect();
         ordered_versions.sort_by_key(|version| version["id"].as_u64());
@@ -333,10 +424,7 @@ impl<T: GitLabHttpTransport> GitLabConnector<T> {
             }
         }
         if let Some(oid) = proposal.head_oid.clone() {
-            proposal.checks = latest
-                .get(head_pipeline_sha.unwrap_or(oid.as_str()))
-                .cloned()
-                .unwrap_or_default();
+            proposal.checks = head_checks;
             proposal.checks_complete = checks_complete;
             merge_revisions(
                 &mut proposal.revisions,
@@ -983,6 +1071,25 @@ fn proposal(raw: &Value) -> Option<ProposalRecord> {
     })
 }
 
+fn pipeline_reporter_trust(
+    pipeline_project_id: Option<u64>,
+    target_project_id: Option<u64>,
+) -> ReporterTrust {
+    match (pipeline_project_id, target_project_id) {
+        (Some(owner), Some(target)) if owner == target => ReporterTrust::Trusted,
+        (Some(_), Some(_)) => ReporterTrust::Untrusted,
+        _ => ReporterTrust::Unknown,
+    }
+}
+
+fn trust_rank(trust: ReporterTrust) -> u8 {
+    match trust {
+        ReporterTrust::Trusted => 2,
+        ReporterTrust::Unknown => 1,
+        ReporterTrust::Untrusted => 0,
+    }
+}
+
 fn latest_pipelines<'a>(
     pipelines: &'a [GitLabPipeline],
     prefer_merge_requests: bool,
@@ -1006,7 +1113,7 @@ fn latest_pipelines<'a>(
         } else {
             0
         };
-        let rank = (priority, id);
+        let rank = (trust_rank(pipeline.reporter_trust), priority, id);
         let best = latest.entry(oid).or_insert((rank, pipeline));
         if rank > best.0 {
             *best = (rank, pipeline);
@@ -1016,13 +1123,19 @@ fn latest_pipelines<'a>(
         .into_iter()
         .map(|(oid, (_, pipeline))| {
             let mut checks = Vec::new();
-            if let Some(check) = check(&pipeline.raw_provider, Some("pipeline")) {
+            if let Some(check) = check(
+                &pipeline.raw_provider,
+                Some("pipeline"),
+                oid,
+                pipeline.project_id,
+                pipeline.reporter_trust,
+            ) {
                 checks.push(check);
             } else {
                 issues.push("pipeline is missing its status".into());
             }
             for job in &pipeline.jobs {
-                match check(job, None) {
+                match check(job, None, oid, pipeline.project_id, pipeline.reporter_trust) {
                     Some(check) => checks.push(check),
                     None => issues.push("job is missing its name or status".into()),
                 }
@@ -1032,7 +1145,13 @@ fn latest_pipelines<'a>(
         .collect()
 }
 
-fn check(raw: &Value, fallback_name: Option<&str>) -> Option<CheckEntry> {
+fn check(
+    raw: &Value,
+    fallback_name: Option<&str>,
+    tested_commit_sha: &str,
+    reporter_project_id: Option<u64>,
+    reporter_trust: ReporterTrust,
+) -> Option<CheckEntry> {
     let name = field(raw, "name").or(fallback_name)?;
     let state = field(raw, "status")?;
     let (status, conclusion) = match state {
@@ -1059,6 +1178,10 @@ fn check(raw: &Value, fallback_name: Option<&str>) -> Option<CheckEntry> {
         conclusion: conclusion.map(str::to_owned),
         started_at: owned_field(raw, "started_at"),
         completed_at: owned_field(raw, "finished_at"),
+        tested_commit_sha: Some(tested_commit_sha.to_owned()),
+        tested_base_sha: None,
+        reporter_project_id,
+        reporter_trust,
     })
 }
 

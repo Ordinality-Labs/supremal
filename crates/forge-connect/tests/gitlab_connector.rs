@@ -5,11 +5,12 @@ use forge_connect::{
     CheckEntry, FetchOutcome, GitLabConnector, GitLabHttpResponse, GitLabHttpTransport,
     ListChangedRequest, RecordRef, TransportError,
 };
+use forge_core::ci_evidence::ReporterTrust;
 use forge_core::incident::{IncidentThresholds, should_close_incident, should_open_incident};
 use forge_core::next_step::{ChangeState, NextStep, decide_next_step};
 use forge_core::trunk::{
-    CheckJudgmentInput, CheckVerdict, HostGateStatus, ObservedConclusion, ObservedRun, TrunkHealth,
-    VerdictDecision, classify_trunk, judge_check,
+    CheckJudgmentInput, CheckVerdict, HostGateStatus, NotEvaluatedReason, ObservedConclusion,
+    ObservedRun, TrunkHealth, VerdictDecision, classify_trunk, judge_check,
 };
 use serde_json::{Value, json};
 
@@ -133,7 +134,7 @@ impl<'a> Script<'a> {
         );
         self.page(
             "/pipelines?sha=main-sha&ref=main",
-            json!([{"id":30,"status":pipeline,"sha":"main-sha"}]),
+            json!([{"id":30,"project_id":42,"status":pipeline,"sha":"main-sha"}]),
         );
         self.page(
             "/pipelines/30/jobs",
@@ -193,7 +194,7 @@ fn verdict(check: &CheckEntry) -> VerdictDecision {
     judge_check(&CheckJudgmentInput {
         observed: Some(ObservedRun {
             conclusion,
-            trusted_reporter: true,
+            trusted_reporter: check.reporter_trust == ReporterTrust::Trusted,
         }),
         evaluated: None,
         previous_verdict: None,
@@ -262,8 +263,27 @@ fn hosted_nested_project_open_to_merged() {
     assert_eq!(decide_next_step(&change_state()).step, NextStep::Wait);
 
     let failed = complete(gitlab.read_merge_request(&scope, 8, NOW));
+    assert_eq!(failed.proposal.checks[1].reporter_project_id, Some(43));
     assert_eq!(
-        verdict(&failed.proposal.checks[1]).verdict,
+        failed.proposal.checks[1].reporter_trust,
+        ReporterTrust::Untrusted
+    );
+    let fork_decision = verdict(&failed.proposal.checks[1]);
+    assert_eq!(fork_decision.verdict, CheckVerdict::NotEvaluated);
+    assert_eq!(
+        fork_decision.reason,
+        Some(NotEvaluatedReason::UntrustedReporter)
+    );
+    assert_eq!(
+        failed.proposal.revisions[0].checks[1].reporter_project_id,
+        Some(42)
+    );
+    assert_eq!(
+        failed.proposal.revisions[0].checks[1].reporter_trust,
+        ReporterTrust::Trusted
+    );
+    assert_eq!(
+        verdict(&failed.proposal.revisions[0].checks[1]).verdict,
         CheckVerdict::Fail
     );
     assert_eq!(failed.approvals.unwrap()["approvals_left"], 1);
@@ -463,15 +483,34 @@ fn partial_jobs_and_unavailable_approvals_keep_successful_reads() {
 #[test]
 fn merge_result_head_pipeline_checks_are_included_even_when_absent_from_the_list() {
     let mut script = Script::new(HOSTED);
-    script.merge_request(
-        json!({"id":21,"project_id":42,"sha":"synthetic-merge","status":"failed"}),
+    script.project(None);
+    script.ok(
+        "/merge_requests/8",
+        json!({
+            "iid":8,"title":"Change","state":"opened","sha":"candidate","target_branch":"main",
+            "diff_refs":{"base_sha":"target-base","start_sha":"target-base","head_sha":"candidate"},
+            "updated_at":"2026-12-30T01:01:00Z","web_url":format!("{HOSTED}/{REPO}/-/merge_requests/8"),
+            "head_pipeline":{"id":21,"project_id":42,"sha":"synthetic-merge","status":"failed"},
+        }),
+    );
+    script.page(
+        "/merge_requests/8/versions",
         json!([{"id":1,"head_commit_sha":"candidate"}]),
-        json!([{"id":22,"sha":"candidate","status":"success","source":"push"}]),
+    );
+    script.page("/merge_requests/8/discussions", json!([]));
+    script.ok("/merge_requests/8/approvals", json!({"approvals_left":0}));
+    script.page(
+        "/merge_requests/8/pipelines",
+        json!([{"id":22,"project_id":42,"sha":"candidate","status":"success","source":"push"}]),
     );
     script.page("/pipelines/22/jobs", json!([]));
     script.page(
         "/pipelines/21/jobs",
         json!([{"id":41,"name":"merge check","status":"failed"}]),
+    );
+    script.ok(
+        "/repository/commits/synthetic-merge",
+        json!({"id":"synthetic-merge","parent_ids":["target-base","candidate"]}),
     );
     let value = complete(
         script
@@ -485,7 +524,272 @@ fn merge_result_head_pipeline_checks_are_included_even_when_absent_from_the_list
         value.proposal.checks[1].conclusion.as_deref(),
         Some("FAILURE")
     );
+    assert_eq!(
+        value.proposal.checks[1].tested_commit_sha.as_deref(),
+        Some("synthetic-merge")
+    );
+    assert_eq!(
+        value.proposal.checks[1].tested_base_sha.as_deref(),
+        Some("target-base")
+    );
+    assert_eq!(value.proposal.checks[1].reporter_project_id, Some(42));
+    assert_eq!(
+        value.proposal.checks[1].reporter_trust,
+        ReporterTrust::Trusted
+    );
     assert_eq!(value.proposal.revisions[0].checks, value.proposal.checks);
+}
+
+#[test]
+fn stale_head_pipeline_is_rejected_and_marks_checks_incomplete() {
+    let mut script = Script::new(HOSTED);
+    script.project(None);
+    script.ok(
+        "/merge_requests/8",
+        json!({
+            "iid":8,"title":"Change","state":"opened","sha":"candidate","target_branch":"main",
+            "diff_refs":{"base_sha":"target-base","start_sha":"target-base","head_sha":"candidate"},
+            "updated_at":"2026-12-30T01:01:00Z","web_url":format!("{HOSTED}/{REPO}/-/merge_requests/8"),
+            "head_pipeline":{"id":21,"project_id":42,"sha":"stale-commit","status":"success"},
+        }),
+    );
+    script.page("/merge_requests/8/versions", json!([]));
+    script.page("/merge_requests/8/discussions", json!([]));
+    script.ok("/merge_requests/8/approvals", json!({"approvals_left":0}));
+    script.page("/merge_requests/8/pipelines", json!([]));
+    script.page(
+        "/pipelines/21/jobs",
+        json!([{"id":41,"name":"test","status":"success"}]),
+    );
+    script.ok(
+        "/repository/commits/stale-commit",
+        json!({"id":"stale-commit","parent_ids":["target-base"]}),
+    );
+    let FetchOutcome::Partial { value, reason, .. } =
+        script
+            .connector()
+            .read_merge_request(&scope(HOSTED), 8, NOW)
+    else {
+        panic!("stale head_pipeline must not produce complete checks");
+    };
+    assert!(reason.contains("parents do not match"));
+    assert!(value.proposal.checks.is_empty());
+    assert!(!value.proposal.checks_complete);
+    assert!(value.proposal.revisions[0].checks.is_empty());
+    assert!(!value.proposal.revisions[0].checks_complete);
+}
+
+#[test]
+fn unverified_merge_result_head_pipeline_is_rejected() {
+    // Case 1: missing diff_refs on MR
+    {
+        let mut script = Script::new(HOSTED);
+        script.merge_request(
+            json!({"id":21,"project_id":42,"sha":"synthetic-merge","status":"success"}),
+            json!([]),
+            json!([]),
+        );
+        script.page(
+            "/pipelines/21/jobs",
+            json!([{"id":41,"name":"merge check","status":"success"}]),
+        );
+        let FetchOutcome::Partial { value, reason, .. } =
+            script
+                .connector()
+                .read_merge_request(&scope(HOSTED), 8, NOW)
+        else {
+            panic!("missing diff_refs must fail closed");
+        };
+        assert!(reason.contains("diff_refs"));
+        assert!(value.proposal.checks.is_empty());
+        assert!(!value.proposal.checks_complete);
+    }
+
+    // Case 2: HTTP error when fetching merge commit
+    {
+        let mut script = Script::new(HOSTED);
+        script.project(None);
+        script.ok(
+            "/merge_requests/8",
+            json!({
+                "iid":8,"title":"Change","state":"opened","sha":"candidate","target_branch":"main",
+                "diff_refs":{"base_sha":"target-base","start_sha":"target-base","head_sha":"candidate"},
+                "updated_at":"2026-12-30T01:01:00Z","web_url":format!("{HOSTED}/{REPO}/-/merge_requests/8"),
+                "head_pipeline":{"id":21,"project_id":42,"sha":"synthetic-merge","status":"success"},
+            }),
+        );
+        script.page("/merge_requests/8/versions", json!([]));
+        script.page("/merge_requests/8/discussions", json!([]));
+        script.ok("/merge_requests/8/approvals", json!({"approvals_left":0}));
+        script.page("/merge_requests/8/pipelines", json!([]));
+        script.page("/pipelines/21/jobs", json!([]));
+        script.response("/repository/commits/synthetic-merge", 404, json!(null));
+        let FetchOutcome::Partial { value, reason, .. } =
+            script
+                .connector()
+                .read_merge_request(&scope(HOSTED), 8, NOW)
+        else {
+            panic!("commit lookup error must fail closed");
+        };
+        assert!(reason.contains("HTTP 404"));
+        assert!(value.proposal.checks.is_empty());
+        assert!(!value.proposal.checks_complete);
+    }
+
+    // Case 3: missing parent_ids or wrong target base parent
+    for commit_body in [
+        json!({"id":"synthetic-merge"}),
+        json!({"id":"synthetic-merge","parent_ids":["wrong-base","candidate"]}),
+    ] {
+        let mut script = Script::new(HOSTED);
+        script.project(None);
+        script.ok(
+            "/merge_requests/8",
+            json!({
+                "iid":8,"title":"Change","state":"opened","sha":"candidate","target_branch":"main",
+                "diff_refs":{"base_sha":"target-base","start_sha":"target-base","head_sha":"candidate"},
+                "updated_at":"2026-12-30T01:01:00Z","web_url":format!("{HOSTED}/{REPO}/-/merge_requests/8"),
+                "head_pipeline":{"id":21,"project_id":42,"sha":"synthetic-merge","status":"success"},
+            }),
+        );
+        script.page("/merge_requests/8/versions", json!([]));
+        script.page("/merge_requests/8/discussions", json!([]));
+        script.ok("/merge_requests/8/approvals", json!({"approvals_left":0}));
+        script.page("/merge_requests/8/pipelines", json!([]));
+        script.page("/pipelines/21/jobs", json!([]));
+        script.ok("/repository/commits/synthetic-merge", commit_body);
+        let FetchOutcome::Partial { value, .. } =
+            script
+                .connector()
+                .read_merge_request(&scope(HOSTED), 8, NOW)
+        else {
+            panic!("unverified merge commit must fail closed");
+        };
+        assert!(value.proposal.checks.is_empty());
+        assert!(!value.proposal.checks_complete);
+    }
+}
+
+#[test]
+fn fork_and_unknown_project_pipelines_record_untrusted_and_unknown_reporter_trust() {
+    // Fork pipeline (project_id 43 != target 42) -> Untrusted
+    {
+        let mut script = Script::new(HOSTED);
+        script.project(None);
+        script.ok(
+            "/merge_requests/8",
+            json!({
+                "iid":8,"target_project_id":42,"source_project_id":43,"title":"Change","state":"opened",
+                "sha":"candidate","target_branch":"main","updated_at":"2026-12-30T01:01:00Z",
+                "web_url":format!("{HOSTED}/{REPO}/-/merge_requests/8"),
+            }),
+        );
+        script.page("/merge_requests/8/versions", json!([]));
+        script.page("/merge_requests/8/discussions", json!([]));
+        script.ok("/merge_requests/8/approvals", json!({"approvals_left":0}));
+        script.page(
+            "/merge_requests/8/pipelines",
+            json!([{"id":31,"project_id":43,"sha":"candidate","status":"success"}]),
+        );
+        script.page(
+            "/projects/43/pipelines/31/jobs",
+            json!([{"id":411,"name":"test","status":"success"}]),
+        );
+        let value = complete(
+            script
+                .connector()
+                .read_merge_request(&scope(HOSTED), 8, NOW),
+        );
+        assert_eq!(value.proposal.checks.len(), 2);
+        for check in &value.proposal.checks {
+            assert_eq!(check.tested_commit_sha.as_deref(), Some("candidate"));
+            assert_eq!(check.tested_base_sha, None);
+            assert_eq!(check.reporter_project_id, Some(43));
+            assert_eq!(check.reporter_trust, ReporterTrust::Untrusted);
+            let decision = verdict(check);
+            assert_eq!(decision.verdict, CheckVerdict::NotEvaluated);
+            assert_eq!(decision.reason, Some(NotEvaluatedReason::UntrustedReporter));
+        }
+    }
+
+    // Pipeline without project_id -> Unknown
+    {
+        let mut script = Script::new(HOSTED);
+        script.merge_request(
+            Value::Null,
+            json!([]),
+            json!([{"id":32,"sha":"candidate","status":"success"}]),
+        );
+        script.page(
+            "/pipelines/32/jobs",
+            json!([{"id":412,"name":"test","status":"success"}]),
+        );
+        let value = complete(
+            script
+                .connector()
+                .read_merge_request(&scope(HOSTED), 8, NOW),
+        );
+        assert_eq!(value.proposal.checks.len(), 2);
+        for check in &value.proposal.checks {
+            assert_eq!(check.reporter_project_id, None);
+            assert_eq!(check.reporter_trust, ReporterTrust::Unknown);
+            assert_eq!(verdict(check).verdict, CheckVerdict::NotEvaluated);
+        }
+    }
+}
+
+#[test]
+fn target_project_pipeline_outranks_newer_fork_pipeline_for_same_sha() {
+    let mut script = Script::new(HOSTED);
+    script.project(None);
+    script.ok(
+        "/merge_requests/8",
+        json!({
+            "iid":8,"target_project_id":42,"source_project_id":43,"title":"Change","state":"opened",
+            "sha":"candidate","target_branch":"main","updated_at":"2026-12-30T01:01:00Z",
+            "web_url":format!("{HOSTED}/{REPO}/-/merge_requests/8"),
+            "head_pipeline":{"id":99,"project_id":43,"sha":"candidate","status":"success"},
+        }),
+    );
+    script.page("/merge_requests/8/versions", json!([]));
+    script.page("/merge_requests/8/discussions", json!([]));
+    script.ok("/merge_requests/8/approvals", json!({"approvals_left":0}));
+    script.page(
+        "/merge_requests/8/pipelines",
+        json!([
+            {"id":20,"project_id":42,"sha":"candidate","status":"failed","source":"push"},
+            {"id":99,"project_id":43,"sha":"candidate","status":"success","source":"merge_request_event"}
+        ]),
+    );
+    script.page(
+        "/pipelines/20/jobs",
+        json!([{"id":500,"name":"target-test","status":"failed"}]),
+    );
+    script.page(
+        "/projects/43/pipelines/99/jobs",
+        json!([{"id":501,"name":"fork-test","status":"success"}]),
+    );
+    let value = complete(
+        script
+            .connector()
+            .read_merge_request(&scope(HOSTED), 8, NOW),
+    );
+    assert!(value.proposal.checks_complete);
+    assert_eq!(value.proposal.checks.len(), 2);
+    assert_eq!(
+        value.proposal.checks[0].conclusion.as_deref(),
+        Some("FAILURE")
+    );
+    assert_eq!(value.proposal.checks[1].name, "target-test");
+    assert_eq!(value.proposal.checks[1].reporter_project_id, Some(42));
+    assert_eq!(
+        value.proposal.checks[1].reporter_trust,
+        ReporterTrust::Trusted
+    );
+    assert_eq!(
+        verdict(&value.proposal.checks[1]).verdict,
+        CheckVerdict::Fail
+    );
 }
 
 #[test]

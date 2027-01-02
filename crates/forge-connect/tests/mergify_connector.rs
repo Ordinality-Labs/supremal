@@ -147,6 +147,10 @@ fn breaking_batches_show_linux_static_and_automation_skipped() {
                 conclusion: c["conclusion"].as_str().map(ToOwned::to_owned),
                 started_at: None,
                 completed_at: None,
+                tested_commit_sha: None,
+                tested_base_sha: None,
+                reporter_project_id: None,
+                reporter_trust: forge_core::ci_evidence::ReporterTrust::Unknown,
             })
             .collect();
         let (_ran, failed, skipped, outcome) = classify_batch_jobs(&checks);
@@ -166,6 +170,10 @@ fn cancelled_jobs_count_as_run_but_not_as_batch_failures() {
         conclusion: Some(conclusion.to_owned()),
         started_at: None,
         completed_at: None,
+        tested_commit_sha: None,
+        tested_base_sha: None,
+        reporter_project_id: None,
+        reporter_trust: forge_core::ci_evidence::ReporterTrust::Unknown,
     };
     let cancelled = check("cancelled", "CANCELLED");
     let (ran, failed, _, outcome) =
@@ -196,6 +204,10 @@ fn parses_batch_members_and_stack_and_preserves_unknown_dequeue_reasons() {
             conclusion: Some("NEUTRAL".to_owned()),
             started_at: Some("2026-12-30T01:00:00Z".to_owned()),
             completed_at: Some("2026-12-30T01:10:00Z".to_owned()),
+            tested_commit_sha: None,
+            tested_base_sha: None,
+            reporter_project_id: None,
+            reporter_trust: forge_core::ci_evidence::ReporterTrust::Unknown,
         },
         Some(4631),
     )

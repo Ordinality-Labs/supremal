@@ -2312,6 +2312,10 @@ fn extend_checks(contexts: &Value, out: &mut Vec<CheckEntry>) -> Option<&'static
                 .get("completedAt")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
+            tested_commit_sha: None,
+            tested_base_sha: None,
+            reporter_project_id: None,
+            reporter_trust: forge_core::ci_evidence::ReporterTrust::Unknown,
         });
     }
     dropped.then_some("dropped malformed check node")

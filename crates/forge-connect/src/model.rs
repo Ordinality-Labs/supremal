@@ -3,6 +3,7 @@
 use std::fmt;
 
 use forge_core::account::AccountId;
+use forge_core::ci_evidence::ReporterTrust;
 
 /// Default hourly GraphQL point budget (20% of GitHub's 5,000 pts/hr).
 pub const DEFAULT_HOURLY_BUDGET: u32 = 1_000;
@@ -629,6 +630,10 @@ pub struct CheckEntry {
     pub conclusion: Option<String>,
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
+    pub tested_commit_sha: Option<String>,
+    pub tested_base_sha: Option<String>,
+    pub reporter_project_id: Option<u64>,
+    pub reporter_trust: ReporterTrust,
 }
 
 /// A single revision (commit) of a proposal. Replaced revisions are kept with

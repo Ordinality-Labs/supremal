@@ -436,6 +436,10 @@ fn revisions_keep_force_pushed_heads_and_distinguish_ancestors() {
             conclusion: None,
             started_at: None,
             completed_at: None,
+            tested_commit_sha: None,
+            tested_base_sha: None,
+            reporter_project_id: None,
+            reporter_trust: forge_core::ci_evidence::ReporterTrust::Unknown,
         }],
         checks_complete: true,
     };
