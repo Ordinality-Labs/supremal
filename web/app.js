@@ -616,6 +616,17 @@ function windowRows(parent, rows, mode) {
 }
 
 const REPO_STATES = { active: "repoStateActive", archived: "repoStateArchived", deleted: "repoStateDeleted" };
+const AUDIT_OUTCOMES = new Map([
+  ["allowed", ["policyAuditAllowed", "✓", "positive"]],
+  ["overridden", ["policyAuditOverridden", "!", "caution"]],
+  ["refused", ["policyAuditRefused", "×", "negative"]],
+]);
+const AUDIT_WRITE_PATHS = new Map([
+  ["git_push", "policyAuditGitPush"],
+  ["api", "policyAuditApi"],
+  ["web", "policyAuditWeb"],
+  ["landing_queue", "policyAuditLandingQueue"],
+]);
 
 function repoSettings(repo) {
   return {
@@ -627,7 +638,146 @@ function repoSettings(repo) {
   };
 }
 
-function renderRepositories(data) {
+function renderPolicySection(repo, own, state, now = Date.now(), options) {
+  const id = escapeHtml(repo.id);
+  const address = `data-owner="${escapeHtml(repo.owner)}" data-name="${escapeHtml(repo.name)}" data-id="${id}"`;
+  const isOpen = Boolean(state?.open);
+  if (!state || (!state.policy && !state.audit)) {
+    return `<details class="repo-policy" data-policy-repo="${id}" ${address}${isOpen ? " open" : ""}>
+      <summary>${t("policySection")}</summary>
+      <div class="repo-policy-body"><p class="muted">${t("policyLoading")}</p></div>
+    </details>`;
+  }
+  const policy = state.policy ?? {
+    default_max_push_bytes: null, default_max_blob_bytes: null,
+    scan_secrets_globally: true, allow_owner_override: false, rules: [],
+  };
+  const maxPushVal = policy.default_max_push_bytes ?? "";
+  const maxBlobVal = policy.default_max_blob_bytes ?? "";
+  const defaultsMarkup = own
+    ? `<form data-repo-action="policy-set" ${address}>
+        <div class="policy-field"><label for="policy-max-push-${id}">${t("policyMaxPushBytes")}</label>
+          <input id="policy-max-push-${id}" name="default_max_push_bytes" type="number" min="0" value="${escapeHtml(maxPushVal)}"></div>
+        <div class="policy-field"><label for="policy-max-blob-${id}">${t("policyMaxBlobBytes")}</label>
+          <input id="policy-max-blob-${id}" name="default_max_blob_bytes" type="number" min="0" value="${escapeHtml(maxBlobVal)}"></div>
+        <label class="policy-checkbox" for="policy-scan-${id}"><input id="policy-scan-${id}" type="checkbox" name="scan_secrets_globally"${policy.scan_secrets_globally ? " checked" : ""}> ${t("policyScanSecrets")}</label>
+        <label class="policy-checkbox" for="policy-override-${id}"><input id="policy-override-${id}" type="checkbox" name="allow_owner_override"${policy.allow_owner_override ? " checked" : ""}> ${t("policyAllowOverride")}</label>
+        <button type="submit">${t("policySaveDefaults")}</button>
+      </form>`
+    : `<p class="meta">${t("policyReadOnly")}</p><p>${escapeHtml(t("policySummaryDefaults", {
+        maxPush: policy.default_max_push_bytes ?? t("policyUnlimited"),
+        maxBlob: policy.default_max_blob_bytes ?? t("policyUnlimited"),
+        scanSecrets: t(policy.scan_secrets_globally ? "yes" : "no"),
+        allowOverride: t(policy.allow_owner_override ? "yes" : "no"),
+      }))}</p>`;
+
+  const rules = list(policy.rules);
+  const rulesList = rules.length
+    ? `<ul class="policy-rule-list" role="list">${rules.map((rule, idx) => {
+        const rid = `${id}-${idx}`;
+        const ruleNameAttr = escapeHtml(rule.name);
+        if (!own) {
+          return `<li class="policy-rule-item"><strong>${safeText(rule.name)}</strong> <code>${safeText(rule.pattern)}</code></li>`;
+        }
+        return `<li class="policy-rule-item">
+          <form data-repo-action="policy-rule-update" ${address} data-rule-name="${ruleNameAttr}">
+            <strong>${safeText(rule.name)}</strong>
+            <div class="policy-field"><label for="rule-pattern-${rid}">${t("policyRulePattern")}</label>
+              <input id="rule-pattern-${rid}" name="pattern" required maxlength="256" value="${escapeHtml(rule.pattern)}"></div>
+            <div class="policy-field"><label for="rule-priority-${rid}">${t("policyRulePriority")}</label>
+              <input id="rule-priority-${rid}" name="priority" type="number" value="${escapeHtml(rule.priority ?? 0)}"></div>
+            <div class="policy-field"><label for="rule-max-push-${rid}">${t("policyRuleMaxPush")}</label>
+              <input id="rule-max-push-${rid}" name="max_push_bytes" type="number" min="0" value="${escapeHtml(rule.max_push_bytes ?? "")}"></div>
+            <div class="policy-field"><label for="rule-max-blob-${rid}">${t("policyRuleMaxBlob")}</label>
+              <input id="rule-max-blob-${rid}" name="max_blob_bytes" type="number" min="0" value="${escapeHtml(rule.max_blob_bytes ?? "")}"></div>
+            <label class="policy-checkbox" for="rule-direct-${rid}"><input id="rule-direct-${rid}" type="checkbox" name="allow_direct_push"${rule.allow_direct_push ? " checked" : ""}> ${t("policyRuleDirectPush")}</label>
+            <label class="policy-checkbox" for="rule-force-${rid}"><input id="rule-force-${rid}" type="checkbox" name="allow_force_push"${rule.allow_force_push ? " checked" : ""}> ${t("policyRuleForcePush")}</label>
+            <label class="policy-checkbox" for="rule-delete-${rid}"><input id="rule-delete-${rid}" type="checkbox" name="allow_delete"${rule.allow_delete ? " checked" : ""}> ${t("policyRuleDelete")}</label>
+            <label class="policy-checkbox" for="rule-sig-${rid}"><input id="rule-sig-${rid}" type="checkbox" name="require_signature"${rule.require_signature ? " checked" : ""}> ${t("policyRuleSignature")}</label>
+            <label class="policy-checkbox" for="rule-scan-${rid}"><input id="rule-scan-${rid}" type="checkbox" name="scan_secrets"${rule.scan_secrets ? " checked" : ""}> ${t("policyRuleScanSecrets")}</label>
+            <button type="submit">${t("policyRuleUpdate")}</button>
+          </form>
+          <form data-repo-action="policy-rule-remove" ${address} data-rule-name="${ruleNameAttr}">
+            <button type="submit" aria-label="${escapeHtml(`${t("policyRuleRemove")} ${plainText(rule.name)}`)}">${t("policyRuleRemove")}</button>
+          </form>
+        </li>`;
+      }).join("")}</ul>`
+    : `<p class="muted">${t("policyNoRules")}</p>`;
+
+  const addRuleMarkup = !own ? "" : `<div class="repo-policy-section">
+    <h3>${t("policyAddRuleHeading")}</h3>
+    <form data-repo-action="policy-rule-add" ${address}>
+      <div class="policy-field"><label for="add-rule-name-${id}">${t("policyRuleName")}</label>
+        <input id="add-rule-name-${id}" name="name" required maxlength="128"></div>
+      <div class="policy-field"><label for="add-rule-pattern-${id}">${t("policyRulePattern")}</label>
+        <input id="add-rule-pattern-${id}" name="pattern" required maxlength="256" placeholder="refs/heads/main"></div>
+      <div class="policy-field"><label for="add-rule-priority-${id}">${t("policyRulePriority")}</label>
+        <input id="add-rule-priority-${id}" name="priority" type="number" value="0"></div>
+      <div class="policy-field"><label for="add-rule-max-push-${id}">${t("policyRuleMaxPush")}</label>
+        <input id="add-rule-max-push-${id}" name="max_push_bytes" type="number" min="0"></div>
+      <div class="policy-field"><label for="add-rule-max-blob-${id}">${t("policyRuleMaxBlob")}</label>
+        <input id="add-rule-max-blob-${id}" name="max_blob_bytes" type="number" min="0"></div>
+      <label class="policy-checkbox" for="add-rule-direct-${id}"><input id="add-rule-direct-${id}" type="checkbox" name="allow_direct_push"> ${t("policyRuleDirectPush")}</label>
+      <label class="policy-checkbox" for="add-rule-force-${id}"><input id="add-rule-force-${id}" type="checkbox" name="allow_force_push"> ${t("policyRuleForcePush")}</label>
+      <label class="policy-checkbox" for="add-rule-delete-${id}"><input id="add-rule-delete-${id}" type="checkbox" name="allow_delete"> ${t("policyRuleDelete")}</label>
+      <label class="policy-checkbox" for="add-rule-sig-${id}"><input id="add-rule-sig-${id}" type="checkbox" name="require_signature"> ${t("policyRuleSignature")}</label>
+      <label class="policy-checkbox" for="add-rule-scan-${id}"><input id="add-rule-scan-${id}" type="checkbox" name="scan_secrets" checked> ${t("policyRuleScanSecrets")}</label>
+      <button type="submit">${t("policyRuleAdd")}</button>
+    </form>
+  </div>`;
+
+  const filters = state.filters ?? {};
+  const auditItems = list(state.audit?.items);
+  const auditList = auditItems.length
+    ? `<ul class="policy-audit-list" role="list">${auditItems.map(event => {
+        const badge = AUDIT_OUTCOMES.get(event.outcome) ?? ["unknown", "?", "neutral"];
+        const pathLabel = t(AUDIT_WRITE_PATHS.get(event.write_path) ?? "unknown");
+        return `<li class="policy-audit-item">
+          <div>${label(badge)} <strong>${safeText(event.actor)}</strong> · <code>${safeText(event.ref_name)}</code> · <span class="meta">${escapeHtml(pathLabel)} · ${safeText(event.rule)}</span></div>
+          <div>${safeText(event.detail)}</div>
+          <div class="meta">${formatAge(event.created_at_ms, now, options)}</div>
+        </li>`;
+      }).join("")}</ul>${state.audit?.has_more ? `<p class="meta">${t("policyAuditMore")}</p>` : ""}`
+    : `<p class="muted">${t("policyAuditEmpty")}</p>`;
+
+  const selectOption = (value, labelKey, current) =>
+    `<option value="${value}"${current === value ? " selected" : ""}>${t(labelKey)}</option>`;
+
+  return `<details class="repo-policy" data-policy-repo="${id}" ${address}${isOpen ? " open" : ""}>
+    <summary>${t("policySection")}</summary>
+    <div class="repo-policy-body">
+      <div class="repo-policy-section"><h3>${t("policyDefaultsHeading")}</h3>${defaultsMarkup}</div>
+      <div class="repo-policy-section"><h3>${t("policyRulesHeading")}</h3>${rulesList}</div>
+      ${addRuleMarkup}
+      <div class="repo-policy-section">
+        <h3>${t("policyAuditHeading")}</h3>
+        <form data-audit-filter="true" ${address}>
+          <div class="policy-field"><label for="audit-outcome-${id}">${t("policyAuditOutcome")}</label>
+            <select id="audit-outcome-${id}" name="outcome">
+              ${selectOption("", "policyAuditAny", filters.outcome ?? "")}
+              ${selectOption("allowed", "policyAuditAllowed", filters.outcome ?? "")}
+              ${selectOption("overridden", "policyAuditOverridden", filters.outcome ?? "")}
+              ${selectOption("refused", "policyAuditRefused", filters.outcome ?? "")}
+            </select></div>
+          <div class="policy-field"><label for="audit-path-${id}">${t("policyAuditWritePath")}</label>
+            <select id="audit-path-${id}" name="write_path">
+              ${selectOption("", "policyAuditAny", filters.write_path ?? "")}
+              ${selectOption("git_push", "policyAuditGitPush", filters.write_path ?? "")}
+              ${selectOption("api", "policyAuditApi", filters.write_path ?? "")}
+              ${selectOption("web", "policyAuditWeb", filters.write_path ?? "")}
+              ${selectOption("landing_queue", "policyAuditLandingQueue", filters.write_path ?? "")}
+            </select></div>
+          <div class="policy-field"><label for="audit-ref-${id}">${t("policyAuditRef")}</label>
+            <input id="audit-ref-${id}" name="ref_name" maxlength="256" value="${escapeHtml(filters.ref_name ?? "")}" placeholder="refs/heads/main"></div>
+          <button type="submit">${t("policyAuditFilter")}</button>
+        </form>
+        ${auditList}
+      </div>
+    </div>
+  </details>`;
+}
+
+function renderRepositories(data, policyState = new Map(), now = Date.now(), options) {
   if (!data) return "";
   if (!data.items.length) return `<p>${t("repoEmpty")}</p>`;
   return `<ul class="repo-list">${data.items.map(repo => {
@@ -648,9 +798,18 @@ function renderRepositories(data) {
       : form("rename", "repoRename", field("rename-name", "repoNewName", true)) +
         (repo.state === "archived" ? form("unarchive", "repoUnarchive") : form("archive", "repoArchive")) +
         form("delete", "repoDelete");
+    const policyPanel = deleted ? "" : renderPolicySection(repo, own, policyState.get(repo.id), now, options);
     return `<li><h2>${name}</h2><p>${escapeHtml(t("repoSettings", settings))}</p>
-      ${repo.description ? `<p>${safeText(repo.description)}</p>` : ""}${deadline}${actions}</li>`;
+      ${repo.description ? `<p>${safeText(repo.description)}</p>` : ""}${deadline}${actions}${policyPanel}</li>`;
   }).join("")}</ul>`;
+}
+
+function parseOptionalByteLimit(raw) {
+  if (raw == null) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  return Number(trimmed);
 }
 
 function repositoryRequest(action, fields, repo) {
@@ -664,6 +823,73 @@ function repositoryRequest(action, fields, repo) {
   }
   const target = path(repo.owner, repo.name);
   const expected = `?expected_id=${encodeURIComponent(repo.id)}`;
+  if (action === "policy-show") return [`${target}/write-policy`, "GET"];
+  if (action === "policy-set") {
+    const maxPush = parseOptionalByteLimit(fields.get("default_max_push_bytes"));
+    const maxBlob = parseOptionalByteLimit(fields.get("default_max_blob_bytes"));
+    if (maxPush === undefined || maxBlob === undefined) return null;
+    return [`${target}/write-policy${expected}`, "PUT", {
+      default_max_push_bytes: maxPush,
+      default_max_blob_bytes: maxBlob,
+      scan_secrets_globally: fields.has("scan_secrets_globally"),
+      allow_owner_override: fields.has("allow_owner_override"),
+    }];
+  }
+  if (action === "policy-rule-add") {
+    const maxPush = parseOptionalByteLimit(fields.get("max_push_bytes"));
+    const maxBlob = parseOptionalByteLimit(fields.get("max_blob_bytes"));
+    if (maxPush === undefined || maxBlob === undefined) return null;
+    const priorityRaw = String(fields.get("priority") ?? "0").trim();
+    const priority = priorityRaw === "" ? 0 : Number(priorityRaw);
+    if (!Number.isInteger(priority)) return null;
+    return [`${target}/write-policy/rules${expected}`, "POST", {
+      name: String(fields.get("name") ?? "").trim(),
+      pattern: String(fields.get("pattern") ?? "").trim(),
+      allow_direct_push: fields.has("allow_direct_push"),
+      allow_force_push: fields.has("allow_force_push"),
+      allow_delete: fields.has("allow_delete"),
+      require_signature: fields.has("require_signature"),
+      max_push_bytes: maxPush,
+      max_blob_bytes: maxBlob,
+      scan_secrets: fields.has("scan_secrets"),
+      priority,
+    }];
+  }
+  if (action === "policy-rule-update") {
+    const ruleName = repo.ruleName ?? fields.get("name");
+    if (!ruleName) return null;
+    const maxPush = parseOptionalByteLimit(fields.get("max_push_bytes"));
+    const maxBlob = parseOptionalByteLimit(fields.get("max_blob_bytes"));
+    if (maxPush === undefined || maxBlob === undefined) return null;
+    const priorityRaw = String(fields.get("priority") ?? "0").trim();
+    const priority = priorityRaw === "" ? 0 : Number(priorityRaw);
+    if (!Number.isInteger(priority)) return null;
+    return [`${target}/write-policy/rules/${encodeURIComponent(ruleName)}${expected}`, "PUT", {
+      pattern: String(fields.get("pattern") ?? "").trim(),
+      allow_direct_push: fields.has("allow_direct_push"),
+      allow_force_push: fields.has("allow_force_push"),
+      allow_delete: fields.has("allow_delete"),
+      require_signature: fields.has("require_signature"),
+      max_push_bytes: maxPush,
+      max_blob_bytes: maxBlob,
+      scan_secrets: fields.has("scan_secrets"),
+      priority,
+    }];
+  }
+  if (action === "policy-rule-remove") {
+    const ruleName = repo.ruleName ?? fields.get("name");
+    if (!ruleName) return null;
+    return [`${target}/write-policy/rules/${encodeURIComponent(ruleName)}${expected}`, "DELETE"];
+  }
+  if (action === "policy-audit") {
+    const params = new URLSearchParams();
+    for (const key of ["outcome", "write_path", "ref_name", "limit", "cursor"]) {
+      const value = fields.get(key);
+      if (value != null && String(value).trim() !== "") params.set(key, String(value).trim());
+    }
+    const qs = params.toString();
+    return [`${target}/policy-audit${qs ? `?${qs}` : ""}`, "GET"];
+  }
   if (action === "delete") return [target + expected, "DELETE"];
   const name = fields.get("new_name");
   if (action === "restore") return [`${base}/id/${encodeURIComponent(repo.id)}/restore`, "POST", name ? { new_name: name } : {}];
@@ -689,6 +915,7 @@ function start() {
   const cache = new Map();
   const pending = new Map();
   const failures = new Set();
+  const policyState = new Map();
   const renderers = [renderLanding, renderTrunk];
   const repoIndex = tabs.findIndex(tab => tab.dataset.view === "repositories");
   let repositoryRequestPending = false;
@@ -736,7 +963,7 @@ function start() {
         if (focused) (document.getElementById(focused.id) ?? panel).focus();
       }
     } else {
-      const markupView = repositories ? renderRepositories(data) : renderers[active](data, Date.now(), { showUtc });
+      const markupView = repositories ? renderRepositories(data, policyState, Date.now(), { showUtc }) : renderers[active](data, Date.now(), { showUtc });
       if (content.innerHTML !== markupView) {
         const focused = content.contains(document.activeElement) ? document.activeElement : null;
         content.innerHTML = markupView;
@@ -793,13 +1020,83 @@ function start() {
 
   if (repoIndex >= 0) {
     const panel = panels[repoIndex];
+    async function loadRepoPolicy(repo, filters = {}) {
+      const [policyUrl] = repositoryRequest("policy-show", new Map(), repo);
+      const filterMap = new Map(Object.entries(filters).filter(([, v]) => v));
+      const [auditUrl] = repositoryRequest("policy-audit", filterMap, repo);
+      const [policyRes, auditRes] = await Promise.all([
+        fetch(policyUrl, { cache: "no-store" }),
+        fetch(auditUrl, { cache: "no-store" }),
+      ]);
+      const entry = policyState.get(repo.id) ?? { open: true, filters };
+      if (policyRes.ok) entry.policy = (await policyRes.json()).data;
+      if (auditRes.ok) entry.audit = (await auditRes.json()).data;
+      entry.filters = filters;
+      policyState.set(repo.id, entry);
+      paint();
+      return entry;
+    }
+
+    panel.addEventListener("toggle", async event => {
+      const details = event.target;
+      if (!details?.dataset?.policyRepo) return;
+      const repoId = details.dataset.policyRepo;
+      const entry = policyState.get(repoId) ?? { open: false, filters: {} };
+      entry.open = Boolean(details.open);
+      policyState.set(repoId, entry);
+      if (details.open && !entry.policy) {
+        try {
+          await loadRepoPolicy(details.dataset, entry.filters ?? {});
+        } catch {
+          const result = panel.querySelector(".repo-result");
+          if (result) result.textContent = t("repoError");
+        }
+      }
+    }, true);
+
     panel.addEventListener("submit", async event => {
       const form = event.target;
+      const result = panel.querySelector(".repo-result");
+      if (form.dataset.auditFilter === "true") {
+        event.preventDefault();
+        if (repositoryRequestPending) return;
+        const fields = new FormData(form);
+        const filters = {
+          outcome: String(fields.get("outcome") ?? "").trim(),
+          write_path: String(fields.get("write_path") ?? "").trim(),
+          ref_name: String(fields.get("ref_name") ?? "").trim(),
+        };
+        const request = repositoryRequest("policy-audit", fields, form.dataset);
+        if (!request) return;
+        repositoryRequestPending = true;
+        try {
+          const response = await fetch(request[0], { cache: "no-store" });
+          const value = await response.json();
+          if (!response.ok) {
+            result.textContent = value.error?.message ?? t("repoError");
+            return;
+          }
+          const entry = policyState.get(form.dataset.id) ?? { open: true };
+          entry.open = true;
+          entry.audit = value.data;
+          entry.filters = filters;
+          policyState.set(form.dataset.id, entry);
+          paint();
+          result.textContent = t("policyAuditLoaded", {
+            count: list(value.data?.items).length,
+            repo: `${form.dataset.owner}/${form.dataset.name}`,
+          });
+        } catch {
+          result.textContent = t("repoError");
+        } finally {
+          repositoryRequestPending = false;
+        }
+        return;
+      }
       const action = form.dataset.repoAction;
       if (!action) return;
       event.preventDefault();
       if (repositoryRequestPending) return;
-      const result = panel.querySelector(".repo-result");
       const request = repositoryRequest(action, new FormData(form), form.dataset);
       if (!request) { result.textContent = t("repoInvalidAddress"); return; }
       const [url, method, payload] = request;
@@ -817,10 +1114,25 @@ function start() {
           result.textContent = value.error?.message ?? t("repoError");
           return;
         }
+        const repoLabel = `${form.dataset.owner}/${form.dataset.name}`;
         if (action === "show") {
           const found = t("repoFound", repoSettings(value.data.repo));
           result.textContent = value.data.redirected_from
             ? `${found} ${t("repoRedirected", { name: value.data.redirected_from })}` : found;
+        } else if (action.startsWith("policy-")) {
+          const existing = policyState.get(form.dataset.id) ?? { open: true, filters: {} };
+          existing.open = true;
+          policyState.set(form.dataset.id, existing);
+          await loadRepoPolicy(form.dataset, existing.filters ?? {});
+          if (action === "policy-set") {
+            result.textContent = t("policyDefaultsSaved", { repo: repoLabel });
+          } else if (action === "policy-rule-add") {
+            result.textContent = t("policyRuleAdded", { rule: value.data.name, repo: repoLabel });
+          } else if (action === "policy-rule-update") {
+            result.textContent = t("policyRuleUpdated", { rule: value.data.name, repo: repoLabel });
+          } else if (action === "policy-rule-remove") {
+            result.textContent = t("policyRuleRemoved", { rule: value.data.name, repo: repoLabel });
+          }
         } else {
           form.reset();
           await pending.get(repoIndex);

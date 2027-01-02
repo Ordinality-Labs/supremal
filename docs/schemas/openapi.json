@@ -41,6 +41,112 @@
     "/v1/repos/id/{id}/restore": {
       "post": { "operationId": "restoreHostedRepositoryById", "description": "Restores the permanent ID; optionally provide JSON new_name.", "parameters": [{ "in": "path", "name": "id", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{32}$" } }], "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
     },
+    "/v1/repos/{owner}/{name}/write-policy": {
+      "get": {
+        "operationId": "getHostedRepositoryWritePolicy",
+        "description": "Returns the persisted WritePolicy defaults and ref protection rules for a hosted repository. Private and missing repositories return the same 404.",
+        "parameters": [
+          { "$ref": "#/components/parameters/RepoOwner" },
+          { "$ref": "#/components/parameters/RepoName" }
+        ],
+        "responses": {
+          "200": { "$ref": "#/components/responses/WritePolicyEnvelope" },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "put": {
+        "operationId": "updateHostedRepositoryWritePolicy",
+        "description": "Updates top-level WritePolicy defaults for a hosted repository owned by the session actor without removing existing ref protection rules.",
+        "parameters": [
+          { "$ref": "#/components/parameters/RepoOwner" },
+          { "$ref": "#/components/parameters/RepoName" },
+          { "$ref": "#/components/parameters/ExpectedId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WritePolicyUpdate" } } }
+        },
+        "responses": {
+          "200": { "$ref": "#/components/responses/WritePolicyEnvelope" },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/repos/{owner}/{name}/write-policy/rules": {
+      "post": {
+        "operationId": "createHostedRepositoryWritePolicyRule",
+        "description": "Creates a new RefProtectionRule for a hosted repository owned by the session actor.",
+        "parameters": [
+          { "$ref": "#/components/parameters/RepoOwner" },
+          { "$ref": "#/components/parameters/RepoName" },
+          { "$ref": "#/components/parameters/ExpectedId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RefProtectionRule" } } }
+        },
+        "responses": {
+          "201": { "$ref": "#/components/responses/RefProtectionRuleEnvelope" },
+          "409": { "$ref": "#/components/responses/Error" },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/repos/{owner}/{name}/write-policy/rules/{rule_name}": {
+      "put": {
+        "operationId": "updateHostedRepositoryWritePolicyRule",
+        "description": "Updates an existing RefProtectionRule for a hosted repository owned by the session actor.",
+        "parameters": [
+          { "$ref": "#/components/parameters/RepoOwner" },
+          { "$ref": "#/components/parameters/RepoName" },
+          { "$ref": "#/components/parameters/RuleName" },
+          { "$ref": "#/components/parameters/ExpectedId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RefProtectionRuleUpdate" } } }
+        },
+        "responses": {
+          "200": { "$ref": "#/components/responses/RefProtectionRuleEnvelope" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "delete": {
+        "operationId": "deleteHostedRepositoryWritePolicyRule",
+        "description": "Deletes a single RefProtectionRule from a hosted repository owned by the session actor.",
+        "parameters": [
+          { "$ref": "#/components/parameters/RepoOwner" },
+          { "$ref": "#/components/parameters/RepoName" },
+          { "$ref": "#/components/parameters/RuleName" },
+          { "$ref": "#/components/parameters/ExpectedId" }
+        ],
+        "responses": {
+          "200": { "$ref": "#/components/responses/Envelope" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/repos/{owner}/{name}/policy-audit": {
+      "get": {
+        "operationId": "listHostedRepositoryPolicyAudit",
+        "description": "Lists paginated PolicyAuditEvent records for a hosted repository with optional outcome, write_path, and ref_name filters.",
+        "parameters": [
+          { "$ref": "#/components/parameters/RepoOwner" },
+          { "$ref": "#/components/parameters/RepoName" },
+          { "$ref": "#/components/parameters/Limit" },
+          { "$ref": "#/components/parameters/Cursor" },
+          { "in": "query", "name": "outcome", "schema": { "type": "string", "enum": ["allowed", "overridden", "refused"] } },
+          { "in": "query", "name": "write_path", "schema": { "type": "string", "enum": ["git_push", "api", "web", "landing_queue"] } },
+          { "in": "query", "name": "ref_name", "schema": { "type": "string", "minLength": 1 } }
+        ],
+        "responses": {
+          "200": { "$ref": "#/components/responses/PolicyAuditPage" },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/api/v1/trunk": {
       "get": { "operationId": "trunk", "responses": { "200": { "$ref": "#/components/responses/Envelope" }, "default": { "$ref": "#/components/responses/Error" } } }
     },
@@ -156,11 +262,48 @@
     "parameters": {
       "RepoOwner": { "in": "path", "name": "owner", "required": true, "schema": { "type": "string" } },
       "RepoName": { "in": "path", "name": "name", "required": true, "schema": { "type": "string" } },
+      "RuleName": { "in": "path", "name": "rule_name", "required": true, "schema": { "type": "string", "minLength": 1, "maxLength": 128 } },
+      "ExpectedId": { "in": "query", "name": "expected_id", "description": "Permanent 32-hex repository ID guard to reject stale mutations with 404", "schema": { "type": "string", "pattern": "^[a-f0-9]{32}$" } },
       "Limit": { "in": "query", "name": "limit", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 100 } },
       "Cursor": { "in": "query", "name": "cursor", "description": "Opaque next_cursor from the preceding page of this endpoint", "schema": { "type": "string" } }
     },
     "responses": {
       "Envelope": { "description": "Supremal JSON response", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Envelope" } } } },
+      "WritePolicyEnvelope": {
+        "description": "WritePolicy response envelope",
+        "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Envelope" }, { "properties": { "data": { "$ref": "#/components/schemas/WritePolicy" } } }] } } }
+      },
+      "RefProtectionRuleEnvelope": {
+        "description": "RefProtectionRule response envelope",
+        "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Envelope" }, { "properties": { "data": { "$ref": "#/components/schemas/RefProtectionRule" } } }] } } }
+      },
+      "PolicyAuditPage": {
+        "description": "Paginated PolicyAuditEvent response envelope",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                { "$ref": "#/components/schemas/Envelope" },
+                {
+                  "properties": {
+                    "data": {
+                      "allOf": [
+                        { "$ref": "#/components/schemas/Page" },
+                        {
+                          "properties": {
+                            "repo_id": { "type": "string" },
+                            "items": { "type": "array", "items": { "$ref": "#/components/schemas/PolicyAuditEvent" } }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
       "Page": {
         "description": "Cursor page with command-specific fields preserved",
         "content": { "application/json": { "schema": { "allOf": [{ "$ref": "#/components/schemas/Envelope" }, { "properties": { "data": { "$ref": "#/components/schemas/Page" } } }] } } }
@@ -230,6 +373,76 @@
           "expected_revision": { "type": "string", "description": "PR head SHA or issue updated_at value" },
           "label": { "type": "string", "minLength": 1 },
           "grant_id": { "type": ["string", "null"], "description": "Matching locally issued grant; no grant means the action is refused" }
+        }
+      },
+      "WritePolicy": {
+        "type": "object",
+        "required": ["repo_id", "default_max_push_bytes", "default_max_blob_bytes", "scan_secrets_globally", "allow_owner_override", "rules"],
+        "properties": {
+          "repo_id": { "type": "string", "pattern": "^[a-f0-9]{32}$" },
+          "default_max_push_bytes": { "type": ["integer", "null"], "minimum": 0 },
+          "default_max_blob_bytes": { "type": ["integer", "null"], "minimum": 0 },
+          "scan_secrets_globally": { "type": "boolean" },
+          "allow_owner_override": { "type": "boolean" },
+          "rules": { "type": "array", "items": { "$ref": "#/components/schemas/RefProtectionRule" } }
+        }
+      },
+      "WritePolicyUpdate": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "default_max_push_bytes": { "type": ["integer", "null"], "minimum": 0 },
+          "default_max_blob_bytes": { "type": ["integer", "null"], "minimum": 0 },
+          "scan_secrets_globally": { "type": "boolean" },
+          "allow_owner_override": { "type": "boolean" }
+        }
+      },
+      "RefProtectionRule": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "pattern"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "pattern": { "type": "string", "minLength": 6, "maxLength": 256, "description": "Exact refs/... name or refs/... prefix ending with a single *" },
+          "allow_direct_push": { "type": "boolean", "default": true },
+          "allow_force_push": { "type": "boolean", "default": false },
+          "allow_delete": { "type": "boolean", "default": false },
+          "require_signature": { "type": "boolean", "default": false },
+          "max_push_bytes": { "type": ["integer", "null"], "minimum": 0 },
+          "max_blob_bytes": { "type": ["integer", "null"], "minimum": 0 },
+          "scan_secrets": { "type": "boolean", "default": true },
+          "priority": { "type": "integer", "default": 0 }
+        }
+      },
+      "RefProtectionRuleUpdate": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "pattern": { "type": "string", "minLength": 6, "maxLength": 256 },
+          "allow_direct_push": { "type": "boolean" },
+          "allow_force_push": { "type": "boolean" },
+          "allow_delete": { "type": "boolean" },
+          "require_signature": { "type": "boolean" },
+          "max_push_bytes": { "type": ["integer", "null"], "minimum": 0 },
+          "max_blob_bytes": { "type": ["integer", "null"], "minimum": 0 },
+          "scan_secrets": { "type": "boolean" },
+          "priority": { "type": "integer" }
+        }
+      },
+      "PolicyAuditEvent": {
+        "type": "object",
+        "required": ["id", "repo_id", "write_path", "actor", "ref_name", "outcome", "rule", "detail", "created_at_ms"],
+        "properties": {
+          "id": { "type": "integer", "minimum": 1 },
+          "repo_id": { "type": "string" },
+          "write_path": { "type": "string", "enum": ["git_push", "api", "web", "landing_queue"] },
+          "actor": { "type": "string" },
+          "ref_name": { "type": "string" },
+          "outcome": { "type": "string", "enum": ["allowed", "overridden", "refused"] },
+          "rule": { "type": "string" },
+          "detail": { "type": "string" },
+          "created_at_ms": { "type": "integer" }
         }
       }
     }

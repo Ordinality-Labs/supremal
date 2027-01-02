@@ -275,6 +275,7 @@ fn openapi_matches_served_spec_and_every_dispatched_operation() {
                 .replace("{change}", "pr-42")
                 .replace("{owner}", "local")
                 .replace("{name}", "missing")
+                .replace("{rule_name}", "protect-main")
                 .replace("{id}", "00000000000000000000000000000000");
             let path = if path.ends_with("/events") {
                 format!("{path}?once=1")
@@ -290,7 +291,17 @@ fn openapi_matches_served_spec_and_every_dispatched_operation() {
                 match (method.as_str(), path.as_str()) {
                     ("post", "/api/v1/actions") | ("delete", "/api/v1/reviews/drafts") => 400,
                     ("post", "/api/v1/reviews/drafts") => 415,
-                    ("post", "/v1/repos" | "/v1/repos/local/missing/rename") => 415,
+                    (
+                        "post",
+                        "/v1/repos"
+                        | "/v1/repos/local/missing/rename"
+                        | "/v1/repos/local/missing/write-policy/rules",
+                    ) => 415,
+                    (
+                        "put",
+                        "/v1/repos/local/missing/write-policy"
+                        | "/v1/repos/local/missing/write-policy/rules/protect-main",
+                    ) => 415,
                     (_, path) if path.starts_with("/v1/repos/") => 404,
                     _ => 200,
                 },
@@ -444,6 +455,329 @@ fn hosted_repository_lifecycle_and_private_lookup() {
         201
     );
     assert_eq!(call("GET", "/v1/repos/local/Public", "bob", None).0, 200);
+}
+
+#[test]
+fn hosted_repository_write_policy_and_audit_api() {
+    use forge_core::hosted_repo::{RepoLimits, RepoVisibility};
+    use forge_core::write_policy::{AuditOutcome, PolicyAuditEvent, WritePath};
+    use forge_store::hosted_repo::NewHostedRepo;
+
+    let db = Database::new();
+    let server = db.bind();
+    let call = |method: &str, path: &str, actor: &str, data: Option<Value>| {
+        let head = format!(
+            "{}X-Supremal-Actor: {actor}\r\n",
+            head(&server, method, path)
+        );
+        let message = if let Some(body) = data {
+            let body = body.to_string();
+            format!(
+                "{head}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        } else {
+            format!("{head}\r\n")
+        };
+        let (status, _, body) = request(&server, &message);
+        (status, serde_json::from_str::<Value>(&body).unwrap())
+    };
+
+    // Private repo owned by alice (not the local loopback owner) must look identical to missing.
+    SqliteStore::open(&db.0)
+        .unwrap()
+        .create_hosted_repo(
+            "alice",
+            NewHostedRepo {
+                owner: "alice",
+                name: "Secret",
+                visibility: RepoVisibility::Private,
+                description: "",
+            },
+            RepoLimits::default(),
+            claims::now_ms(),
+        )
+        .unwrap();
+    let missing_policy = call("GET", "/v1/repos/alice/missing/write-policy", "alice", None);
+    assert_eq!(missing_policy.0, 404);
+    assert_eq!(
+        call("GET", "/v1/repos/alice/Secret/write-policy", "alice", None),
+        missing_policy
+    );
+    assert_eq!(
+        call("GET", "/v1/repos/alice/Secret/policy-audit", "alice", None),
+        missing_policy
+    );
+
+    // Public repo owned by alice is readable by local but mutations are owner-only (404 parity).
+    SqliteStore::open(&db.0)
+        .unwrap()
+        .create_hosted_repo(
+            "alice",
+            NewHostedRepo {
+                owner: "alice",
+                name: "Shared",
+                visibility: RepoVisibility::Public,
+                description: "",
+            },
+            RepoLimits::default(),
+            claims::now_ms(),
+        )
+        .unwrap();
+    let (status, shared_policy) = call("GET", "/v1/repos/alice/Shared/write-policy", "bob", None);
+    assert_eq!(status, 200, "{shared_policy}");
+    assert_eq!(shared_policy["data"]["scan_secrets_globally"], true);
+    assert_eq!(shared_policy["data"]["allow_owner_override"], false);
+    assert_eq!(
+        call(
+            "PUT",
+            "/v1/repos/alice/Shared/write-policy",
+            "bob",
+            Some(json!({"allow_owner_override": true}))
+        ),
+        missing_policy
+    );
+
+    // Create a local repo and test full policy + rule CRUD + expected_id guard.
+    let (status, created) = call("POST", "/v1/repos", "local", Some(json!({"name": "Alpha"})));
+    assert_eq!(status, 201, "{created}");
+    let repo_id = created["data"]["id"].as_str().unwrap().to_string();
+
+    let (status, initial) = call(
+        "GET",
+        "/api/v1/repos/local/Alpha/write-policy",
+        "local",
+        None,
+    );
+    assert_eq!(status, 200, "{initial}");
+    assert_eq!(initial["data"]["repo_id"], repo_id);
+    assert_eq!(initial["data"]["scan_secrets_globally"], true);
+    assert_eq!(initial["data"]["allow_owner_override"], false);
+    assert_eq!(initial["data"]["rules"], json!([]));
+
+    // Stale expected_id on mutation returns 404.
+    assert_eq!(
+        call(
+            "PUT",
+            "/v1/repos/local/Alpha/write-policy?expected_id=00000000000000000000000000000000",
+            "local",
+            Some(json!({"allow_owner_override": true}))
+        )
+        .0,
+        404
+    );
+
+    // Update policy defaults via /api/repos prefix as used by the web UI.
+    let (status, updated) = call(
+        "PUT",
+        &format!("/api/repos/local/Alpha/write-policy?expected_id={repo_id}"),
+        "local",
+        Some(json!({
+            "default_max_push_bytes": 1048576,
+            "default_max_blob_bytes": 65536,
+            "scan_secrets_globally": false,
+            "allow_owner_override": true
+        })),
+    );
+    assert_eq!(status, 200, "{updated}");
+    assert_eq!(updated["data"]["default_max_push_bytes"], 1048576);
+    assert_eq!(updated["data"]["default_max_blob_bytes"], 65536);
+    assert_eq!(updated["data"]["scan_secrets_globally"], false);
+    assert_eq!(updated["data"]["allow_owner_override"], true);
+
+    // Invalid byte limit rejected with 400.
+    assert_eq!(
+        call(
+            "PUT",
+            "/v1/repos/local/Alpha/write-policy",
+            "local",
+            Some(json!({"default_max_push_bytes": -1}))
+        )
+        .0,
+        400
+    );
+
+    // Add ref protection rule.
+    let (status, added) = call(
+        "POST",
+        &format!("/v1/repos/local/Alpha/write-policy/rules?expected_id={repo_id}"),
+        "local",
+        Some(json!({
+            "name": "protect-main",
+            "pattern": "refs/heads/main",
+            "allow_direct_push": false,
+            "allow_force_push": false,
+            "allow_delete": false,
+            "require_signature": true,
+            "max_push_bytes": 524288,
+            "max_blob_bytes": 32768,
+            "scan_secrets": true,
+            "priority": 10
+        })),
+    );
+    assert_eq!(status, 201, "{added}");
+    assert_eq!(added["data"]["name"], "protect-main");
+    assert_eq!(added["data"]["require_signature"], true);
+    assert_eq!(added["data"]["max_push_bytes"], 524288);
+
+    // Duplicate rule returns 409.
+    assert_eq!(
+        call(
+            "POST",
+            "/v1/repos/local/Alpha/write-policy/rules",
+            "local",
+            Some(json!({
+                "name": "protect-main",
+                "pattern": "refs/heads/main"
+            }))
+        )
+        .0,
+        409
+    );
+
+    // Invalid ref pattern (empty) returns 400.
+    assert_eq!(
+        call(
+            "POST",
+            "/v1/repos/local/Alpha/write-policy/rules",
+            "local",
+            Some(json!({
+                "name": "bad-pattern",
+                "pattern": ""
+            }))
+        )
+        .0,
+        400
+    );
+
+    // Update rule.
+    let (status, modified) = call(
+        "PUT",
+        "/v1/repos/local/Alpha/write-policy/rules/protect-main",
+        "local",
+        Some(json!({
+            "pattern": "refs/heads/release/*",
+            "require_signature": false,
+            "priority": 20
+        })),
+    );
+    assert_eq!(status, 200, "{modified}");
+    assert_eq!(modified["data"]["pattern"], "refs/heads/release/*");
+    assert_eq!(modified["data"]["require_signature"], false);
+    assert_eq!(modified["data"]["priority"], 20);
+
+    // Delete rule.
+    let (status, deleted) = call(
+        "DELETE",
+        "/v1/repos/local/Alpha/write-policy/rules/protect-main",
+        "local",
+        None,
+    );
+    assert_eq!(status, 200, "{deleted}");
+    assert_eq!(deleted["data"]["deleted"], true);
+    assert_eq!(deleted["data"]["name"], "protect-main");
+
+    // Deleting again returns 404.
+    assert_eq!(
+        call(
+            "DELETE",
+            "/v1/repos/local/Alpha/write-policy/rules/protect-main",
+            "local",
+            None
+        )
+        .0,
+        404
+    );
+
+    // Seed audit events including a raw secret in the detail to verify redaction and pagination.
+    let store = SqliteStore::open(&db.0).unwrap();
+    for (idx, (outcome, write_path, ref_name, detail)) in [
+        (
+            AuditOutcome::Allowed,
+            WritePath::GitPush,
+            "refs/heads/main",
+            "fast-forward ok",
+        ),
+        (
+            AuditOutcome::Refused,
+            WritePath::GitPush,
+            "refs/heads/main",
+            "force push blocked with token ghp_123456789012345678901234567890123456",
+        ),
+        (
+            AuditOutcome::Overridden,
+            WritePath::Api,
+            "refs/heads/release/v1",
+            "owner override",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        store
+            .record_policy_audit_event(
+                &repo_id,
+                &PolicyAuditEvent {
+                    write_path,
+                    actor: "local",
+                    ref_name,
+                    outcome,
+                    rule: "protect-main",
+                    detail,
+                },
+                1_700_000_000_000 + (idx as i64) * 1_000,
+            )
+            .unwrap();
+    }
+
+    // Paginate all events with limit=2.
+    let (status, page1) = call(
+        "GET",
+        "/v1/repos/local/Alpha/policy-audit?limit=2",
+        "local",
+        None,
+    );
+    assert_eq!(status, 200, "{page1}");
+    assert_eq!(page1["data"]["items"].as_array().unwrap().len(), 2);
+    assert_eq!(page1["data"]["items"][0]["outcome"], "allowed");
+    assert_eq!(page1["data"]["items"][1]["outcome"], "refused");
+    let refused_detail = page1["data"]["items"][1]["detail"].as_str().unwrap();
+    assert!(!refused_detail.contains("ghp_123456789012345678901234567890123456"));
+    let cursor = page1["data"]["next_cursor"].as_str().unwrap();
+
+    let (status, page2) = call(
+        "GET",
+        &format!("/v1/repos/local/Alpha/policy-audit?limit=2&cursor={cursor}"),
+        "local",
+        None,
+    );
+    assert_eq!(status, 200, "{page2}");
+    assert_eq!(page2["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page2["data"]["items"][0]["outcome"], "overridden");
+    assert!(page2["data"]["next_cursor"].is_null());
+
+    // Filter by outcome, write_path, and ref_name.
+    let (status, filtered) = call(
+        "GET",
+        "/v1/repos/local/Alpha/policy-audit?outcome=refused&write_path=git_push&ref_name=refs/heads/main",
+        "local",
+        None,
+    );
+    assert_eq!(status, 200, "{filtered}");
+    assert_eq!(filtered["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["data"]["items"][0]["outcome"], "refused");
+
+    // Invalid filter returns 400.
+    assert_eq!(
+        call(
+            "GET",
+            "/v1/repos/local/Alpha/policy-audit?outcome=bogus",
+            "local",
+            None
+        )
+        .0,
+        400
+    );
 }
 
 #[test]

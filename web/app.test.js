@@ -49,6 +49,150 @@ test("Repository controls issue the corresponding local API requests", () => {
   assert.deepEqual(call("restore", [["new_name", "two"]]), ["/api/repos/id/a1/restore", "POST", { new_name: "two" }]);
 });
 
+test("Repositories renders write policy defaults, rules, audit filters, and safe labels", () => {
+  const repo = { id: "a1", owner: "local", name: "demo", state: "active", visibility: "private", description: "", size_bytes: 100 };
+  const policyState = new Map([[
+    "a1",
+    {
+      open: true,
+      policy: {
+        default_max_push_bytes: 1048576,
+        default_max_blob_bytes: 65536,
+        scan_secrets_globally: true,
+        allow_owner_override: false,
+        rules: [
+          {
+            name: "protect-main",
+            pattern: "refs/heads/<main>",
+            allow_direct_push: false,
+            allow_force_push: false,
+            allow_delete: false,
+            require_signature: true,
+            max_push_bytes: 524288,
+            max_blob_bytes: 32768,
+            scan_secrets: true,
+            priority: 10,
+          },
+        ],
+      },
+      audit: {
+        filters: { outcome: "refused", write_path: "git_push", ref_name: "refs/heads/main" },
+        items: [
+          {
+            id: 7,
+            actor: "alice",
+            write_path: "git_push",
+            ref_name: "refs/heads/main",
+            outcome: "refused",
+            rule: "protect-main",
+            detail: "force push blocked <script>",
+            created_at_ms: now - 60000,
+          },
+        ],
+        has_more: true,
+      },
+    },
+  ]]);
+
+  const ownerHtml = renderRepositories({ actor: "local", items: [repo] }, policyState, now);
+  assert.match(ownerHtml, /<details class="repo-policy" data-policy-repo="a1"[^>]* open>/);
+  assert.match(ownerHtml, /<label for="policy-max-push-a1">Default max push bytes/);
+  assert.match(ownerHtml, /<label for="policy-max-blob-a1">Default max blob bytes/);
+  assert.match(ownerHtml, /data-repo-action="policy-set"/);
+  assert.match(ownerHtml, /data-repo-action="policy-rule-add"/);
+  assert.match(ownerHtml, /data-repo-action="policy-rule-update"/);
+  assert.match(ownerHtml, /data-repo-action="policy-rule-remove"/);
+  assert.match(ownerHtml, /refs\/heads\/&lt;main&gt;/);
+  assert.match(ownerHtml, /force push blocked &lt;script&gt;/);
+  assert.doesNotMatch(ownerHtml, /<script>/);
+  assert.match(ownerHtml, /<label for="audit-outcome-a1">Outcome/);
+  assert.match(ownerHtml, /<label for="audit-path-a1">Write path/);
+  assert.match(ownerHtml, /<label for="audit-ref-a1">Ref name/);
+  assert.match(ownerHtml, /data-audit-filter="true"/);
+
+  const viewerHtml = renderRepositories({ actor: "other", items: [{ ...repo, visibility: "public" }] }, policyState, now);
+  assert.doesNotMatch(viewerHtml, /data-repo-action/);
+  assert.match(viewerHtml, /protect-main/);
+  assert.match(viewerHtml, /data-audit-filter="true"/);
+});
+
+test("Write policy and audit controls build the expected local API requests", () => {
+  const repo = { owner: "local", name: "one", id: "a1", ruleName: "protect-main" };
+  const call = (action, values = []) => repositoryRequest(action, new Map(values), repo);
+
+  assert.deepEqual(call("policy-show"), ["/api/repos/local/one/write-policy", "GET"]);
+  assert.deepEqual(
+    call("policy-set", [["default_max_push_bytes", "1048576"], ["default_max_blob_bytes", "4096"], ["scan_secrets_globally", "on"], ["allow_owner_override", "on"]]),
+    [
+      "/api/repos/local/one/write-policy?expected_id=a1",
+      "PUT",
+      {
+        default_max_push_bytes: 1048576,
+        default_max_blob_bytes: 4096,
+        scan_secrets_globally: true,
+        allow_owner_override: true,
+      },
+    ],
+  );
+  assert.equal(call("policy-set", [["default_max_push_bytes", "-5"]]), null);
+  assert.deepEqual(
+    call("policy-rule-add", [
+      ["name", "protect-main"],
+      ["pattern", "refs/heads/main"],
+      ["require_signature", "on"],
+      ["scan_secrets", "on"],
+      ["max_push_bytes", "524288"],
+      ["priority", "5"],
+    ]),
+    [
+      "/api/repos/local/one/write-policy/rules?expected_id=a1",
+      "POST",
+      {
+        name: "protect-main",
+        pattern: "refs/heads/main",
+        allow_direct_push: false,
+        allow_force_push: false,
+        allow_delete: false,
+        require_signature: true,
+        max_push_bytes: 524288,
+        max_blob_bytes: null,
+        scan_secrets: true,
+        priority: 5,
+      },
+    ],
+  );
+  assert.deepEqual(
+    call("policy-rule-update", [
+      ["pattern", "refs/heads/release/*"],
+      ["allow_direct_push", "on"],
+      ["priority", "12"],
+    ]),
+    [
+      "/api/repos/local/one/write-policy/rules/protect-main?expected_id=a1",
+      "PUT",
+      {
+        pattern: "refs/heads/release/*",
+        allow_direct_push: true,
+        allow_force_push: false,
+        allow_delete: false,
+        require_signature: false,
+        max_push_bytes: null,
+        max_blob_bytes: null,
+        scan_secrets: false,
+        priority: 12,
+      },
+    ],
+  );
+  assert.deepEqual(
+    call("policy-rule-remove"),
+    ["/api/repos/local/one/write-policy/rules/protect-main?expected_id=a1", "DELETE"],
+  );
+  assert.deepEqual(
+    call("policy-audit", [["outcome", "refused"], ["write_path", "git_push"], ["ref_name", "refs/heads/main"], ["limit", "10"], ["cursor", "abc"]]),
+    ["/api/repos/local/one/policy-audit?outcome=refused&write_path=git_push&ref_name=refs%2Fheads%2Fmain&limit=10&cursor=abc", "GET"],
+  );
+});
+
 test("Landing answers all three questions on the first screen", () => {
   const html = renderLanding(landing, now);
   assert.match(html, /Trunk state.*×<\/span> Broken/s);

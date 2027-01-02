@@ -43,8 +43,19 @@ main { padding-block: var(--space-5) var(--space-7); }
 .repo-list { display: grid; gap: var(--space-4); padding: 0; list-style: none; }
 .repo-list > li { padding: var(--space-4); background: var(--surface); border: 1px solid var(--border); border-radius: var(--corner); }
 #repositories-panel form { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-block: var(--space-2); }
-#repositories-panel input { max-width: 100%; font: inherit; }
+#repositories-panel input, #repositories-panel select { max-width: 100%; font: inherit; min-height: 2.75rem; padding: var(--space-1) var(--space-2); border: 1px solid var(--border); border-radius: var(--corner); color: var(--text); background: var(--surface); }
+#repositories-panel input[type="checkbox"] { min-height: 1.25rem; width: 1.25rem; height: 1.25rem; }
+#repositories-panel button { border: 1px solid currentColor; border-radius: var(--corner); color: var(--accent); background: var(--surface); padding: var(--space-1) var(--space-3); min-height: 2.75rem; cursor: pointer; }
 .repo-result:not(:empty) { margin-block: var(--space-3); }
+.repo-policy { margin-block-start: var(--space-3); padding-block-start: var(--space-2); border-top: 1px solid var(--border); }
+.repo-policy > summary { cursor: pointer; font-weight: 700; min-height: 2.75rem; display: flex; align-items: center; }
+.repo-policy-body { display: grid; gap: var(--space-3); padding-block-start: var(--space-2); }
+.repo-policy-section { padding: var(--space-3); background: var(--inset); border: 1px solid var(--border); border-radius: var(--corner); }
+.repo-policy-section h3 { margin-block-end: var(--space-2); }
+.policy-rule-list, .policy-audit-list { margin: var(--space-2) 0 0; padding: 0; list-style: none; display: grid; gap: var(--space-2); }
+.policy-rule-item, .policy-audit-item { padding: var(--space-2); background: var(--surface); border: 1px solid var(--border); border-radius: var(--corner); }
+.policy-field { display: flex; flex-direction: column; gap: var(--space-1); }
+.policy-checkbox { display: inline-flex; align-items: center; gap: var(--space-1); min-height: 2.75rem; }
 
 .card, .notice {
   padding: var(--space-4);
