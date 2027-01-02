@@ -186,12 +186,17 @@ fn cli_subcommands_never_leak_seeded_canaries_into_outputs_store_or_exports() {
     let db_path = data_dir.join("supremal.db");
     let mut store = SqliteStore::open(&db_path).unwrap();
     for (idx, token) in tokens.iter().enumerate() {
+        let other = &tokens[(idx + 1) % tokens.len()];
         let ts = 1_700_000_000_000 + (idx as i64) * 1_000;
-        let payload = format!(
-            r#"{{"kind":"pr","number":{},"auth":"Authorization: {}"}}"#,
-            idx + 1,
-            token.value
-        );
+        let payload = json!({
+            "kind": "pr",
+            "number": idx + 1,
+            "auth": format!("Authorization: {}", token.value),
+            "[REDACTED]": "ordinary-value",
+            token.value.clone(): "first-key-value",
+            other.value.clone(): "second-key-value",
+        })
+        .to_string();
         let seq = store
             .append_observation(&ObservationInput {
                 provider: "github".into(),
@@ -210,7 +215,12 @@ fn cli_subcommands_never_leak_seeded_canaries_into_outputs_store_or_exports() {
                 kind: RecordKind::Change,
                 id: format!("pr-canary-{idx}"),
                 source_seq: seq,
-                payload: format!(r#"{{"title":"change with {}"}}"#, token.value),
+                payload: json!({
+                    "title": format!("change with {}", token.value),
+                    token.value.clone(): 1,
+                    other.value.clone(): 2,
+                })
+                .to_string(),
             })
             .unwrap();
         store
@@ -222,8 +232,20 @@ fn cli_subcommands_never_leak_seeded_canaries_into_outputs_store_or_exports() {
                 actor: "human:reviewer".into(),
                 account: "acct-cli-canary".into(),
                 grant_id: None,
-                payload: format!(r#"{{"token":"{}"}}"#, token.value),
-                outcome: Some(format!(r#"{{"detail":"{}"}}"#, token.value)),
+                payload: json!({
+                    "token": token.value,
+                    token.value.clone(): true,
+                    other.value.clone(): false,
+                })
+                .to_string(),
+                outcome: Some(
+                    json!({
+                        "detail": token.value,
+                        token.value.clone(): "outcome-first",
+                        other.value.clone(): "outcome-second",
+                    })
+                    .to_string(),
+                ),
                 created_at_ms: ts,
                 updated_at_ms: ts + 10,
             })

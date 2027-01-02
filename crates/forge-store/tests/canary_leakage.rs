@@ -132,12 +132,17 @@ fn seeded_canaries_never_reach_sqlite_wal_or_export_bundle() {
 
     let mut store = SqliteStore::open(&db_path).unwrap();
     for (idx, token) in tokens.iter().enumerate() {
+        let other = &tokens[(idx + 1) % tokens.len()];
         let ts = 1_700_000_000_000 + (idx as i64) * 1_000;
-        let obs_payload = format!(
-            r#"{{"kind":"pr","number":{},"auth":"Authorization: {}"}}"#,
-            idx + 1,
-            token.value
-        );
+        let obs_payload = serde_json::json!({
+            "kind": "pr",
+            "number": idx + 1,
+            "auth": format!("Authorization: {}", token.value),
+            "[REDACTED]": "ordinary-value",
+            token.value.clone(): "first-key-value",
+            other.value.clone(): "second-key-value",
+        })
+        .to_string();
         let seq = store
             .append_observation(&ObservationInput {
                 provider: "github".into(),
@@ -157,7 +162,12 @@ fn seeded_canaries_never_reach_sqlite_wal_or_export_bundle() {
                 kind: RecordKind::Incident,
                 id: format!("inc-canary-{idx}"),
                 source_seq: seq,
-                payload: format!(r#"{{"summary":"incident with {}"}}"#, token.value),
+                payload: serde_json::json!({
+                    "summary": format!("incident with {}", token.value),
+                    token.value.clone(): 1,
+                    other.value.clone(): 2,
+                })
+                .to_string(),
             })
             .unwrap();
 
@@ -170,8 +180,20 @@ fn seeded_canaries_never_reach_sqlite_wal_or_export_bundle() {
                 actor: "human:reviewer".into(),
                 account: "acct-canary".into(),
                 grant_id: None,
-                payload: format!(r#"{{"header":"Authorization: {}"}}"#, token.value),
-                outcome: Some(format!(r#"{{"error":"rejected {}"}}"#, token.value)),
+                payload: serde_json::json!({
+                    "header": format!("Authorization: {}", token.value),
+                    token.value.clone(): true,
+                    other.value.clone(): false,
+                })
+                .to_string(),
+                outcome: Some(
+                    serde_json::json!({
+                        "error": format!("rejected {}", token.value),
+                        token.value.clone(): "outcome-first",
+                        other.value.clone(): "outcome-second",
+                    })
+                    .to_string(),
+                ),
                 created_at_ms: ts,
                 updated_at_ms: ts + 50,
             })
@@ -255,14 +277,28 @@ fn seeded_canaries_never_reach_sqlite_wal_or_export_bundle() {
         "raw canary bytes found in exported bundle: {export_leaks:?}"
     );
 
-    // Confirm redaction placeholders actually reached persisted records and exported JSONL.
+    // Confirm redaction placeholders and collision-safe keys reached exported JSONL.
     for table in ["observations", "view_incidents", "actions", "action_log"] {
         let jsonl = fs::read_to_string(bundle_dir.join(format!("records/{table}.jsonl"))).unwrap();
         assert!(
             jsonl.contains("[REDACTED]"),
             "expected [REDACTED] placeholder in records/{table}.jsonl"
         );
+        if table != "action_log" {
+            assert!(
+                jsonl.contains("[REDACTED]#1"),
+                "expected collision-safe [REDACTED]#1 key in records/{table}.jsonl"
+            );
+        }
     }
+    let obs_jsonl = fs::read_to_string(bundle_dir.join("records/observations.jsonl")).unwrap();
+    let first_row: serde_json::Value =
+        serde_json::from_str(obs_jsonl.lines().next().unwrap()).unwrap();
+    let obs_body: serde_json::Value =
+        serde_json::from_str(first_row["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(obs_body["[REDACTED]"], "ordinary-value");
+    assert!(obs_body.get("[REDACTED]#1").is_some());
+    assert!(obs_body.get("[REDACTED]#2").is_some());
 
     fs::remove_dir_all(&data_dir).unwrap();
     fs::remove_dir_all(&bundle_dir).unwrap();

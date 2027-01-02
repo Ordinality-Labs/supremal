@@ -6,6 +6,12 @@
 
 use core::fmt;
 
+use crate::secrets::{
+    AWS_ACCESS_KEY_RULE_ID, PEM_PRIVATE_KEY_RULE_ID, PREFIX_RULES, SK_KEY_RULE_ID,
+    aws_access_key_len, is_word_boundary_before, matches_sk_key,
+    pem_private_key_header_marker_range, starts_with_prefix, token_tail_len,
+};
+
 /// Every supported route that can mutate repository refs or objects.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WritePath {
@@ -233,82 +239,52 @@ pub fn evaluate_write<'a>(
 
 /// Scan raw blob bytes for known secret patterns without allocating or echoing secrets.
 ///
-/// Matches prefixes used by [`crate::packet::redact_secrets`] plus AWS access keys
-/// and PEM private key headers. Returns [`SecretScanResult::Found`] with only the
-/// rule identifier so callers never leak the matched secret.
+/// Uses the canonical rule definitions from [`crate::secrets`] — all token prefixes,
+/// `sk-` API keys, AWS `AKIA`/`ASIA` access keys with boundary checks, and generic PEM
+/// private key headers. Returns [`SecretScanResult::Found`] with only the static rule
+/// identifier so callers never leak the matched secret.
 pub fn scan_blob_for_secrets(bytes: &[u8]) -> SecretScanResult<'static> {
-    const PEM_PREFIX: &[u8] = b"-----BEGIN ";
-    const PEM_SUFFIXES: &[&[u8]] = &[
-        b"PRIVATE KEY-----",
-        b"RSA PRIVATE KEY-----",
-        b"EC PRIVATE KEY-----",
-        b"OPENSSH PRIVATE KEY-----",
-        b"PGP PRIVATE KEY BLOCK-----",
-    ];
-    let mut offset = 0;
-    while let Some(rel) = find_bytes(&bytes[offset..], PEM_PREFIX) {
-        let pos = offset + rel;
-        let tail = &bytes[pos + PEM_PREFIX.len()..];
-        if PEM_SUFFIXES.iter().any(|suffix| tail.starts_with(suffix)) {
+    const BLOB_MIN_TOKEN_TAIL_LEN: usize = 12;
+
+    for pos in 0..bytes.len() {
+        let tail = &bytes[pos..];
+        let first = bytes[pos];
+
+        if first == b'-' && pem_private_key_header_marker_range(tail).is_some() {
             return SecretScanResult::Found {
-                rule: "secret-private-key",
+                rule: PEM_PRIVATE_KEY_RULE_ID,
             };
         }
-        offset = pos + PEM_PREFIX.len();
-    }
 
-    const PATTERNS: &[(&[u8], &str)] = &[
-        (b"ghp_", "secret-github-token"),
-        (b"gho_", "secret-github-token"),
-        (b"ghs_", "secret-github-token"),
-        (b"ghu_", "secret-github-token"),
-        (b"ghr_", "secret-github-token"),
-        (b"github_pat_", "secret-github-token"),
-        (b"glpat-", "secret-gitlab-token"),
-        (b"xoxb-", "secret-slack-token"),
-        (b"xoxp-", "secret-slack-token"),
-        (b"xoxa-", "secret-slack-token"),
-        (b"xoxr-", "secret-slack-token"),
-        (b"xoxs-", "secret-slack-token"),
-        (b"AKIA", "secret-aws-access-key"),
-    ];
+        if first == b'A'
+            && is_word_boundary_before(bytes, pos)
+            && aws_access_key_len(tail).is_some()
+        {
+            return SecretScanResult::Found {
+                rule: AWS_ACCESS_KEY_RULE_ID,
+            };
+        }
 
-    for (needle, rule) in PATTERNS {
-        let mut offset = 0;
-        while let Some(rel) = find_bytes(&bytes[offset..], needle) {
-            let pos = offset + rel;
-            let tail = &bytes[pos + needle.len()..];
-            if *rule == "secret-aws-access-key" {
-                if tail.len() >= 16
-                    && tail[..16]
-                        .iter()
-                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-                {
-                    return SecretScanResult::Found { rule };
-                }
-            } else {
-                let token_len = tail
-                    .iter()
-                    .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_' || **b == b'-')
-                    .count();
-                if token_len >= 12 {
-                    return SecretScanResult::Found { rule };
+        if (first == b's' || first == b'S')
+            && is_word_boundary_before(bytes, pos)
+            && matches_sk_key(tail)
+        {
+            return SecretScanResult::Found {
+                rule: SK_KEY_RULE_ID,
+            };
+        }
+
+        for rule in PREFIX_RULES {
+            if starts_with_prefix(tail, rule) {
+                let after_prefix = &tail[rule.prefix.len()..];
+                if token_tail_len(after_prefix) >= BLOB_MIN_TOKEN_TAIL_LEN {
+                    return SecretScanResult::Found { rule: rule.rule_id };
                 }
             }
-            offset = pos + needle.len();
         }
     }
 
     SecretScanResult::Clean
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
 }
 
 fn check_write<'a>(
@@ -726,5 +702,137 @@ mod tests {
             scan_blob_for_secrets(b"example AKIA_NOT_A_KEY"),
             SecretScanResult::Clean
         );
+    }
+
+    #[test]
+    fn blob_scanner_matches_redact_secrets_across_all_canonical_rules() {
+        use crate::secrets::{PREFIX_RULES, redact_secrets};
+
+        let synthetic_tail = ["MockCanary", "0123456789AbCd"].concat();
+
+        // Every canonical prefix rule (all 23 case-insensitive + 2 case-sensitive)
+        for rule in PREFIX_RULES {
+            let sample = alloc::format!("value={}{synthetic_tail};", rule.prefix);
+            assert_eq!(
+                scan_blob_for_secrets(sample.as_bytes()),
+                SecretScanResult::Found { rule: rule.rule_id },
+                "blob scanner missed canonical prefix {}",
+                rule.prefix
+            );
+            assert_eq!(
+                redact_secrets(&sample),
+                "value=[REDACTED];",
+                "redact_secrets missed canonical prefix {}",
+                rule.prefix
+            );
+
+            if !rule.case_sensitive {
+                let upper_prefix = rule.prefix.to_ascii_uppercase();
+                let upper_sample = alloc::format!("value={upper_prefix}{synthetic_tail};");
+                assert_eq!(
+                    scan_blob_for_secrets(upper_sample.as_bytes()),
+                    SecretScanResult::Found { rule: rule.rule_id },
+                    "blob scanner missed uppercase prefix {upper_prefix}"
+                );
+                assert_eq!(redact_secrets(&upper_sample), "value=[REDACTED];");
+            }
+        }
+
+        // Case-sensitive prefixes reject wrong case in both scanner and redactor
+        for safe_case in [
+            alloc::format!("value=aiza{synthetic_tail};"),
+            alloc::format!("value=gr1348941{synthetic_tail};"),
+        ] {
+            assert_eq!(
+                scan_blob_for_secrets(safe_case.as_bytes()),
+                SecretScanResult::Clean
+            );
+            assert_eq!(redact_secrets(&safe_case), safe_case);
+        }
+
+        // sk- API keys (and Slovak locale false-positive guard)
+        let sk_sample = alloc::format!("token={}{synthetic_tail}", "sk-");
+        assert_eq!(
+            scan_blob_for_secrets(sk_sample.as_bytes()),
+            SecretScanResult::Found {
+                rule: SK_KEY_RULE_ID
+            }
+        );
+        assert_eq!(redact_secrets(&sk_sample), "token=[REDACTED]");
+        assert_eq!(
+            scan_blob_for_secrets(b"locales/sk-SK.json"),
+            SecretScanResult::Clean
+        );
+        assert_eq!(redact_secrets("locales/sk-SK.json"), "locales/sk-SK.json");
+
+        // AWS AKIA and ASIA access keys with leading and trailing boundary checks
+        let akia = alloc::format!("{}{}", "AKIA", "0123456789ABCDEF");
+        let asia = alloc::format!("{}{}", "ASIA", "FEDCBA9876543210");
+        for aws_sample in [akia, asia] {
+            let line = alloc::format!("aws={aws_sample};");
+            assert_eq!(
+                scan_blob_for_secrets(line.as_bytes()),
+                SecretScanResult::Found {
+                    rule: AWS_ACCESS_KEY_RULE_ID
+                }
+            );
+            assert_eq!(redact_secrets(&line), "aws=[REDACTED];");
+        }
+        for safe_aws in [
+            alloc::string::String::from("AKIA_NOT_A_KEY"),
+            alloc::string::String::from("ASIAN cuisine"),
+            alloc::string::String::from("EURASIA region"),
+            alloc::format!("{}{}", "AKIA", "0123456789ABCDEFG"),
+            alloc::format!("{}{}", "ASIA", "0123456789ABCDEFG"),
+            alloc::format!("PRE{}{}", "AKIA", "0123456789ABCDEF"),
+            alloc::format!("PRE{}{}", "ASIA", "0123456789ABCDEF"),
+            alloc::format!("{}{}", "AKIA", "0123456789abcdef"),
+        ] {
+            assert_eq!(
+                scan_blob_for_secrets(safe_aws.as_bytes()),
+                SecretScanResult::Clean,
+                "false positive in blob scanner on {safe_aws}"
+            );
+            assert_eq!(
+                redact_secrets(&safe_aws),
+                safe_aws,
+                "false positive in redact_secrets on {safe_aws}"
+            );
+        }
+
+        // Generic PEM private key headers (and non-private PEM rejection)
+        for marker in [
+            "PRIVATE KEY",
+            "RSA PRIVATE KEY",
+            "DSA PRIVATE KEY",
+            "EC PRIVATE KEY",
+            "ENCRYPTED PRIVATE KEY",
+            "OPENSSH PRIVATE KEY",
+            "PGP PRIVATE KEY BLOCK",
+        ] {
+            let pem = alloc::format!(
+                "-----{} {marker}-----\nbody\n-----END {marker}-----",
+                "BEGIN"
+            );
+            assert_eq!(
+                scan_blob_for_secrets(pem.as_bytes()),
+                SecretScanResult::Found {
+                    rule: PEM_PRIVATE_KEY_RULE_ID
+                },
+                "blob scanner missed PEM header {marker}"
+            );
+            assert_eq!(redact_secrets(&pem), "[REDACTED]");
+        }
+        for safe_marker in ["PUBLIC KEY", "CERTIFICATE", "PGP PUBLIC KEY BLOCK"] {
+            let pem = alloc::format!(
+                "-----{} {safe_marker}-----\nbody\n-----END {safe_marker}-----",
+                "BEGIN"
+            );
+            assert_eq!(
+                scan_blob_for_secrets(pem.as_bytes()),
+                SecretScanResult::Clean
+            );
+            assert_eq!(redact_secrets(&pem), pem);
+        }
     }
 }

@@ -287,15 +287,6 @@ fn literal(text: &str) -> String {
     text.bytes().map(|b| format!("\\0{b:03o}")).collect()
 }
 
-fn sanitize(value: &mut Value) {
-    match value {
-        Value::String(text) => *text = redact_secrets(text),
-        Value::Array(items) => items.iter_mut().for_each(sanitize),
-        Value::Object(fields) => fields.values_mut().for_each(sanitize),
-        _ => {}
-    }
-}
-
 fn preflight(plan: &Value) -> Result<(), &'static str> {
     let mut stderr = std::io::stderr().lock();
     writeln!(
@@ -346,7 +337,7 @@ fn execute(options: &Options<'_>) -> Result<(u8, Value), &'static str> {
             .unwrap()
             .push(json!({"program":program,"recorded_version":version,"status":"not_probed"}));
     }
-    sanitize(&mut plan);
+    forge_store::redaction::redact_json_value_in_place(&mut plan);
     if !options.execute {
         return Ok((EXIT_OK, plan));
     }

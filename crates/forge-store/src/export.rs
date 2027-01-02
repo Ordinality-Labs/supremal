@@ -1857,7 +1857,9 @@ fn export_table_jsonl(
                 let raw = sql_ref_to_json(row.get_ref(idx)?)?;
                 if spec.redacted_columns.contains(col) {
                     match raw {
-                        Value::String(text) => Value::String(redact_exported_text(&text)),
+                        Value::String(text) => {
+                            Value::String(crate::redaction::redact_text_or_json(&text))
+                        }
                         other => other,
                     }
                 } else {
@@ -1961,46 +1963,6 @@ fn import_table_jsonl(
     }
 
     Ok(count)
-}
-
-fn redact_exported_text(text: &str) -> String {
-    if let Ok(mut parsed) = serde_json::from_str::<Value>(text) {
-        if redact_json_value(&mut parsed) {
-            return serde_json::to_string(&parsed)
-                .unwrap_or_else(|_| forge_core::packet::redact_secrets(text));
-        }
-        return text.to_owned();
-    }
-    forge_core::packet::redact_secrets(text)
-}
-
-fn redact_json_value(value: &mut Value) -> bool {
-    match value {
-        Value::String(s) => {
-            let scrubbed = forge_core::packet::redact_secrets(s);
-            if scrubbed != *s {
-                *s = scrubbed;
-                true
-            } else {
-                false
-            }
-        }
-        Value::Array(items) => {
-            let mut changed = false;
-            for item in items {
-                changed |= redact_json_value(item);
-            }
-            changed
-        }
-        Value::Object(map) => {
-            let mut changed = false;
-            for item in map.values_mut() {
-                changed |= redact_json_value(item);
-            }
-            changed
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => false,
-    }
 }
 
 fn sql_ref_to_json(value: ValueRef<'_>) -> Result<Value, StoreError> {
@@ -2420,7 +2382,7 @@ mod tests {
         })
         .to_string();
 
-        let redacted = redact_exported_text(&payload);
+        let redacted = crate::redaction::redact_text_or_json(&payload);
         let parsed: Value =
             serde_json::from_str(&redacted).expect("redacted JSON payload must remain parseable");
         assert_eq!(parsed["note"], "leaked key: [REDACTED]");

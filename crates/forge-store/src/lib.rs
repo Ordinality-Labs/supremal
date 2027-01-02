@@ -21,6 +21,7 @@ pub mod profile;
 pub mod push;
 mod queue_pauses;
 pub mod records;
+pub mod redaction;
 mod rehearsal;
 pub mod result_applicability;
 pub mod review;
@@ -35,7 +36,6 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use forge_core::packet::redact_secrets;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 pub use automation::{AutomationFence, StopStoreSummary};
@@ -51,45 +51,6 @@ pub use records::{
 pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
 pub use sqlite_roles::{SqliteRelationshipStore, SqliteSearchStore};
 pub use storage_config::{RoleStatus, StorageConfig};
-
-pub(crate) fn redact_stored_text(text: &str) -> String {
-    if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(text) {
-        if redact_json_strings(&mut parsed) {
-            return serde_json::to_string(&parsed).unwrap_or_else(|_| redact_secrets(text));
-        }
-        return text.to_owned();
-    }
-    redact_secrets(text)
-}
-
-fn redact_json_strings(value: &mut serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::String(text) => {
-            let scrubbed = redact_secrets(text);
-            if scrubbed != *text {
-                *text = scrubbed;
-                true
-            } else {
-                false
-            }
-        }
-        serde_json::Value::Array(items) => {
-            let mut changed = false;
-            for item in items {
-                changed |= redact_json_strings(item);
-            }
-            changed
-        }
-        serde_json::Value::Object(map) => {
-            let mut changed = false;
-            for item in map.values_mut() {
-                changed |= redact_json_strings(item);
-            }
-            changed
-        }
-        _ => false,
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteBoundary {
@@ -394,7 +355,7 @@ impl SqliteStore {
             return Ok(None);
         }
 
-        let payload = redact_stored_text(&obs.payload);
+        let payload = crate::redaction::redact_text_or_json(&obs.payload);
         tx.execute(
             "INSERT INTO observations
                 (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
@@ -932,8 +893,11 @@ fn insert_action(conn: &Connection, action: &NewAction) -> Result<(), StoreError
             "action id and idempotency_key must not be empty".to_owned(),
         ));
     }
-    let payload = redact_stored_text(&action.payload);
-    let outcome = action.outcome.as_deref().map(redact_stored_text);
+    let payload = crate::redaction::redact_text_or_json(&action.payload);
+    let outcome = action
+        .outcome
+        .as_deref()
+        .map(crate::redaction::redact_text_or_json);
     conn.execute(
         "INSERT INTO actions
             (id, idempotency_key, action_class, state, actor, account, grant_id, payload,
@@ -962,7 +926,7 @@ fn update_action_with_log(
     outcome: Option<&str>,
     entry: &NewActionLogEntry,
 ) -> Result<(), StoreError> {
-    let outcome = outcome.map(redact_stored_text);
+    let outcome = outcome.map(crate::redaction::redact_text_or_json);
     let changed = conn.execute(
         "UPDATE actions SET state = ?1, outcome = ?2, updated_at_ms = ?3
           WHERE id = ?4 AND idempotency_key = ?5 AND state = ?6",
@@ -984,7 +948,7 @@ fn update_action_with_log(
 }
 
 fn insert_action_log(conn: &Connection, entry: &NewActionLogEntry) -> Result<(), StoreError> {
-    let detail = redact_stored_text(&entry.detail);
+    let detail = crate::redaction::redact_text_or_json(&entry.detail);
     conn.execute(
         "INSERT INTO action_log
             (action_id, idempotency_key, event_kind, state, initiator, agent, executor,
