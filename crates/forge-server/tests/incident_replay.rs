@@ -201,6 +201,51 @@ fn replays_ordinality_recorded_window_and_matches_expected_ratchet_incidents() {
         assert_eq!(actual_closed.as_deref(), expected_closed);
     }
 
+    // Verify accumulated failing_files across all 3 ratchet incidents, and that
+    // inc:file-size-ratchet#3 preserves its 5 first_bad_landing files while
+    // accumulating all 7 failing files across seq 448..=453.
+    let expected_files_1: BTreeSet<String> = ["scripts/experiment-2/selftest-perf.sh"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(ratchet_incidents[0].failing_files, expected_files_1);
+
+    let expected_files_2: BTreeSet<String> = [
+        "docs/prototypes/styles.css",
+        "docs/prototypes/test_focus_manager.py",
+        "docs/prototypes/workbench-controls.css",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(ratchet_incidents[1].failing_files, expected_files_2);
+
+    let incident_3 = ratchet_incidents[2];
+    assert_eq!(incident_3.id, "inc:file-size-ratchet#3");
+    assert_eq!(
+        incident_3.first_bad_landing.as_ref().unwrap().failing_files,
+        vec![
+            "docs/prototypes/app.js",
+            "docs/prototypes/fixtures.js",
+            "docs/prototypes/prototype_audit.py",
+            "docs/prototypes/prototype_content_audit.py",
+            "docs/prototypes/view-trust-hosted.js",
+        ]
+    );
+    let expected_files_3: BTreeSet<String> = [
+        "docs/prototypes/app.js",
+        "docs/prototypes/fixtures.js",
+        "docs/prototypes/prototype_audit.py",
+        "docs/prototypes/prototype_content_audit.py",
+        "docs/prototypes/styles.css",
+        "docs/prototypes/view-trust-hosted.js",
+        "editors/vscode/test/scmWorkflows.test.ts",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(incident_3.failing_files, expected_files_3);
+
     // The final ratchet incident (#4851) remains open at the end of the window,
     // so trunk_incident() projects Confirmed with a non-empty reason that pauses the queue.
     let projected = ledger.trunk_incident();

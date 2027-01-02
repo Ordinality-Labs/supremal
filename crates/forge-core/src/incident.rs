@@ -624,6 +624,8 @@ pub struct Incident {
     /// Closing requires a `CheckVerdict::Pass` on a commit strictly later than this.
     pub opened_commit_seq: Option<u64>,
     pub first_bad_landing: Option<FirstBadLanding>,
+    /// All unique non-empty failing file paths accumulated across trunk failures for this incident.
+    pub failing_files: BTreeSet<String>,
     pub repairing_change: Option<IncidentRepair>,
     pub closing_verdict: Option<ClosingVerdict>,
     /// Number of matching trunk/batch failure observations folded into this incident.
@@ -899,6 +901,7 @@ impl IncidentLedger {
             }
             matched_open = true;
             incident.observation_count = incident.observation_count.saturating_add(1);
+            extend_failing_files(&mut incident.failing_files, &landing.failing_files);
             if incident.severity == IncidentSeverity::Suspected {
                 incident.severity = IncidentSeverity::Confirmed;
                 incident.opened_commit_seq = Some(
@@ -940,6 +943,7 @@ impl IncidentLedger {
             .find(|incident| incident.is_open() && incident.cause == cause)
         {
             existing.observation_count = existing.observation_count.saturating_add(1);
+            extend_failing_files(&mut existing.failing_files, &landing.failing_files);
             if existing.severity == IncidentSeverity::Suspected {
                 existing.severity = IncidentSeverity::Confirmed;
                 existing.opened_commit_seq = Some(
@@ -1052,7 +1056,7 @@ impl IncidentLedger {
     fn apply_repair_recognized(&mut self, event: RepairRecognizedEvent) -> Vec<IncidentTransition> {
         let mut transitions = Vec::new();
         for incident in &mut self.incidents {
-            if !incident.is_open() {
+            if !incident.is_open() || !incident.is_confirmed() {
                 continue;
             }
             let matches = match &event.target {
@@ -1061,6 +1065,12 @@ impl IncidentLedger {
                 RepairTarget::Check(check) => incident.cause.check() == check.as_str(),
             };
             if !matches {
+                continue;
+            }
+            if let Some(current) = incident.repairing_change.as_ref()
+                && (*current == event.repair
+                    || event.repair.recognized_at_ms < current.recognized_at_ms)
+            {
                 continue;
             }
             incident.repairing_change = Some(event.repair.clone());
@@ -1093,6 +1103,10 @@ impl IncidentLedger {
             cause: cause.clone(),
             severity,
         };
+        let mut failing_files = BTreeSet::new();
+        if let Some(landing) = first_bad_landing.as_ref() {
+            extend_failing_files(&mut failing_files, &landing.failing_files);
+        }
         self.incidents.push(Incident {
             id,
             occurrence,
@@ -1102,11 +1116,21 @@ impl IncidentLedger {
             opened_at_ms,
             opened_commit_seq,
             first_bad_landing,
+            failing_files,
             repairing_change: None,
             closing_verdict: None,
             observation_count: 1,
         });
         transition
+    }
+}
+
+fn extend_failing_files(target: &mut BTreeSet<String>, files: &[String]) {
+    for path in files {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            target.insert(String::from(trimmed));
+        }
     }
 }
 
@@ -2992,6 +3016,311 @@ unexpected boom";
                 reason,
                 deadline_ms: 66_000,
             })]
+        );
+    }
+
+    #[test]
+    fn ledger_accumulates_check_level_failing_files_and_preserves_first_bad_landing() {
+        let mut ledger = IncidentLedger::default();
+
+        // Initial trunk failure has empty/whitespace-only failing_files.
+        ledger.apply(IncidentEvent::TrunkVerdict(TrunkVerdictEvent {
+            check: "file-size-ratchet".into(),
+            verdict: CheckVerdict::Fail,
+            commit_seq: 448,
+            commit_oid: "oid-448".into(),
+            landing_pr: Some(4851),
+            timestamp_ms: 1_000,
+            signature: None,
+            failing_files: alloc::vec!["".into(), "   ".into()],
+        }));
+        assert!(ledger.incidents()[0].failing_files.is_empty());
+
+        // Subsequent failures add unique paths and ignore whitespace-only entries.
+        ledger.apply(IncidentEvent::TrunkVerdict(TrunkVerdictEvent {
+            check: "file-size-ratchet".into(),
+            verdict: CheckVerdict::Fail,
+            commit_seq: 449,
+            commit_oid: "oid-449".into(),
+            landing_pr: Some(4907),
+            timestamp_ms: 2_000,
+            signature: None,
+            failing_files: alloc::vec![
+                "docs/prototypes/app.js".into(),
+                "  ".into(),
+                "docs/prototypes/styles.css".into(),
+            ],
+        }));
+        ledger.apply(IncidentEvent::TrunkVerdict(TrunkVerdictEvent {
+            check: "file-size-ratchet".into(),
+            verdict: CheckVerdict::Fail,
+            commit_seq: 450,
+            commit_oid: "oid-450".into(),
+            landing_pr: Some(4678),
+            timestamp_ms: 3_000,
+            signature: None,
+            failing_files: alloc::vec![
+                "docs/prototypes/styles.css".into(),
+                "editors/vscode/test/scmWorkflows.test.ts".into(),
+            ],
+        }));
+
+        let incident = &ledger.incidents()[0];
+        let expected: BTreeSet<String> = [
+            "docs/prototypes/app.js",
+            "docs/prototypes/styles.css",
+            "editors/vscode/test/scmWorkflows.test.ts",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(incident.failing_files, expected);
+
+        // first_bad_landing metadata remains unchanged from commit_seq 448.
+        let first = incident.first_bad_landing.as_ref().unwrap();
+        assert_eq!(first.commit_seq, 448);
+        assert_eq!(first.landing_pr, Some(4851));
+        assert_eq!(
+            first.failing_files,
+            alloc::vec![String::from(""), String::from("   ")]
+        );
+    }
+
+    #[test]
+    fn ledger_accumulates_signature_level_failing_files_across_promotion_and_updates() {
+        let mut ledger = IncidentLedger::default();
+        let sig = ratchet_sig("docs/prototypes/app.js");
+
+        // Open as Suspected from 3 batch failures (no failing_files yet).
+        for (batch_id, pr) in [(1, 10), (2, 20), (3, 30)] {
+            ledger.apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+                batch_id,
+                members: alloc::vec![pr],
+                timestamp_ms: batch_id as i64 * 1_000,
+                failure_signatures: alloc::vec![sig.clone()],
+            }));
+        }
+        assert!(ledger.incidents()[0].failing_files.is_empty());
+
+        // Promote to Confirmed with initial failing file.
+        ledger.apply(IncidentEvent::TrunkVerdict(TrunkVerdictEvent {
+            check: "file-size-ratchet".into(),
+            verdict: CheckVerdict::Fail,
+            commit_seq: 10,
+            commit_oid: "oid-10".into(),
+            landing_pr: Some(100),
+            timestamp_ms: 4_000,
+            signature: Some(sig.clone()),
+            failing_files: alloc::vec!["docs/prototypes/app.js".into(), "\t".into()],
+        }));
+
+        // Subsequent signature-level trunk failure adds a second file while preserving first_bad_landing.
+        ledger.apply(IncidentEvent::TrunkVerdict(TrunkVerdictEvent {
+            check: "file-size-ratchet".into(),
+            verdict: CheckVerdict::Fail,
+            commit_seq: 11,
+            commit_oid: "oid-11".into(),
+            landing_pr: Some(101),
+            timestamp_ms: 5_000,
+            signature: Some(sig),
+            failing_files: alloc::vec![
+                "docs/prototypes/app.js".into(),
+                "docs/prototypes/styles.css".into(),
+            ],
+        }));
+
+        let incident = &ledger.incidents()[0];
+        let expected: BTreeSet<String> = ["docs/prototypes/app.js", "docs/prototypes/styles.css"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(incident.failing_files, expected);
+        let first = incident.first_bad_landing.as_ref().unwrap();
+        assert_eq!(first.commit_seq, 10);
+        assert_eq!(
+            first.failing_files,
+            alloc::vec![String::from("docs/prototypes/app.js"), String::from("\t")]
+        );
+    }
+
+    #[test]
+    fn ledger_guards_repair_updates_by_confirmation_idempotency_and_monotonic_timestamp() {
+        let mut ledger = IncidentLedger::default();
+        let sig = ratchet_sig("docs/prototypes/app.js");
+
+        // Open a Suspected incident from 3 batch failures.
+        for (batch_id, pr) in [(1, 10), (2, 20), (3, 30)] {
+            ledger.apply(IncidentEvent::BatchOutcome(BatchOutcomeEvent {
+                batch_id,
+                members: alloc::vec![pr],
+                timestamp_ms: batch_id as i64 * 1_000,
+                failure_signatures: alloc::vec![sig.clone()],
+            }));
+        }
+        let incident_id = ledger.incidents()[0].id.clone();
+
+        let initial_repair = IncidentRepair {
+            pull_request: 4581,
+            revision_oid: Some("rev-1".into()),
+            has_priority_label: false,
+            recognized_at_ms: 5_000,
+        };
+
+        // Suspected incidents must reject repair attachment.
+        let rejected_suspected =
+            ledger.apply(IncidentEvent::RepairRecognized(RepairRecognizedEvent {
+                target: RepairTarget::IncidentId(incident_id.clone()),
+                repair: initial_repair.clone(),
+            }));
+        assert!(rejected_suspected.is_empty());
+        assert!(
+            ledger
+                .incident(&incident_id)
+                .unwrap()
+                .repairing_change
+                .is_none()
+        );
+
+        // Confirm on trunk, then attach the initial repair.
+        ledger.apply(trunk_event(
+            "file-size-ratchet",
+            CheckVerdict::Fail,
+            410,
+            Some(4568),
+            4_000,
+        ));
+        let attached = ledger.apply(IncidentEvent::RepairRecognized(RepairRecognizedEvent {
+            target: RepairTarget::IncidentId(incident_id.clone()),
+            repair: initial_repair.clone(),
+        }));
+        assert_eq!(
+            attached,
+            alloc::vec![IncidentTransition::RepairAttached {
+                incident_id: incident_id.clone(),
+                pull_request: 4581,
+            }]
+        );
+        assert_eq!(
+            ledger
+                .incident(&incident_id)
+                .unwrap()
+                .repairing_change
+                .as_ref(),
+            Some(&initial_repair)
+        );
+
+        // Identical replay is idempotent (no transition).
+        let duplicate = ledger.apply(IncidentEvent::RepairRecognized(RepairRecognizedEvent {
+            target: RepairTarget::IncidentId(incident_id.clone()),
+            repair: initial_repair.clone(),
+        }));
+        assert!(duplicate.is_empty());
+
+        // Stale recognized_at_ms is rejected even when fields differ.
+        let stale_repair = IncidentRepair {
+            pull_request: 4582,
+            revision_oid: Some("rev-stale".into()),
+            has_priority_label: true,
+            recognized_at_ms: 4_999,
+        };
+        let rejected_stale = ledger.apply(IncidentEvent::RepairRecognized(RepairRecognizedEvent {
+            target: RepairTarget::IncidentId(incident_id.clone()),
+            repair: stale_repair,
+        }));
+        assert!(rejected_stale.is_empty());
+        assert_eq!(
+            ledger
+                .incident(&incident_id)
+                .unwrap()
+                .repairing_change
+                .as_ref(),
+            Some(&initial_repair)
+        );
+
+        // Same-timestamp update with changed fields (e.g. has_priority_label / revision_oid) is accepted.
+        let same_ts_updated = IncidentRepair {
+            pull_request: 4581,
+            revision_oid: Some("rev-2".into()),
+            has_priority_label: true,
+            recognized_at_ms: 5_000,
+        };
+        let updated_same_ts =
+            ledger.apply(IncidentEvent::RepairRecognized(RepairRecognizedEvent {
+                target: RepairTarget::IncidentId(incident_id.clone()),
+                repair: same_ts_updated.clone(),
+            }));
+        assert_eq!(
+            updated_same_ts,
+            alloc::vec![IncidentTransition::RepairAttached {
+                incident_id: incident_id.clone(),
+                pull_request: 4581,
+            }]
+        );
+        assert_eq!(
+            ledger
+                .incident(&incident_id)
+                .unwrap()
+                .repairing_change
+                .as_ref(),
+            Some(&same_ts_updated)
+        );
+
+        // Newer timestamp update replaces repairing_change.
+        let newer_repair = IncidentRepair {
+            pull_request: 4590,
+            revision_oid: Some("rev-3".into()),
+            has_priority_label: false,
+            recognized_at_ms: 6_000,
+        };
+        let updated_newer = ledger.apply(IncidentEvent::RepairRecognized(RepairRecognizedEvent {
+            target: RepairTarget::IncidentId(incident_id.clone()),
+            repair: newer_repair.clone(),
+        }));
+        assert_eq!(
+            updated_newer,
+            alloc::vec![IncidentTransition::RepairAttached {
+                incident_id: incident_id.clone(),
+                pull_request: 4590,
+            }]
+        );
+        assert_eq!(
+            ledger
+                .incident(&incident_id)
+                .unwrap()
+                .repairing_change
+                .as_ref(),
+            Some(&newer_repair)
+        );
+
+        // Closed incidents ignore further repair updates.
+        ledger.apply(trunk_event(
+            "file-size-ratchet",
+            CheckVerdict::Pass,
+            415,
+            Some(4590),
+            7_000,
+        ));
+        let closed_repair = IncidentRepair {
+            pull_request: 4599,
+            revision_oid: Some("rev-4".into()),
+            has_priority_label: true,
+            recognized_at_ms: 8_000,
+        };
+        assert!(
+            ledger
+                .apply(IncidentEvent::RepairRecognized(RepairRecognizedEvent {
+                    target: RepairTarget::IncidentId(incident_id.clone()),
+                    repair: closed_repair,
+                }))
+                .is_empty()
+        );
+        assert_eq!(
+            ledger
+                .incident(&incident_id)
+                .unwrap()
+                .repairing_change
+                .as_ref(),
+            Some(&newer_repair)
         );
     }
 }
