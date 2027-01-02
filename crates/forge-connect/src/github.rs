@@ -9,10 +9,10 @@ use std::time::Duration;
 use forge_core::account::AccountId;
 use forge_core::action::ActionKind;
 use forge_store::profile::Profile;
+use forge_store::roles::SecretStore;
 use forge_store::{SqliteStore, StoreError};
 use serde_json::Value;
 
-use crate::account::{AccountIdentity, ForgeProvider};
 use crate::action::Dispatch;
 use crate::ci_evidence::{CommitObject, ReportedCheck, TestedCandidate, is_oid};
 use crate::contract::{
@@ -21,7 +21,7 @@ use crate::contract::{
     ListChangedRequest, RecordRef, denied_read, repository_parts, unsupported_action,
     valid_identifier,
 };
-use crate::credentials::{CredentialStore, SystemSecretStore, transport_error};
+use crate::credentials::{SystemSecretStore, transport_error};
 use crate::model::{
     CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
     RequestPriority, RevisionRecord, TransportError, TrunkTip,
@@ -295,7 +295,7 @@ pub struct GhCliTransport {
     profile: Profile,
     account: AccountId,
     executable: PathBuf,
-    credentials: Arc<dyn CredentialStore>,
+    credentials: Arc<dyn SecretStore + Send + Sync>,
 }
 
 impl GhCliTransport {
@@ -374,7 +374,15 @@ impl GhCliTransport {
     }
 
     fn token(&self) -> Result<String, TransportError> {
-        let token = self.credentials.get(&self.credential_key()?)?;
+        let token = self
+            .credentials
+            .load_secret(&self.credential_key()?)
+            .map_err(transport_error)?
+            .ok_or_else(|| {
+                TransportError::Failed(
+                    "no Supremal credential for this account; connect it first".into(),
+                )
+            })?;
         if valid_token(&token) {
             Ok(token)
         } else {
@@ -434,7 +442,9 @@ impl GhCliTransport {
         let key = store
             .prepare_account_credential(&self.account)
             .map_err(account_store_error)?;
-        self.credentials.set(&key, &token)?;
+        self.credentials
+            .store_secret(&key, &token)
+            .map_err(transport_error)?;
         store
             .activate_account(&self.account)
             .map_err(account_store_error)
@@ -449,7 +459,9 @@ impl GhCliTransport {
             .account_credential_key(&self.account)
             .map_err(account_store_error)?
         {
-            self.credentials.delete(&key)?;
+            self.credentials
+                .delete_secret(&key)
+                .map_err(transport_error)?;
             store
                 .clear_account_credential(&self.account)
                 .map_err(account_store_error)?;
@@ -774,7 +786,7 @@ impl GitHubViewerIdentity {
 pub struct GitHubConnector<T: GraphQlTransport> {
     transport: T,
     pub budget: RateBudget,
-    expected_account: Option<AccountIdentity>,
+    expected_account: Option<AccountId>,
     verified_viewer: Option<GitHubViewerIdentity>,
 }
 
@@ -788,12 +800,12 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         }
     }
 
-    /// Construct a connector bound to a specific [`AccountIdentity`].
+    /// Construct a connector bound to a specific [`AccountId`].
     ///
     /// Before returning repository data, the connector queries `viewer` and
     /// verifies that the authenticated permanent GitHub user ID matches
-    /// `account.permanent_user_id`.
-    pub fn for_account(transport: T, budget: RateBudget, account: AccountIdentity) -> Self {
+    /// `account.user_id()`.
+    pub fn for_account(transport: T, budget: RateBudget, account: AccountId) -> Self {
         Self {
             transport,
             budget,
@@ -802,16 +814,16 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         }
     }
 
-    /// Bind this connector to a specific [`AccountIdentity`], clearing any
+    /// Bind this connector to a specific [`AccountId`], clearing any
     /// previously verified viewer state.
-    pub fn with_account(mut self, account: AccountIdentity) -> Self {
+    pub fn with_account(mut self, account: AccountId) -> Self {
         self.expected_account = Some(account);
         self.verified_viewer = None;
         self
     }
 
     /// Bound account identity, if configured.
-    pub fn account(&self) -> Option<&AccountIdentity> {
+    pub fn account(&self) -> Option<&AccountId> {
         self.expected_account.as_ref()
     }
 
@@ -825,7 +837,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
     }
 
     /// Query GitHub's `viewer` permanent user identity (`databaseId` and `id`)
-    /// and verify it against the bound [`AccountIdentity`], if one is set.
+    /// and verify it against the bound [`AccountId`], if one is set.
     pub fn verify_viewer_identity(&mut self, now_ms: i64) -> FetchOutcome<GitHubViewerIdentity> {
         self.verify_viewer_identity_with_priority(RequestPriority::Background, now_ms)
     }
@@ -835,22 +847,16 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         priority: RequestPriority,
         now_ms: i64,
     ) -> FetchOutcome<GitHubViewerIdentity> {
-        if let Some(ref account) = self.expected_account {
-            if account.provider != ForgeProvider::GitHub {
-                return FetchOutcome::Denied {
-                    message: format!(
-                        "bound account provider '{}' is not GitHub",
-                        account.provider
-                    ),
-                    fetched_at_ms: now_ms,
-                };
-            }
-            if account.permanent_user_id.trim().is_empty() {
-                return FetchOutcome::Denied {
-                    message: "bound GitHub account permanent_user_id is empty".to_owned(),
-                    fetched_at_ms: now_ms,
-                };
-            }
+        if let Some(ref account) = self.expected_account
+            && account.provider() != "github"
+        {
+            return FetchOutcome::Denied {
+                message: format!(
+                    "bound account provider '{}' is not GitHub",
+                    account.provider()
+                ),
+                fetched_at_ms: now_ms,
+            };
         }
 
         if !self.budget.can_spend_for(1, priority, now_ms) {
@@ -892,13 +898,15 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
         };
 
         if let Some(ref account) = self.expected_account
-            && !viewer.matches_permanent_user_id(&account.permanent_user_id)
+            && !viewer.matches_permanent_user_id(account.user_id())
         {
             self.verified_viewer = None;
             return FetchOutcome::Denied {
                 message: format!(
                     "authenticated GitHub viewer (databaseId={}, id={}) does not match bound account permanent user ID '{}'",
-                    viewer.database_id, viewer.node_id, account.permanent_user_id
+                    viewer.database_id,
+                    viewer.node_id,
+                    account.user_id()
                 ),
                 fetched_at_ms: now_ms,
             };
@@ -2500,22 +2508,26 @@ mod profile_tests {
     #[derive(Default)]
     struct MemoryCredentials(Mutex<BTreeMap<String, String>>);
 
-    impl CredentialStore for MemoryCredentials {
-        fn get(&self, key: &str) -> Result<String, TransportError> {
-            self.0
-                .lock()
-                .unwrap()
-                .get(key)
-                .cloned()
-                .ok_or_else(|| TransportError::Failed("no test credential".into()))
+    impl std::fmt::Debug for MemoryCredentials {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let count = self.0.lock().map(|guard| guard.len()).unwrap_or(0);
+            f.debug_struct("MemoryCredentials")
+                .field("entries", &count)
+                .finish()
         }
+    }
 
-        fn set(&self, key: &str, token: &str) -> Result<(), TransportError> {
+    impl SecretStore for MemoryCredentials {
+        fn store_secret(&self, key: &str, token: &str) -> Result<(), StoreError> {
             self.0.lock().unwrap().insert(key.into(), token.into());
             Ok(())
         }
 
-        fn delete(&self, key: &str) -> Result<(), TransportError> {
+        fn load_secret(&self, key: &str) -> Result<Option<String>, StoreError> {
+            Ok(self.0.lock().unwrap().get(key).cloned())
+        }
+
+        fn delete_secret(&self, key: &str) -> Result<(), StoreError> {
             self.0.lock().unwrap().remove(key);
             Ok(())
         }
@@ -2535,7 +2547,7 @@ mod profile_tests {
             store.activate_account(&account).unwrap();
             let mut transport = GhCliTransport::new(profile.clone(), account.clone()).unwrap();
             transport.credentials = credentials.clone();
-            credentials.set(&key, token).unwrap();
+            credentials.store_secret(&key, token).unwrap();
             (store, transport)
         };
         let (store, transport) = make(&work, "fixture-work");
@@ -2581,7 +2593,7 @@ mod profile_tests {
         transport.disconnect_account(&mut store).unwrap();
         assert!(!store.is_account_active(&account).unwrap());
         assert_eq!(store.account_credential_key(&account).unwrap(), None);
-        assert!(credentials.get(&work_key).is_err());
+        assert_eq!(credentials.load_secret(&work_key).unwrap(), None);
         assert!(transport.command(&["api", "user"]).is_err());
         assert!(other.token().is_ok_and(|value| value == "fixture-home"));
         assert!(
@@ -2677,7 +2689,7 @@ esac
         );
         let first_key = first.credential_key().unwrap();
         first.disconnect_account(&mut store).unwrap();
-        assert!(credentials.get(&first_key).is_err());
+        assert_eq!(credentials.load_secret(&first_key).unwrap(), None);
         assert!(first.read_repository("org/one").is_err());
         assert_eq!(
             second.read_repository("org/two").unwrap()["from_account"],

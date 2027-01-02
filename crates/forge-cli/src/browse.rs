@@ -158,14 +158,24 @@ fn read(options: &Options<'_>) -> Result<(Value, Vec<u8>, bool), forge_git::GitE
     let reader = RepositoryReader::open(options.repo, options.revision, options.limits)?;
     let path = options.path.as_deref();
     let mut raw = Vec::new();
+    let mut derived = None;
     let (mut data, truncated) = match options.command {
         "tree" => {
-            let page = reader.tree(path.unwrap_or_default())?;
+            let tree_path = path.unwrap_or_default();
+            let page = reader.tree(tree_path)?;
+            derived = Some(reader.derived_paths_for_tree(tree_path, &page).ok());
             let items: Vec<_> = page.items.iter().map(entry_json).collect();
             (json!({"entries":items}), page.truncated)
         }
         "file" => {
-            let file = reader.file(path.expect("required path"))?;
+            let file_path = path.expect("required path");
+            let file = if options.raw {
+                reader.file(file_path)?
+            } else {
+                let (file, derived_result) = reader.file_with_derived_paths(file_path)?;
+                derived = Some(derived_result.ok());
+                file
+            };
             let text = std::str::from_utf8(&file.bytes)
                 .ok()
                 .filter(|text| !text.contains('\0'));
@@ -204,8 +214,7 @@ fn read(options: &Options<'_>) -> Result<(Value, Vec<u8>, bool), forge_git::GitE
         }
         _ => unreachable!("validated command"),
     };
-    if !options.raw && matches!(options.command, "tree" | "file") {
-        let derived = reader.derived_paths().ok();
+    if let Some(derived) = derived {
         data["derived_status"] = json!(if derived.is_some() {
             "evaluated"
         } else {

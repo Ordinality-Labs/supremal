@@ -3,12 +3,6 @@ use forge_store::roles::{BackendDescriptor, Guarantee, SYSTEM_SECRET_BACKEND, Se
 
 use crate::TransportError;
 
-pub(crate) trait CredentialStore: Send + Sync {
-    fn get(&self, key: &str) -> Result<String, TransportError>;
-    fn set(&self, key: &str, token: &str) -> Result<(), TransportError>;
-    fn delete(&self, key: &str) -> Result<(), TransportError>;
-}
-
 pub struct SystemSecretStore {
     _private: (),
 }
@@ -32,26 +26,6 @@ impl SystemSecretStore {
             return Err(unavailable());
         }
         Ok(Self { _private: () })
-    }
-}
-
-impl CredentialStore for SystemSecretStore {
-    fn get(&self, key: &str) -> Result<String, TransportError> {
-        self.load_secret(key)
-            .map_err(transport_error)?
-            .ok_or_else(|| {
-                TransportError::Failed(
-                    "no Supremal credential for this account; connect it first".into(),
-                )
-            })
-    }
-
-    fn set(&self, key: &str, token: &str) -> Result<(), TransportError> {
-        self.store_secret(key, token).map_err(transport_error)
-    }
-
-    fn delete(&self, key: &str) -> Result<(), TransportError> {
-        self.delete_secret(key).map_err(transport_error)
     }
 }
 

@@ -361,3 +361,205 @@ fn blame_metadata_ignores_dirty_mailmaps_and_local_revision_exclusions() {
     assert_eq!(blame.items[1].commit, original);
     assert!(blame.items.iter().all(|line| line.author == "Reader Test"));
 }
+
+#[test]
+fn combined_rev_parse_resolves_root_nested_subdirectory_and_bare_repos() {
+    let repo = Repo::new();
+    let nested = repo.0.join("a/b/c");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("leaf.txt"), "leaf\n").unwrap();
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "nested"]);
+    let head = repo.git(&["rev-parse", "HEAD"]);
+
+    let root_reader = RepositoryReader::open(&repo.0, "HEAD", BrowseLimits::default()).unwrap();
+    assert_eq!(root_reader.revision(), head);
+    assert_eq!(
+        root_reader.file(b"a/b/c/leaf.txt").unwrap().bytes,
+        b"leaf\n"
+    );
+
+    let nested_reader = RepositoryReader::open(&nested, "HEAD", BrowseLimits::default()).unwrap();
+    assert_eq!(nested_reader.revision(), head);
+    assert_eq!(
+        nested_reader.file(b"dir/file.txt").unwrap().bytes,
+        b"one\ntwo\nthree\n"
+    );
+    assert_eq!(
+        nested_reader.file(b"a/b/c/leaf.txt").unwrap().bytes,
+        b"leaf\n"
+    );
+
+    let bare = repo.0.join("nested-bare.git");
+    repo.git(&["clone", "--bare", ".", bare.to_str().unwrap()]);
+    let bare_reader = RepositoryReader::open(&bare, "HEAD", BrowseLimits::default()).unwrap();
+    assert_eq!(bare_reader.revision(), head);
+    assert_eq!(
+        bare_reader.file(b"a/b/c/leaf.txt").unwrap().bytes,
+        b"leaf\n"
+    );
+}
+
+#[test]
+fn unfiltered_history_from_paginates_with_git_skip() {
+    let repo = Repo::new();
+    let c1 = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&["commit", "--allow-empty", "-m", "second"]);
+    let c2 = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&["commit", "--allow-empty", "-m", "third"]);
+    let c3 = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&["commit", "--allow-empty", "-m", "fourth"]);
+    let c4 = repo.git(&["rev-parse", "HEAD"]);
+
+    let reader = repo.reader(
+        "HEAD",
+        BrowseLimits {
+            max_items: 2,
+            ..BrowseLimits::default()
+        },
+    );
+
+    let page0 = reader.history_from(None, 0).unwrap();
+    assert_eq!(
+        page0
+            .items
+            .iter()
+            .map(|e| e.commit.as_str())
+            .collect::<Vec<_>>(),
+        vec![c4.as_str(), c3.as_str()]
+    );
+    assert!(page0.truncated);
+
+    let page1 = reader.history_from(None, 1).unwrap();
+    assert_eq!(
+        page1
+            .items
+            .iter()
+            .map(|e| e.commit.as_str())
+            .collect::<Vec<_>>(),
+        vec![c3.as_str(), c2.as_str()]
+    );
+    assert!(page1.truncated);
+
+    let page2 = reader.history_from(None, 2).unwrap();
+    assert_eq!(
+        page2
+            .items
+            .iter()
+            .map(|e| e.commit.as_str())
+            .collect::<Vec<_>>(),
+        vec![c2.as_str(), c1.as_str()]
+    );
+    assert!(!page2.truncated);
+
+    let past_end = reader.history_from(None, 10).unwrap();
+    assert!(past_end.items.is_empty());
+    assert!(!past_end.truncated);
+}
+
+#[test]
+fn blame_empty_file_fallback_handles_empty_missing_and_directory_paths() {
+    let repo = Repo::new();
+    fs::write(repo.0.join("empty.txt"), b"").unwrap();
+    repo.git(&["add", "empty.txt"]);
+    repo.git(&["commit", "-m", "add empty file"]);
+
+    let reader = repo.reader("HEAD", BrowseLimits::default());
+    let empty = reader.blame(b"empty.txt", 1).unwrap();
+    assert!(empty.items.is_empty());
+    assert!(!empty.truncated);
+
+    assert!(reader.blame(b"empty.txt", 2).is_err());
+    assert!(reader.blame(b"missing.txt", 1).is_err());
+    assert!(reader.blame(b"dir", 1).is_err());
+}
+
+#[test]
+fn derived_paths_for_tree_and_batched_file_handle_present_absent_truncated_and_invalid_configs() {
+    let repo = Repo::new();
+    // Add a file that sorts before ".supremal.json" so a max_items=1 root tree
+    // truncates before ".supremal.json" appears in the page.
+    fs::write(repo.0.join("!first.txt"), "first\n").unwrap();
+    repo.git(&["add", "!first.txt"]);
+    repo.git(&["commit", "-m", "add first"]);
+
+    let full_reader = repo.reader("HEAD", BrowseLimits::default());
+    let full_root = full_reader.tree(b"").unwrap();
+    assert!(!full_root.truncated);
+    assert_eq!(
+        full_reader.derived_paths_for_tree(b"", &full_root).unwrap(),
+        vec![b"dir/file.txt".to_vec()]
+    );
+
+    let limited_reader = repo.reader(
+        "HEAD",
+        BrowseLimits {
+            max_items: 1,
+            ..BrowseLimits::default()
+        },
+    );
+    let truncated_root = limited_reader.tree(b"").unwrap();
+    assert!(truncated_root.truncated);
+    assert_eq!(truncated_root.items.len(), 1);
+    assert_eq!(truncated_root.items[0].path, b"!first.txt");
+    assert_eq!(
+        limited_reader
+            .derived_paths_for_tree(b"", &truncated_root)
+            .unwrap(),
+        vec![b"dir/file.txt".to_vec()]
+    );
+
+    let (blob, derived) = full_reader
+        .file_with_derived_paths(b"dir/file.txt")
+        .unwrap();
+    assert_eq!(blob.bytes, b"one\ntwo\nthree\n");
+    assert_eq!(derived.unwrap(), vec![b"dir/file.txt".to_vec()]);
+
+    let (cfg_blob, cfg_derived) = full_reader
+        .file_with_derived_paths(b".supremal.json")
+        .unwrap();
+    assert!(!cfg_blob.bytes.is_empty());
+    assert_eq!(cfg_derived.unwrap(), vec![b"dir/file.txt".to_vec()]);
+
+    // Remove .supremal.json: non-truncated root tree and batched file resolve empty rules.
+    repo.git(&["rm", ".supremal.json"]);
+    repo.git(&["commit", "-m", "remove config"]);
+    let absent_reader = repo.reader("HEAD", BrowseLimits::default());
+    let absent_root = absent_reader.tree(b"").unwrap();
+    assert!(!absent_root.truncated);
+    assert!(
+        absent_reader
+            .derived_paths_for_tree(b"", &absent_root)
+            .unwrap()
+            .is_empty()
+    );
+    let (blob, derived) = absent_reader
+        .file_with_derived_paths(b"dir/file.txt")
+        .unwrap();
+    assert_eq!(blob.bytes, b"one\ntwo\nthree\n");
+    assert!(derived.unwrap().is_empty());
+
+    // Invalid .supremal.json must not fail the file read itself.
+    fs::write(repo.0.join(".supremal.json"), "not valid json").unwrap();
+    repo.git(&["add", ".supremal.json"]);
+    repo.git(&["commit", "-m", "invalid config"]);
+    let invalid_reader = repo.reader("HEAD", BrowseLimits::default());
+    let (blob, derived) = invalid_reader
+        .file_with_derived_paths(b"dir/file.txt")
+        .unwrap();
+    assert_eq!(blob.bytes, b"one\ntwo\nthree\n");
+    assert!(derived.is_err());
+
+    // Directory named .supremal.json with a nested file must report derived error.
+    repo.git(&["rm", ".supremal.json"]);
+    fs::create_dir(repo.0.join(".supremal.json")).unwrap();
+    fs::write(repo.0.join(".supremal.json/inside.txt"), "inside\n").unwrap();
+    repo.git(&["add", ".supremal.json/inside.txt"]);
+    repo.git(&["commit", "-m", "config directory"]);
+    let dir_reader = repo.reader("HEAD", BrowseLimits::default());
+    let (blob, derived) = dir_reader
+        .file_with_derived_paths(b".supremal.json/inside.txt")
+        .unwrap();
+    assert_eq!(blob.bytes, b"inside\n");
+    assert!(derived.is_err());
+}

@@ -25,7 +25,8 @@ pub const DEFAULT_MERGIFY_API_VERSION: &str = "2026-11-16";
 /// Required check name used by Mergify to record queue attempts on a PR head.
 pub const MERGIFY_CHECK_NAME: &str = "Mergify Merge Queue";
 /// Conclusions treated as batch failures.
-const FAILURE_CONCLUSIONS: &[&str] = &["FAILURE", "TIMED_OUT", "ACTION_REQUIRED"];
+const FAILURE_CONCLUSIONS: &[&str] =
+    &["FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"];
 
 /// Resolve a job on Mergify's batch draft or GitHub's test merge of that draft.
 /// The draft SHA and base must come from the batch snapshot for this run.
@@ -1123,6 +1124,7 @@ pub fn classify_batch_jobs(
     let mut failed = Vec::new();
     let mut skipped = Vec::new();
     let mut has_pending = false;
+    let mut non_pass: Option<String> = None;
 
     for check in checks {
         if check.name.starts_with("Mergify") {
@@ -1130,20 +1132,30 @@ pub fn classify_batch_jobs(
         }
         match check.conclusion.as_deref() {
             Some("SKIPPED") => skipped.push(check.name.clone()),
-            Some("SUCCESS") | Some("NEUTRAL") => ran.push(check.name.clone()),
+            Some("SUCCESS") => ran.push(check.name.clone()),
             Some(c) if FAILURE_CONCLUSIONS.contains(&c) => {
                 ran.push(check.name.clone());
                 failed.push(check.name.clone());
             }
             None => has_pending = true,
-            Some(_) => ran.push(check.name.clone()),
+            Some(other) => {
+                non_pass.get_or_insert_with(|| other.to_owned());
+            }
         }
     }
 
     let outcome = if !failed.is_empty() {
         BatchOutcome::Failed
-    } else if has_pending || (ran.is_empty() && skipped.is_empty()) {
+    } else if has_pending {
         BatchOutcome::Pending
+    } else if let Some(conclusion) = non_pass {
+        BatchOutcome::Unknown(conclusion)
+    } else if ran.is_empty() {
+        if skipped.is_empty() {
+            BatchOutcome::Pending
+        } else {
+            BatchOutcome::Unknown("SKIPPED".to_owned())
+        }
     } else {
         BatchOutcome::Passed
     };

@@ -4,8 +4,9 @@ use std::io::BufReader;
 use std::path::Path;
 use std::process::ExitCode;
 
+use forge_connect::RateBudget;
 use forge_connect::runner_report::{
-    Authorization, CurlTransport, Destination, Host, Outcome, publish,
+    Authorization, CurlTransport, Destination, GitHubAppSession, Host, Outcome, publish,
 };
 use forge_core::routing::TrustClass;
 use forge_core::runner_report::{Conclusion, Revision, RunnerReport, RunnerResult};
@@ -145,13 +146,19 @@ fn report(
         Some(path) => path,
         None => field(&target, "store")?,
     };
+    let now_ms = forge_server::claims::now_ms();
     let mut store = SqliteStore::open(store)?;
+    let mut session = GitHubAppSession::new();
+    let mut budget = RateBudget::default_at(now_ms);
     Ok(publish(
         &mut store,
         &mut CurlTransport,
         &destination,
         auth,
         &report,
+        &mut session,
+        &mut budget,
+        now_ms,
     )?)
 }
 
