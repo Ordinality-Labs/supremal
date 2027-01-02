@@ -153,6 +153,14 @@ impl RecordsFixture for LocalRecords {
         conn.execute("VACUUM main INTO ?1", [backup.to_string_lossy().as_ref()])?;
         drop(conn);
         fs::rename(self.path(), self.0.0.join("before-restore.db"))?;
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = self.0.0.join(format!("records.db{suffix}"));
+            match fs::remove_file(&sidecar) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
         fs::copy(backup, self.path())?;
         Ok(())
     }

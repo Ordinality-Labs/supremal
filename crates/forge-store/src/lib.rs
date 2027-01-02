@@ -114,6 +114,10 @@ impl SynchronousMode {
     }
 }
 
+const WRITER_LOCK_RETRY_TIMEOUT: Duration = Duration::from_millis(200);
+const WRITER_LOCK_INITIAL_BACKOFF: Duration = Duration::from_millis(2);
+const WRITER_LOCK_MAX_BACKOFF: Duration = Duration::from_millis(5);
+
 /// Exclusive OS file lock held for the lifetime of a writer [`SqliteStore`].
 struct WriterLock {
     _file: File,
@@ -147,6 +151,28 @@ impl WriterLock {
                 Err(StoreError::WriterLocked { path: lock_path })
             }
             Err(std::fs::TryLockError::Error(err)) => Err(StoreError::Io(err)),
+        }
+    }
+
+    fn acquire_with_retry(db_path: &Path) -> Result<Self, StoreError> {
+        let started = Instant::now();
+        let mut backoff = WRITER_LOCK_INITIAL_BACKOFF;
+        loop {
+            match Self::acquire(db_path) {
+                Ok(lock) => return Ok(lock),
+                Err(err @ StoreError::WriterLocked { .. }) => {
+                    let Some(remaining) = WRITER_LOCK_RETRY_TIMEOUT.checked_sub(started.elapsed())
+                    else {
+                        return Err(err);
+                    };
+                    if remaining.is_zero() {
+                        return Err(err);
+                    }
+                    std::thread::park_timeout(backoff.min(remaining));
+                    backoff = (backoff + Duration::from_millis(1)).min(WRITER_LOCK_MAX_BACKOFF);
+                }
+                Err(err) => return Err(err),
+            }
         }
     }
 }
@@ -227,7 +253,7 @@ impl SqliteStore {
         if let Some(profile) = &profile {
             profile.secure_directory()?;
         }
-        let writer_lock = WriterLock::acquire(&path)?;
+        let writer_lock = WriterLock::acquire_with_retry(&path)?;
 
         // Check version read-only first when the file already exists so a newer
         // database is never touched (not even WAL headers or backups).
@@ -1155,6 +1181,26 @@ mod tests {
 
         drop(reader);
         drop(writer);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn open_retries_transient_writer_lock_until_released() {
+        let db = temp_db("lock-retry");
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let db_for_thread = db.clone();
+        let holder = std::thread::spawn(move || {
+            let lock = WriterLock::acquire(&db_for_thread).unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::park_timeout(Duration::from_millis(40));
+            drop(lock);
+        });
+
+        locked_rx.recv().unwrap();
+        let store = SqliteStore::open(&db).unwrap();
+        holder.join().unwrap();
+
+        drop(store);
         cleanup(&db);
     }
 
