@@ -210,21 +210,60 @@ pub struct NextStepDecision<'a> {
     pub do_not_push: bool,
 }
 
+const fn select_message(rule: DecisionRule, do_not_push: bool, queued: bool) -> &'static str {
+    if !do_not_push {
+        return rule.message;
+    }
+
+    match (rule.order, queued) {
+        (1, true) => {
+            "Required data is missing or too old to decide safely. Do not push; pushing loses its place in the queue."
+        }
+        (1, false) => {
+            "Required data is missing or too old to decide safely. Do not push until the hold clears."
+        }
+        (4, true) => {
+            "Open incident present and this change repairs it; offer to move to the front. Do not push; pushing loses its place in the queue."
+        }
+        (4, false) => {
+            "Open incident present and this change repairs it; offer to move to the front. Do not push while waiting for a maintainer decision."
+        }
+        (5, true) => rule.message,
+        (5, false) => "Not caused by this change. Do not push while the incident is open.",
+        (6, true) => {
+            "Needs a review, release from hold, budget, or policy decision. Do not push; pushing loses its place in the queue."
+        }
+        (6, false) => {
+            "Needs a review, release from hold, budget, or policy decision. Do not push while waiting for a decision."
+        }
+        (7, true) => {
+            "Will conflict with a change ahead of it. Wait until repair is needed. Do not push; pushing loses its place in the queue."
+        }
+        (7, false) => {
+            "Will conflict with a change ahead of it. Do not push; wait until repair is needed."
+        }
+        (8, true) => rule.message,
+        (8, false) => "Checks are running. Do not push while checks are running.",
+        _ => rule.message,
+    }
+}
+
 const fn from_rule<'a>(
     rule: DecisionRule,
     evidence_age_ms: u64,
     queued: bool,
     evidence: NextStepEvidence<'a>,
 ) -> NextStepDecision<'a> {
+    let do_not_push = rule.do_not_push || (queued && !matches!(rule.step, NextStep::Repair));
     NextStepDecision {
         rule_order: rule.order,
         step: rule.step,
         reason_code: rule.reason_code,
-        message: rule.message,
+        message: select_message(rule, do_not_push, queued),
         actor: rule.actor,
         evidence,
         evidence_age_ms,
-        do_not_push: rule.do_not_push || (queued && !matches!(rule.step, NextStep::Repair)),
+        do_not_push,
     }
 }
 
@@ -522,5 +561,123 @@ mod tests {
         );
         assert_eq!(DECISION.evidence_age_ms, 500);
         const { assert!(DECISION.do_not_push) };
+    }
+
+    #[test]
+    fn push_warnings_match_do_not_push_and_queue_state_across_all_rules() {
+        let cases: [(u8, ChangeState<'_>); 8] = [
+            (
+                1,
+                ChangeState {
+                    data_missing_or_stale: true,
+                    ..base_state()
+                },
+            ),
+            (
+                2,
+                ChangeState {
+                    own_check_failed_while_trunk_passes: true,
+                    ..base_state()
+                },
+            ),
+            (
+                3,
+                ChangeState {
+                    conflicts_with_trunk: true,
+                    ..base_state()
+                },
+            ),
+            (
+                4,
+                ChangeState {
+                    incident_open: true,
+                    repairs_open_incident: true,
+                    ..base_state()
+                },
+            ),
+            (
+                5,
+                ChangeState {
+                    incident_open: true,
+                    ..base_state()
+                },
+            ),
+            (
+                6,
+                ChangeState {
+                    needs_decision: true,
+                    ..base_state()
+                },
+            ),
+            (
+                7,
+                ChangeState {
+                    conflicts_with_change_ahead: true,
+                    ..base_state()
+                },
+            ),
+            (8, base_state()),
+        ];
+
+        for (expected_order, state) in cases {
+            for queued in [false, true] {
+                let d = decide_next_step(&ChangeState { queued, ..state });
+                assert_eq!(d.rule_order, expected_order);
+
+                if matches!(d.step, NextStep::Repair) {
+                    assert!(
+                        !d.do_not_push,
+                        "repair rule {expected_order} must not set do_not_push (queued={queued})"
+                    );
+                }
+
+                assert_eq!(
+                    d.message.contains("Do not push"),
+                    d.do_not_push,
+                    "rule {expected_order} (queued={queued}) message {:?} disagreed with do_not_push={}",
+                    d.message,
+                    d.do_not_push
+                );
+
+                if d.do_not_push {
+                    if queued {
+                        assert!(
+                            d.message.contains("loses its place"),
+                            "queued rule {expected_order} should warn about queue loss: {:?}",
+                            d.message
+                        );
+                    } else {
+                        assert!(
+                            !d.message.contains("loses its place") && !d.message.contains("queue"),
+                            "unqueued rule {expected_order} must not mention queue loss: {:?}",
+                            d.message
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify unqueued Rule 5 specifically omits queue-loss text while keeping the push hold.
+        let unqueued_incident = decide_next_step(&ChangeState {
+            incident_open: true,
+            queued: false,
+            ..base_state()
+        });
+        assert_eq!(unqueued_incident.rule_order, 5);
+        assert!(unqueued_incident.do_not_push);
+        assert!(unqueued_incident.message.contains("Do not push"));
+        assert!(!unqueued_incident.message.contains("loses its place"));
+        assert!(!unqueued_incident.message.contains("queue"));
+
+        // Verify non-queued hold messages for rules that can gain do_not_push without being queued
+        // (e.g., incident-held Unknown or Decide states) work in const evaluation.
+        const UNQUEUED_RULE1_HOLD: &str = select_message(NEXT_STEP_TABLE[0], true, false);
+        const UNQUEUED_RULE6_HOLD: &str = select_message(NEXT_STEP_TABLE[5], true, false);
+        assert!(UNQUEUED_RULE1_HOLD.contains("Do not push"));
+        assert!(!UNQUEUED_RULE1_HOLD.contains("queue"));
+        assert!(!UNQUEUED_RULE1_HOLD.contains("loses its place"));
+        assert!(UNQUEUED_RULE6_HOLD.contains("Do not push"));
+        assert!(!UNQUEUED_RULE6_HOLD.contains("queue"));
+        assert!(!UNQUEUED_RULE6_HOLD.contains("loses its place"));
     }
 }
