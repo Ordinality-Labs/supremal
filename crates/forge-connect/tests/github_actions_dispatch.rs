@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use forge_connect::TransportError;
 use forge_connect::action::Dispatch;
 use forge_connect::ci_evidence::CommitObject;
 use forge_connect::github_actions::{
@@ -12,8 +11,13 @@ use forge_connect::github_actions::{
     GitHubActionsTransport, WorkflowDispatchRequest, WorkflowJobSummary, WorkflowRunSummary,
     parse_iso8601_ms,
 };
+use forge_connect::{
+    CheckAnnotation, DEFAULT_BACKGROUND_REMOTE_FLOOR, MAX_HYDRATED_FAILING_JOBS, RateBudget,
+    RateLimitSnapshot, TransportError,
+};
 use forge_core::action::{ActionActors, ActionClass, ActionKind, ActionState, ActorRole, Grant};
 use forge_core::ci_evidence::{CheckBinding, Comparison, ReporterTrust};
+use forge_core::incident::{extract_failing_files, parse_failure_signature};
 use forge_core::routing::{
     Destination, HardLimitViolation, JobRequirements, Network, RunnerDestination, TrustClass,
 };
@@ -81,6 +85,10 @@ struct FakeGitHubActions {
     runs: Mutex<HashMap<u64, VecDeque<WorkflowRunSummary>>>,
     planned_runs: Mutex<HashMap<u64, VecDeque<WorkflowRunSummary>>>,
     jobs: Mutex<HashMap<u64, Vec<WorkflowJobSummary>>>,
+    job_annotations: Mutex<HashMap<u64, Result<Vec<CheckAnnotation>, TransportError>>>,
+    job_logs: Mutex<HashMap<u64, Result<Option<String>, TransportError>>>,
+    annotation_calls: Mutex<Vec<u64>>,
+    log_calls: Mutex<Vec<u64>>,
     commits: Mutex<HashMap<String, CommitObject>>,
     next_run_id: AtomicU64,
 }
@@ -111,6 +119,10 @@ impl FakeGitHubActions {
             runs: Mutex::new(HashMap::new()),
             planned_runs: Mutex::new(HashMap::new()),
             jobs: Mutex::new(HashMap::new()),
+            job_annotations: Mutex::new(HashMap::new()),
+            job_logs: Mutex::new(HashMap::new()),
+            annotation_calls: Mutex::new(Vec::new()),
+            log_calls: Mutex::new(Vec::new()),
             commits: Mutex::new(commits),
             next_run_id: AtomicU64::new(9001),
         }
@@ -129,6 +141,18 @@ impl FakeGitHubActions {
 
     fn set_jobs(&self, run_id: u64, job_list: Vec<WorkflowJobSummary>) {
         self.jobs.lock().unwrap().insert(run_id, job_list);
+    }
+
+    fn set_job_annotations(
+        &self,
+        job_id: u64,
+        result: Result<Vec<CheckAnnotation>, TransportError>,
+    ) {
+        self.job_annotations.lock().unwrap().insert(job_id, result);
+    }
+
+    fn set_job_logs(&self, job_id: u64, result: Result<Option<String>, TransportError>) {
+        self.job_logs.lock().unwrap().insert(job_id, result);
     }
 }
 
@@ -311,6 +335,30 @@ impl GitHubActionsTransport for FakeGitHubActions {
             }
             Ok(())
         })
+    }
+
+    fn get_check_run_annotations(
+        &self,
+        _repo: &str,
+        check_run_id: u64,
+    ) -> Result<Vec<CheckAnnotation>, TransportError> {
+        self.annotation_calls.lock().unwrap().push(check_run_id);
+        self.job_annotations
+            .lock()
+            .unwrap()
+            .get(&check_run_id)
+            .cloned()
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
+
+    fn get_job_logs(&self, _repo: &str, job_id: u64) -> Result<Option<String>, TransportError> {
+        self.log_calls.lock().unwrap().push(job_id);
+        self.job_logs
+            .lock()
+            .unwrap()
+            .get(&job_id)
+            .cloned()
+            .unwrap_or(Ok(None))
     }
 }
 
@@ -496,6 +544,7 @@ fn dispatches_with_runner_input_follows_run_and_binds_exact_ci_evidence() {
                 labels: vec!["self-hosted".into(), "ord-local".into()],
                 started_at_ms: Some(NOW + 5_000),
                 completed_at_ms: Some(NOW + 95_000),
+                diagnostics: None,
             },
             WorkflowJobSummary {
                 id: 102,
@@ -506,6 +555,7 @@ fn dispatches_with_runner_input_follows_run_and_binds_exact_ci_evidence() {
                 labels: vec!["self-hosted".into(), "ord-local".into()],
                 started_at_ms: Some(NOW + 5_000),
                 completed_at_ms: Some(NOW + 25_000),
+                diagnostics: None,
             },
             WorkflowJobSummary {
                 id: 103,
@@ -516,6 +566,7 @@ fn dispatches_with_runner_input_follows_run_and_binds_exact_ci_evidence() {
                 labels: vec!["self-hosted".into(), "ord-local".into()],
                 started_at_ms: Some(NOW + 5_000),
                 completed_at_ms: Some(NOW + 20_000),
+                diagnostics: None,
             },
         ],
     );
@@ -684,6 +735,7 @@ fn cancelling_superseded_runs_stops_older_work_and_records_minutes_used() {
                 labels: vec!["ord-local".into()],
                 started_at_ms: Some(NOW + 10_000),
                 completed_at_ms: Some(NOW + 75_000),
+                diagnostics: None,
             },
             WorkflowJobSummary {
                 id: 202,
@@ -694,6 +746,7 @@ fn cancelling_superseded_runs_stops_older_work_and_records_minutes_used() {
                 labels: vec!["ubuntu-latest".into()],
                 started_at_ms: Some(NOW + 10_000),
                 completed_at_ms: Some(NOW + 70_000),
+                diagnostics: None,
             },
         ],
     );
@@ -931,6 +984,7 @@ fn replaying_confirmed_dispatch_preserves_completed_status_and_minutes() {
             labels: vec!["ord-local".into()],
             started_at_ms: Some(NOW + 5_000),
             completed_at_ms: Some(NOW + 125_000),
+            diagnostics: None,
         }],
     );
 
@@ -1005,6 +1059,7 @@ fn follow_and_bind_correlates_delayed_run_id_after_204_dispatch() {
             labels: vec!["ord-local".into()],
             started_at_ms: Some(NOW + 1_000),
             completed_at_ms: Some(NOW + 61_000),
+            diagnostics: None,
         }],
     );
 
@@ -1069,6 +1124,7 @@ fn follow_and_bind_downgrades_evidence_when_required_check_is_missing() {
             labels: vec!["self-hosted".into(), "ord-local".into()],
             started_at_ms: Some(NOW + 1_000),
             completed_at_ms: Some(NOW + 61_000),
+            diagnostics: None,
         }],
     );
 
@@ -1165,6 +1221,7 @@ fn follow_and_bind_rejects_partial_runner_mismatch_across_jobs() {
                 labels: vec!["self-hosted".into(), "ord-local".into()],
                 started_at_ms: Some(NOW + 5_000),
                 completed_at_ms: Some(NOW + 95_000),
+                diagnostics: None,
             },
             WorkflowJobSummary {
                 id: 702,
@@ -1175,6 +1232,7 @@ fn follow_and_bind_rejects_partial_runner_mismatch_across_jobs() {
                 labels: vec!["ubuntu-latest".into()],
                 started_at_ms: Some(NOW + 5_000),
                 completed_at_ms: Some(NOW + 25_000),
+                diagnostics: None,
             },
         ],
     );
@@ -1281,6 +1339,7 @@ fn follow_and_bind_records_none_environment_when_job_runner_metadata_missing() {
             labels: Vec::new(),
             started_at_ms: Some(NOW + 1_000),
             completed_at_ms: Some(NOW + 31_000),
+            diagnostics: None,
         }],
     );
 
@@ -1429,6 +1488,7 @@ fn follow_and_bind_accepts_runner_name_match_when_labels_empty() {
             labels: Vec::new(),
             started_at_ms: Some(NOW + 1_000),
             completed_at_ms: Some(NOW + 61_000),
+            diagnostics: None,
         }],
     );
 
@@ -1479,4 +1539,365 @@ fn follow_and_bind_accepts_runner_name_match_when_labels_empty() {
         reporter: Some(GITHUB_ACTIONS_REPORTER.into()),
     };
     assert!(stored[0].compare(&expected).satisfies());
+}
+
+#[test]
+fn follow_run_hydrates_only_failing_jobs_and_preserves_ci_result_trust_binding() {
+    let mut temp = TempStore::new("follow_run_hydrates_only_failing_jobs");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9601)));
+    transport.set_run_progression(
+        9601,
+        vec![WorkflowRunSummary {
+            id: 9601,
+            event: "workflow_dispatch".into(),
+            head_sha: HEAD_SHA.into(),
+            status: "completed".into(),
+            conclusion: Some("failure".into()),
+            run_attempt: 1,
+            created_at_ms: NOW + 10,
+            started_at_ms: Some(NOW + 1_000),
+            updated_at_ms: Some(NOW + 61_000),
+        }],
+    );
+    transport.set_jobs(
+        9601,
+        vec![
+            WorkflowJobSummary {
+                id: 9101,
+                name: "check (linux)".into(),
+                status: "completed".into(),
+                conclusion: Some("success".into()),
+                runner_name: Some("ord-local-01".into()),
+                labels: vec!["self-hosted".into(), "ord-local".into()],
+                started_at_ms: Some(NOW + 1_000),
+                completed_at_ms: Some(NOW + 30_000),
+                diagnostics: None,
+            },
+            WorkflowJobSummary {
+                id: 9102,
+                name: "Gitleaks secret scan".into(),
+                status: "completed".into(),
+                conclusion: Some("failure".into()),
+                runner_name: Some("ord-local-02".into()),
+                labels: vec!["self-hosted".into(), "ord-local".into()],
+                started_at_ms: Some(NOW + 1_000),
+                completed_at_ms: Some(NOW + 61_000),
+                diagnostics: None,
+            },
+        ],
+    );
+    transport.set_job_annotations(
+        9102,
+        Ok(vec![CheckAnnotation {
+            path: "crates/forge-core/src/incident.rs".into(),
+            start_line: Some(120),
+            level: Some("failure".into()),
+            message: "expected `;`".into(),
+        }]),
+    );
+    transport.set_job_logs(
+        9102,
+        Ok(Some(
+            "2026-12-30T12:00:01.0000000Z \x1b[31merror[E0425]: cannot find value `broken`\x1b[0m\n\
+             2026-12-30T12:00:01.0000001Z   --> crates/forge-core/src/incident.rs:120:5"
+                .into(),
+        )),
+    );
+
+    let req = sample_request("dispatch-fail-hydrate", Some("grant-dispatch"));
+    let policy = EvidenceBindingPolicy {
+        workflow_digest: WORKFLOW_DIGEST.into(),
+        base_sha: BASE_SHA.into(),
+        reporter: GITHUB_ACTIONS_REPORTER.into(),
+        reporter_trust: ReporterTrust::Trusted,
+        required_checks: vec!["check (linux)".into(), "Gitleaks secret scan".into()],
+    };
+
+    let followed = {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        dispatcher.dispatch(&req).unwrap();
+        dispatcher
+            .follow_and_bind("dispatch-fail-hydrate", &policy, 2, NOW + 70_000)
+            .unwrap()
+    };
+
+    // Only the failing job (9102) triggered annotation and log fetches.
+    assert_eq!(*transport.annotation_calls.lock().unwrap(), vec![9102]);
+    assert_eq!(*transport.log_calls.lock().unwrap(), vec![9102]);
+    assert!(followed.jobs[0].diagnostics.is_none());
+    let diag = followed.jobs[1]
+        .diagnostics
+        .as_ref()
+        .expect("failing job diagnostics");
+    assert_eq!(diag.annotations.len(), 1);
+    let rendered = diag.format_diagnostic_text();
+    let sig = parse_failure_signature(&followed.jobs[1].name, &rendered);
+    let files = extract_failing_files(&rendered);
+    assert_eq!(sig.kind, "compile-error");
+    assert_eq!(sig.subject, "E0425");
+    assert_eq!(files, vec!["crates/forge-core/src/incident.rs"]);
+
+    // Trust binding rules remain completely unchanged.
+    assert!(followed.runner_verified);
+    assert!(followed.required_checks.unchanged);
+    assert_eq!(followed.bound_results.len(), 2);
+    for result in &followed.bound_results {
+        assert_eq!(result.reporter_trust, ReporterTrust::Trusted);
+        assert_eq!(
+            result.binding.workflow_digest.as_deref(),
+            Some(WORKFLOW_DIGEST)
+        );
+    }
+}
+
+#[test]
+fn follow_run_isolates_missing_expired_and_denied_job_logs() {
+    let mut temp = TempStore::new("follow_run_isolates_degraded_logs");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9602)));
+    transport.set_run_progression(
+        9602,
+        vec![WorkflowRunSummary {
+            id: 9602,
+            event: "workflow_dispatch".into(),
+            head_sha: HEAD_SHA.into(),
+            status: "completed".into(),
+            conclusion: Some("failure".into()),
+            run_attempt: 1,
+            created_at_ms: NOW + 10,
+            started_at_ms: Some(NOW + 1_000),
+            updated_at_ms: Some(NOW + 61_000),
+        }],
+    );
+    transport.set_jobs(
+        9602,
+        vec![
+            WorkflowJobSummary {
+                id: 9201,
+                name: "check (linux)".into(),
+                status: "completed".into(),
+                conclusion: Some("failure".into()),
+                runner_name: Some("ord-local-01".into()),
+                labels: vec!["self-hosted".into(), "ord-local".into()],
+                started_at_ms: Some(NOW + 1_000),
+                completed_at_ms: Some(NOW + 61_000),
+                diagnostics: None,
+            },
+            WorkflowJobSummary {
+                id: 9202,
+                name: "Gitleaks secret scan".into(),
+                status: "completed".into(),
+                conclusion: Some("timed_out".into()),
+                runner_name: Some("ord-local-02".into()),
+                labels: vec!["self-hosted".into(), "ord-local".into()],
+                started_at_ms: Some(NOW + 1_000),
+                completed_at_ms: Some(NOW + 61_000),
+                diagnostics: None,
+            },
+        ],
+    );
+    transport.set_job_annotations(
+        9201,
+        Ok(vec![CheckAnnotation {
+            path: "src/main.rs".into(),
+            start_line: Some(7),
+            level: Some("failure".into()),
+            message: "kept despite expired log".into(),
+        }]),
+    );
+    transport.set_job_logs(9201, Err(TransportError::Failed("HTTP 410 Gone".into())));
+    transport.set_job_annotations(
+        9202,
+        Err(TransportError::Failed("HTTP 403 Forbidden".into())),
+    );
+    transport.set_job_logs(9202, Ok(None));
+
+    let req = sample_request("dispatch-degraded-logs", Some("grant-dispatch"));
+    let policy = EvidenceBindingPolicy {
+        workflow_digest: WORKFLOW_DIGEST.into(),
+        base_sha: BASE_SHA.into(),
+        reporter: GITHUB_ACTIONS_REPORTER.into(),
+        reporter_trust: ReporterTrust::Trusted,
+        required_checks: vec!["check (linux)".into(), "Gitleaks secret scan".into()],
+    };
+
+    let followed = {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        dispatcher.dispatch(&req).unwrap();
+        dispatcher
+            .follow_and_bind("dispatch-degraded-logs", &policy, 2, NOW + 70_000)
+            .unwrap()
+    };
+
+    assert_eq!(followed.bound_results.len(), 2);
+    assert_eq!(
+        followed.jobs[0]
+            .diagnostics
+            .as_ref()
+            .unwrap()
+            .annotations
+            .len(),
+        1
+    );
+    assert!(
+        followed.jobs[0]
+            .diagnostics
+            .as_ref()
+            .unwrap()
+            .log_excerpt
+            .is_none()
+    );
+    assert!(followed.jobs[1].diagnostics.is_none());
+}
+
+#[test]
+fn follow_run_caps_failing_job_hydration_at_five_and_respects_rate_budget_floor() {
+    // 1. Cap at 5 failing jobs.
+    let mut temp = TempStore::new("follow_run_caps_five");
+    create_grant(
+        &mut temp.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+    let transport = FakeGitHubActions::new();
+    transport.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9603)));
+    transport.set_run_progression(
+        9603,
+        vec![WorkflowRunSummary {
+            id: 9603,
+            event: "workflow_dispatch".into(),
+            head_sha: HEAD_SHA.into(),
+            status: "completed".into(),
+            conclusion: Some("failure".into()),
+            run_attempt: 1,
+            created_at_ms: NOW + 10,
+            started_at_ms: Some(NOW + 1_000),
+            updated_at_ms: Some(NOW + 61_000),
+        }],
+    );
+    let mut seven_jobs = Vec::new();
+    let mut required_names = Vec::new();
+    for i in 0..7_u64 {
+        let id = 9301 + i;
+        let name = format!("job-{i}");
+        required_names.push(name.clone());
+        transport.set_job_logs(id, Ok(Some(format!("error[E0425]: fail {id}"))));
+        seven_jobs.push(WorkflowJobSummary {
+            id,
+            name,
+            status: "completed".into(),
+            conclusion: Some("failure".into()),
+            runner_name: Some("ord-local-01".into()),
+            labels: vec!["self-hosted".into(), "ord-local".into()],
+            started_at_ms: Some(NOW + 1_000),
+            completed_at_ms: Some(NOW + 61_000),
+            diagnostics: None,
+        });
+    }
+    transport.set_jobs(9603, seven_jobs);
+
+    let req = sample_request("dispatch-cap-5", Some("grant-dispatch"));
+    let policy = EvidenceBindingPolicy {
+        workflow_digest: WORKFLOW_DIGEST.into(),
+        base_sha: BASE_SHA.into(),
+        reporter: GITHUB_ACTIONS_REPORTER.into(),
+        reporter_trust: ReporterTrust::Trusted,
+        required_checks: required_names.clone(),
+    };
+
+    let followed = {
+        let mut dispatcher = GitHubActionsDispatcher::new(&mut temp.store, &transport);
+        dispatcher.dispatch(&req).unwrap();
+        dispatcher
+            .follow_and_bind("dispatch-cap-5", &policy, 2, NOW + 70_000)
+            .unwrap()
+    };
+    assert_eq!(
+        transport.log_calls.lock().unwrap().len(),
+        MAX_HYDRATED_FAILING_JOBS
+    );
+    assert!(followed.jobs[4].diagnostics.is_some());
+    assert!(followed.jobs[5].diagnostics.is_none());
+
+    // 2. RateBudget remote floor blocks hydration while still binding CiResults.
+    let mut temp2 = TempStore::new("follow_run_rate_budget_floor");
+    create_grant(
+        &mut temp2.store,
+        "grant-dispatch",
+        vec![ActionKind::DispatchJob],
+    );
+    let transport2 = FakeGitHubActions::new();
+    transport2.push_dispatch_behavior(DispatchBehavior::Succeed(Some(9604)));
+    transport2.set_run_progression(
+        9604,
+        vec![WorkflowRunSummary {
+            id: 9604,
+            event: "workflow_dispatch".into(),
+            head_sha: HEAD_SHA.into(),
+            status: "completed".into(),
+            conclusion: Some("failure".into()),
+            run_attempt: 1,
+            created_at_ms: NOW + 10,
+            started_at_ms: Some(NOW + 1_000),
+            updated_at_ms: Some(NOW + 61_000),
+        }],
+    );
+    transport2.set_jobs(
+        9604,
+        vec![WorkflowJobSummary {
+            id: 9401,
+            name: "check (linux)".into(),
+            status: "completed".into(),
+            conclusion: Some("failure".into()),
+            runner_name: Some("ord-local-01".into()),
+            labels: vec!["self-hosted".into(), "ord-local".into()],
+            started_at_ms: Some(NOW + 1_000),
+            completed_at_ms: Some(NOW + 61_000),
+            diagnostics: None,
+        }],
+    );
+    transport2.set_job_logs(9401, Ok(Some("error[E0425]: should not be fetched".into())));
+
+    let mut low_budget = RateBudget::default_at(NOW);
+    low_budget.record(
+        &RateLimitSnapshot {
+            cost: 1,
+            remaining: DEFAULT_BACKGROUND_REMOTE_FLOOR,
+            limit: 5000,
+            reset_at: Some("2026-12-31T05:00:00Z".into()),
+        },
+        NOW,
+    );
+
+    let req2 = sample_request("dispatch-low-budget", Some("grant-dispatch"));
+    let policy2 = EvidenceBindingPolicy {
+        workflow_digest: WORKFLOW_DIGEST.into(),
+        base_sha: BASE_SHA.into(),
+        reporter: GITHUB_ACTIONS_REPORTER.into(),
+        reporter_trust: ReporterTrust::Trusted,
+        required_checks: vec!["check (linux)".into()],
+    };
+    let followed2 = {
+        let mut dispatcher =
+            GitHubActionsDispatcher::new(&mut temp2.store, &transport2).with_budget(low_budget);
+        dispatcher.dispatch(&req2).unwrap();
+        dispatcher
+            .follow_and_bind("dispatch-low-budget", &policy2, 2, NOW + 70_000)
+            .unwrap()
+    };
+    assert_eq!(followed2.bound_results.len(), 1);
+    assert!(transport2.annotation_calls.lock().unwrap().is_empty());
+    assert!(transport2.log_calls.lock().unwrap().is_empty());
+    assert!(followed2.jobs[0].diagnostics.is_none());
 }

@@ -23,8 +23,11 @@ use crate::contract::{
 };
 use crate::credentials::{SystemSecretStore, transport_error};
 use crate::model::{
-    CheckEntry, FetchOutcome, GraphQlTransport, ProposalRecord, RateBudget, RateLimitSnapshot,
-    RequestPriority, RevisionRecord, TransportError, TrunkTip,
+    CheckAnnotation, CheckDiagnostics, CheckEntry, FetchOutcome, GraphQlTransport,
+    MAX_CHECK_ANNOTATIONS, MAX_CHECK_SUMMARY_BYTES, MAX_HYDRATED_FAILING_JOBS,
+    MAX_JOB_LOG_EXCERPT_BYTES, ProposalRecord, RateBudget, RateLimitSnapshot, RequestPriority,
+    RevisionRecord, TransportError, TrunkTip, is_failing_conclusion, parse_check_annotations_json,
+    read_bounded_log_stream, sanitize_job_log_excerpt, truncate_utf8_prefix,
 };
 
 /// Resolve a GitHub `pull_request` test merge from the run's checkout
@@ -567,6 +570,74 @@ impl GhCliTransport {
         crate::exposure::parse_branch_rulesets_json(&value).map_err(TransportError::Failed)
     }
 
+    fn run_read_bounded_text(
+        &self,
+        command: &mut Command,
+        max_buffer_bytes: usize,
+    ) -> Result<(std::process::ExitStatus, String, Vec<u8>), TransportError> {
+        self.require_active()?;
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|_| TransportError::Offline("could not invoke gh".into()))?;
+        std::thread::scope(|scope| {
+            let stdout_pipe = child.stdout.take();
+            let stdout = scope.spawn(move || -> Result<String, TransportError> {
+                match stdout_pipe {
+                    Some(pipe) => read_bounded_log_stream(pipe, max_buffer_bytes)
+                        .map_err(|_| TransportError::Failed("could not read gh response".into())),
+                    None => Ok(String::new()),
+                }
+            });
+            let stderr = scope.spawn(read_pipe(child.stderr.take()));
+            let status = loop {
+                if let Err(err) = self.require_active() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(err);
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) => std::thread::park_timeout(Duration::from_millis(50)),
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(TransportError::Failed("could not wait for gh".into()));
+                    }
+                }
+            };
+            let stdout_text = stdout.join().expect("gh stdout worker panicked")?;
+            let stderr_bytes = stderr.join().expect("gh stderr worker panicked")?;
+            self.require_active()?;
+            Ok((status, stdout_text, stderr_bytes))
+        })
+    }
+
+    fn api_raw_text(&self, endpoint: &str) -> Result<String, TransportError> {
+        let mut command = self.command(&[
+            "api",
+            "--hostname",
+            self.account.instance(),
+            "--method",
+            "GET",
+            endpoint,
+        ])?;
+        command.stdin(Stdio::null());
+        let (status, stdout, stderr) = self.run_read_bounded_text(&mut command, 256 * 1024)?;
+        if !status.success() {
+            if is_offline_message(&String::from_utf8_lossy(&stderr)) {
+                return Err(TransportError::Offline(
+                    "gh could not connect to GitHub".into(),
+                ));
+            }
+            return Err(TransportError::Failed(format!(
+                "gh api GET {endpoint} failed"
+            )));
+        }
+        Ok(stdout)
+    }
+
     fn run_read(
         &self,
         command: &mut Command,
@@ -647,6 +718,66 @@ fn read_pipe(pipe: Option<impl Read>) -> impl FnOnce() -> Result<Vec<u8>, Transp
                 .map_err(|_| TransportError::Failed("could not read gh response".into()))?;
         }
         Ok(bytes)
+    }
+}
+
+/// Optional on-demand REST diagnostic fetcher for failing GitHub check runs.
+pub trait GitHubDiagnosticFetcher {
+    /// Fetch bounded annotations for a failing check run
+    /// (`GET repos/{owner}/{repo}/check-runs/{check_run_id}/annotations?per_page=50`).
+    fn fetch_check_run_annotations(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        check_run_id: u64,
+    ) -> Result<Vec<CheckAnnotation>, TransportError>;
+
+    /// Fetch raw job logs for a failing check run / Actions job
+    /// (`GET repos/{owner}/{repo}/actions/jobs/{job_id}/logs`).
+    ///
+    /// Returns `Ok(None)` when logs are unavailable or expired.
+    fn fetch_job_logs(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        job_id: u64,
+    ) -> Result<Option<String>, TransportError>;
+}
+
+impl GitHubDiagnosticFetcher for GhCliTransport {
+    fn fetch_check_run_annotations(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        check_run_id: u64,
+    ) -> Result<Vec<CheckAnnotation>, TransportError> {
+        let repository = format!("{owner}/{repo}");
+        self.require_repository(&repository)?;
+        self.verify_login()?;
+        let value = self.api(&format!(
+            "repos/{repository}/check-runs/{check_run_id}/annotations?per_page={MAX_CHECK_ANNOTATIONS}"
+        ))?;
+        self.require_repository(&repository)?;
+        Ok(parse_check_annotations_json(&value))
+    }
+
+    fn fetch_job_logs(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        job_id: u64,
+    ) -> Result<Option<String>, TransportError> {
+        let repository = format!("{owner}/{repo}");
+        self.require_repository(&repository)?;
+        self.verify_login()?;
+        let raw = self.api_raw_text(&format!("repos/{repository}/actions/jobs/{job_id}/logs"))?;
+        self.require_repository(&repository)?;
+        let excerpt = sanitize_job_log_excerpt(&raw, MAX_JOB_LOG_EXCERPT_BYTES);
+        if excerpt.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(excerpt))
+        }
     }
 }
 
@@ -811,6 +942,7 @@ pub struct GitHubConnector<T: GraphQlTransport> {
     pub budget: RateBudget,
     expected_account: Option<AccountId>,
     verified_viewer: Option<GitHubViewerIdentity>,
+    diagnostic_fetcher: Option<Box<dyn GitHubDiagnosticFetcher>>,
 }
 
 impl<T: GraphQlTransport> GitHubConnector<T> {
@@ -820,6 +952,7 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             budget,
             expected_account: None,
             verified_viewer: None,
+            diagnostic_fetcher: None,
         }
     }
 
@@ -834,7 +967,17 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             budget,
             expected_account: Some(account),
             verified_viewer: None,
+            diagnostic_fetcher: None,
         }
+    }
+
+    /// Attach an optional on-demand REST diagnostic fetcher for failing checks.
+    pub fn with_diagnostic_fetcher(
+        mut self,
+        fetcher: impl GitHubDiagnosticFetcher + 'static,
+    ) -> Self {
+        self.diagnostic_fetcher = Some(Box::new(fetcher));
+        self
     }
 
     /// Bind this connector to a specific [`AccountId`], clearing any
@@ -1254,6 +1397,16 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
             };
         };
 
+        let mut hydrated_jobs = 0usize;
+        self.hydrate_failing_checks(
+            owner,
+            repo,
+            &mut checks,
+            priority,
+            now_ms,
+            &mut hydrated_jobs,
+        );
+
         let tip = TrunkTip {
             account: self.transport.account_id().cloned(),
             branch: branch.to_owned(),
@@ -1512,6 +1665,29 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 fetched_at_ms: now_ms,
             };
         }
+
+        if self.diagnostic_fetcher.is_some() {
+            let mut hydrated_jobs = 0usize;
+            for pr in &mut proposals {
+                if hydrated_jobs >= MAX_HYDRATED_FAILING_JOBS {
+                    break;
+                }
+                self.hydrate_failing_checks(
+                    owner,
+                    repo,
+                    &mut pr.checks,
+                    priority,
+                    now_ms,
+                    &mut hydrated_jobs,
+                );
+                if let Some(ref head_oid) = pr.head_oid
+                    && let Some(rev) = pr.revisions.iter_mut().find(|r| r.oid == *head_oid)
+                {
+                    rev.checks = pr.checks.clone();
+                }
+            }
+        }
+
         if partial_reasons.is_empty() {
             FetchOutcome::Complete {
                 value: proposals,
@@ -1524,6 +1700,73 @@ impl<T: GraphQlTransport> GitHubConnector<T> {
                 fetched_at_ms: now_ms,
             }
         }
+    }
+
+    fn hydrate_failing_checks(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        checks: &mut [CheckEntry],
+        priority: RequestPriority,
+        now_ms: i64,
+        hydrated_jobs: &mut usize,
+    ) {
+        let Some(mut fetcher) = self.diagnostic_fetcher.take() else {
+            return;
+        };
+
+        for check in checks.iter_mut() {
+            if *hydrated_jobs >= MAX_HYDRATED_FAILING_JOBS {
+                break;
+            }
+            if !is_failing_conclusion(check.conclusion.as_deref()) {
+                continue;
+            }
+            let Some(check_run_id) = check.external_id else {
+                continue;
+            };
+
+            let mut annotations = Vec::new();
+            let mut log_excerpt = None;
+
+            if self.budget.can_spend_for(1, priority, now_ms) {
+                self.budget.record_rest_cost(1, now_ms);
+                if let Ok(mut fetched) =
+                    fetcher.fetch_check_run_annotations(owner, repo, check_run_id)
+                {
+                    fetched.truncate(MAX_CHECK_ANNOTATIONS);
+                    annotations = fetched;
+                }
+            } else {
+                break;
+            }
+
+            if self.budget.can_spend_for(1, priority, now_ms) {
+                self.budget.record_rest_cost(1, now_ms);
+                if let Ok(Some(raw_log)) = fetcher.fetch_job_logs(owner, repo, check_run_id) {
+                    let sanitized = sanitize_job_log_excerpt(&raw_log, MAX_JOB_LOG_EXCERPT_BYTES);
+                    if !sanitized.trim().is_empty() {
+                        log_excerpt = Some(sanitized);
+                    }
+                }
+            }
+
+            *hydrated_jobs += 1;
+
+            if !annotations.is_empty() || log_excerpt.is_some() {
+                let diag = check
+                    .diagnostics
+                    .get_or_insert_with(CheckDiagnostics::default);
+                if !annotations.is_empty() {
+                    diag.annotations = annotations;
+                }
+                if log_excerpt.is_some() {
+                    diag.log_excerpt = log_excerpt;
+                }
+            }
+        }
+
+        self.diagnostic_fetcher = Some(fetcher);
     }
 
     fn fetch_remaining_checks(
@@ -2327,6 +2570,20 @@ fn extend_checks(contexts: &Value, out: &mut Vec<CheckEntry>) -> Option<&'static
             .get("conclusion")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
+        let external_id = node.get("databaseId").and_then(Value::as_u64);
+        let summary = node
+            .get("summary")
+            .or_else(|| node.get("description"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_utf8_prefix(s, MAX_CHECK_SUMMARY_BYTES));
+        let diagnostics = summary.map(|summary| CheckDiagnostics {
+            summary: Some(summary),
+            text: None,
+            annotations: Vec::new(),
+            log_excerpt: None,
+        });
         out.push(CheckEntry {
             name: name.to_owned(),
             title: node
@@ -2343,6 +2600,8 @@ fn extend_checks(contexts: &Value, out: &mut Vec<CheckEntry>) -> Option<&'static
                 .get("completedAt")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
+            external_id,
+            diagnostics,
         });
     }
     dropped.then_some("dropped malformed check node")
@@ -2458,7 +2717,7 @@ fn escape_gql(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-const CONTEXT_FIELDS: &str = "pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name title status conclusion startedAt completedAt} ... on StatusContext{context state}}";
+const CONTEXT_FIELDS: &str = "pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{databaseId name title summary status conclusion startedAt completedAt} ... on StatusContext{context state description}}";
 
 fn trunk_query(owner: &str, repo: &str, branch: &str) -> String {
     format!(

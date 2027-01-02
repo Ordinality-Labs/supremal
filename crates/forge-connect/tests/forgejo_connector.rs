@@ -439,6 +439,8 @@ fn revisions_keep_force_pushed_heads_and_distinguish_ancestors() {
             conclusion: None,
             started_at: None,
             completed_at: None,
+            external_id: None,
+            diagnostics: None,
         }],
         checks_complete: true,
     };

@@ -987,6 +987,8 @@ fn check(v: &Value) -> Option<CheckEntry> {
         conclusion: None,
         started_at: field(v, "created_at"),
         completed_at: None,
+        external_id: None,
+        diagnostics: None,
     })
 }
 
