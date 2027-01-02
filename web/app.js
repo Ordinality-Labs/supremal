@@ -338,13 +338,23 @@ function renderReviews(root, diff) {
   }
 
   const files = list(diff.files).filter(file => typeof file?.path === "string");
-  const visibleAnchors = new Map();
-  for (const file of files) {
-    const keys = anchorKeys(file);
-    if (!keys.size) continue;
-    const existing = visibleAnchors.get(file.path);
-    if (existing) for (const key of keys) existing.add(key);
-    else visibleAnchors.set(file.path, keys);
+  let filesByPath;
+  let visibleAnchors;
+  function anchorsFor(path) {
+    visibleAnchors ??= new Map();
+    if (visibleAnchors.has(path)) return visibleAnchors.get(path);
+    if (!filesByPath) {
+      filesByPath = new Map();
+      for (const file of files) {
+        const entries = filesByPath.get(file.path);
+        if (entries) entries.push(file);
+        else filesByPath.set(file.path, [file]);
+      }
+    }
+    const keys = new Set();
+    for (const file of filesByPath.get(path) ?? []) anchorKeys(file, keys);
+    visibleAnchors.set(path, keys);
+    return keys;
   }
   const comments = new Map();
   let unshown;
@@ -361,7 +371,7 @@ function renderReviews(root, diff) {
     } else if (placement?.kind === "current") {
       const key = `${placement.side}:${placement.line}`;
       if (typeof placement.path === "string" && (placement.side === "old" || placement.side === "new")
-          && placement.line != null && visibleAnchors.get(placement.path)?.has(key)) {
+          && placement.line != null && anchorsFor(placement.path).has(key)) {
         const byLine = comments.get(placement.path) ?? new Map();
         if (!byLine.has(key)) byLine.set(key, []);
         byLine.get(key).push(comment);
@@ -507,8 +517,7 @@ function splitRows(lines) {
   return rows;
 }
 
-function anchorKeys(file) {
-  const keys = new Set();
+function anchorKeys(file, keys = new Set()) {
   if (file.file_kind === "binary" || file.file_kind === "image") return keys;
   const addLine = line => {
     if (line?.old_line != null) keys.add(`old:${line.old_line}`);
