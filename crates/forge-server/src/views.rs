@@ -1,6 +1,10 @@
 //! JSON responses shared by the CLI and the local API.
 
 use forge_store::backup::{BackupState, format_interval, format_utc_timestamp};
+use forge_store::hosting_health::{HostedRepoHealth, HostingHealth, MirrorHealth, PushHealth};
+use forge_store::migrations::{
+    HOSTED_REPOS_SCHEMA_VERSION, MIRROR_SCHEMA_VERSION, PUSH_SCHEMA_VERSION,
+};
 use forge_store::{StorageConfig, StoreError};
 use serde_json::{Value, json};
 
@@ -59,6 +63,7 @@ pub fn doctor(
     warnings: Result<Vec<String>, StoreError>,
     config: Result<&StorageConfig, &StoreError>,
     backup: Result<Option<BackupState>, StoreError>,
+    hosting: Result<Option<HostingHealth>, StoreError>,
 ) -> Value {
     let mut findings = vec![
         json!({"check":"stalled_reads","status":"ok","value":"0","next_step":"none"}),
@@ -159,14 +164,265 @@ pub fn doctor(
             Value::Null
         }
     };
+    let hosting_json = hosting_section(hosting, &mut findings);
     envelope(
         "doctor",
         ok,
         json!({
             "telemetry": false, "endpoints_contacted": [], "findings": findings,
-            "storage": storage, "backup": backup_json
+            "storage": storage, "backup": backup_json, "hosting": hosting_json
         }),
     )
+}
+
+fn hosting_section(
+    hosting: Result<Option<HostingHealth>, StoreError>,
+    findings: &mut Vec<Value>,
+) -> Value {
+    match hosting {
+        Ok(Some(health)) => {
+            let mirrors = match &health.mirrors {
+                Some(mirrors) => mirror_section(mirrors, findings),
+                None => {
+                    findings.push(json!({
+                        "check": "hosting_mirrors",
+                        "status": "skipped",
+                        "value": format!(
+                            "schema v{} predates repository_mirrors (v{MIRROR_SCHEMA_VERSION})",
+                            health.schema_version
+                        ),
+                        "next_step": "none",
+                    }));
+                    json!({"status": "skipped", "required_schema_version": MIRROR_SCHEMA_VERSION})
+                }
+            };
+            let pushes = match &health.pushes {
+                Some(pushes) => push_section(pushes, findings),
+                None => {
+                    findings.push(json!({
+                        "check": "hosting_pushes",
+                        "status": "skipped",
+                        "value": format!(
+                            "schema v{} predates push_records (v{PUSH_SCHEMA_VERSION})",
+                            health.schema_version
+                        ),
+                        "next_step": "none",
+                    }));
+                    json!({"status": "skipped", "required_schema_version": PUSH_SCHEMA_VERSION})
+                }
+            };
+            let hosted_repos = match &health.hosted_repos {
+                Some(repos) => hosted_repo_section(repos, findings),
+                None => {
+                    findings.push(json!({
+                        "check": "hosting_repos",
+                        "status": "skipped",
+                        "value": format!(
+                            "schema v{} predates hosted_repos (v{HOSTED_REPOS_SCHEMA_VERSION})",
+                            health.schema_version
+                        ),
+                        "next_step": "none",
+                    }));
+                    json!({
+                        "status": "skipped",
+                        "required_schema_version": HOSTED_REPOS_SCHEMA_VERSION,
+                    })
+                }
+            };
+            json!({
+                "schema_version": health.schema_version,
+                "mirrors": mirrors,
+                "pushes": pushes,
+                "hosted_repos": hosted_repos,
+            })
+        }
+        Ok(None) => Value::Null,
+        Err(err) => {
+            findings.push(json!({
+                "check": "hosting",
+                "status": "warning",
+                "value": redact_secrets(&format!("could not read hosting health: {err}")),
+                "next_step": "check access to the Supremal store",
+            }));
+            Value::Null
+        }
+    }
+}
+
+fn mirror_section(mirrors: &MirrorHealth, findings: &mut Vec<Value>) -> Value {
+    if mirrors.stopped.is_empty() && mirrors.never_synced.is_empty() {
+        let value = if mirrors.total == 0 {
+            "0 configured".to_owned()
+        } else {
+            format!("{} active", mirrors.active)
+        };
+        findings.push(json!({
+            "check": "hosting_mirrors",
+            "status": "ok",
+            "value": value,
+            "next_step": "none",
+        }));
+    }
+    for stopped in &mirrors.stopped {
+        let repo_id = redact_secrets(&stopped.repo_id);
+        let reason = redact_secrets(&stopped.reason);
+        let lag = match stopped.refs_behind {
+            Some(n) => format!("{n} refs behind"),
+            None => "refs behind unknown".to_owned(),
+        };
+        findings.push(json!({
+            "check": "hosting_mirror",
+            "status": "warning",
+            "value": format!(
+                "mirror {repo_id} ({}) stopped ({lag}): {reason}",
+                stopped.direction
+            ),
+            "next_step": format!(
+                "run sup mirror status --repo {repo_id} and sup mirror sync --repo {repo_id}"
+            ),
+        }));
+    }
+    for never_synced in &mirrors.never_synced {
+        let repo_id = redact_secrets(&never_synced.repo_id);
+        findings.push(json!({
+            "check": "hosting_mirror",
+            "status": "warning",
+            "value": format!(
+                "mirror {repo_id} ({}) has never synced",
+                never_synced.direction
+            ),
+            "next_step": format!("run sup mirror sync --repo {repo_id}"),
+        }));
+    }
+    let status = if mirrors.stopped.is_empty() && mirrors.never_synced.is_empty() {
+        "ok"
+    } else {
+        "warning"
+    };
+    json!({
+        "status": status,
+        "total": mirrors.total,
+        "active": mirrors.active,
+        "stopped": mirrors.stopped.iter().map(|s| json!({
+            "repo_id": redact_secrets(&s.repo_id),
+            "direction": s.direction,
+            "reason": redact_secrets(&s.reason),
+            "refs_behind": s.refs_behind,
+        })).collect::<Vec<_>>(),
+        "never_synced": mirrors.never_synced.iter().map(|n| json!({
+            "repo_id": redact_secrets(&n.repo_id),
+            "direction": n.direction,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn push_section(pushes: &PushHealth, findings: &mut Vec<Value>) -> Value {
+    if pushes.pending.is_empty() {
+        findings.push(json!({
+            "check": "hosting_pushes",
+            "status": "ok",
+            "value": "0 pending",
+            "next_step": "none",
+        }));
+    } else {
+        let repos: Vec<String> = pushes
+            .pending
+            .iter()
+            .map(|record| redact_secrets(&record.repository))
+            .collect();
+        let summary = if repos.len() <= 10 {
+            repos.join(", ")
+        } else {
+            format!(
+                "{}, ... (+{} more)",
+                repos[..10].join(", "),
+                repos.len() - 10
+            )
+        };
+        findings.push(json!({
+            "check": "hosting_pushes",
+            "status": "warning",
+            "value": format!("{} pending push(es) in: {summary}", pushes.pending.len()),
+            "next_step": "open or restart the push service to recover pending push records",
+        }));
+    }
+    let status = if pushes.pending.is_empty() {
+        "ok"
+    } else {
+        "warning"
+    };
+    json!({
+        "status": status,
+        "pending_count": pushes.pending.len(),
+        "pending": pushes.pending.iter().map(|record| json!({
+            "id": record.id,
+            "repository": redact_secrets(&record.repository),
+            "actor": record.actor.as_deref().map(redact_secrets),
+            "git_pid": record.git_pid,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn hosted_repo_section(repos: &HostedRepoHealth, findings: &mut Vec<Value>) -> Value {
+    if repos.transitional.is_empty() && repos.expired_deleted.is_empty() {
+        findings.push(json!({
+            "check": "hosting_repos",
+            "status": "ok",
+            "value": format!(
+                "{} active, {} archived, {} deleted",
+                repos.active, repos.archived, repos.deleted
+            ),
+            "next_step": "none",
+        }));
+    }
+    for repo in &repos.transitional {
+        let owner = redact_secrets(&repo.owner);
+        let name = redact_secrets(&repo.name);
+        let id = redact_secrets(&repo.id);
+        findings.push(json!({
+            "check": "hosting_repo_transitional",
+            "status": "warning",
+            "value": format!("hosted repository {owner}/{name} ({id}) is stuck in {} state", repo.state),
+            "next_step": "open the store with a writer (e.g. start sup serve) to reconcile transitional hosted repositories",
+        }));
+    }
+    for repo in &repos.expired_deleted {
+        let owner = redact_secrets(&repo.owner);
+        let name = redact_secrets(&repo.name);
+        let id = redact_secrets(&repo.id);
+        findings.push(json!({
+            "check": "hosting_repo_expired",
+            "status": "warning",
+            "value": format!(
+                "deleted hosted repository {owner}/{name} ({id}) is past purge deadline ({})",
+                format_utc_timestamp(repo.purge_after_ms),
+            ),
+            "next_step": "open the store with a writer (e.g. start sup serve) to purge expired deleted repositories",
+        }));
+    }
+    let status = if repos.transitional.is_empty() && repos.expired_deleted.is_empty() {
+        "ok"
+    } else {
+        "warning"
+    };
+    json!({
+        "status": status,
+        "active": repos.active,
+        "archived": repos.archived,
+        "deleted": repos.deleted,
+        "transitional": repos.transitional.iter().map(|r| json!({
+            "id": redact_secrets(&r.id),
+            "owner": redact_secrets(&r.owner),
+            "name": redact_secrets(&r.name),
+            "state": r.state,
+        })).collect::<Vec<_>>(),
+        "expired_deleted": repos.expired_deleted.iter().map(|r| json!({
+            "id": redact_secrets(&r.id),
+            "owner": redact_secrets(&r.owner),
+            "name": redact_secrets(&r.name),
+            "purge_after_ms": r.purge_after_ms,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 pub const LANDING_REPORT_DATA: &str = concat!(
@@ -190,3 +446,243 @@ pub fn landing_report() -> Value {
 }
 
 pub use forge_core::packet::redact_secrets;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_store::hosting_health::{
+        ExpiredDeletedHostedRepo, NeverSyncedMirror, PendingPush, StoppedMirror,
+        TransitionalHostedRepo,
+    };
+
+    fn storage_config() -> StorageConfig {
+        StorageConfig::local_defaults()
+    }
+
+    #[test]
+    fn doctor_reports_ok_hosting_findings_when_healthy() {
+        let config = storage_config();
+        let health = HostingHealth {
+            schema_version: 23,
+            mirrors: Some(MirrorHealth {
+                total: 2,
+                active: 2,
+                stopped: Vec::new(),
+                never_synced: Vec::new(),
+            }),
+            pushes: Some(PushHealth {
+                pending: Vec::new(),
+            }),
+            hosted_repos: Some(HostedRepoHealth {
+                active: 3,
+                archived: 1,
+                deleted: 1,
+                transitional: Vec::new(),
+                expired_deleted: Vec::new(),
+            }),
+        };
+
+        let response = doctor(Ok(Vec::new()), Ok(&config), Ok(None), Ok(Some(health)));
+        assert_eq!(response["ok"], true);
+        let findings = response["data"]["findings"].as_array().unwrap();
+        for (check, expected_value) in [
+            ("hosting_mirrors", "2 active"),
+            ("hosting_pushes", "0 pending"),
+            ("hosting_repos", "3 active, 1 archived, 1 deleted"),
+        ] {
+            let finding = findings
+                .iter()
+                .find(|item| item["check"] == check)
+                .unwrap_or_else(|| panic!("missing finding {check}"));
+            assert_eq!(finding["status"], "ok");
+            assert_eq!(finding["value"], expected_value);
+            assert_eq!(finding["next_step"], "none");
+        }
+        assert_eq!(response["data"]["hosting"]["mirrors"]["status"], "ok");
+        assert_eq!(response["data"]["hosting"]["pushes"]["status"], "ok");
+        assert_eq!(response["data"]["hosting"]["hosted_repos"]["status"], "ok");
+    }
+
+    #[test]
+    fn doctor_reports_degraded_hosting_and_redacts_credentials() {
+        let config = storage_config();
+        let credential = format!("{}1234567890abcdefghijklmnopqrstuv", "ghp_");
+        let health = HostingHealth {
+            schema_version: 23,
+            mirrors: Some(MirrorHealth {
+                total: 2,
+                active: 0,
+                stopped: vec![StoppedMirror {
+                    repo_id: "org/mirror-a".into(),
+                    direction: "incoming".into(),
+                    reason: format!("auth failed with token {credential}"),
+                    refs_behind: Some(5),
+                }],
+                never_synced: vec![NeverSyncedMirror {
+                    repo_id: "org/mirror-b".into(),
+                    direction: "outgoing".into(),
+                }],
+            }),
+            pushes: Some(PushHealth {
+                pending: vec![PendingPush {
+                    id: 7,
+                    repository: "alice/app".into(),
+                    actor: Some("alice".into()),
+                    git_pid: Some(999),
+                }],
+            }),
+            hosted_repos: Some(HostedRepoHealth {
+                active: 0,
+                archived: 0,
+                deleted: 1,
+                transitional: vec![TransitionalHostedRepo {
+                    id: "00000000000000000000000000000001".into(),
+                    owner: "alice".into(),
+                    name: "stuck".into(),
+                    state: "creating".into(),
+                }],
+                expired_deleted: vec![ExpiredDeletedHostedRepo {
+                    id: "00000000000000000000000000000002".into(),
+                    owner: "alice".into(),
+                    name: "old".into(),
+                    purge_after_ms: 1_700_000_000_000,
+                }],
+            }),
+        };
+
+        let response = doctor(Ok(Vec::new()), Ok(&config), Ok(None), Ok(Some(health)));
+        let serialized = response.to_string();
+        assert!(
+            !serialized.contains(&credential),
+            "credential leaked into doctor output: {serialized}"
+        );
+
+        let findings = response["data"]["findings"].as_array().unwrap();
+        let stopped = findings
+            .iter()
+            .find(|item| {
+                item["check"] == "hosting_mirror"
+                    && item["value"].as_str().unwrap().contains("org/mirror-a")
+            })
+            .expect("stopped mirror finding");
+        assert_eq!(stopped["status"], "warning");
+        assert!(stopped["value"].as_str().unwrap().contains("5 refs behind"));
+        assert!(
+            stopped["next_step"]
+                .as_str()
+                .unwrap()
+                .contains("sup mirror status")
+        );
+        assert!(
+            stopped["next_step"]
+                .as_str()
+                .unwrap()
+                .contains("sup mirror sync")
+        );
+
+        let never_synced = findings
+            .iter()
+            .find(|item| {
+                item["check"] == "hosting_mirror"
+                    && item["value"].as_str().unwrap().contains("org/mirror-b")
+            })
+            .expect("never_synced mirror finding");
+        assert_eq!(never_synced["status"], "warning");
+        assert!(
+            never_synced["next_step"]
+                .as_str()
+                .unwrap()
+                .contains("sup mirror sync")
+        );
+
+        let pushes = findings
+            .iter()
+            .find(|item| item["check"] == "hosting_pushes")
+            .expect("pending push finding");
+        assert_eq!(pushes["status"], "warning");
+        assert!(
+            pushes["value"]
+                .as_str()
+                .unwrap()
+                .contains("1 pending push(es) in: alice/app")
+        );
+        assert!(
+            pushes["next_step"]
+                .as_str()
+                .unwrap()
+                .contains("push service")
+        );
+
+        let transitional = findings
+            .iter()
+            .find(|item| item["check"] == "hosting_repo_transitional")
+            .expect("transitional repo finding");
+        assert_eq!(transitional["status"], "warning");
+        assert!(
+            transitional["value"]
+                .as_str()
+                .unwrap()
+                .contains("alice/stuck")
+        );
+        assert!(transitional["value"].as_str().unwrap().contains("creating"));
+
+        let expired = findings
+            .iter()
+            .find(|item| item["check"] == "hosting_repo_expired")
+            .expect("expired repo finding");
+        assert_eq!(expired["status"], "warning");
+        assert!(expired["value"].as_str().unwrap().contains("alice/old"));
+
+        assert_eq!(response["data"]["hosting"]["mirrors"]["status"], "warning");
+        assert_eq!(response["data"]["hosting"]["pushes"]["status"], "warning");
+        assert_eq!(response["data"]["hosting"]["pushes"]["pending_count"], 1);
+        assert_eq!(
+            response["data"]["hosting"]["hosted_repos"]["status"],
+            "warning"
+        );
+    }
+
+    #[test]
+    fn doctor_skips_absent_tables_on_legacy_schema_and_redacts_store_errors() {
+        let config = storage_config();
+        let legacy = HostingHealth {
+            schema_version: 20,
+            mirrors: None,
+            pushes: None,
+            hosted_repos: None,
+        };
+        let response = doctor(Ok(Vec::new()), Ok(&config), Ok(None), Ok(Some(legacy)));
+        let findings = response["data"]["findings"].as_array().unwrap();
+        for check in ["hosting_mirrors", "hosting_pushes", "hosting_repos"] {
+            let finding = findings
+                .iter()
+                .find(|item| item["check"] == check)
+                .unwrap_or_else(|| panic!("missing skipped finding {check}"));
+            assert_eq!(finding["status"], "skipped");
+        }
+        assert_eq!(response["data"]["hosting"]["mirrors"]["status"], "skipped");
+        assert_eq!(response["data"]["hosting"]["pushes"]["status"], "skipped");
+        assert_eq!(
+            response["data"]["hosting"]["hosted_repos"]["status"],
+            "skipped"
+        );
+
+        let credential = format!("{}9876543210zyxwvutsrqponmlkjihgfe", "ghp_");
+        let errored = doctor(
+            Ok(Vec::new()),
+            Ok(&config),
+            Ok(None),
+            Err(StoreError::InvalidInput(format!("bad token {credential}"))),
+        );
+        let serialized = errored.to_string();
+        assert!(!serialized.contains(&credential));
+        assert!(errored["data"]["hosting"].is_null());
+        let finding = errored["data"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["check"] == "hosting")
+            .expect("hosting error finding");
+        assert_eq!(finding["status"], "warning");
+    }
+}

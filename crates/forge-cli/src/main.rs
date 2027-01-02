@@ -374,7 +374,12 @@ fn cmd_doctor(json: bool) -> ExitCode {
     let data_root = StorageConfig::data_root(SqliteStore::configured_path().as_deref());
     let config = StorageConfig::load(&data_root);
     let backup = forge_store::backup::BackupState::load_optional(&data_root);
-    let response = views::doctor(forge_store::queue_pause_warnings(), config.as_ref(), backup);
+    let response = views::doctor(
+        forge_store::queue_pause_warnings(),
+        config.as_ref(),
+        backup,
+        forge_store::hosting_health(),
+    );
     if json {
         println!("{response}");
     } else {
