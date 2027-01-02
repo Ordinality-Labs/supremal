@@ -96,8 +96,9 @@ fn github_actions_require_a_profile_and_permanent_account_id() {
 
 #[test]
 fn hosted_repo_reads_allow_session_actor_names_with_spaces() {
+    use forge_core::action::ActionActors;
     use forge_core::hosted_repo::{RepoLimits, RepoVisibility};
-    use forge_store::hosted_repo::NewHostedRepo;
+    use forge_store::hosted_repo::{HostedRepoContext, NewHostedRepo};
 
     let db = Database::new();
     let profile = forge_store::profile::Profile::new(db.0.parent().unwrap(), "work").unwrap();
@@ -113,13 +114,22 @@ fn hosted_repo_reads_allow_session_actor_names_with_spaces() {
     assert_eq!(get(&server, "/v1/repos")["data"]["items"], json!([]));
 
     let mut store = SqliteStore::open(profile.database()).unwrap();
+    let alice = HostedRepoContext::new(
+        ActionActors {
+            initiator: "alice".into(),
+            agent: None,
+            executor: "test".into(),
+            account: "local:alice".into(),
+        },
+        None,
+    );
     for (name, visibility) in [
         ("Public", RepoVisibility::Public),
         ("Private", RepoVisibility::Private),
     ] {
         store
             .create_hosted_repo(
-                "alice",
+                &alice,
                 NewHostedRepo {
                     owner: "alice",
                     name,
@@ -316,8 +326,9 @@ fn openapi_matches_served_spec_and_every_dispatched_operation() {
 
 #[test]
 fn hosted_repository_lifecycle_and_private_lookup() {
+    use forge_core::action::ActionActors;
     use forge_core::hosted_repo::{RepoLimits, RepoVisibility};
-    use forge_store::hosted_repo::NewHostedRepo;
+    use forge_store::hosted_repo::{HostedRepoContext, NewHostedRepo};
 
     let db = Database::new();
     let server = db.bind();
@@ -339,10 +350,19 @@ fn hosted_repository_lifecycle_and_private_lookup() {
         (status, serde_json::from_str::<Value>(&body).unwrap())
     };
     assert_eq!(get(&server, "/v1/repos")["data"]["items"], json!([]));
+    let alice = HostedRepoContext::new(
+        ActionActors {
+            initiator: "alice".into(),
+            agent: None,
+            executor: "test".into(),
+            account: "local:alice".into(),
+        },
+        None,
+    );
     SqliteStore::open(&db.0)
         .unwrap()
         .create_hosted_repo(
-            "alice",
+            &alice,
             NewHostedRepo {
                 owner: "alice",
                 name: "Alpha",
@@ -890,4 +910,108 @@ fn claims_endpoint_reads_readonly_and_writer_locked_databases() {
             }
         }
     }
+}
+
+#[test]
+fn hosted_repo_api_enforces_stop_grants_and_configured_identity() {
+    let db = Database::new();
+    let local_server = db.bind();
+    let send = |server: &Server, method: &str, path: &str, data: Option<Value>| {
+        let head = head(server, method, path);
+        let message = if let Some(body) = data {
+            let body = body.to_string();
+            format!(
+                "{head}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        } else {
+            format!("{head}\r\n")
+        };
+        let (status, _, body) = request(server, &message);
+        (status, serde_json::from_str::<Value>(&body).unwrap())
+    };
+
+    // Automated request without configured ActionIdentity must be rejected (no implicit "local").
+    let (status, err) = send(
+        &local_server,
+        "POST",
+        "/api/v1/repos",
+        Some(json!({"name": "Auto", "agent": "ci-bot"})),
+    );
+    assert_eq!(status, 403, "{err}");
+    assert_eq!(err["error"]["code"], "actions_disabled");
+    local_server.shutdown().unwrap();
+
+    // With configured ActionIdentity, automated requests require a matching unexpired grant.
+    let profile = forge_store::profile::Profile::new(db.0.parent().unwrap(), "work").unwrap();
+    let server = Server::bind_with_actions(
+        "127.0.0.1:0".parse().unwrap(),
+        profile.database(),
+        ActionIdentity {
+            actor: "alice".into(),
+            account: "GitHub:GitHub.com:42".into(),
+        },
+    )
+    .unwrap();
+    let (status, err) = send(
+        &server,
+        "POST",
+        "/api/v1/repos",
+        Some(json!({"name": "Auto", "agent": "ci-bot"})),
+    );
+    assert_eq!(status, 403, "{err}");
+    assert_eq!(err["error"]["code"], "grant_required");
+
+    let now = claims::now_ms();
+    SqliteStore::open(profile.database())
+        .unwrap()
+        .save_grant(&forge_store::GrantRecord {
+            id: "repo-grant".into(),
+            actor: "ci-bot".into(),
+            repository: "alice/Auto".into(),
+            max_class: "A2".into(),
+            kinds: "create_hosted_repo".into(),
+            expires_at_ms: now + 60_000,
+            rate_limit_count: 5,
+            rate_limit_window_ms: 60_000,
+            issued_by: "alice".into(),
+            created_at_ms: now,
+        })
+        .unwrap();
+    let (status, created) = send(
+        &server,
+        "POST",
+        "/api/v1/repos",
+        Some(json!({"name": "Auto", "agent": "ci-bot", "grant_id": "repo-grant"})),
+    );
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["data"]["owner"], "alice");
+
+    // Emergency stop halts mutations with 503 automation_stopped while reads still work.
+    SqliteStore::stop_at_path(&profile.database(), now + 10, "operator", "incident")
+        .unwrap()
+        .unwrap();
+    let (status, err) = send(&server, "POST", "/api/v1/repos/alice/Auto/archive", None);
+    assert_eq!(status, 503, "{err}");
+    assert_eq!(err["error"]["code"], "automation_stopped");
+    assert_eq!(err["error"]["retryable"], false);
+    assert_eq!(
+        get(&server, "/api/v1/repos/alice/Auto")["data"]["repo"]["name"],
+        "Auto"
+    );
+
+    let logs = SqliteStore::open_readonly(profile.database())
+        .unwrap()
+        .list_all_action_log()
+        .unwrap();
+    assert_eq!(logs.len(), 3);
+    assert_eq!(logs[0].entry.state, "refused");
+    assert_eq!(logs[1].entry.state, "confirmed");
+    assert_eq!(logs[1].entry.initiator, "alice");
+    assert_eq!(logs[1].entry.agent.as_deref(), Some("ci-bot"));
+    assert_eq!(logs[1].entry.executor, "sup serve");
+    assert_eq!(logs[1].entry.account, "github:github.com:42");
+    assert_eq!(logs[1].entry.grant_id.as_deref(), Some("repo-grant"));
+    assert_eq!(logs[2].entry.state, "refused");
+    assert_eq!(logs[2].entry.event_kind, "archive_hosted_repo");
 }

@@ -37,8 +37,12 @@ named_enum! {
         ResumeQueue => "resume_queue", ChangePriority => "change_priority", RerunJob => "rerun_job",
         DispatchJob => "dispatch_job", CancelJob => "cancel_job",
         PushBranch => "push_branch", OpenOrEditPr => "open_or_edit_pr",
+        CreateHostedRepo => "create_hosted_repo", RenameHostedRepo => "rename_hosted_repo",
+        ArchiveHostedRepo => "archive_hosted_repo", UnarchiveHostedRepo => "unarchive_hosted_repo",
+        RestoreHostedRepo => "restore_hosted_repo",
         Merge => "merge", Publish => "publish", Spend => "spend", ChangePolicy => "change_policy",
         Delete => "delete", SwitchAuthority => "switch_authority",
+        DeleteHostedRepo => "delete_hosted_repo", PurgeHostedRepo => "purge_hosted_repo",
     }
 }
 
@@ -58,13 +62,21 @@ impl ActionKind {
             | Self::RerunJob
             | Self::DispatchJob
             | Self::CancelJob => ActionClass::A1,
-            Self::PushBranch | Self::OpenOrEditPr => ActionClass::A2,
+            Self::PushBranch
+            | Self::OpenOrEditPr
+            | Self::CreateHostedRepo
+            | Self::RenameHostedRepo
+            | Self::ArchiveHostedRepo
+            | Self::UnarchiveHostedRepo
+            | Self::RestoreHostedRepo => ActionClass::A2,
             Self::Merge
             | Self::Publish
             | Self::Spend
             | Self::ChangePolicy
             | Self::Delete
-            | Self::SwitchAuthority => ActionClass::A3,
+            | Self::SwitchAuthority
+            | Self::DeleteHostedRepo
+            | Self::PurgeHostedRepo => ActionClass::A3,
         }
     }
 }
@@ -320,5 +332,55 @@ pub fn authorize_and_recheck(
         Some(reason) if current_revision.is_some() => Authorization::Superseded(reason),
         Some(reason) => Authorization::Refused(reason),
         None => Authorization::Allowed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosted_repo_action_kinds_parse_and_map_to_expected_classes() {
+        for (kind, name, expected_class) in [
+            (
+                ActionKind::CreateHostedRepo,
+                "create_hosted_repo",
+                ActionClass::A2,
+            ),
+            (
+                ActionKind::RenameHostedRepo,
+                "rename_hosted_repo",
+                ActionClass::A2,
+            ),
+            (
+                ActionKind::ArchiveHostedRepo,
+                "archive_hosted_repo",
+                ActionClass::A2,
+            ),
+            (
+                ActionKind::UnarchiveHostedRepo,
+                "unarchive_hosted_repo",
+                ActionClass::A2,
+            ),
+            (
+                ActionKind::RestoreHostedRepo,
+                "restore_hosted_repo",
+                ActionClass::A2,
+            ),
+            (
+                ActionKind::DeleteHostedRepo,
+                "delete_hosted_repo",
+                ActionClass::A3,
+            ),
+            (
+                ActionKind::PurgeHostedRepo,
+                "purge_hosted_repo",
+                ActionClass::A3,
+            ),
+        ] {
+            assert_eq!(kind.as_str(), name);
+            assert_eq!(ActionKind::parse(name), Some(kind));
+            assert_eq!(kind.class(), expected_class);
+        }
     }
 }

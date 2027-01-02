@@ -224,10 +224,19 @@ fn repository_routes_use_web_session_and_origin_checks() {
     let replacement: Value = serde_json::from_str(data).unwrap();
     assert_ne!(replacement["data"]["repo"]["id"], original_id);
     assert_eq!(replacement["data"]["repo"]["state"], "active");
+    let alice = forge_store::hosted_repo::HostedRepoContext::new(
+        forge_core::action::ActionActors {
+            initiator: "alice".into(),
+            agent: None,
+            executor: "test".into(),
+            account: "local:alice".into(),
+        },
+        None,
+    );
     forge_store::SqliteStore::open(&database)
         .unwrap()
         .create_hosted_repo(
-            "alice",
+            &alice,
             forge_store::hosted_repo::NewHostedRepo {
                 owner: "alice",
                 name: "Test",
@@ -245,6 +254,25 @@ fn repository_routes_use_web_session_and_origin_checks() {
         request(&server, "/api/repos/alice/Test?actor=alice", &spoof),
         missing
     );
+
+    // Automated web requests without configured identity are rejected.
+    let agent_body = r#"{"name":"AgentRepo","agent":"ci-bot"}"#;
+    let agent_headers = format!(
+        "{auth}Content-Type: application/json\r\nContent-Length: {}\r\n",
+        agent_body.len()
+    );
+    let agent_resp = web_request(&server, "POST", "/api/repos", &agent_headers, agent_body);
+    assert!(agent_resp.starts_with("HTTP/1.1 403"), "{agent_resp}");
+    assert!(agent_resp.contains("actions_disabled"));
+
+    // Emergency stop halts web hosted repo mutations while reads continue working.
+    forge_store::SqliteStore::stop_at_path(&database, crate::claims::now_ms(), "operator", "halt")
+        .unwrap()
+        .unwrap();
+    let stopped_resp = web_request(&server, "POST", "/api/repos", &headers, body);
+    assert!(stopped_resp.starts_with("HTTP/1.1 503"), "{stopped_resp}");
+    assert!(stopped_resp.contains("automation_stopped"));
+    assert!(request(&server, "/api/repos/local/Test", &auth).starts_with("HTTP/1.1 200"));
     std::fs::remove_dir_all(directory).unwrap();
 }
 

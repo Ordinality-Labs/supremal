@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use forge_core::action::ActionActors;
 use forge_core::hosted_repo::{HostedRepoId, RepoLimits, RepoVisibility, validate_owner};
 use forge_server::hosted_repo::{lookup_json, repo_json};
 use forge_store::SqliteStore;
-use forge_store::hosted_repo::{HostedRepoError, NewHostedRepo, RestoreTarget};
+use forge_store::hosted_repo::{HostedRepoContext, HostedRepoError, NewHostedRepo, RestoreTarget};
 use serde_json::{Value, json};
 
 use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_USAGE, emit_json};
@@ -16,7 +17,8 @@ pub(super) fn run(args: &[String]) -> ExitCode {
     let command = command.as_str();
     let mut args = args.iter();
     let mut positionals = Vec::new();
-    let (mut actor, mut store, mut description, mut new_name) = (None, None, None, None);
+    let (mut actor, mut agent, mut account, mut grant_id) = (None, None, None, None);
+    let (mut store, mut description, mut new_name) = (None, None, None);
     let (mut max_repos, mut max_bytes, mut visibility) = (None, None, None);
     let (mut json_output, mut include_deleted) = (false, false);
     while let Some(arg) = args.next() {
@@ -42,9 +44,13 @@ pub(super) fn run(args: &[String]) -> ExitCode {
                     return usage();
                 }
             }
-            "--actor" | "--store" | "--description" | "--as" => {
+            "--actor" | "--agent" | "--account" | "--grant-id" | "--store" | "--description"
+            | "--as" => {
                 let slot = match arg.as_str() {
                     "--actor" => &mut actor,
+                    "--agent" => &mut agent,
+                    "--account" => &mut account,
+                    "--grant-id" => &mut grant_id,
                     "--store" => &mut store,
                     "--description" if command == "create" => &mut description,
                     "--as" if command == "restore" => &mut new_name,
@@ -71,7 +77,20 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         | ("rename", [target, _]) => Some(*target),
         _ => return usage(),
     };
-    let actor = actor.unwrap_or("local");
+    if agent.is_some_and(|value| value.trim().is_empty())
+        || grant_id.is_some_and(|value| value.trim().is_empty())
+        || account.is_some_and(|value| value.trim().is_empty())
+    {
+        return usage();
+    }
+    let (actor, account) = if agent.is_some() {
+        let (Some(actor), Some(account)) = (actor, account) else {
+            return usage();
+        };
+        (actor, account)
+    } else {
+        (actor.unwrap_or("local"), account.unwrap_or("local"))
+    };
     if validate_owner(actor).is_err() {
         return usage();
     }
@@ -90,6 +109,15 @@ pub(super) fn run(args: &[String]) -> ExitCode {
     if let Some(max) = max_bytes {
         limits.max_repo_bytes = max;
     }
+    let context = HostedRepoContext::new(
+        ActionActors {
+            initiator: actor.to_owned(),
+            agent: agent.map(str::to_owned),
+            executor: "sup repo".to_owned(),
+            account: account.to_owned(),
+        },
+        grant_id.map(str::to_owned),
+    );
     let result: Result<Value, HostedRepoError> = (|| {
         let (owner, name) = pair.unwrap_or_default();
         if matches!(command, "list" | "show") {
@@ -117,7 +145,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         let mut store = SqliteStore::open(db)?;
         let repo = match command {
             "create" => store.create_hosted_repo(
-                actor,
+                &context,
                 NewHostedRepo {
                     owner,
                     name,
@@ -127,16 +155,16 @@ pub(super) fn run(args: &[String]) -> ExitCode {
                 limits,
                 now,
             ),
-            "rename" => store.rename_hosted_repo(actor, owner, name, positionals[1], now),
-            "archive" => store.archive_hosted_repo(actor, owner, name, now),
-            "unarchive" => store.unarchive_hosted_repo(actor, owner, name, now),
-            "delete" => store.delete_hosted_repo(actor, owner, name, now),
+            "rename" => store.rename_hosted_repo(&context, owner, name, positionals[1], now),
+            "archive" => store.archive_hosted_repo(&context, owner, name, now),
+            "unarchive" => store.unarchive_hosted_repo(&context, owner, name, now),
+            "delete" => store.delete_hosted_repo(&context, owner, name, now),
             "restore" => {
                 let id = HostedRepoId(target.unwrap_or_default().into());
                 let target = pair.map_or(RestoreTarget::Id(&id), |(owner, name)| {
                     RestoreTarget::Name { owner, name }
                 });
-                store.restore_hosted_repo(actor, target, new_name, limits, now)
+                store.restore_hosted_repo(&context, target, new_name, limits, now)
             }
             _ => unreachable!(),
         }?;
@@ -168,7 +196,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
                 emit_json(
                     &format!("repo {command}"),
                     false,
-                    &json!({"error": error.to_string()}).to_string(),
+                    &json!({"code": error.code(), "error": error.to_string()}).to_string(),
                 );
             } else {
                 eprintln!("sup repo {command}: {error}");
@@ -192,7 +220,7 @@ fn print_repo(repo: &Value) {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage: sup repo <create|list|show|rename|archive|unarchive|delete|restore> [--actor NAME] [--store PATH] [--json]"
+        "Usage: sup repo <create|list|show|rename|archive|unarchive|delete|restore> [--actor NAME] [--agent NAME --account ID --grant-id ID] [--store PATH] [--json]"
     );
     ExitCode::from(EXIT_USAGE)
 }

@@ -268,6 +268,7 @@ struct State {
     session_token: String,
     session_cookie_name: String,
     database: Option<PathBuf>,
+    identity: Option<crate::api::ActionIdentity>,
     landing: String,
     trunk: String,
     diff: String,
@@ -277,14 +278,28 @@ struct State {
 
 impl WebServer {
     pub fn bind(port: u16, views: &Views) -> io::Result<Self> {
-        Self::start(port, views, None)
+        Self::start(port, views, None, None)
     }
 
     pub fn bind_with_repositories(port: u16, views: &Views, database: &Path) -> io::Result<Self> {
-        Self::start(port, views, Some(database.to_owned()))
+        Self::start(port, views, Some(database.to_owned()), None)
     }
 
-    fn start(port: u16, views: &Views, database: Option<PathBuf>) -> io::Result<Self> {
+    pub fn bind_with_repositories_and_identity(
+        port: u16,
+        views: &Views,
+        database: &Path,
+        identity: crate::api::ActionIdentity,
+    ) -> io::Result<Self> {
+        Self::start(port, views, Some(database.to_owned()), Some(identity))
+    }
+
+    fn start(
+        port: u16,
+        views: &Views,
+        database: Option<PathBuf>,
+        identity: Option<crate::api::ActionIdentity>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         let address = listener.local_addr()?;
         let host = address.to_string();
@@ -299,6 +314,7 @@ impl WebServer {
             session_token,
             session_cookie_name,
             database,
+            identity,
             landing: payload["landing"].to_string(),
             trunk: payload["trunk"].to_string(),
             diff: payload["diff"].to_string(),
@@ -387,11 +403,25 @@ impl State {
                     if let Some(db) = &self.database
                         && let Some(route) = hosted_repo::route(&request.method, path)
                     {
+                        let caller = match self.identity.as_ref() {
+                            Some(identity) => hosted_repo::CallerIdentity {
+                                initiator: &identity.actor,
+                                account: &identity.account,
+                                executor: "sup ui",
+                                implicit_local: false,
+                            },
+                            None => hosted_repo::CallerIdentity {
+                                initiator: "local",
+                                account: "local",
+                                executor: "sup ui",
+                                implicit_local: true,
+                            },
+                        };
                         let result = route.and_then(|route| {
                             hosted_repo::reply(
                                 route,
                                 db,
-                                "local",
+                                caller,
                                 &request,
                                 Query::parse(query)?,
                                 || request.body(&mut stream, buffered),

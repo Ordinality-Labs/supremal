@@ -6,14 +6,43 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use forge_core::action::{
+    ActionActors, ActionClass, ActionKind, ActionState, ActorRole, Grant, validate_grant_create,
+};
 use forge_core::hosted_repo::{
     HostedRepo, HostedRepoId, RECOVERY_WINDOW_MS, RepoLimits, RepoLookup, RepoRuleError, RepoState,
     RepoVisibility, can_access, canonical_key, check_repo_count_limit, check_repo_size_limit,
     validate_owner, validate_repo_name,
 };
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
-use crate::{BareGitDataStore, SqliteStore, StoreError};
+use crate::{
+    BareGitDataStore, GrantRecord, NewActionLogEntry, SqliteStore, StoreError, insert_action_log,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedRepoContext {
+    pub actors: ActionActors,
+    pub grant_id: Option<String>,
+}
+
+impl HostedRepoContext {
+    pub fn new(actors: ActionActors, grant_id: Option<String>) -> Self {
+        Self { actors, grant_id }
+    }
+
+    pub fn system() -> Self {
+        Self {
+            actors: ActionActors {
+                initiator: "system".to_owned(),
+                agent: None,
+                executor: "sup reconcile".to_owned(),
+                account: "local".to_owned(),
+            },
+            grant_id: None,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum HostedRepoError {
@@ -22,8 +51,30 @@ pub enum HostedRepoError {
     InvalidState,
     RecoveryExpired,
     AmbiguousDeletedName,
+    AutomationStopped,
+    GrantRequired,
+    InvalidIdentity,
     Rule(RepoRuleError),
     Store(StoreError),
+}
+
+impl HostedRepoError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::NotFound => "not_found",
+            Self::NameTaken => "name_taken",
+            Self::InvalidState => "invalid_state",
+            Self::RecoveryExpired => "recovery_expired",
+            Self::AmbiguousDeletedName => "ambiguous_name",
+            Self::AutomationStopped => "automation_stopped",
+            Self::GrantRequired => "grant_required",
+            Self::InvalidIdentity => "invalid_identity",
+            Self::Rule(RepoRuleError::InvalidName) => "invalid_name",
+            Self::Rule(RepoRuleError::CountLimit) => "count_limit",
+            Self::Rule(RepoRuleError::SizeLimit) => "size_limit",
+            Self::Store(_) => "store_error",
+        }
+    }
 }
 
 impl fmt::Display for HostedRepoError {
@@ -39,6 +90,9 @@ impl fmt::Display for HostedRepoError {
                 Self::AmbiguousDeletedName => {
                     "multiple deleted repositories have this name; use the repository ID"
                 }
+                Self::AutomationStopped => "automation is stopped",
+                Self::GrantRequired => "no matching unexpired grant",
+                Self::InvalidIdentity => "incomplete or invalid action identity",
                 Self::Rule(_) | Self::Store(_) => unreachable!(),
             }),
         }
@@ -87,12 +141,15 @@ const RESERVED: &str = "('creating', 'active', 'archived', 'deleting')";
 impl SqliteStore {
     pub fn create_hosted_repo(
         &mut self,
-        actor: &str,
+        context: &HostedRepoContext,
         input: NewHostedRepo<'_>,
         limits: RepoLimits,
         now: i64,
     ) -> Result<HostedRepo> {
         self.require_hosted_writer()?;
+        let target = format!("{}/{}", input.owner, input.name);
+        self.authorize_hosted_mutation(context, ActionKind::CreateHostedRepo, &target, now)?;
+        let actor = context.actors.initiator.as_str();
         if !input.owner.eq_ignore_ascii_case(actor) {
             return Err(HostedRepoError::NotFound);
         }
@@ -140,12 +197,35 @@ impl SqliteStore {
                 return Err(error);
             }
         };
-        let tx = self.conn.transaction()?;
+        let entry = self.build_action_log_entry(
+            context,
+            ActionKind::CreateHostedRepo,
+            ActionState::Confirmed,
+            &target,
+            format!("created hosted repository {target} (id={})", id.0),
+            now,
+        )?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if crate::automation::is_stopped(&tx, &self.path)? {
+            drop(tx);
+            self.remove_transitional_repo(&root, &id)?;
+            self.record_refused(
+                context,
+                ActionKind::CreateHostedRepo,
+                &target,
+                "automation is stopped",
+                now,
+            )?;
+            return Err(HostedRepoError::AutomationStopped);
+        }
         remove_redirect(&tx, &owner, &name)?;
         tx.execute(
             "UPDATE hosted_repos SET state = 'active', size_bytes = ?2 WHERE id = ?1",
             params![id.0, to_sql_size(size)?],
         )?;
+        insert_action_log(&tx, &entry)?;
         tx.commit()?;
         self.get_hosted_repo_by_id(actor, &id)
     }
@@ -186,19 +266,35 @@ impl SqliteStore {
 
     pub fn rename_hosted_repo(
         &mut self,
-        actor: &str,
+        context: &HostedRepoContext,
         owner: &str,
         name: &str,
         new_name: &str,
         now: i64,
     ) -> Result<HostedRepo> {
         self.require_hosted_writer()?;
+        let target = format!("{owner}/{name}");
+        self.authorize_hosted_mutation(context, ActionKind::RenameHostedRepo, &target, now)?;
+        let actor = context.actors.initiator.as_str();
         let repo = self.owned_hosted_repo(actor, owner, name)?;
         validate_repo_name(new_name)?;
         let owner = canonical_key(owner);
         let key = canonical_key(new_name);
         ensure_available(&self.conn, &owner, &key)?;
-        let tx = self.conn.transaction()?;
+        let entry = self.build_action_log_entry(
+            context,
+            ActionKind::RenameHostedRepo,
+            ActionState::Confirmed,
+            &target,
+            format!(
+                "renamed hosted repository {}/{} to {new_name} (id={})",
+                repo.owner, repo.name, repo.id.0
+            ),
+            now,
+        )?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         remove_redirect(&tx, &owner, &key)?;
         tx.execute(
             "UPDATE hosted_repos SET name = ?2, canonical_name = ?3, updated_at_ms = ?4 WHERE id = ?1",
@@ -209,41 +305,58 @@ impl SqliteStore {
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![owner, repo.canonical_name, repo.name, repo.id.0, now],
         )?;
+        insert_action_log(&tx, &entry)?;
         tx.commit()?;
         self.get_hosted_repo_by_id(actor, &repo.id)
     }
 
     pub fn archive_hosted_repo(
         &mut self,
-        actor: &str,
+        context: &HostedRepoContext,
         owner: &str,
         name: &str,
         now: i64,
     ) -> Result<HostedRepo> {
-        self.set_hosted_archive(actor, owner, name, now, true)
+        self.set_hosted_archive(context, owner, name, now, true)
     }
 
     pub fn unarchive_hosted_repo(
         &mut self,
-        actor: &str,
+        context: &HostedRepoContext,
         owner: &str,
         name: &str,
         now: i64,
     ) -> Result<HostedRepo> {
-        self.set_hosted_archive(actor, owner, name, now, false)
+        self.set_hosted_archive(context, owner, name, now, false)
     }
 
     pub fn delete_hosted_repo(
         &mut self,
-        actor: &str,
+        context: &HostedRepoContext,
         owner: &str,
         name: &str,
         now: i64,
     ) -> Result<HostedRepo> {
         self.require_hosted_writer()?;
+        let target = format!("{owner}/{name}");
+        self.authorize_hosted_mutation(context, ActionKind::DeleteHostedRepo, &target, now)?;
+        let actor = context.actors.initiator.as_str();
         let repo = self.owned_hosted_repo(actor, owner, name)?;
         let marker = deletion_marker(&self.ensure_hosted_root()?, &repo.id)?;
-        let tx = self.conn.transaction()?;
+        let entry = self.build_action_log_entry(
+            context,
+            ActionKind::DeleteHostedRepo,
+            ActionState::Confirmed,
+            &target,
+            format!(
+                "deleted hosted repository {}/{} (id={})",
+                repo.owner, repo.name, repo.id.0
+            ),
+            now,
+        )?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE hosted_repos SET restore_state = state, state = 'deleting',
              updated_at_ms = ?2, deleted_at_ms = ?2, purge_after_ms = ?3 WHERE id = ?1",
@@ -254,6 +367,7 @@ impl SqliteStore {
         file.write_all(&now.to_le_bytes())
             .map_err(StoreError::from)?;
         file.sync_all().map_err(StoreError::from)?;
+        insert_action_log(&tx, &entry)?;
         tx.commit()?;
         self.finish_hosted_delete(&repo.id, now)?;
         self.read_deleted_repo(&repo.id)?
@@ -262,13 +376,33 @@ impl SqliteStore {
 
     pub fn restore_hosted_repo(
         &mut self,
-        actor: &str,
+        context: &HostedRepoContext,
         target: RestoreTarget<'_>,
         new_name: Option<&str>,
         limits: RepoLimits,
         now: i64,
     ) -> Result<HostedRepo> {
         self.require_hosted_writer()?;
+        let pre_target = match target {
+            RestoreTarget::Name { owner, name } => format!("{owner}/{name}"),
+            RestoreTarget::Id(id) => format!("id:{}", id.0),
+        };
+        self.validate_context_and_stop(context, ActionKind::RestoreHostedRepo, &pre_target, now)?;
+        match target {
+            RestoreTarget::Name { owner, name } => {
+                let repo_target = format!("{owner}/{name}");
+                self.validate_agent_grant(
+                    context,
+                    ActionKind::RestoreHostedRepo,
+                    Some(&repo_target),
+                    now,
+                )?;
+            }
+            RestoreTarget::Id(_) => {
+                self.validate_agent_grant(context, ActionKind::RestoreHostedRepo, None, now)?;
+            }
+        }
+        let actor = context.actors.initiator.as_str();
         let repo = match target {
             RestoreTarget::Id(id) => self
                 .read_deleted_repo(id)?
@@ -292,6 +426,15 @@ impl SqliteStore {
                 repo
             }
         };
+        let resolved_target = format!("{}/{}", repo.owner, repo.name);
+        if matches!(target, RestoreTarget::Id(_)) {
+            self.validate_agent_grant(
+                context,
+                ActionKind::RestoreHostedRepo,
+                Some(&resolved_target),
+                now,
+            )?;
+        }
         if repo.purge_after_ms.is_none_or(|deadline| now > deadline) {
             return Err(HostedRepoError::RecoveryExpired);
         }
@@ -305,45 +448,99 @@ impl SqliteStore {
         if marker.try_exists().map_err(StoreError::from)? && !self.owns_hosted_root()? {
             return Err(root_conflict().into());
         }
-        let tx = self.conn.transaction()?;
+        let entry = self.build_action_log_entry(
+            context,
+            ActionKind::RestoreHostedRepo,
+            ActionState::Confirmed,
+            &resolved_target,
+            format!(
+                "restored hosted repository {resolved_target} as {name} (id={})",
+                repo.id.0
+            ),
+            now,
+        )?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         remove_redirect(&tx, &owner, &key)?;
         tx.execute(
             "UPDATE hosted_repos SET name = ?2, canonical_name = ?3, state = restore_state,
                 updated_at_ms = ?4, deleted_at_ms = NULL, purge_after_ms = NULL WHERE id = ?1",
             params![repo.id.0, name, key, now],
         )?;
+        insert_action_log(&tx, &entry)?;
         tx.commit()?;
         remove_deletion_marker(&marker)?;
         self.get_hosted_repo_by_id(actor, &repo.id)
     }
 
-    pub fn purge_expired_hosted_repos(&mut self, now: i64) -> Result<usize> {
+    pub fn purge_expired_hosted_repos(
+        &mut self,
+        context: &HostedRepoContext,
+        now: i64,
+    ) -> Result<usize> {
         self.require_hosted_writer()?;
-        Ok(self.purge_expired(now)?)
+        self.validate_context_and_stop(context, ActionKind::PurgeHostedRepo, "*", now)?;
+        self.purge_expired_with_context(context, now)
     }
 
-    fn purge_expired(&self, now: i64) -> std::result::Result<usize, StoreError> {
-        let ids: Vec<_> = {
+    fn purge_expired_with_context(
+        &mut self,
+        context: &HostedRepoContext,
+        now: i64,
+    ) -> Result<usize> {
+        let expired: Vec<_> = {
             let mut stmt = self.conn.prepare(
-                "SELECT id, deleted_at_ms FROM hosted_repos WHERE state = 'deleted' AND purge_after_ms < ?1",
+                "SELECT id, owner, name, deleted_at_ms FROM hosted_repos WHERE state = 'deleted' AND purge_after_ms < ?1",
             )?;
-            stmt.query_map([now], |row| Ok((HostedRepoId(row.get(0)?), row.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?
+            stmt.query_map([now], |row| {
+                Ok((
+                    HostedRepoId(row.get(0)?),
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?
         };
-        if !ids.is_empty() {
-            let root = self.hosted_root();
-            if root.try_exists()? && !self.owns_hosted_root()? {
-                return Err(root_conflict());
+        if context.actors.agent.is_some() {
+            if expired.is_empty() {
+                self.validate_agent_grant(context, ActionKind::PurgeHostedRepo, None, now)?;
+            } else {
+                for (_, owner, name, _) in &expired {
+                    let target = format!("{owner}/{name}");
+                    self.validate_agent_grant(
+                        context,
+                        ActionKind::PurgeHostedRepo,
+                        Some(&target),
+                        now,
+                    )?;
+                }
             }
-            for (id, deleted_at) in &ids {
+        }
+        if !expired.is_empty() {
+            let root = self.hosted_root();
+            if root.try_exists().map_err(StoreError::from)? && !self.owns_hosted_root()? {
+                return Err(root_conflict().into());
+            }
+            for (id, owner, name, deleted_at) in &expired {
+                let target = format!("{owner}/{name}");
+                let entry = self.build_action_log_entry(
+                    context,
+                    ActionKind::PurgeHostedRepo,
+                    ActionState::Confirmed,
+                    &target,
+                    format!("purged expired hosted repository {target} (id={})", id.0),
+                    now,
+                )?;
                 self.conn.execute(
                     "UPDATE hosted_repos SET state = 'purging' WHERE id = ?1",
                     [&id.0],
                 )?;
-                self.finish_hosted_purge(&root, id, *deleted_at)?;
+                self.finish_hosted_purge_with_log(&root, id, *deleted_at, Some(&entry))?;
             }
         }
-        Ok(ids.len())
+        Ok(expired.len())
     }
 
     pub fn reconcile_hosted_repos(&mut self) -> std::result::Result<(), StoreError> {
@@ -377,7 +574,7 @@ impl SqliteStore {
             match state.as_str() {
                 "deleting" => self.finish_hosted_delete(id, *updated)?,
                 "purging" if owned_root || !root.try_exists()? => {
-                    self.finish_hosted_purge(&root, id, *deleted_at)?
+                    self.finish_hosted_purge_with_log(&root, id, *deleted_at, None)?;
                 }
                 "creating" if owned_root || !root.try_exists()? => {
                     self.remove_transitional_repo(&root, id)?
@@ -386,7 +583,14 @@ impl SqliteStore {
                 _ => (),
             }
         }
-        self.purge_expired(now)?;
+        if !self.is_automation_stopped()? {
+            let context = HostedRepoContext::system();
+            self.purge_expired_with_context(&context, now)
+                .map_err(|err| match err {
+                    HostedRepoError::Store(store_err) => store_err,
+                    other => StoreError::InvalidInput(other.to_string()),
+                })?;
+        }
         Ok(())
     }
 
@@ -437,27 +641,224 @@ impl SqliteStore {
 
     fn set_hosted_archive(
         &mut self,
-        actor: &str,
+        context: &HostedRepoContext,
         owner: &str,
         name: &str,
         now: i64,
         archive: bool,
     ) -> Result<HostedRepo> {
         self.require_hosted_writer()?;
-        let repo = self.owned_hosted_repo(actor, owner, name)?;
-        let (expected, next) = if archive {
-            (RepoState::Active, RepoState::Archived)
+        let kind = if archive {
+            ActionKind::ArchiveHostedRepo
         } else {
-            (RepoState::Archived, RepoState::Active)
+            ActionKind::UnarchiveHostedRepo
+        };
+        let target = format!("{owner}/{name}");
+        self.authorize_hosted_mutation(context, kind, &target, now)?;
+        let actor = context.actors.initiator.as_str();
+        let repo = self.owned_hosted_repo(actor, owner, name)?;
+        let (expected, next, verb) = if archive {
+            (RepoState::Active, RepoState::Archived, "archived")
+        } else {
+            (RepoState::Archived, RepoState::Active, "unarchived")
         };
         if repo.state != expected {
             return Err(HostedRepoError::InvalidState);
         }
-        self.conn.execute(
+        let entry = self.build_action_log_entry(
+            context,
+            kind,
+            ActionState::Confirmed,
+            &target,
+            format!(
+                "{verb} hosted repository {}/{} (id={})",
+                repo.owner, repo.name, repo.id.0
+            ),
+            now,
+        )?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "UPDATE hosted_repos SET state = ?2, updated_at_ms = ?3 WHERE id = ?1",
             params![repo.id.0, next.as_str(), now],
         )?;
+        insert_action_log(&tx, &entry)?;
+        tx.commit()?;
         self.get_hosted_repo_by_id(actor, &repo.id)
+    }
+
+    fn authorize_hosted_mutation(
+        &self,
+        context: &HostedRepoContext,
+        kind: ActionKind,
+        target_repo: &str,
+        now: i64,
+    ) -> Result<()> {
+        self.validate_context_and_stop(context, kind, target_repo, now)?;
+        self.validate_agent_grant(context, kind, Some(target_repo), now)
+    }
+
+    fn validate_context_and_stop(
+        &self,
+        context: &HostedRepoContext,
+        kind: ActionKind,
+        target: &str,
+        now: i64,
+    ) -> Result<()> {
+        if context.actors.initiator.trim().is_empty()
+            || context.actors.executor.trim().is_empty()
+            || context.actors.account.trim().is_empty()
+            || context
+                .actors
+                .agent
+                .as_deref()
+                .is_some_and(|agent| agent.trim().is_empty())
+        {
+            self.record_refused(
+                context,
+                kind,
+                target,
+                "incomplete or invalid action identity",
+                now,
+            )?;
+            return Err(HostedRepoError::InvalidIdentity);
+        }
+        if self.is_automation_stopped()? {
+            self.record_refused(context, kind, target, "automation is stopped", now)?;
+            return Err(HostedRepoError::AutomationStopped);
+        }
+        Ok(())
+    }
+
+    fn validate_agent_grant(
+        &self,
+        context: &HostedRepoContext,
+        kind: ActionKind,
+        target_repo: Option<&str>,
+        now: i64,
+    ) -> Result<()> {
+        if context.actors.agent.is_none() {
+            return Ok(());
+        }
+        let target_label = target_repo.unwrap_or("*");
+        let Some(grant_id) = context
+            .grant_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+        else {
+            self.record_refused(
+                context,
+                kind,
+                target_label,
+                "no matching unexpired grant",
+                now,
+            )?;
+            return Err(HostedRepoError::GrantRequired);
+        };
+        let Some(record) = self.get_grant(grant_id)? else {
+            self.record_refused(
+                context,
+                kind,
+                target_label,
+                "no matching unexpired grant",
+                now,
+            )?;
+            return Err(HostedRepoError::GrantRequired);
+        };
+        let Some(grant) = parse_grant_record(record) else {
+            self.record_refused(
+                context,
+                kind,
+                target_label,
+                "no matching unexpired grant",
+                now,
+            )?;
+            return Err(HostedRepoError::GrantRequired);
+        };
+        let valid = validate_grant_create(&grant).is_ok()
+            && grant.actor == context.actors.requesting_actor()
+            && target_repo.is_none_or(|repo| grant.repository.eq_ignore_ascii_case(repo))
+            && grant.max_class >= kind.class()
+            && grant.kinds.contains(&kind)
+            && grant.expires_at_ms > now;
+        if !valid {
+            self.record_refused(
+                context,
+                kind,
+                target_label,
+                "no matching unexpired grant",
+                now,
+            )?;
+            return Err(HostedRepoError::GrantRequired);
+        }
+        let recent = self.count_hosted_grant_actions_since(
+            &grant.id,
+            now.saturating_sub(grant.rate_limit_window_ms),
+        )?;
+        if recent >= u64::from(grant.rate_limit_count) {
+            self.record_refused(context, kind, target_label, "grant rate limit reached", now)?;
+            return Err(HostedRepoError::GrantRequired);
+        }
+        Ok(())
+    }
+
+    fn count_hosted_grant_actions_since(&self, grant_id: &str, since_ms: i64) -> Result<u64> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(DISTINCT action_id)
+               FROM action_log
+              WHERE grant_id = ?1
+                AND state IN ('sending', 'confirmed')
+                AND created_at_ms > ?2",
+            params![grant_id, since_ms],
+            |row| row.get(0),
+        )?;
+        Ok(count.cast_unsigned())
+    }
+
+    fn build_action_log_entry(
+        &self,
+        context: &HostedRepoContext,
+        kind: ActionKind,
+        state: ActionState,
+        target: &str,
+        detail: String,
+        now: i64,
+    ) -> Result<NewActionLogEntry> {
+        let action_id = format!("hosted-repo-{}", self.new_action_id()?);
+        Ok(NewActionLogEntry {
+            idempotency_key: format!("hosted_repo:{}:{}:{action_id}", kind.as_str(), target),
+            action_id,
+            event_kind: kind.as_str().to_owned(),
+            state: state.as_str().to_owned(),
+            initiator: context.actors.initiator.clone(),
+            agent: context.actors.agent.clone(),
+            executor: context.actors.executor.clone(),
+            account: context.actors.account.clone(),
+            grant_id: context.grant_id.clone(),
+            detail,
+            created_at_ms: now,
+        })
+    }
+
+    fn record_refused(
+        &self,
+        context: &HostedRepoContext,
+        kind: ActionKind,
+        target: &str,
+        reason: &str,
+        now: i64,
+    ) -> Result<()> {
+        let entry = self.build_action_log_entry(
+            context,
+            kind,
+            ActionState::Refused,
+            target,
+            format!("{target}: {reason}"),
+            now,
+        )?;
+        insert_action_log(&self.conn, &entry)?;
+        Ok(())
     }
 
     fn read_deleted_repo(&self, id: &HostedRepoId) -> Result<Option<HostedRepo>> {
@@ -576,28 +977,71 @@ impl SqliteStore {
         Ok(())
     }
 
-    fn finish_hosted_purge(
-        &self,
+    fn finish_hosted_purge_with_log(
+        &mut self,
         root: &Path,
         id: &HostedRepoId,
         deleted_at: Option<i64>,
+        entry: Option<&NewActionLogEntry>,
     ) -> std::result::Result<(), StoreError> {
         let marker = deletion_marker(root, id)?;
         match fs::read(&marker) {
             Ok(bytes) if deleted_at.is_some_and(|time| bytes == time.to_le_bytes()) => {
-                self.remove_transitional_repo(root, id)?;
+                let path = repo_path(root, id)?;
+                match fs::remove_dir_all(path) {
+                    Ok(()) => (),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+                    Err(err) => return Err(err.into()),
+                }
+                let tx = self
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "DELETE FROM hosted_repos WHERE id = ?1 AND state IN ('creating', 'purging')",
+                    [&id.0],
+                )?;
+                if let Some(entry) = entry {
+                    insert_action_log(&tx, entry)?;
+                }
+                tx.commit()?;
                 return remove_deletion_marker(&marker);
             }
             Ok(_) => (),
             Err(err) if err.kind() == io::ErrorKind::NotFound => (),
             Err(err) => return Err(err.into()),
         }
-        self.conn.execute(
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "DELETE FROM hosted_repos WHERE id = ?1 AND state = 'purging'",
             [&id.0],
         )?;
+        if let Some(entry) = entry {
+            insert_action_log(&tx, entry)?;
+        }
+        tx.commit()?;
         Ok(())
     }
+}
+
+fn parse_grant_record(record: GrantRecord) -> Option<Grant> {
+    Some(Grant {
+        id: record.id,
+        actor: record.actor,
+        repository: record.repository,
+        max_class: ActionClass::parse(&record.max_class)?,
+        kinds: record
+            .kinds
+            .split(',')
+            .map(ActionKind::parse)
+            .collect::<Option<Vec<_>>>()?,
+        expires_at_ms: record.expires_at_ms,
+        rate_limit_count: record.rate_limit_count,
+        rate_limit_window_ms: record.rate_limit_window_ms,
+        issued_by: record.issued_by,
+        issued_by_role: ActorRole::Human,
+    })
 }
 
 #[expect(
@@ -749,9 +1193,21 @@ mod tests {
     use crate::roles::{GitDataStore, GitObjectKind};
     use crate::tests::{cleanup, temp_db};
 
+    fn human_ctx(actor: &str) -> HostedRepoContext {
+        HostedRepoContext::new(
+            ActionActors {
+                initiator: actor.to_owned(),
+                agent: None,
+                executor: "test".to_owned(),
+                account: format!("local:{actor}"),
+            },
+            None,
+        )
+    }
+
     fn create(store: &mut SqliteStore, name: &str, limits: RepoLimits) -> Result<HostedRepo> {
         store.create_hosted_repo(
-            "Alice",
+            &human_ctx("Alice"),
             NewHostedRepo {
                 owner: "Alice",
                 name,
@@ -768,6 +1224,7 @@ mod tests {
         let db = temp_db("hosted-redirect");
         let mut store = SqliteStore::open_for_test(&db).unwrap();
         let limits = RepoLimits::default();
+        let alice = human_ctx("Alice");
         assert!(store.list_hosted_repos("Alice", true).unwrap().is_empty());
         let repo = create(&mut store, "Alpha", limits).unwrap();
         assert!(matches!(
@@ -775,11 +1232,11 @@ mod tests {
             Err(HostedRepoError::NameTaken)
         ));
         assert!(matches!(
-            store.rename_hosted_repo("Alice", "Alice", "Alpha", "alpha", 20),
+            store.rename_hosted_repo(&alice, "Alice", "Alpha", "alpha", 20),
             Err(HostedRepoError::NameTaken)
         ));
         let renamed = store
-            .rename_hosted_repo("Alice", "alice", "Alpha", "Beta", 20)
+            .rename_hosted_repo(&alice, "alice", "Alpha", "Beta", 20)
             .unwrap();
         assert_eq!(repo.id, renamed.id);
         for name in ["Alpha", "Beta", "missing"] {
@@ -848,11 +1305,13 @@ mod tests {
         ).as_bytes()).unwrap();
         data.update_ref_if_expected("refs/heads/main", None, &commit)
             .unwrap();
+        let alice = human_ctx("Alice");
+        let bob = human_ctx("Bob");
         store
-            .archive_hosted_repo("Alice", "Alice", "Alpha", 15)
+            .archive_hosted_repo(&alice, "Alice", "Alpha", 15)
             .unwrap();
         let deleted = store
-            .delete_hosted_repo("Alice", "Alice", "Alpha", 20)
+            .delete_hosted_repo(&alice, "Alice", "Alpha", 20)
             .unwrap();
         assert_eq!(deleted.state, RepoState::Deleted);
         assert!(store.list_hosted_repos("Bob", true).unwrap().is_empty());
@@ -862,16 +1321,16 @@ mod tests {
         let deadline = 20 + RECOVERY_WINDOW_MS;
         let target = || RestoreTarget::Id(&repo.id);
         assert!(matches!(
-            store.restore_hosted_repo("Bob", target(), None, limits, deadline),
+            store.restore_hosted_repo(&bob, target(), None, limits, deadline),
             Err(HostedRepoError::NotFound)
         ));
         assert!(matches!(
-            store.restore_hosted_repo("Alice", target(), None, limits, deadline),
+            store.restore_hosted_repo(&alice, target(), None, limits, deadline),
             Err(HostedRepoError::NameTaken)
         ));
         assert!(matches!(
             store.restore_hosted_repo(
-                "Alice",
+                &alice,
                 target(),
                 Some("Recovered"),
                 RepoLimits {
@@ -882,9 +1341,12 @@ mod tests {
             ),
             Err(HostedRepoError::Rule(RepoRuleError::CountLimit))
         ));
-        assert_eq!(store.purge_expired_hosted_repos(deadline).unwrap(), 0);
+        assert_eq!(
+            store.purge_expired_hosted_repos(&alice, deadline).unwrap(),
+            0
+        );
         let restored = store
-            .restore_hosted_repo("Alice", target(), Some("Recovered"), limits, deadline)
+            .restore_hosted_repo(&alice, target(), Some("Recovered"), limits, deadline)
             .unwrap();
         assert_eq!(restored.id, repo.id);
         assert_eq!(restored.created_at_ms, repo.created_at_ms);
@@ -900,14 +1362,17 @@ mod tests {
             GitObjectKind::Commit
         );
         store
-            .delete_hosted_repo("Alice", "Alice", "Recovered", deadline)
+            .delete_hosted_repo(&alice, "Alice", "Recovered", deadline)
             .unwrap();
         let expired = deadline + RECOVERY_WINDOW_MS + 1;
         assert!(matches!(
-            store.restore_hosted_repo("Alice", target(), None, limits, expired),
+            store.restore_hosted_repo(&alice, target(), None, limits, expired),
             Err(HostedRepoError::RecoveryExpired)
         ));
-        assert_eq!(store.purge_expired_hosted_repos(expired).unwrap(), 1);
+        assert_eq!(
+            store.purge_expired_hosted_repos(&alice, expired).unwrap(),
+            1
+        );
         assert!(!path.exists());
         drop(store);
         cleanup(&db);
@@ -927,8 +1392,9 @@ mod tests {
         let orphan = root.join(format!("{}.git", "0".repeat(32)));
         fs::create_dir(&orphan).unwrap();
         let now = now_ms();
+        let alice = human_ctx("Alice");
         store
-            .delete_hosted_repo("Alice", "Alice", "Purging", now)
+            .delete_hosted_repo(&alice, "Alice", "Purging", now)
             .unwrap();
         for (repo, state) in [
             (&creating, "creating"),
@@ -974,8 +1440,9 @@ mod tests {
         let marker = deletion_marker(&root, &repo.id).unwrap();
         let path = repo_path(&root, &repo.id).unwrap();
         let now = now_ms();
+        let alice = human_ctx("Alice");
         store
-            .delete_hosted_repo("Alice", "Alice", "Restored", now)
+            .delete_hosted_repo(&alice, "Alice", "Restored", now)
             .unwrap();
         assert!(marker.is_file());
         drop(store);
@@ -983,7 +1450,7 @@ mod tests {
 
         let mut store = SqliteStore::open_for_test(&db).unwrap();
         store
-            .restore_hosted_repo("Alice", RestoreTarget::Id(&repo.id), None, limits, now)
+            .restore_hosted_repo(&alice, RestoreTarget::Id(&repo.id), None, limits, now)
             .unwrap();
         assert!(!marker.exists());
         drop(store);
@@ -992,7 +1459,7 @@ mod tests {
         let mut store = SqliteStore::open_for_test(&db).unwrap();
         assert_eq!(
             store
-                .purge_expired_hosted_repos(now + RECOVERY_WINDOW_MS + 1)
+                .purge_expired_hosted_repos(&alice, now + RECOVERY_WINDOW_MS + 1)
                 .unwrap(),
             1
         );
@@ -1066,11 +1533,12 @@ mod tests {
         let expired = create(&mut store, "Expired", limits).unwrap();
         let recoverable = create(&mut store, "Recoverable", limits).unwrap();
         let root = store.hosted_root();
+        let alice = human_ctx("Alice");
         store
-            .delete_hosted_repo("Alice", "Alice", "Expired", now - RECOVERY_WINDOW_MS - 1)
+            .delete_hosted_repo(&alice, "Alice", "Expired", now - RECOVERY_WINDOW_MS - 1)
             .unwrap();
         let kept = store
-            .delete_hosted_repo("Alice", "Alice", "Recoverable", now)
+            .delete_hosted_repo(&alice, "Alice", "Recoverable", now)
             .unwrap();
         drop(store);
 
@@ -1083,6 +1551,17 @@ mod tests {
                 .is_file()
         );
         assert_eq!(store.list_hosted_repos("Alice", true).unwrap(), [kept]);
+        let purge_logs: Vec<_> = store
+            .list_all_action_log()
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.entry.event_kind == ActionKind::PurgeHostedRepo.as_str())
+            .collect();
+        assert_eq!(purge_logs.len(), 1);
+        assert_eq!(purge_logs[0].entry.state, "confirmed");
+        assert_eq!(purge_logs[0].entry.initiator, "system");
+        assert_eq!(purge_logs[0].entry.executor, "sup reconcile");
+        assert_eq!(purge_logs[0].entry.account, "local");
         drop(store);
         cleanup(&db);
     }
@@ -1118,6 +1597,257 @@ mod tests {
                 .size_bytes,
             repo.size_bytes + 5
         );
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn emergency_stop_blocks_all_hosted_repo_mutations_and_reconcile_purge() {
+        let db = temp_db("hosted-stop");
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
+        let limits = RepoLimits::default();
+        let alice = human_ctx("Alice");
+        let now = now_ms();
+        let active = create(&mut store, "Active", limits).unwrap();
+        let archived = create(&mut store, "Archived", limits).unwrap();
+        store
+            .archive_hosted_repo(&alice, "Alice", "Archived", now)
+            .unwrap();
+        let deleted = create(&mut store, "Deleted", limits).unwrap();
+        store
+            .delete_hosted_repo(&alice, "Alice", "Deleted", now - RECOVERY_WINDOW_MS - 10)
+            .unwrap();
+        let root = store.hosted_root();
+        let initial_logs = store.list_all_action_log().unwrap().len();
+
+        SqliteStore::stop_at_path(&db, now, "operator", "incident")
+            .unwrap()
+            .unwrap();
+        assert!(store.is_automation_stopped().unwrap());
+
+        assert!(matches!(
+            store.create_hosted_repo(
+                &alice,
+                NewHostedRepo {
+                    owner: "Alice",
+                    name: "Blocked",
+                    visibility: RepoVisibility::Private,
+                    description: "",
+                },
+                limits,
+                now,
+            ),
+            Err(HostedRepoError::AutomationStopped)
+        ));
+        assert!(matches!(
+            store.rename_hosted_repo(&alice, "Alice", "Active", "Renamed", now),
+            Err(HostedRepoError::AutomationStopped)
+        ));
+        assert!(matches!(
+            store.archive_hosted_repo(&alice, "Alice", "Active", now),
+            Err(HostedRepoError::AutomationStopped)
+        ));
+        assert!(matches!(
+            store.unarchive_hosted_repo(&alice, "Alice", "Archived", now),
+            Err(HostedRepoError::AutomationStopped)
+        ));
+        assert!(matches!(
+            store.delete_hosted_repo(&alice, "Alice", "Active", now),
+            Err(HostedRepoError::AutomationStopped)
+        ));
+        assert!(matches!(
+            store.restore_hosted_repo(&alice, RestoreTarget::Id(&deleted.id), None, limits, now),
+            Err(HostedRepoError::AutomationStopped)
+        ));
+        assert!(matches!(
+            store.purge_expired_hosted_repos(&alice, now),
+            Err(HostedRepoError::AutomationStopped)
+        ));
+
+        let logs = store.list_all_action_log().unwrap();
+        assert_eq!(logs.len(), initial_logs + 7);
+        for row in &logs[initial_logs..] {
+            assert_eq!(row.entry.state, "refused");
+            assert_eq!(row.entry.initiator, "Alice");
+            assert_eq!(row.entry.executor, "test");
+            assert_eq!(row.entry.account, "local:Alice");
+            assert!(row.entry.detail.contains("automation is stopped"));
+        }
+        assert!(repo_path(&root, &active.id).unwrap().join("HEAD").is_file());
+        assert!(
+            repo_path(&root, &archived.id)
+                .unwrap()
+                .join("HEAD")
+                .is_file()
+        );
+        assert!(
+            repo_path(&root, &deleted.id)
+                .unwrap()
+                .join("HEAD")
+                .is_file()
+        );
+        drop(store);
+
+        // Re-opening while stopped must NOT purge expired repositories.
+        let reopened = SqliteStore::open_for_test(&db).unwrap();
+        assert!(
+            repo_path(&root, &deleted.id)
+                .unwrap()
+                .join("HEAD")
+                .is_file()
+        );
+        assert!(
+            reopened
+                .list_hosted_repos("Alice", true)
+                .unwrap()
+                .iter()
+                .any(|repo| repo.id == deleted.id && repo.state == RepoState::Deleted)
+        );
+        drop(reopened);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn agent_mutations_require_matching_unexpired_grant_and_log_attribution() {
+        let db = temp_db("hosted-grants");
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
+        let limits = RepoLimits::default();
+        let now = 1_000;
+        let agent_no_grant = HostedRepoContext::new(
+            ActionActors {
+                initiator: "Alice".to_owned(),
+                agent: Some("ci-bot".to_owned()),
+                executor: "sup serve".to_owned(),
+                account: "github:github.com:42".to_owned(),
+            },
+            None,
+        );
+        assert!(matches!(
+            store.create_hosted_repo(
+                &agent_no_grant,
+                NewHostedRepo {
+                    owner: "Alice",
+                    name: "Auto",
+                    visibility: RepoVisibility::Private,
+                    description: "",
+                },
+                limits,
+                now,
+            ),
+            Err(HostedRepoError::GrantRequired)
+        ));
+        assert!(store.list_hosted_repos("Alice", true).unwrap().is_empty());
+
+        // Save an expired grant and a mismatched-repo grant.
+        store
+            .save_grant(&GrantRecord {
+                id: "expired-grant".to_owned(),
+                actor: "ci-bot".to_owned(),
+                repository: "Alice/Auto".to_owned(),
+                max_class: "A2".to_owned(),
+                kinds: "create_hosted_repo".to_owned(),
+                expires_at_ms: now,
+                rate_limit_count: 5,
+                rate_limit_window_ms: 60_000,
+                issued_by: "Alice".to_owned(),
+                created_at_ms: 1,
+            })
+            .unwrap();
+        let expired_ctx = HostedRepoContext::new(
+            agent_no_grant.actors.clone(),
+            Some("expired-grant".to_owned()),
+        );
+        assert!(matches!(
+            store.create_hosted_repo(
+                &expired_ctx,
+                NewHostedRepo {
+                    owner: "Alice",
+                    name: "Auto",
+                    visibility: RepoVisibility::Private,
+                    description: "",
+                },
+                limits,
+                now,
+            ),
+            Err(HostedRepoError::GrantRequired)
+        ));
+
+        // Save a valid A3 grant covering create and delete for Alice/Auto.
+        store
+            .save_grant(&GrantRecord {
+                id: "valid-grant".to_owned(),
+                actor: "ci-bot".to_owned(),
+                repository: "Alice/Auto".to_owned(),
+                max_class: "A3".to_owned(),
+                kinds: "create_hosted_repo,delete_hosted_repo".to_owned(),
+                expires_at_ms: now + 60_000,
+                rate_limit_count: 5,
+                rate_limit_window_ms: 60_000,
+                issued_by: "Alice".to_owned(),
+                created_at_ms: 1,
+            })
+            .unwrap();
+        let valid_ctx = HostedRepoContext::new(
+            agent_no_grant.actors.clone(),
+            Some("valid-grant".to_owned()),
+        );
+        // Wrong repo must still fail.
+        assert!(matches!(
+            store.create_hosted_repo(
+                &valid_ctx,
+                NewHostedRepo {
+                    owner: "Alice",
+                    name: "Other",
+                    visibility: RepoVisibility::Private,
+                    description: "",
+                },
+                limits,
+                now,
+            ),
+            Err(HostedRepoError::GrantRequired)
+        ));
+
+        // Matching repo and kind succeeds.
+        let created = store
+            .create_hosted_repo(
+                &valid_ctx,
+                NewHostedRepo {
+                    owner: "Alice",
+                    name: "Auto",
+                    visibility: RepoVisibility::Private,
+                    description: "",
+                },
+                limits,
+                now,
+            )
+            .unwrap();
+        assert_eq!(created.name, "Auto");
+        // Unallowed kind (archive) fails.
+        assert!(matches!(
+            store.archive_hosted_repo(&valid_ctx, "Alice", "Auto", now + 1),
+            Err(HostedRepoError::GrantRequired)
+        ));
+        // Allowed delete succeeds.
+        let deleted = store
+            .delete_hosted_repo(&valid_ctx, "Alice", "Auto", now + 2)
+            .unwrap();
+        assert_eq!(deleted.state, RepoState::Deleted);
+
+        let logs = store.list_all_action_log().unwrap();
+        assert_eq!(logs.len(), 6);
+        assert_eq!(logs[0].entry.state, "refused");
+        assert_eq!(logs[1].entry.state, "refused");
+        assert_eq!(logs[2].entry.state, "refused");
+        assert_eq!(logs[3].entry.state, "confirmed");
+        assert_eq!(logs[3].entry.event_kind, "create_hosted_repo");
+        assert_eq!(logs[3].entry.initiator, "Alice");
+        assert_eq!(logs[3].entry.agent.as_deref(), Some("ci-bot"));
+        assert_eq!(logs[3].entry.executor, "sup serve");
+        assert_eq!(logs[3].entry.account, "github:github.com:42");
+        assert_eq!(logs[3].entry.grant_id.as_deref(), Some("valid-grant"));
+        assert_eq!(logs[4].entry.state, "refused");
+        assert_eq!(logs[5].entry.state, "confirmed");
+        assert_eq!(logs[5].entry.event_kind, "delete_hosted_repo");
         drop(store);
         cleanup(&db);
     }

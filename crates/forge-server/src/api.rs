@@ -291,11 +291,21 @@ fn reply(
 ) -> Result<(u16, Value)> {
     use contract::Route::*;
     if let Repos(route) = route {
-        let actor = state
-            .actions
-            .as_ref()
-            .map_or("local", actions::Actions::actor);
-        return crate::hosted_repo::reply(route, &state.db, actor, request, params, || {
+        let caller = match state.actions.as_ref() {
+            Some(actions) => crate::hosted_repo::CallerIdentity {
+                initiator: actions.actor(),
+                account: actions.account(),
+                executor: "sup serve",
+                implicit_local: false,
+            },
+            None => crate::hosted_repo::CallerIdentity {
+                initiator: "local",
+                account: "local",
+                executor: "sup serve",
+                implicit_local: true,
+            },
+        };
+        return crate::hosted_repo::reply(route, &state.db, caller, request, params, || {
             request.body(stream, buffered)
         });
     }

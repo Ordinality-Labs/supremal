@@ -34,6 +34,10 @@ impl Actions {
         &self.identity.actor
     }
 
+    pub fn account(&self) -> &str {
+        &self.identity.account
+    }
+
     pub fn github(mut identity: ActionIdentity, db: &Path) -> io::Result<Self> {
         let profile = Profile::from_database(db).ok_or_else(|| {
             io::Error::new(

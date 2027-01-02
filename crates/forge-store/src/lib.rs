@@ -714,24 +714,18 @@ impl SqliteStore {
                FROM action_log WHERE action_id = ?1 ORDER BY seq",
         )?;
         Ok(stmt
-            .query_map([action_id], |row| {
-                Ok(ActionLogEntry {
-                    seq: row.get(0)?,
-                    entry: NewActionLogEntry {
-                        action_id: row.get(1)?,
-                        idempotency_key: row.get(2)?,
-                        event_kind: row.get(3)?,
-                        state: row.get(4)?,
-                        initiator: row.get(5)?,
-                        agent: row.get(6)?,
-                        executor: row.get(7)?,
-                        account: row.get(8)?,
-                        grant_id: row.get(9)?,
-                        detail: row.get(10)?,
-                        created_at_ms: row.get(11)?,
-                    },
-                })
-            })?
+            .query_map([action_id], action_log_row)?
+            .collect::<Result<_, _>>()?)
+    }
+
+    pub fn list_all_action_log(&self) -> Result<Vec<ActionLogEntry>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, action_id, idempotency_key, event_kind, state, initiator, agent,
+                    executor, account, grant_id, detail, created_at_ms
+               FROM action_log ORDER BY seq",
+        )?;
+        Ok(stmt
+            .query_map([], action_log_row)?
             .collect::<Result<_, _>>()?)
     }
 
@@ -923,6 +917,25 @@ fn grant_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GrantRecord> {
         rate_limit_window_ms: row.get(7)?,
         issued_by: row.get(8)?,
         created_at_ms: row.get(9)?,
+    })
+}
+
+fn action_log_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ActionLogEntry> {
+    Ok(ActionLogEntry {
+        seq: row.get(0)?,
+        entry: NewActionLogEntry {
+            action_id: row.get(1)?,
+            idempotency_key: row.get(2)?,
+            event_kind: row.get(3)?,
+            state: row.get(4)?,
+            initiator: row.get(5)?,
+            agent: row.get(6)?,
+            executor: row.get(7)?,
+            account: row.get(8)?,
+            grant_id: row.get(9)?,
+            detail: row.get(10)?,
+            created_at_ms: row.get(11)?,
+        },
     })
 }
 
