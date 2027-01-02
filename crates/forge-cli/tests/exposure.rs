@@ -52,7 +52,7 @@ fn trunk_json_matches_trunk_view_and_schema_on_supremal_offline() {
         .iter()
         .map(|entry| entry["check"].as_str().unwrap())
         .collect();
-    assert_eq!(names, vec!["index_python", "index_rust", "publish"]);
+    assert_eq!(names, vec!["index_python", "index_rust", "publish", "sync"]);
 
     let item_required = schema["properties"]["data"]["properties"]["exposure"]["items"]["required"]
         .as_array()
@@ -63,13 +63,23 @@ fn trunk_json_matches_trunk_view_and_schema_on_supremal_offline() {
             assert!(entry.get(key).is_some(), "missing exposure.{key}");
         }
         assert_eq!(entry["source"], "static_workflow");
-        let static_paths = entry["static_paths"].as_array().unwrap();
-        assert!(static_paths.iter().any(|p| p == "crates/**"));
-        assert!(static_paths.iter().any(|p| {
-            p.as_str()
-                .unwrap_or("")
-                .contains("needs.gate.outputs.enabled")
-        }));
+        if entry["check"] == "sync" {
+            assert_eq!(entry["skipped_paths"], serde_json::json!([]));
+            assert!(
+                entry["reason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains(".github/workflows/stitch-loop-sync.yml")
+            );
+        } else {
+            let static_paths = entry["static_paths"].as_array().unwrap();
+            assert!(static_paths.iter().any(|p| p == "crates/**"));
+            assert!(static_paths.iter().any(|p| {
+                p.as_str()
+                    .unwrap_or("")
+                    .contains("needs.gate.outputs.enabled")
+            }));
+        }
     }
 
     // Confirm sup trunk --json exposure matches TrunkView.exposure from sup ui --repo.
@@ -91,5 +101,6 @@ fn trunk_json_matches_trunk_view_and_schema_on_supremal_offline() {
     assert!(stdout.contains("index_rust"));
     assert!(stdout.contains("index_python"));
     assert!(stdout.contains("publish"));
+    assert!(stdout.contains("sync"));
     assert!(stdout.contains("static_workflow"));
 }

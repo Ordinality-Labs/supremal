@@ -113,10 +113,21 @@ impl ParsedJob {
         if normalized.is_empty() {
             return false;
         }
+        let lower = normalized.to_ascii_lowercase();
         !matches!(
-            normalized,
+            lower.as_str(),
             "always()" | "success()" | "true" | "!cancelled()"
         )
+    }
+
+    /// Returns true when the job's `if:` condition explicitly overrides
+    /// default upstream `needs` skip propagation (such as `always()` or `!cancelled()`).
+    pub fn overrides_upstream_skip(&self) -> bool {
+        let Some(cond) = self.if_condition.as_deref() else {
+            return false;
+        };
+        let lower = strip_expression_wrapper(cond).trim().to_ascii_lowercase();
+        lower.contains("always()") || lower == "!cancelled()"
     }
 
     /// Extract upstream job IDs referenced via `needs.<job>.outputs.*` in `if:`.
@@ -142,6 +153,13 @@ impl ParsedJob {
         }
         jobs.into_iter().collect()
     }
+}
+
+/// An inherited skip condition propagated from an upstream `needs` dependency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InheritedSkipCondition {
+    pub upstream_job_id: String,
+    pub condition: String,
 }
 
 /// Static representation of one GitHub Actions workflow file.
@@ -218,6 +236,63 @@ impl ParsedWorkflow {
             })
             .map(|job| job.id.clone())
             .collect()
+    }
+
+    /// Transitively collect skippable `if:` conditions from upstream `needs`
+    /// dependencies of `job_id`, with cycle protection.
+    ///
+    /// Returns an empty list if `job_id` is unknown, has no `needs`, or
+    /// explicitly overrides upstream skip propagation (e.g. `if: always()`).
+    pub fn inherited_skip_conditions(&self, job_id: &str) -> Vec<InheritedSkipCondition> {
+        let jobs_by_id: BTreeMap<&str, &ParsedJob> =
+            self.jobs.iter().map(|job| (job.id.as_str(), job)).collect();
+        let Some(start_job) = jobs_by_id.get(job_id) else {
+            return Vec::new();
+        };
+        if start_job.overrides_upstream_skip() {
+            return Vec::new();
+        }
+
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        visited.insert(start_job.id.as_str());
+
+        let mut stack: Vec<&str> = start_job.needs.iter().map(String::as_str).collect();
+        let mut inherited = Vec::new();
+        let mut seen_conditions: BTreeSet<(String, String)> = BTreeSet::new();
+
+        while let Some(upstream_id) = stack.pop() {
+            if !visited.insert(upstream_id) {
+                continue;
+            }
+            let Some(upstream) = jobs_by_id.get(upstream_id) else {
+                continue;
+            };
+            if upstream.has_skippable_condition()
+                && let Some(cond) = &upstream.if_condition
+            {
+                let key = (upstream.id.clone(), cond.clone());
+                if seen_conditions.insert(key) {
+                    inherited.push(InheritedSkipCondition {
+                        upstream_job_id: upstream.id.clone(),
+                        condition: cond.clone(),
+                    });
+                }
+            }
+            // Stop propagating further upstream past a job that overrides
+            // upstream skips (e.g. `if: always()`).
+            if !upstream.overrides_upstream_skip() {
+                for next_need in &upstream.needs {
+                    stack.push(next_need.as_str());
+                }
+            }
+        }
+
+        inherited.sort_by(|a, b| {
+            a.upstream_job_id
+                .cmp(&b.upstream_job_id)
+                .then_with(|| a.condition.cmp(&b.condition))
+        });
+        inherited
     }
 }
 
@@ -741,10 +816,56 @@ fn branch_pattern_matches(pattern: &str, branch: &str) -> bool {
     if let Some(prefix) = pattern.strip_suffix("/**") {
         return branch == prefix || branch.starts_with(&format!("{prefix}/"));
     }
-    if let Some(prefix) = pattern.strip_suffix('*') {
-        return branch.starts_with(prefix);
+    glob_matches(pattern, branch)
+}
+
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0_usize, 0_usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
     }
-    false
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn ruleset_ref_pattern_matches(pattern: &str, trunk_branch: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed == "~DEFAULT_BRANCH" || trimmed == "~ALL" {
+        return true;
+    }
+    let bare_branch = trunk_branch
+        .strip_prefix("refs/heads/")
+        .unwrap_or(trunk_branch);
+    let branch_pattern = if let Some(rest) = trimmed.strip_prefix("refs/heads/") {
+        rest
+    } else if trimmed.starts_with("refs/") {
+        // Non-branch ref pattern (e.g. `refs/tags/*`).
+        return false;
+    } else {
+        trimmed
+    };
+    branch_pattern_matches(branch_pattern, bare_branch)
 }
 
 /// A single required status check from a branch protection rule or ruleset.
@@ -761,7 +882,31 @@ pub struct BranchRulesetSummary {
     pub name: String,
     pub enforcement: String,
     pub target_branches: Vec<String>,
+    pub excluded_branches: Vec<String>,
     pub required_checks: Vec<RequiredStatusCheck>,
+}
+
+impl BranchRulesetSummary {
+    /// Returns true if this ruleset applies to `trunk_branch`.
+    ///
+    /// Rulesets from pre-scoped endpoints (e.g. `/rules/branches/{branch}` or
+    /// `/branches/{branch}/protection/required_status_checks`) leave
+    /// `target_branches` empty and apply unless explicitly excluded.
+    pub fn applies_to_branch(&self, trunk_branch: &str) -> bool {
+        if self
+            .excluded_branches
+            .iter()
+            .any(|pattern| ruleset_ref_pattern_matches(pattern, trunk_branch))
+        {
+            return false;
+        }
+        if self.target_branches.is_empty() {
+            return true;
+        }
+        self.target_branches
+            .iter()
+            .any(|pattern| ruleset_ref_pattern_matches(pattern, trunk_branch))
+    }
 }
 
 /// Parse GitHub REST branch ruleset / branch-rule / required-status-check JSON
@@ -789,6 +934,7 @@ pub fn parse_branch_rulesets_json(value: &Value) -> Result<Vec<BranchRulesetSumm
                     name,
                     enforcement: "active".to_owned(),
                     target_branches: Vec::new(),
+                    excluded_branches: Vec::new(),
                     required_checks: checks,
                 });
                 continue;
@@ -813,6 +959,15 @@ pub fn parse_branch_rulesets_json(value: &Value) -> Result<Vec<BranchRulesetSumm
                             .collect()
                     })
                     .unwrap_or_default();
+                let excluded_branches = item["conditions"]["ref_name"]["exclude"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 summaries.push(BranchRulesetSummary {
                     id: item.get("id").and_then(Value::as_u64).unwrap_or(0),
                     name: item
@@ -826,6 +981,7 @@ pub fn parse_branch_rulesets_json(value: &Value) -> Result<Vec<BranchRulesetSumm
                         .unwrap_or("active")
                         .to_owned(),
                     target_branches,
+                    excluded_branches,
                     required_checks: checks,
                 });
             }
@@ -866,6 +1022,7 @@ pub fn parse_branch_rulesets_json(value: &Value) -> Result<Vec<BranchRulesetSumm
             name: "branch_protection".to_owned(),
             enforcement: "active".to_owned(),
             target_branches: Vec::new(),
+            excluded_branches: Vec::new(),
             required_checks: checks,
         }]);
     }
@@ -891,11 +1048,18 @@ fn extract_required_checks(value: &Value) -> Vec<RequiredStatusCheck> {
         .unwrap_or_default()
 }
 
-/// Collect all required status check context names from active/evaluating rulesets.
-pub fn required_check_names(rulesets: &[BranchRulesetSummary]) -> BTreeSet<String> {
+/// Collect all required status check context names from active/evaluating rulesets
+/// that apply to `trunk_branch`.
+pub fn required_check_names(
+    rulesets: &[BranchRulesetSummary],
+    trunk_branch: &str,
+) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for ruleset in rulesets {
         if ruleset.enforcement.eq_ignore_ascii_case("disabled") {
+            continue;
+        }
+        if !ruleset.applies_to_branch(trunk_branch) {
             continue;
         }
         for check in &ruleset.required_checks {
@@ -1132,7 +1296,7 @@ jobs:
         let summaries = parse_branch_rulesets_json(&rules_response).unwrap();
         assert_eq!(summaries.len(), 1);
         assert_eq!(
-            required_check_names(&summaries),
+            required_check_names(&summaries, "main"),
             BTreeSet::from(["merge-gate".to_owned(), "file-size-ratchet".to_owned()])
         );
 
@@ -1142,12 +1306,229 @@ jobs:
         });
         let legacy = parse_branch_rulesets_json(&legacy_protection).unwrap();
         assert_eq!(
-            required_check_names(&legacy),
+            required_check_names(&legacy, "main"),
             BTreeSet::from([
                 "check (linux static)".to_owned(),
                 "file-size-ratchet".to_owned()
             ])
         );
+    }
+
+    #[test]
+    fn parses_ruleset_exclusions_and_filters_required_checks_by_trunk_branch() {
+        let rulesets_response = json!([
+            {
+                "id": 1,
+                "name": "default-branch",
+                "enforcement": "active",
+                "conditions": {
+                    "ref_name": {
+                        "include": ["~DEFAULT_BRANCH"],
+                        "exclude": []
+                    }
+                },
+                "rules": [{
+                    "type": "required_status_checks",
+                    "parameters": {
+                        "required_status_checks": [{ "context": "default-check" }]
+                    }
+                }]
+            },
+            {
+                "id": 2,
+                "name": "all-except-main",
+                "enforcement": "active",
+                "conditions": {
+                    "ref_name": {
+                        "include": ["~ALL"],
+                        "exclude": ["refs/heads/main"]
+                    }
+                },
+                "rules": [{
+                    "type": "required_status_checks",
+                    "parameters": {
+                        "required_status_checks": [{ "context": "non-main-check" }]
+                    }
+                }]
+            },
+            {
+                "id": 3,
+                "name": "release-only",
+                "enforcement": "active",
+                "conditions": {
+                    "ref_name": {
+                        "include": ["refs/heads/release/*"],
+                        "exclude": ["refs/heads/release/legacy-*"]
+                    }
+                },
+                "rules": [{
+                    "type": "required_status_checks",
+                    "parameters": {
+                        "required_status_checks": [{ "context": "release-check" }]
+                    }
+                }]
+            },
+            {
+                "id": 4,
+                "name": "all-branches",
+                "enforcement": "active",
+                "conditions": {
+                    "ref_name": {
+                        "include": ["~ALL"],
+                        "exclude": ["refs/heads/experimental/*"]
+                    }
+                },
+                "rules": [{
+                    "type": "required_status_checks",
+                    "parameters": {
+                        "required_status_checks": [{ "context": "global-check" }]
+                    }
+                }]
+            },
+            {
+                "id": 5,
+                "name": "tags-only",
+                "enforcement": "active",
+                "conditions": {
+                    "ref_name": {
+                        "include": ["refs/tags/*"],
+                        "exclude": []
+                    }
+                },
+                "rules": [{
+                    "type": "required_status_checks",
+                    "parameters": {
+                        "required_status_checks": [{ "context": "tag-check" }]
+                    }
+                }]
+            },
+            {
+                "id": 6,
+                "name": "disabled-main",
+                "enforcement": "disabled",
+                "conditions": {
+                    "ref_name": {
+                        "include": ["refs/heads/main"],
+                        "exclude": []
+                    }
+                },
+                "rules": [{
+                    "type": "required_status_checks",
+                    "parameters": {
+                        "required_status_checks": [{ "context": "disabled-check" }]
+                    }
+                }]
+            }
+        ]);
+
+        let summaries = parse_branch_rulesets_json(&rulesets_response).unwrap();
+        assert_eq!(summaries.len(), 6);
+        assert_eq!(
+            summaries[1].excluded_branches,
+            vec!["refs/heads/main".to_owned()]
+        );
+        assert_eq!(
+            summaries[2].excluded_branches,
+            vec!["refs/heads/release/legacy-*".to_owned()]
+        );
+
+        assert_eq!(
+            required_check_names(&summaries, "main"),
+            BTreeSet::from(["default-check".to_owned(), "global-check".to_owned()])
+        );
+        assert_eq!(
+            required_check_names(&summaries, "release/2027"),
+            BTreeSet::from([
+                "default-check".to_owned(),
+                "global-check".to_owned(),
+                "non-main-check".to_owned(),
+                "release-check".to_owned(),
+            ])
+        );
+        assert_eq!(
+            required_check_names(&summaries, "release/legacy-1"),
+            BTreeSet::from([
+                "default-check".to_owned(),
+                "global-check".to_owned(),
+                "non-main-check".to_owned(),
+            ])
+        );
+    }
+
+    #[test]
+    fn propagates_needs_conditions_transitively_with_overrides_and_cycle_protection() {
+        let yaml = r#"
+name: Chained CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  upstream:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "upstream"
+  middle:
+    needs: [upstream]
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "middle"
+  downstream:
+    needs: middle
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "downstream"
+  always_gate:
+    needs: [downstream]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "always"
+  after_always:
+    needs: [always_gate]
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "after always"
+  cycle_a:
+    needs: [cycle_b, missing_job]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "a"
+  cycle_b:
+    needs: [cycle_a]
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "b"
+  self_cycle:
+    needs: [self_cycle]
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "self"
+"#;
+        let parsed = parse_workflow_yaml(".github/workflows/chained.yml", yaml, None);
+
+        let expected = vec![InheritedSkipCondition {
+            upstream_job_id: "upstream".to_owned(),
+            condition: "github.event_name == 'push'".to_owned(),
+        }];
+        assert_eq!(parsed.inherited_skip_conditions("middle"), expected);
+        assert_eq!(parsed.inherited_skip_conditions("downstream"), expected);
+        assert!(parsed.inherited_skip_conditions("always_gate").is_empty());
+        assert!(parsed.inherited_skip_conditions("after_always").is_empty());
+
+        // Cyclic and missing references terminate safely without panicking.
+        assert_eq!(
+            parsed.inherited_skip_conditions("cycle_b"),
+            vec![InheritedSkipCondition {
+                upstream_job_id: "cycle_a".to_owned(),
+                condition: "github.ref == 'refs/heads/main'".to_owned(),
+            }]
+        );
+        assert!(parsed.inherited_skip_conditions("cycle_a").is_empty());
+        assert!(parsed.inherited_skip_conditions("self_cycle").is_empty());
+        assert!(parsed.inherited_skip_conditions("nonexistent").is_empty());
     }
 
     #[test]

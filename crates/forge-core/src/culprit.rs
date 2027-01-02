@@ -225,19 +225,34 @@ where
     RepairOutcome::NoneFound { tested }
 }
 
+/// Scope of changes for which a landing batch can skip a check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckSkipScope<'a> {
+    /// Landing batches skip this check for changes matching specific paths or conditions.
+    Paths(&'a [&'a str]),
+    /// Landing batches skip this check unconditionally across all paths (e.g. trunk-only workflow).
+    AllPaths,
+}
+
 /// Declares whether a landing batch can skip a check that can still fail on trunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckSkipRule<'a> {
     pub check_name: &'a str,
     pub skippable_by_batch: bool,
     pub can_fail_on_trunk: bool,
-    pub skip_paths: &'a [&'a str],
+    pub skip_scope: CheckSkipScope<'a>,
 }
 
 /// Returns true when a landing batch can skip this check while a trunk commit
 /// can still fail it.
 pub const fn is_check_exposed(rule: &CheckSkipRule<'_>) -> bool {
-    rule.skippable_by_batch && rule.can_fail_on_trunk && !rule.skip_paths.is_empty()
+    if !rule.skippable_by_batch || !rule.can_fail_on_trunk {
+        return false;
+    }
+    match rule.skip_scope {
+        CheckSkipScope::AllPaths => true,
+        CheckSkipScope::Paths(paths) => !paths.is_empty(),
+    }
 }
 
 #[cfg(test)]
@@ -477,17 +492,31 @@ mod tests {
             check_name: "file-size-ratchet",
             skippable_by_batch: true,
             can_fail_on_trunk: true,
-            skip_paths: &["docs/prototypes/", "scripts/experiment-2/"],
+            skip_scope: CheckSkipScope::Paths(&["docs/prototypes/", "scripts/experiment-2/"]),
         };
         let always_on = CheckSkipRule {
             check_name: "privacy-hygiene-guard",
             skippable_by_batch: false,
             can_fail_on_trunk: true,
-            skip_paths: &[],
+            skip_scope: CheckSkipScope::Paths(&[]),
+        };
+        let trunk_only = CheckSkipRule {
+            check_name: "sync",
+            skippable_by_batch: true,
+            can_fail_on_trunk: true,
+            skip_scope: CheckSkipScope::AllPaths,
+        };
+        let empty_path_filter = CheckSkipRule {
+            check_name: "empty-filter",
+            skippable_by_batch: true,
+            can_fail_on_trunk: true,
+            skip_scope: CheckSkipScope::Paths(&[]),
         };
 
         assert!(is_check_exposed(&ratchet));
         assert!(!is_check_exposed(&always_on));
+        assert!(is_check_exposed(&trunk_only));
+        assert!(!is_check_exposed(&empty_path_filter));
     }
 
     #[test]

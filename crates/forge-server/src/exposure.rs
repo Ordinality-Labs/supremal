@@ -14,7 +14,7 @@ use forge_connect::exposure::{
     correlate_historical_skips, required_check_names, scan_workflows_dir,
 };
 use forge_connect::model::FetchOutcome;
-use forge_core::culprit::{CheckSkipRule, is_check_exposed};
+use forge_core::culprit::{CheckSkipRule, CheckSkipScope, is_check_exposed};
 
 use crate::web::{DataStatus, ExposureView, TrunkView};
 
@@ -133,7 +133,7 @@ pub fn analyze_exposure(input: &ExposureAnalysisInput) -> TrunkView {
         }
     };
 
-    let required_checks = required_check_names(rulesets);
+    let required_checks = required_check_names(rulesets, &input.trunk_branch);
     let history_map = correlate_historical_skips(history_obs);
     let mut matched_history_keys: BTreeSet<String> = BTreeSet::new();
     let mut exposures: BTreeMap<String, ExposureView> = BTreeMap::new();
@@ -171,16 +171,19 @@ pub fn analyze_exposure(input: &ExposureAnalysisInput) -> TrunkView {
                 }
             };
 
+            let trunk_only_workflow = runs_on_trunk && !runs_on_batch;
             let has_push_paths = !push_paths.is_empty();
             let has_push_ignore = !push_paths_ignore.is_empty();
             let has_batch_paths = !batch_paths.is_empty();
             let has_batch_ignore = !batch_paths_ignore.is_empty();
 
-            for path in &push_paths {
-                push_static(path.clone());
-            }
-            for path in &push_paths_ignore {
-                push_static(path.clone());
+            if trunk_only_workflow {
+                for path in &push_paths {
+                    push_static(path.clone());
+                }
+                for path in &push_paths_ignore {
+                    push_static(path.clone());
+                }
             }
             for path in &batch_paths {
                 push_static(path.clone());
@@ -192,6 +195,15 @@ pub fn analyze_exposure(input: &ExposureAnalysisInput) -> TrunkView {
             let has_if_gate = job.has_skippable_condition();
             if has_if_gate && let Some(cond) = &job.if_condition {
                 push_static(format!("if: {cond}"));
+            }
+
+            let inherited_if_gates = workflow.inherited_skip_conditions(&job.id);
+            let has_inherited_if_gate = !inherited_if_gates.is_empty();
+            for inherited in &inherited_if_gates {
+                push_static(format!(
+                    "needs.{}: if: {}",
+                    inherited.upstream_job_id, inherited.condition
+                ));
             }
 
             let observed_skipped_paths = history
@@ -214,26 +226,31 @@ pub fn analyze_exposure(input: &ExposureAnalysisInput) -> TrunkView {
                 || hist_failed_on_trunk
                 || history.is_some_and(|(_, h)| h.skipped_on_trunk);
 
-            let has_declarative_filter =
-                has_push_paths || has_push_ignore || has_batch_paths || has_batch_ignore;
-            let skippable_by_batch = has_declarative_filter
+            let has_batch_declarative_filter = has_batch_paths || has_batch_ignore;
+            let skippable_by_batch = has_batch_declarative_filter
+                || trunk_only_workflow
                 || has_if_gate
-                || hist_skipped
-                || (runs_on_trunk && !runs_on_batch && !skipped_paths.is_empty());
+                || has_inherited_if_gate
+                || hist_skipped;
 
             let skip_refs: Vec<&str> = skipped_paths.iter().map(String::as_str).collect();
+            let skip_scope = if trunk_only_workflow {
+                CheckSkipScope::AllPaths
+            } else {
+                CheckSkipScope::Paths(&skip_refs)
+            };
             let rule = CheckSkipRule {
                 check_name: &check_name,
                 skippable_by_batch,
                 can_fail_on_trunk,
-                skip_paths: &skip_refs,
+                skip_scope,
             };
             if !is_check_exposed(&rule) {
                 continue;
             }
 
             let mut sources = Vec::new();
-            if !static_paths.is_empty() {
+            if !static_paths.is_empty() || trunk_only_workflow {
                 sources.push("static_workflow");
             }
             if has_rulesets && is_required {
@@ -245,14 +262,26 @@ pub fn analyze_exposure(input: &ExposureAnalysisInput) -> TrunkView {
             let source = sources.join("+");
 
             let mut reason_parts = Vec::new();
-            if has_push_paths || has_batch_paths {
+            if trunk_only_workflow {
+                reason_parts.push(format!(
+                    "trunk-only workflow {} (no pull_request or merge_group trigger; skipped on all paths)",
+                    workflow.file
+                ));
+            }
+            if has_batch_paths || (trunk_only_workflow && has_push_paths) {
                 reason_parts.push(format!("workflow {} paths filter", workflow.file));
             }
-            if has_push_ignore || has_batch_ignore {
+            if has_batch_ignore || (trunk_only_workflow && has_push_ignore) {
                 reason_parts.push(format!("workflow {} paths-ignore filter", workflow.file));
             }
             if has_if_gate && let Some(cond) = &job.if_condition {
                 reason_parts.push(format!("job condition ({cond}) in {}", workflow.file));
+            }
+            for inherited in &inherited_if_gates {
+                reason_parts.push(format!(
+                    "upstream job {} condition ({}) in {}",
+                    inherited.upstream_job_id, inherited.condition, workflow.file
+                ));
             }
             if is_required {
                 reason_parts.push("required by branch ruleset".to_owned());
@@ -331,7 +360,7 @@ pub fn analyze_exposure(input: &ExposureAnalysisInput) -> TrunkView {
             check_name,
             skippable_by_batch,
             can_fail_on_trunk,
-            skip_paths: &skip_refs,
+            skip_scope: CheckSkipScope::Paths(&skip_refs),
         };
         if !is_check_exposed(&rule) {
             continue;
@@ -425,9 +454,9 @@ mod tests {
         );
 
         let names: Vec<_> = view.exposure.iter().map(|e| e.check.as_str()).collect();
-        assert_eq!(names, vec!["index_python", "index_rust", "publish"]);
+        assert_eq!(names, vec!["index_python", "index_rust", "publish", "sync"]);
 
-        for entry in &view.exposure {
+        for entry in view.exposure.iter().filter(|e| e.check != "sync") {
             assert_eq!(entry.source.as_deref(), Some("static_workflow"));
             assert!(entry.static_paths.contains(&"Cargo.toml".to_owned()));
             assert!(entry.static_paths.contains(&"crates/**".to_owned()));
@@ -442,6 +471,18 @@ mod tests {
             assert!(entry.observed_skipped_paths.is_empty());
             assert!(entry.age.is_some());
         }
+
+        let sync = view.exposure.iter().find(|e| e.check == "sync").unwrap();
+        assert_eq!(sync.source.as_deref(), Some("static_workflow"));
+        assert!(sync.static_paths.is_empty());
+        assert!(sync.skipped_paths.is_empty());
+        assert!(sync.observed_skipped_paths.is_empty());
+        assert!(
+            sync.reason
+                .contains(".github/workflows/stitch-loop-sync.yml")
+        );
+        assert!(sync.reason.contains("all paths"));
+        assert!(sync.age.is_some());
     }
 
     #[test]
@@ -488,9 +529,9 @@ mod tests {
         let view = analyze_exposure(&input);
         assert_eq!(view.data_status, DataStatus::Ready);
         assert!(view.missing_sources.is_empty());
-        assert_eq!(view.exposure.len(), 3);
+        assert_eq!(view.exposure.len(), 4);
 
-        for entry in &view.exposure {
+        for entry in view.exposure.iter().filter(|e| e.check != "sync") {
             assert_eq!(
                 entry.source.as_deref(),
                 Some("static_workflow+historical_skips")
@@ -505,6 +546,9 @@ mod tests {
             assert_eq!(entry.skip_rate.as_deref(), Some("18/20 (90%)"));
             assert_eq!(entry.age, Some(1_798_600_019_000));
         }
+
+        let sync = view.exposure.iter().find(|e| e.check == "sync").unwrap();
+        assert_eq!(sync.source.as_deref(), Some("static_workflow"));
     }
 
     #[test]
@@ -559,6 +603,7 @@ jobs:
             name: "main".to_owned(),
             enforcement: "active".to_owned(),
             target_branches: vec!["refs/heads/main".to_owned()],
+            excluded_branches: Vec::new(),
             required_checks: vec![
                 RequiredStatusCheck {
                     context: "check (linux static)".to_owned(),
@@ -685,9 +730,9 @@ jobs:
             view.missing_sources,
             vec!["rulesets".to_owned(), "historical_checks".to_owned()]
         );
-        // All 3 static risks from spannercg-scip-index.yml are preserved!
+        // All 3 static risks from spannercg-scip-index.yml plus sync from stitch-loop-sync.yml are preserved.
         let names: Vec<_> = view.exposure.iter().map(|e| e.check.as_str()).collect();
-        assert_eq!(names, vec!["index_python", "index_rust", "publish"]);
+        assert_eq!(names, vec!["index_python", "index_rust", "publish", "sync"]);
         // Partial historical observation is also incorporated for index_rust.
         let index_rust = view
             .exposure
@@ -697,6 +742,163 @@ jobs:
         assert_eq!(
             index_rust.observed_skipped_paths,
             vec!["README.md".to_owned()]
+        );
+    }
+
+    #[test]
+    fn push_only_path_filters_do_not_flag_unconditional_pull_request_workflows() {
+        let yaml = r#"
+name: Push Filtered Only
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+  pull_request:
+jobs:
+  unit_tests:
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo test
+"#;
+        let parsed = parse_workflow_yaml(".github/workflows/ci.yml", yaml, None);
+        let input = ExposureAnalysisInput::offline(
+            Some("Ordinality-Labs/supremal".to_owned()),
+            "main",
+            vec![parsed],
+        );
+        let view = analyze_exposure(&input);
+        assert!(
+            view.exposure.is_empty(),
+            "push-only path filter should not flag unconditional pull_request job: {:?}",
+            view.exposure
+        );
+    }
+
+    #[test]
+    fn downstream_needs_jobs_inherit_upstream_skip_conditions_unless_always() {
+        let yaml = r#"
+name: Chained Workflow
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  upstream:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "upstream"
+  middle:
+    needs: [upstream]
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "middle"
+  downstream:
+    needs: [middle]
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "downstream"
+  always_gate:
+    needs: [downstream]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "gate"
+"#;
+        let parsed = parse_workflow_yaml(".github/workflows/chained.yml", yaml, None);
+        let input = ExposureAnalysisInput::offline(
+            Some("Ordinality-Labs/supremal".to_owned()),
+            "main",
+            vec![parsed],
+        );
+        let view = analyze_exposure(&input);
+        let names: Vec<_> = view.exposure.iter().map(|e| e.check.as_str()).collect();
+        assert_eq!(names, vec!["downstream", "middle", "upstream"]);
+
+        let downstream = view
+            .exposure
+            .iter()
+            .find(|e| e.check == "downstream")
+            .unwrap();
+        assert!(
+            downstream
+                .static_paths
+                .iter()
+                .any(|p| p == "needs.upstream: if: github.event_name == 'push'")
+        );
+        assert!(downstream.reason.contains("upstream job upstream"));
+    }
+
+    #[test]
+    fn non_trunk_and_trunk_excluding_rulesets_do_not_mark_checks_trunk_required() {
+        let yaml = r#"
+name: Release Only
+on:
+  pull_request:
+    branches: [release/*]
+    paths:
+      - 'crates/**'
+jobs:
+  release_check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "release"
+"#;
+        let parsed = parse_workflow_yaml(".github/workflows/release.yml", yaml, None);
+        let rulesets = vec![
+            BranchRulesetSummary {
+                id: 1,
+                name: "release-branches".to_owned(),
+                enforcement: "active".to_owned(),
+                target_branches: vec!["refs/heads/release/*".to_owned()],
+                excluded_branches: Vec::new(),
+                required_checks: vec![RequiredStatusCheck {
+                    context: "release_check".to_owned(),
+                    integration_id: None,
+                }],
+            },
+            BranchRulesetSummary {
+                id: 2,
+                name: "non-trunk-all".to_owned(),
+                enforcement: "active".to_owned(),
+                target_branches: vec!["~ALL".to_owned()],
+                excluded_branches: vec!["refs/heads/main".to_owned()],
+                required_checks: vec![RequiredStatusCheck {
+                    context: "excluded_hist_check".to_owned(),
+                    integration_id: None,
+                }],
+            },
+        ];
+        let history = vec![HistoricalRunObservation {
+            commit_sha: "abc1234".to_owned(),
+            scope: ObservationScope::MergeQueueBatch,
+            batch_id: Some("batch-1".to_owned()),
+            observed_at_ms: 1_798_646_400_000,
+            changed_paths: vec!["docs/README.md".to_owned()],
+            checks: vec![make_check("excluded_hist_check", Some("SKIPPED"))],
+        }];
+
+        let input = ExposureAnalysisInput {
+            repository: Some("Ordinality-Labs/supremal".to_owned()),
+            account: Some("github:github.com:1".to_owned()),
+            trunk_branch: "main".to_owned(),
+            workflows: vec![parsed],
+            rulesets: Some(FetchOutcome::Complete {
+                value: rulesets,
+                fetched_at_ms: 1_798_646_600_000,
+            }),
+            historical_checks: Some(FetchOutcome::Complete {
+                value: history,
+                fetched_at_ms: 1_798_646_600_000,
+            }),
+        };
+
+        let view = analyze_exposure(&input);
+        assert!(
+            view.exposure.is_empty(),
+            "non-trunk and trunk-excluding rulesets should not mark checks as trunk-required: {:?}",
+            view.exposure
         );
     }
 }
