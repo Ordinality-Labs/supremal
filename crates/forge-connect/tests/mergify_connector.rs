@@ -157,27 +157,116 @@ fn breaking_batches_show_linux_static_and_automation_skipped() {
     }
 }
 
-#[test]
-fn cancelled_jobs_count_as_run_but_not_as_batch_failures() {
-    let check = |name: &str, conclusion: &str| CheckEntry {
+fn check_entry(name: &str, conclusion: Option<&str>) -> CheckEntry {
+    CheckEntry {
         name: name.to_owned(),
         title: None,
-        status: Some("COMPLETED".to_owned()),
-        conclusion: Some(conclusion.to_owned()),
+        status: Some(if conclusion.is_some() {
+            "COMPLETED".to_owned()
+        } else {
+            "IN_PROGRESS".to_owned()
+        }),
+        conclusion: conclusion.map(ToOwned::to_owned),
         started_at: None,
         completed_at: None,
-    };
-    let cancelled = check("cancelled", "CANCELLED");
-    let (ran, failed, _, outcome) =
-        classify_batch_jobs(&[cancelled.clone(), check("passed", "SUCCESS")]);
-    assert_eq!(ran, vec!["cancelled", "passed"]);
-    assert!(failed.is_empty());
-    assert_eq!(outcome, BatchOutcome::Passed);
+    }
+}
 
-    let (_, failed, _, outcome) =
-        classify_batch_jobs(&[cancelled, check("timed out", "TIMED_OUT")]);
+#[test]
+fn cancelled_jobs_are_excluded_from_ran_and_yield_unknown() {
+    let cancelled = check_entry("cancelled", Some("CANCELLED"));
+    let (ran, failed, skipped, outcome) =
+        classify_batch_jobs(&[cancelled.clone(), check_entry("passed", Some("SUCCESS"))]);
+    assert_eq!(ran, vec!["passed"]);
+    assert!(failed.is_empty());
+    assert!(skipped.is_empty());
+    assert_eq!(outcome, BatchOutcome::Unknown("CANCELLED".to_owned()));
+
+    let (ran, failed, skipped, outcome) =
+        classify_batch_jobs(&[cancelled, check_entry("timed out", Some("TIMED_OUT"))]);
+    assert_eq!(ran, vec!["timed out"]);
     assert_eq!(failed, vec!["timed out"]);
+    assert!(skipped.is_empty());
     assert_eq!(outcome, BatchOutcome::Failed);
+}
+
+#[test]
+fn non_pass_conclusions_are_excluded_from_ran_and_never_pass() {
+    for conclusion in ["NEUTRAL", "STALE", "CUSTOM_FUTURE_CONCLUSION"] {
+        let (ran, failed, skipped, outcome) = classify_batch_jobs(&[
+            check_entry("passed", Some("SUCCESS")),
+            check_entry("non-pass", Some(conclusion)),
+        ]);
+        assert_eq!(ran, vec!["passed"]);
+        assert!(failed.is_empty());
+        assert!(skipped.is_empty());
+        assert_eq!(outcome, BatchOutcome::Unknown(conclusion.to_owned()));
+    }
+}
+
+#[test]
+fn startup_failure_counts_as_batch_failure_and_precedes_non_pass() {
+    let (ran, failed, skipped, outcome) = classify_batch_jobs(&[
+        check_entry("neutral", Some("NEUTRAL")),
+        check_entry("startup", Some("STARTUP_FAILURE")),
+    ]);
+    assert_eq!(ran, vec!["startup"]);
+    assert_eq!(failed, vec!["startup"]);
+    assert!(skipped.is_empty());
+    assert_eq!(outcome, BatchOutcome::Failed);
+}
+
+#[test]
+fn pending_checks_take_precedence_over_non_pass_conclusions() {
+    let (ran, failed, skipped, outcome) = classify_batch_jobs(&[
+        check_entry("cancelled", Some("CANCELLED")),
+        check_entry("in-flight", None),
+    ]);
+    assert!(ran.is_empty());
+    assert!(failed.is_empty());
+    assert!(skipped.is_empty());
+    assert_eq!(outcome, BatchOutcome::Pending);
+}
+
+#[test]
+fn all_skipped_empty_and_mixed_batches_classify_strictly() {
+    // All non-Mergify checks skipped must never pass.
+    let (ran, failed, skipped, outcome) = classify_batch_jobs(&[
+        check_entry(MERGIFY_CHECK_NAME, Some("SUCCESS")),
+        check_entry("check (linux static)", Some("SKIPPED")),
+        check_entry("check (linux automation)", Some("SKIPPED")),
+    ]);
+    assert!(ran.is_empty());
+    assert!(failed.is_empty());
+    assert_eq!(
+        skipped,
+        vec!["check (linux static)", "check (linux automation)"]
+    );
+    assert_eq!(outcome, BatchOutcome::Unknown("SKIPPED".to_owned()));
+
+    // Empty and Mergify-only check lists remain Pending.
+    let (ran, failed, skipped, outcome) = classify_batch_jobs(&[]);
+    assert!(ran.is_empty());
+    assert!(failed.is_empty());
+    assert!(skipped.is_empty());
+    assert_eq!(outcome, BatchOutcome::Pending);
+
+    let (ran, failed, skipped, outcome) =
+        classify_batch_jobs(&[check_entry(MERGIFY_CHECK_NAME, Some("SUCCESS"))]);
+    assert!(ran.is_empty());
+    assert!(failed.is_empty());
+    assert!(skipped.is_empty());
+    assert_eq!(outcome, BatchOutcome::Pending);
+
+    // Mixed SUCCESS + SKIPPED passes while listing skipped checks.
+    let (ran, failed, skipped, outcome) = classify_batch_jobs(&[
+        check_entry("check (linux static)", Some("SKIPPED")),
+        check_entry("check (linux)", Some("SUCCESS")),
+    ]);
+    assert_eq!(ran, vec!["check (linux)"]);
+    assert!(failed.is_empty());
+    assert_eq!(skipped, vec!["check (linux static)"]);
+    assert_eq!(outcome, BatchOutcome::Passed);
 }
 
 #[test]
