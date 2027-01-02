@@ -79,6 +79,8 @@ impl ConflictGraph {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderedChange {
     pub id: String,
+    pub avoided_paths: Vec<String>,
+    pub avoided_checks: Vec<String>,
     pub reason: String,
 }
 
@@ -163,7 +165,7 @@ pub fn suggest_landing_order(changes: &[ChangeInput], graph: &ConflictGraph) -> 
         .map(|(&id, adjacent)| (id, adjacent.len()))
         .collect();
     for slot in slots {
-        let (id, reason) = if neighbors.contains_key(slot) {
+        let (id, avoided_paths, avoided_checks, reason) = if neighbors.contains_key(slot) {
             let (&id, &degree) = remaining
                 .iter()
                 .min_by_key(|&(&id, &degree)| {
@@ -176,32 +178,53 @@ pub fn suggest_landing_order(changes: &[ChangeInput], graph: &ConflictGraph) -> 
                 })
                 .expect("one conflicting change per conflicting slot");
             remaining.remove(id);
-            let evidence = neighbors[id]
-                .values()
-                .map(|evidence| describe(evidence))
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>()
-                .join("; ");
-            for neighbor in neighbors[id].keys() {
-                if let Some(degree) = remaining.get_mut(neighbor) {
-                    *degree -= 1;
+            let mut avoided_paths = BTreeSet::new();
+            let mut avoided_checks = BTreeSet::new();
+            let mut evidence_parts = BTreeSet::new();
+            for (&neighbor, evidence) in &neighbors[id] {
+                if let Some(neighbor_degree) = remaining.get_mut(neighbor) {
+                    *neighbor_degree -= 1;
+                    avoided_paths.extend(
+                        evidence
+                            .paths
+                            .iter()
+                            .map(|path| one_line(path))
+                            .filter(|path| !path.trim().is_empty()),
+                    );
+                    avoided_checks.extend(
+                        evidence
+                            .checks
+                            .iter()
+                            .map(|check| one_line(check))
+                            .filter(|check| !check.trim().is_empty()),
+                    );
+                    evidence_parts.insert(describe(evidence));
                 }
             }
             let reason = if degree == 0 {
-                format!("No remaining changes blocked; rehearsed conflicts: {evidence}.")
+                "No remaining changes blocked.".into()
             } else {
+                let evidence = evidence_parts.into_iter().collect::<Vec<_>>().join("; ");
                 format!("Blocks {degree} remaining change(s); rehearsed conflicts: {evidence}.")
             };
-            (id, reason)
+            (
+                id,
+                avoided_paths.into_iter().collect(),
+                avoided_checks.into_iter().collect(),
+                reason,
+            )
         } else {
             (
                 slot,
+                Vec::new(),
+                Vec::new(),
                 "No conflicts with other rehearsed changes; keep queue position.".into(),
             )
         };
         advice.ordered.push(OrderedChange {
             id: id.into(),
+            avoided_paths,
+            avoided_checks,
             reason,
         });
     }
@@ -366,6 +389,15 @@ mod tests {
         let graph = ConflictGraph::new([first.clone(), second.clone()]);
         let advice = suggest_landing_order(&changes, &graph);
         assert_eq!(advice.ordered[0].id, "a");
+        assert_eq!(
+            advice.ordered[0].avoided_paths,
+            vec!["baseline.json", "src/z.rs"]
+        );
+        assert_eq!(advice.ordered[0].avoided_checks, vec!["lint", "test check"]);
+        assert_eq!(advice.ordered[1].id, "b");
+        assert!(advice.ordered[1].avoided_paths.is_empty());
+        assert!(advice.ordered[1].avoided_checks.is_empty());
+        assert_eq!(advice.ordered[1].reason, "No remaining changes blocked.");
         let [combine] = advice.combine.as_slice() else {
             panic!("expected one suggestion")
         };
@@ -373,12 +405,7 @@ mod tests {
             (&*combine.change_a, &*combine.change_b, &*combine.agent),
             ("a", "b", "worker")
         );
-        for reason in advice
-            .ordered
-            .iter()
-            .map(|row| &row.reason)
-            .chain([&combine.reason])
-        {
+        for reason in [&advice.ordered[0].reason, &combine.reason] {
             assert_eq!(reason.lines().count(), 1);
             assert!(!reason.contains('\r'));
             assert!(reason.contains("paths baseline.json, src/z.rs"));

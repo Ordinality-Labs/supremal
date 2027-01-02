@@ -796,3 +796,251 @@ fn live_rehearse_json_pipes_into_suggest_order_and_rehearse_stdin() {
     assert_eq!(data["unrehearsed"][0]["id"], "stale");
     assert_eq!(data["unrehearsed"][0]["reason_code"], "trunk_conflict");
 }
+
+fn python_exe() -> &'static str {
+    for candidate in ["python3", "python"] {
+        if Command::new(candidate)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return candidate;
+        }
+    }
+    panic!("python3 or python is required for live trunk check tests");
+}
+
+fn init_ratchet_repo_with_config(repo: &Repo) {
+    fs::create_dir_all(repo.0.join("scripts")).unwrap();
+    fs::write(
+        repo.0.join("scripts").join("check_ratchet.py"),
+        r#"import pathlib, sys
+tree = pathlib.Path(sys.argv[1])
+limit = int((tree / "baseline.txt").read_text().strip())
+total = 0
+for name in ("a.txt", "b.txt"):
+    p = tree / name
+    if p.exists():
+        total += len(p.read_text().splitlines())
+if total > limit:
+    print(f"ratchet exceeded: {total} > {limit}", file=sys.stderr)
+    sys.exit(1)
+"#,
+    )
+    .unwrap();
+    fs::write(repo.0.join("baseline.txt"), "4\n").unwrap();
+    fs::write(repo.0.join("a.txt"), "a1\n").unwrap();
+    fs::write(repo.0.join("b.txt"), "b1\n").unwrap();
+    fs::write(
+        repo.0.join(".supremal.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "trunk_checks": [
+                {
+                    "name": "file-size-ratchet",
+                    "run": [python_exe(), "{tool}/scripts/check_ratchet.py", "{tree}"],
+                    "class": "whole-tree",
+                    "checker_paths": ["scripts/check_ratchet.py"],
+                    "fast": true,
+                    "timeout_secs": 15
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "configure trunk check"]);
+}
+
+#[test]
+fn live_rehearse_checks_reports_failing_whole_tree_check_and_pipes_into_order_advice() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let repo = Repo::new();
+    init_ratchet_repo_with_config(&repo);
+
+    // pr-1 adds 2 lines to a.txt (passes alone: 3 <= 4).
+    repo.git(&["checkout", "-b", "pr-1", "main"]);
+    fs::write(repo.0.join("a.txt"), "a1\na2\na3\n").unwrap();
+    repo.git(&["add", "a.txt"]);
+    repo.git(&["commit", "-m", "pr-1"]);
+
+    // pr-2 adds 2 lines to b.txt (passes alone: 3 <= 4; together with pr-1: 6 > 4 -> fails).
+    repo.git(&["checkout", "-b", "pr-2", "main"]);
+    fs::write(repo.0.join("b.txt"), "b1\nb2\nb3\n").unwrap();
+    repo.git(&["add", "b.txt"]);
+    repo.git(&["commit", "-m", "pr-2"]);
+
+    repo.git(&["checkout", "main"]);
+
+    // Without --checks, live rehearsal stays text-only.
+    let text_only = json(&repo.run("rehearse", &["--json"], 0), "rehearse", true);
+    assert_eq!(text_only["status"], "clean_text_merge");
+    assert!(text_only.get("check_conflicts").is_none());
+
+    // With --checks, live rehearsal runs the trusted trunk check and emits check evidence.
+    let live = repo.run("rehearse", &["--checks", "--json"], 0);
+    let data = json(&live, "rehearse", true);
+    assert_eq!(data["status"], "conflicts");
+    assert_eq!(data["incomplete"], false);
+    assert_eq!(data["checks"]["enabled"], true);
+    assert_eq!(data["checks"]["complete"], true);
+    assert_eq!(
+        data["pairs"][0]["failed_checks"],
+        serde_json::json!(["file-size-ratchet"])
+    );
+    assert_eq!(
+        data["check_conflicts"],
+        serde_json::json!([{
+            "change_a": "pr-1",
+            "change_b": "pr-2",
+            "paths": [],
+            "whole_tree_check": "file-size-ratchet"
+        }])
+    );
+
+    let pipe_to = |args: &[&str]| -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&live.stdout).unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // Pipe into `sup suggest order --input - --json`.
+    let suggest_out = pipe_to(&["suggest", "order", "--input", "-", "--json"]);
+    assert_eq!(suggest_out.status.code(), Some(0));
+    let suggest_data = json(&suggest_out, "suggest order", true);
+    assert_eq!(suggest_data["ordered"][0]["id"], "pr-1");
+    assert_eq!(
+        suggest_data["ordered"][0]["avoided_paths"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        suggest_data["ordered"][0]["avoided_checks"],
+        serde_json::json!(["file-size-ratchet"])
+    );
+    assert_eq!(suggest_data["ordered"][1]["id"], "pr-2");
+    assert_eq!(
+        suggest_data["ordered"][1]["avoided_paths"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        suggest_data["ordered"][1]["avoided_checks"],
+        serde_json::json!([])
+    );
+
+    // Pipe into `sup rehearse --input - --json`.
+    let rehearse_out = pipe_to(&["rehearse", "--input", "-", "--json"]);
+    assert_eq!(rehearse_out.status.code(), Some(0));
+    let rehearse_data = json(&rehearse_out, "rehearse", true);
+    assert_eq!(rehearse_data["ordered"][0]["id"], "pr-1");
+    assert_eq!(rehearse_data["ordered"][0]["active_blocks"], 1);
+    assert_eq!(
+        rehearse_data["ordered"][0]["avoided_checks"],
+        serde_json::json!(["file-size-ratchet"])
+    );
+    assert_eq!(rehearse_data["ordered"][1]["id"], "pr-2");
+    assert_eq!(rehearse_data["ordered"][1]["active_blocks"], 0);
+    assert_eq!(
+        rehearse_data["ordered"][1]["avoided_paths"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        rehearse_data["ordered"][1]["avoided_checks"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn live_rehearse_checks_marks_incomplete_when_branch_edits_checker_without_sandbox() {
+    let repo = Repo::new();
+    init_ratchet_repo_with_config(&repo);
+
+    repo.git(&["checkout", "-b", "pr-clean", "main"]);
+    fs::write(repo.0.join("a.txt"), "a1\na2\n").unwrap();
+    repo.git(&["add", "a.txt"]);
+    repo.git(&["commit", "-m", "clean change"]);
+
+    repo.git(&["checkout", "-b", "pr-edit-checker", "main"]);
+    fs::write(
+        repo.0.join("scripts").join("check_ratchet.py"),
+        "import sys\nsys.exit(0)\n",
+    )
+    .unwrap();
+    repo.git(&["add", "scripts/check_ratchet.py"]);
+    repo.git(&["commit", "-m", "attempt to bypass checker"]);
+
+    repo.git(&["checkout", "main"]);
+
+    let out = repo.run("rehearse", &["--checks", "--json"], 2);
+    let data = json(&out, "rehearse", false);
+    assert_eq!(data["status"], "incomplete");
+    assert_eq!(data["incomplete"], true);
+    assert_eq!(data["checks"]["complete"], false);
+    assert_eq!(data["checks"]["incomplete"], true);
+    let uneval = data["checks"]["unevaluated_checks"].as_array().unwrap();
+    assert!(!uneval.is_empty());
+    assert_eq!(uneval[0]["check"], "file-size-ratchet");
+    assert_eq!(uneval[0]["reason"], "checker_modified_by_change");
+}
+
+#[test]
+fn live_rehearse_checks_marks_incomplete_on_timeout_budget_expiration() {
+    let repo = Repo::new();
+    fs::create_dir_all(repo.0.join("scripts")).unwrap();
+    fs::write(
+        repo.0.join("scripts").join("slow_check.py"),
+        "import time\ntime.sleep(5)\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.0.join(".supremal.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "trunk_checks": [
+                {
+                    "name": "slow-whole-tree",
+                    "run": [python_exe(), "{tool}/scripts/slow_check.py", "{tree}"],
+                    "class": "whole-tree",
+                    "checker_paths": ["scripts/slow_check.py"],
+                    "fast": true,
+                    "timeout_secs": 30
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "configure slow check"]);
+
+    repo.git(&["checkout", "-b", "b1", "main"]);
+    fs::write(repo.0.join("f1.txt"), "1\n").unwrap();
+    repo.git(&["add", "f1.txt"]);
+    repo.git(&["commit", "-m", "b1"]);
+
+    repo.git(&["checkout", "-b", "b2", "main"]);
+    fs::write(repo.0.join("f2.txt"), "2\n").unwrap();
+    repo.git(&["add", "f2.txt"]);
+    repo.git(&["commit", "-m", "b2"]);
+
+    repo.git(&["checkout", "main"]);
+
+    let out = repo.run(
+        "rehearse",
+        &["--checks", "--timeout-secs", "1", "--json"],
+        2,
+    );
+    let data = json(&out, "rehearse", false);
+    assert_eq!(data["status"], "incomplete");
+    assert_eq!(data["incomplete"], true);
+    assert_eq!(data["checks"]["complete"], false);
+    assert_eq!(data["checks"]["hit_time_limit"], true);
+}
