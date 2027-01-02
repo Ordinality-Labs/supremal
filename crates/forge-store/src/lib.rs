@@ -215,9 +215,25 @@ impl SqliteStore {
         Self::open_with_synchronous(path, SynchronousMode::Off)
     }
 
+    #[cfg(test)]
+    pub(crate) fn open_for_test_with_reconcile_hook(
+        path: impl AsRef<Path>,
+        before_reconcile: impl FnOnce(&mut Connection) -> Result<(), StoreError>,
+    ) -> Result<Self, StoreError> {
+        Self::open_with_synchronous_and_hook(path, SynchronousMode::Off, before_reconcile)
+    }
+
     fn open_with_synchronous(
         path: impl AsRef<Path>,
         synchronous: SynchronousMode,
+    ) -> Result<Self, StoreError> {
+        Self::open_with_synchronous_and_hook(path, synchronous, |_| Ok(()))
+    }
+
+    fn open_with_synchronous_and_hook(
+        path: impl AsRef<Path>,
+        synchronous: SynchronousMode,
+        before_reconcile: impl FnOnce(&mut Connection) -> Result<(), StoreError>,
     ) -> Result<Self, StoreError> {
         Self::descriptor().validate()?;
         let path = path.as_ref().to_path_buf();
@@ -261,7 +277,11 @@ impl SqliteStore {
             _writer_lock: Some(writer_lock),
         };
         store.finish_pending_stop()?;
-        store.reconcile_hosted_repos()?;
+        before_reconcile(&mut store.conn)?;
+        match store.reconcile_hosted_repos() {
+            Ok(()) | Err(StoreError::DiskFull { .. }) => {}
+            Err(err) => return Err(err),
+        }
         Ok(store)
     }
 

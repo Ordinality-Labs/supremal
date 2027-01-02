@@ -4,6 +4,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use forge_core::hosted_repo::{
@@ -13,6 +14,7 @@ use forge_core::hosted_repo::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
+use crate::git_data::sync_dir;
 use crate::{BareGitDataStore, SqliteStore, StoreError};
 
 #[derive(Debug)]
@@ -84,6 +86,10 @@ const COLUMNS: &str = "r.id, r.owner, r.name, r.canonical_name, r.visibility, r.
 
 const RESERVED: &str = "('creating', 'active', 'archived', 'deleting')";
 
+/// Maximum forward wall-clock step allowed from the persisted monotonic clock
+/// watermark before `purge_expired_hosted_repos` defers expiry purges.
+const MAX_CLOCK_JUMP_MS: i64 = RECOVERY_WINDOW_MS + 60 * 60 * 1000;
+
 impl SqliteStore {
     pub fn create_hosted_repo(
         &mut self,
@@ -91,6 +97,17 @@ impl SqliteStore {
         input: NewHostedRepo<'_>,
         limits: RepoLimits,
         now: i64,
+    ) -> Result<HostedRepo> {
+        self.create_hosted_repo_with_activation_hook(actor, input, limits, now, |_| Ok(()))
+    }
+
+    fn create_hosted_repo_with_activation_hook(
+        &mut self,
+        actor: &str,
+        input: NewHostedRepo<'_>,
+        limits: RepoLimits,
+        now: i64,
+        before_commit: impl FnOnce(&rusqlite::Transaction<'_>) -> std::result::Result<(), StoreError>,
     ) -> Result<HostedRepo> {
         self.require_hosted_writer()?;
         if !input.owner.eq_ignore_ascii_case(actor) {
@@ -136,17 +153,26 @@ impl SqliteStore {
         let size = match initialized {
             Ok(size) => size,
             Err(error) => {
-                self.remove_transitional_repo(&root, &id)?;
+                let _ = self.remove_transitional_repo(&root, &id);
                 return Err(error);
             }
         };
-        let tx = self.conn.transaction()?;
-        remove_redirect(&tx, &owner, &name)?;
-        tx.execute(
-            "UPDATE hosted_repos SET state = 'active', size_bytes = ?2 WHERE id = ?1",
-            params![id.0, to_sql_size(size)?],
-        )?;
-        tx.commit()?;
+        let activated: Result<()> = (|| {
+            let tx = self.conn.transaction()?;
+            remove_redirect(&tx, &owner, &name)?;
+            tx.execute(
+                "UPDATE hosted_repos SET state = 'active', size_bytes = ?2 WHERE id = ?1",
+                params![id.0, to_sql_size(size)?],
+            )?;
+            advance_clock_watermark(&tx, now)?;
+            before_commit(&tx)?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(error) = activated {
+            let _ = self.remove_transitional_repo(&root, &id);
+            return Err(error);
+        }
         self.get_hosted_repo_by_id(actor, &id)
     }
 
@@ -209,6 +235,7 @@ impl SqliteStore {
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![owner, repo.canonical_name, repo.name, repo.id.0, now],
         )?;
+        advance_clock_watermark(&tx, now)?;
         tx.commit()?;
         self.get_hosted_repo_by_id(actor, &repo.id)
     }
@@ -242,18 +269,21 @@ impl SqliteStore {
     ) -> Result<HostedRepo> {
         self.require_hosted_writer()?;
         let repo = self.owned_hosted_repo(actor, owner, name)?;
-        let marker = deletion_marker(&self.ensure_hosted_root()?, &repo.id)?;
+        let root = self.ensure_hosted_root()?;
+        let marker = deletion_marker(&root, &repo.id)?;
         let tx = self.conn.transaction()?;
         tx.execute(
             "UPDATE hosted_repos SET restore_state = state, state = 'deleting',
              updated_at_ms = ?2, deleted_at_ms = ?2, purge_after_ms = ?3 WHERE id = ?1",
             params![repo.id.0, now, now.saturating_add(RECOVERY_WINDOW_MS)],
         )?;
+        advance_clock_watermark(&tx, now)?;
         use std::io::Write;
         let mut file = fs::File::create(marker).map_err(StoreError::from)?;
         file.write_all(&now.to_le_bytes())
             .map_err(StoreError::from)?;
         file.sync_all().map_err(StoreError::from)?;
+        sync_dir(&root).map_err(StoreError::from)?;
         tx.commit()?;
         self.finish_hosted_delete(&repo.id, now)?;
         self.read_deleted_repo(&repo.id)?
@@ -312,6 +342,7 @@ impl SqliteStore {
                 updated_at_ms = ?4, deleted_at_ms = NULL, purge_after_ms = NULL WHERE id = ?1",
             params![repo.id.0, name, key, now],
         )?;
+        advance_clock_watermark(&tx, now)?;
         tx.commit()?;
         remove_deletion_marker(&marker)?;
         self.get_hosted_repo_by_id(actor, &repo.id)
@@ -319,6 +350,12 @@ impl SqliteStore {
 
     pub fn purge_expired_hosted_repos(&mut self, now: i64) -> Result<usize> {
         self.require_hosted_writer()?;
+        if let Some(watermark) = read_clock_watermark(&self.conn)?
+            && (now < watermark || now.saturating_sub(watermark) > MAX_CLOCK_JUMP_MS)
+        {
+            return Ok(0);
+        }
+        advance_clock_watermark(&self.conn, now)?;
         Ok(self.purge_expired(now)?)
     }
 
@@ -347,10 +384,6 @@ impl SqliteStore {
     }
 
     pub fn reconcile_hosted_repos(&mut self) -> std::result::Result<(), StoreError> {
-        self.reconcile_hosted_repos_at(now_ms())
-    }
-
-    fn reconcile_hosted_repos_at(&mut self, now: i64) -> std::result::Result<(), StoreError> {
         if self._writer_lock.is_none() {
             return Err(StoreError::InvalidInput(
                 "hosted repositories require a writer".into(),
@@ -386,7 +419,6 @@ impl SqliteStore {
                 _ => (),
             }
         }
-        self.purge_expired(now)?;
         Ok(())
     }
 
@@ -457,6 +489,7 @@ impl SqliteStore {
             "UPDATE hosted_repos SET state = ?2, updated_at_ms = ?3 WHERE id = ?1",
             params![repo.id.0, next.as_str(), now],
         )?;
+        advance_clock_watermark(&self.conn, now)?;
         self.get_hosted_repo_by_id(actor, &repo.id)
     }
 
@@ -546,6 +579,7 @@ impl SqliteStore {
             .open(root.join(".store"))?;
         marker.write_all(db_name.as_encoded_bytes())?;
         marker.sync_all()?;
+        sync_dir(&root)?;
         Ok(root)
     }
 
@@ -589,7 +623,19 @@ impl SqliteStore {
                 return remove_deletion_marker(&marker);
             }
             Ok(_) => (),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let git_dir = repo_path(root, id)?;
+                if !git_dir.try_exists()? {
+                    self.conn.execute(
+                        "DELETE FROM hosted_repos WHERE id = ?1 AND state = 'purging'",
+                        [&id.0],
+                    )?;
+                    return Ok(());
+                }
+                // <id>.git still exists on disk without a matching deletion marker
+                // (e.g., after restoring a repo and rolling back the database).
+                // Preserve the git directory and drop only the stale 'purging' row.
+            }
             Err(err) => return Err(err.into()),
         }
         self.conn.execute(
@@ -600,9 +646,39 @@ impl SqliteStore {
     }
 }
 
+fn read_clock_watermark(conn: &Connection) -> std::result::Result<Option<i64>, StoreError> {
+    if let Some(watermark) = conn
+        .query_row(
+            "SELECT watermark_ms FROM hosted_repo_clock WHERE singleton = 1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        return Ok(Some(watermark));
+    }
+    let fallback: Option<i64> = conn.query_row(
+        "SELECT MAX(COALESCE(deleted_at_ms, updated_at_ms)) FROM hosted_repos",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(fallback)
+}
+
+fn advance_clock_watermark(conn: &Connection, now: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO hosted_repo_clock (singleton, watermark_ms)
+         VALUES (1, ?1)
+         ON CONFLICT(singleton) DO UPDATE SET watermark_ms = MAX(watermark_ms, excluded.watermark_ms)",
+        [now],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
 #[expect(
     clippy::disallowed_methods,
-    reason = "Wall clock adapter for real hosted repository expiry"
+    reason = "Wall clock adapter for hosted repository expiry tests"
 )]
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -638,7 +714,12 @@ fn deletion_marker(root: &Path, id: &HostedRepoId) -> std::result::Result<PathBu
 
 fn remove_deletion_marker(marker: &Path) -> std::result::Result<(), StoreError> {
     match fs::remove_file(marker) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            if let Some(parent) = marker.parent() {
+                sync_dir(parent)?;
+            }
+            Ok(())
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err.into()),
     }
@@ -1074,7 +1155,18 @@ mod tests {
             .unwrap();
         drop(store);
 
-        let store = SqliteStore::open_for_test(&db).unwrap();
+        // Opening the store does not purge expired repositories on startup.
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
+        assert!(
+            repo_path(&root, &expired.id)
+                .unwrap()
+                .join("HEAD")
+                .is_file()
+        );
+        assert_eq!(store.list_hosted_repos("Alice", true).unwrap().len(), 2);
+
+        // Explicit maintenance purge removes expired repositories and keeps recoverable ones.
+        assert_eq!(store.purge_expired_hosted_repos(now).unwrap(), 1);
         assert!(!repo_path(&root, &expired.id).unwrap().exists());
         assert!(
             repo_path(&root, &recoverable.id)
@@ -1083,6 +1175,274 @@ mod tests {
                 .is_file()
         );
         assert_eq!(store.list_hosted_repos("Alice", true).unwrap(), [kept]);
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn finish_hosted_purge_handles_missing_marker_with_and_without_git_dir() {
+        let db = temp_db("hosted-missing-marker");
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
+        let limits = RepoLimits::default();
+        let absent_git = create(&mut store, "AbsentGit", limits).unwrap();
+        let present_git = create(&mut store, "PresentGit", limits).unwrap();
+        let root = store.hosted_root();
+        let now = now_ms();
+
+        store
+            .delete_hosted_repo("Alice", "Alice", "AbsentGit", now)
+            .unwrap();
+        store
+            .delete_hosted_repo("Alice", "Alice", "PresentGit", now)
+            .unwrap();
+
+        // Case 1: marker and .git directory are both absent; 'purging' row is deleted immediately.
+        let absent_marker = deletion_marker(&root, &absent_git.id).unwrap();
+        let absent_path = repo_path(&root, &absent_git.id).unwrap();
+        assert!(absent_marker.is_file());
+        fs::remove_file(&absent_marker).unwrap();
+        fs::remove_dir_all(&absent_path).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE hosted_repos SET state = 'purging' WHERE id = ?1",
+                [&absent_git.id.0],
+            )
+            .unwrap();
+        store
+            .finish_hosted_purge(&root, &absent_git.id, Some(now))
+            .unwrap();
+        let absent_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM hosted_repos WHERE id = ?1",
+                [&absent_git.id.0],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(absent_count, 0);
+
+        // Case 2: marker is absent but .git still exists (e.g., restored repo + DB rollback);
+        // .git data is preserved on disk while the stale 'purging' row is dropped.
+        let present_marker = deletion_marker(&root, &present_git.id).unwrap();
+        let present_path = repo_path(&root, &present_git.id).unwrap();
+        assert!(present_marker.is_file());
+        fs::remove_file(&present_marker).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE hosted_repos SET state = 'purging' WHERE id = ?1",
+                [&present_git.id.0],
+            )
+            .unwrap();
+        store
+            .finish_hosted_purge(&root, &present_git.id, Some(now))
+            .unwrap();
+        assert!(present_path.join("HEAD").is_file());
+        let present_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM hosted_repos WHERE id = ?1",
+                [&present_git.id.0],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(present_count, 0);
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn create_commit_disk_full_cleans_up_git_dir_and_preserves_disk_full_error() {
+        let db = temp_db("hosted-create-diskfull");
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
+        let limits = RepoLimits::default();
+
+        // Case 1: activation commit fails with DiskFull, cleanup removes .git and 'creating' row.
+        let err = store
+            .create_hosted_repo_with_activation_hook(
+                "Alice",
+                NewHostedRepo {
+                    owner: "Alice",
+                    name: "Alpha",
+                    visibility: RepoVisibility::default(),
+                    description: "first",
+                },
+                limits,
+                10,
+                |_| {
+                    Err(StoreError::DiskFull {
+                        message: "simulated commit full disk".into(),
+                    })
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, HostedRepoError::Store(StoreError::DiskFull { .. })),
+            "expected DiskFull, got {err:?}"
+        );
+        let root = store.hosted_root();
+        let git_dirs: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".git"))
+            .collect();
+        assert!(git_dirs.is_empty(), "orphaned .git dirs left: {git_dirs:?}");
+        // Name is immediately reusable because cleanup DELETE succeeded.
+        create(&mut store, "Alpha", limits).unwrap();
+
+        // Case 2: activation commit fails with DiskFull AND cleanup DELETE also fails;
+        // .git is still removed and the original DiskFull error is preserved.
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_creating_delete
+                 BEFORE DELETE ON hosted_repos
+                 WHEN OLD.state = 'creating'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated cleanup write failure');
+                 END;",
+            )
+            .unwrap();
+        let err = store
+            .create_hosted_repo_with_activation_hook(
+                "Alice",
+                NewHostedRepo {
+                    owner: "Alice",
+                    name: "Beta",
+                    visibility: RepoVisibility::default(),
+                    description: "second",
+                },
+                limits,
+                20,
+                |_| {
+                    Err(StoreError::DiskFull {
+                        message: "simulated commit full disk".into(),
+                    })
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, HostedRepoError::Store(StoreError::DiskFull { .. })),
+            "expected original DiskFull error, got {err:?}"
+        );
+        let beta_id: String = store
+            .conn
+            .query_row(
+                "SELECT id FROM hosted_repos WHERE canonical_name = 'beta' AND state = 'creating'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!repo_path(&root, &HostedRepoId(beta_id)).unwrap().exists());
+
+        // Once disk space returns (trigger dropped), reconcile releases the reserved name.
+        store
+            .conn
+            .execute_batch("DROP TRIGGER fail_creating_delete;")
+            .unwrap();
+        store.reconcile_hosted_repos().unwrap();
+        create(&mut store, "Beta", limits).unwrap();
+
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn open_succeeds_when_transitional_recovery_hits_disk_full() {
+        let db = temp_db("hosted-open-diskfull");
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
+        let limits = RepoLimits::default();
+        let deleting = create(&mut store, "Deleting", limits).unwrap();
+        let expired = create(&mut store, "Expired", limits).unwrap();
+        let now = now_ms();
+        store
+            .delete_hosted_repo("Alice", "Alice", "Expired", now - RECOVERY_WINDOW_MS - 1)
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE hosted_repos SET state = 'deleting', updated_at_ms = ?2 WHERE id = ?1",
+                params![deleting.id.0, now],
+            )
+            .unwrap();
+        // Force any UPDATE on hosted_repos to allocate pages so max_page_count triggers SQLITE_FULL.
+        store
+            .conn
+            .execute_batch(
+                "CREATE TABLE disk_full_pad (blob_data BLOB);
+                 CREATE TRIGGER pad_on_hosted_update
+                 AFTER UPDATE ON hosted_repos
+                 BEGIN
+                     INSERT INTO disk_full_pad VALUES (zeroblob(262144));
+                 END;",
+            )
+            .unwrap();
+        let pages: i64 = store
+            .conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        drop(store);
+
+        // Writer open succeeds even though transitional recovery hits StoreError::DiskFull,
+        // and expired repositories are not purged on open.
+        let mut store = SqliteStore::open_for_test_with_reconcile_hook(&db, |conn| {
+            conn.execute_batch(&format!("PRAGMA max_page_count = {pages};"))?;
+            Ok(())
+        })
+        .unwrap();
+        let err = store.reconcile_hosted_repos().unwrap_err();
+        assert!(matches!(err, StoreError::DiskFull { .. }), "got {err:?}");
+        assert!(
+            repo_path(&store.hosted_root(), &expired.id)
+                .unwrap()
+                .join("HEAD")
+                .is_file()
+        );
+        drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn purge_expired_defers_on_forward_clock_jump_and_purges_after_recovery_window() {
+        let db = temp_db("hosted-clock-watermark");
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
+        let limits = RepoLimits::default();
+        let repo = create(&mut store, "Clocked", limits).unwrap();
+        let root = store.hosted_root();
+        let path = repo_path(&root, &repo.id).unwrap();
+        let t0 = 1_700_000_000_000_i64;
+        store
+            .delete_hosted_repo("Alice", "Alice", "Clocked", t0)
+            .unwrap();
+
+        // A sudden forward wall-clock jump beyond MAX_CLOCK_JUMP_MS defers purge.
+        let jumped = t0 + MAX_CLOCK_JUMP_MS + 1;
+        assert_eq!(store.purge_expired_hosted_repos(jumped).unwrap(), 0);
+        assert!(path.join("HEAD").is_file());
+        assert_eq!(store.list_hosted_repos("Alice", true).unwrap().len(), 1);
+
+        // The watermark persists across store reopens, so reopening after a jump still defers.
+        drop(store);
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
+        assert_eq!(store.purge_expired_hosted_repos(jumped).unwrap(), 0);
+        assert!(path.join("HEAD").is_file());
+
+        // Backward clock jump also defers and does not regress the watermark.
+        assert_eq!(store.purge_expired_hosted_repos(t0 - 1_000).unwrap(), 0);
+        assert!(path.join("HEAD").is_file());
+
+        // Normal progression within bound advances the watermark and purges once RECOVERY_WINDOW_MS elapses.
+        let halfway = t0 + RECOVERY_WINDOW_MS / 2;
+        assert_eq!(store.purge_expired_hosted_repos(halfway).unwrap(), 0);
+        assert!(path.join("HEAD").is_file());
+
+        let expired = t0 + RECOVERY_WINDOW_MS + 1;
+        assert_eq!(store.purge_expired_hosted_repos(expired).unwrap(), 1);
+        assert!(!path.exists());
+        assert!(store.list_hosted_repos("Alice", true).unwrap().is_empty());
+
         drop(store);
         cleanup(&db);
     }
