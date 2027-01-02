@@ -531,9 +531,22 @@ fn serve(socket: TcpStream, peer: SocketAddr, state: &State, permit: PreAuthPerm
         thread::scope(|scope| {
             let transfer = &transfer;
             scope.spawn(move || {
+                let mut drain_deadline: Option<Instant> = None;
                 loop {
-                    let remaining = duration.saturating_sub(start.elapsed());
-                    if remaining.is_zero() || state.stop.load(Ordering::Relaxed) {
+                    let transfer_remaining = duration.saturating_sub(start.elapsed());
+                    if state.stop.load(Ordering::Relaxed) && drain_deadline.is_none() {
+                        drain_deadline = Some(
+                            Instant::now()
+                                + crate::SHUTDOWN_DRAIN_TIMEOUT
+                                    .saturating_sub(Duration::from_millis(200)),
+                        );
+                    }
+                    let remaining = match drain_deadline {
+                        Some(deadline) => transfer_remaining
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                        None => transfer_remaining,
+                    };
+                    if remaining.is_zero() {
                         let _ = interrupt.shutdown(Shutdown::Both);
                         transfer.cancel();
                         break;
