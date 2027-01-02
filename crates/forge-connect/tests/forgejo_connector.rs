@@ -64,6 +64,9 @@ impl MockTransport {
                 status,
                 body: response,
                 total_count,
+                rate_limit_remaining: None,
+                rate_limit_reset: None,
+                retry_after: None,
             }),
         });
     }

@@ -10,6 +10,9 @@ pub struct ForgejoHttpResponse {
     pub status: u16,
     pub body: String,
     pub total_count: Option<u64>,
+    pub rate_limit_remaining: Option<u32>,
+    pub rate_limit_reset: Option<i64>,
+    pub retry_after: Option<u64>,
 }
 
 pub trait ForgejoHttpTransport {
@@ -147,14 +150,29 @@ fn parse_response(bytes: &[u8]) -> Result<ForgejoHttpResponse, TransportError> {
             response = body;
             continue;
         }
-        let total_count = lines
-            .filter_map(|line| line.split_once(':'))
-            .find(|(name, _)| name.eq_ignore_ascii_case("x-total-count"))
-            .and_then(|(_, count)| count.trim().parse().ok());
+        let mut total_count = None;
+        let mut rate_limit_remaining = None;
+        let mut rate_limit_reset = None;
+        let mut retry_after = None;
+        for (name, value) in lines.filter_map(|line| line.split_once(':')) {
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("x-total-count") {
+                total_count = value.parse().ok();
+            } else if name.eq_ignore_ascii_case("x-ratelimit-remaining") {
+                rate_limit_remaining = value.parse().ok();
+            } else if name.eq_ignore_ascii_case("x-ratelimit-reset") {
+                rate_limit_reset = value.parse().ok();
+            } else if name.eq_ignore_ascii_case("retry-after") {
+                retry_after = value.parse().ok();
+            }
+        }
         return Ok(ForgejoHttpResponse {
             status,
             body: body.to_owned(),
             total_count,
+            rate_limit_remaining,
+            rate_limit_reset,
+            retry_after,
         });
     }
     Err(failed("missing HTTP response headers"))
@@ -180,6 +198,21 @@ mod tests {
         assert_eq!(empty.status, 204);
         assert!(empty.body.is_empty());
         assert_eq!(empty.total_count, None);
+        assert_eq!(empty.rate_limit_remaining, None);
+        assert_eq!(empty.rate_limit_reset, None);
+        assert_eq!(empty.retry_after, None);
+    }
+
+    #[test]
+    fn parses_rate_limit_and_retry_after_headers() {
+        let response = parse_response(
+            b"HTTP/2 429\r\nX-RateLimit-Remaining: 0\r\nx-ratelimit-reset: 1798761600\r\nRetry-After: 45\r\n\r\n{}",
+        )
+        .expect("rate-limited response");
+        assert_eq!(response.status, 429);
+        assert_eq!(response.rate_limit_remaining, Some(0));
+        assert_eq!(response.rate_limit_reset, Some(1_798_761_600));
+        assert_eq!(response.retry_after, Some(45));
     }
 
     #[test]
