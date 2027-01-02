@@ -356,7 +356,7 @@ fn dispatch_next(request_json: &str) -> Result<String, String> {
             _ => return Err("invalid limit: expected positive integer".to_owned()),
         },
     };
-    Ok(isolate_next_response(views::next(limit)).to_string())
+    Ok(isolate_next_response(views::next(limit, None)).to_string())
 }
 
 fn isolate_next_response(mut response: Value) -> Value {

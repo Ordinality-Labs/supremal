@@ -1,5 +1,7 @@
 //! JSON responses shared by the CLI and the local API.
 
+use std::fmt::Write as _;
+
 use forge_store::backup::{BackupState, format_interval, format_utc_timestamp};
 use forge_store::hosting_health::{HostedRepoHealth, HostingHealth, MirrorHealth, PushHealth};
 use forge_store::migrations::{
@@ -79,16 +81,106 @@ pub fn trunk_from_view(view: &crate::web::TrunkView) -> Value {
     )
 }
 
-pub fn next(limit: Option<usize>) -> Value {
-    let total = 0;
-    let shown = limit.map_or(total, |limit| total.min(limit));
-    let partial = shown < total;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    pub limit: Option<usize>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeysetPage<T> {
+    pub items: Vec<T>,
+    pub total: usize,
+    pub shown: usize,
+    pub has_more: bool,
+    pub next_cursor: Option<String>,
+}
+
+impl Page {
+    pub fn new(limit: Option<usize>, cursor: Option<String>) -> Self {
+        Self { limit, cursor }
+    }
+
+    pub fn paginate<T>(&self, items: impl IntoIterator<Item = (String, T)>) -> KeysetPage<T> {
+        let mut total = 0usize;
+        let mut filtered = Vec::new();
+        for (key, value) in items {
+            total += 1;
+            if self.cursor.as_ref().is_none_or(|cursor| &key > cursor) {
+                filtered.push((key, value));
+            }
+        }
+        filtered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let limit = self.limit.unwrap_or(filtered.len());
+        let has_more = filtered.len() > limit;
+        filtered.truncate(limit);
+        let next_cursor = has_more
+            .then(|| filtered.last().map(|(key, _)| encode_cursor(key)))
+            .flatten();
+        let items: Vec<T> = filtered.into_iter().map(|(_, value)| value).collect();
+        let shown = items.len();
+        KeysetPage {
+            items,
+            total,
+            shown,
+            has_more,
+            next_cursor,
+        }
+    }
+
+    pub fn apply(&self, items: impl IntoIterator<Item = (String, Value)>) -> Value {
+        let page = self.paginate(items);
+        json!({
+            "items": page.items,
+            "next_cursor": page.next_cursor,
+            "has_more": page.has_more,
+        })
+    }
+}
+
+pub fn encode_cursor(key: &str) -> String {
+    key.bytes().fold(String::new(), |mut encoded, byte| {
+        write!(encoded, "{byte:02x}").expect("write to String");
+        encoded
+    })
+}
+
+pub fn decode_cursor(value: &str) -> Result<String, &'static str> {
+    if value.is_empty()
+        || !value.len().is_multiple_of(2)
+        || !value.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("invalid cursor");
+    }
+    let bytes = (0..value.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&value[i..i + 2], 16))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "invalid cursor")?;
+    String::from_utf8(bytes).map_err(|_| "invalid cursor")
+}
+
+pub fn next(limit: Option<usize>, cursor: Option<&str>) -> Value {
+    next_from_items(std::iter::empty(), limit, cursor)
+}
+
+pub fn next_from_items(
+    items: impl IntoIterator<Item = (String, Value)>,
+    limit: Option<usize>,
+    cursor: Option<&str>,
+) -> Value {
+    let page = Page::new(limit, cursor.map(str::to_owned)).paginate(items);
+    let partial = page.has_more;
     envelope(
         "next",
         !partial,
         json!({
-            "items": [], "total": total, "shown": shown, "partial": partial,
-            "next_cursor": null, "has_more": false
+            "items": page.items,
+            "total": page.total,
+            "shown": page.shown,
+            "partial": partial,
+            "next_cursor": page.next_cursor,
+            "has_more": page.has_more,
         }),
     )
 }
@@ -739,5 +831,57 @@ mod tests {
             .find(|item| item["check"] == "hosting")
             .expect("hosting error finding");
         assert_eq!(finding["status"], "warning");
+    }
+
+    #[test]
+    fn cursor_codec_round_trips_and_rejects_malformed_inputs() {
+        let key = "feature/a\0deadbeef";
+        let encoded = encode_cursor(key);
+        assert_eq!(decode_cursor(&encoded), Ok(key.to_owned()));
+
+        for invalid in ["", "0", "zz", "6", "ffff", "61g0"] {
+            assert!(
+                decode_cursor(invalid).is_err(),
+                "expected err for {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_keyset_page_traverses_items_deterministically() {
+        let items = vec![
+            ("b\0oid2".to_owned(), json!({"change": "b"})),
+            ("a\0oid1".to_owned(), json!({"change": "a"})),
+            ("c\0oid3".to_owned(), json!({"change": "c"})),
+        ];
+
+        let first = next_from_items(items.clone(), Some(2), None);
+        assert_eq!(first["ok"], false);
+        assert_eq!(first["data"]["total"], 3);
+        assert_eq!(first["data"]["shown"], 2);
+        assert_eq!(first["data"]["partial"], true);
+        assert_eq!(first["data"]["has_more"], true);
+        assert_eq!(
+            first["data"]["items"],
+            json!([{"change": "a"}, {"change": "b"}])
+        );
+        let cursor = decode_cursor(first["data"]["next_cursor"].as_str().unwrap()).unwrap();
+
+        let second = next_from_items(items.clone(), Some(2), Some(&cursor));
+        assert_eq!(second["ok"], true);
+        assert_eq!(second["data"]["total"], 3);
+        assert_eq!(second["data"]["shown"], 1);
+        assert_eq!(second["data"]["partial"], false);
+        assert_eq!(second["data"]["has_more"], false);
+        assert!(second["data"]["next_cursor"].is_null());
+        assert_eq!(second["data"]["items"], json!([{"change": "c"}]));
+
+        let empty = next(Some(1), Some(&cursor));
+        assert_eq!(empty["ok"], true);
+        assert_eq!(empty["data"]["total"], 0);
+        assert_eq!(empty["data"]["shown"], 0);
+        assert_eq!(empty["data"]["partial"], false);
+        assert_eq!(empty["data"]["has_more"], false);
+        assert!(empty["data"]["next_cursor"].is_null());
     }
 }

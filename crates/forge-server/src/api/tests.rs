@@ -687,6 +687,8 @@ fn claim_keyset_pages_preserve_order_and_validate_queries() {
         "/api/v1/claims?limit=0",
         "/api/v1/actions?cursor=xyz",
         "/api/v1/next?limit=1&limit=2",
+        "/api/v1/next?cursor=zz",
+        "/api/v1/next?limit=0",
         "/api/v1/incidents?limit=101",
     ] {
         assert_eq!(
@@ -694,6 +696,19 @@ fn claim_keyset_pages_preserve_order_and_validate_queries() {
             400
         );
     }
+    let valid_cursor = views::encode_cursor("alpha\0deadbeef");
+    let next_page = get(
+        &server,
+        &format!("/api/v1/next?limit=1&cursor={valid_cursor}"),
+    );
+    assert_eq!(next_page["command"], "next");
+    assert_eq!(next_page["ok"], true);
+    assert_eq!(next_page["data"]["items"], json!([]));
+    assert_eq!(next_page["data"]["total"], 0);
+    assert_eq!(next_page["data"]["shown"], 0);
+    assert_eq!(next_page["data"]["partial"], false);
+    assert_eq!(next_page["data"]["has_more"], false);
+    assert!(next_page["data"]["next_cursor"].is_null());
 }
 
 struct Mock(Arc<AtomicUsize>);
