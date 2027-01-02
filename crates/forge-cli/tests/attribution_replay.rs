@@ -100,6 +100,7 @@ fn replays_60_hand_labelled_batches_with_full_agreement_and_zero_false_blames() 
             .iter()
             .map(|path| FailureSignature {
                 check: "file-size-ratchet",
+                host_check: None,
                 kind: "over-baseline",
                 subject: Cow::Borrowed(path.as_str()),
             })
