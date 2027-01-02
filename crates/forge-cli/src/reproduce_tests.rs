@@ -82,24 +82,45 @@ fn recorded_rust_test_failure_reproduces() {
 #[test]
 fn wrapper_distinguishes_pass_wrong_failure_missing_tool_and_literal_signature() {
     let scratch = Scratch::new().unwrap();
-    for (body, signature, status) in [
-        ("exit 0", "failure", 1),
-        ("echo failure; exit 2", "failure", 2),
-        ("echo another-failure; exit 1", "recorded", 2),
+    for (body, signature, status, expected_line) in [
+        (
+            "exit 0",
+            "failure",
+            1,
+            "supremal-status actual_exit=0 cause=passed",
+        ),
+        (
+            "echo secret-candidate-log; exit 2",
+            "failure",
+            2,
+            "supremal-status actual_exit=2 cause=exit_code_mismatch",
+        ),
+        (
+            "echo another-failure; exit 1",
+            "recorded",
+            4,
+            "supremal-status actual_exit=1 cause=signature_mismatch",
+        ),
         (
             "printf '%s\\n' '{tree} [.*] $(touch injected)'; exit 1",
             "{tree} [.*] $(touch injected)",
             0,
+            "supremal-status actual_exit=1 cause=matched",
         ),
         (
             "test \"$ACCESS_TOKEN\" = '__SUPREMAL_SECRET_ACCESS_TOKEN__' || exit 2; echo failure; exit 1",
             "failure",
             0,
+            "supremal-status actual_exit=1 cause=matched",
         ),
     ] {
         let output = wrap(&scratch.0, 1, signature, "sh", &["-c", body]);
         assert_eq!(output.status.code(), Some(status), "{output:?}");
-        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(stdout.trim(), expected_line, "{output:?}");
+        assert!(!stdout.contains("secret-candidate-log"));
+        assert!(!stdout.contains("another-failure"));
+        assert!(output.stderr.is_empty(), "{output:?}");
     }
     let output = wrap(
         &scratch.0,
@@ -110,4 +131,159 @@ fn wrapper_distinguishes_pass_wrong_failure_missing_tool_and_literal_signature()
     );
     assert_eq!(output.status.code(), Some(3));
     assert!(!scratch.0.join("injected").exists());
+}
+
+#[test]
+fn wrapper_allows_files_larger_than_32_mib_up_to_512_mib_limit() {
+    let scratch = Scratch::new().unwrap();
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    // Write a 36 MiB file inside TMPDIR (exceeds the old 32 MiB ulimit -f 65536 cap).
+    let script = r#"
+import os, pathlib, sys
+target = pathlib.Path(os.environ["TMPDIR"]) / "large-artifact.bin"
+chunk = b"x" * (1024 * 1024)
+with target.open("wb") as handle:
+    for _ in range(36):
+        handle.write(chunk)
+assert target.stat().st_size == 36 * 1024 * 1024
+print("wrote 36 MiB artifact")
+sys.exit(1)
+"#;
+    let output = wrap(
+        &scratch.0,
+        1,
+        "wrote 36 MiB artifact",
+        python,
+        &["-c", script],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "supremal-status actual_exit=1 cause=matched"
+    );
+}
+
+#[test]
+fn wrapper_passes_tree_and_tool_literals_in_recorded_command_unchanged() {
+    let scratch = Scratch::new().unwrap();
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let script = r#"
+import sys
+assert sys.argv[1] == "{tree}/src/main.rs", sys.argv
+assert sys.argv[2] == "--tool={tool}", sys.argv
+print("literal-args-ok")
+sys.exit(1)
+"#;
+    let output = wrap(
+        &scratch.0,
+        1,
+        "literal-args-ok",
+        python,
+        &["-c", script, "{tree}/src/main.rs", "--tool={tool}"],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+#[test]
+fn parse_probe_value_and_record_options_validate_inputs() {
+    assert_eq!(
+        parse_probe_value(Some("supremal-probe x86_64\n")),
+        Some(String::from("x86_64"))
+    );
+    assert_eq!(
+        parse_probe_value(Some("noise\nsupremal-probe Python 3.12.3\n")),
+        Some(String::from("Python 3.12.3"))
+    );
+    assert_eq!(parse_probe_value(Some("no prefix here\n")), None);
+    assert_eq!(parse_probe_value(Some("supremal-probe   \n")), None);
+
+    let parsed = record_options(
+        &[
+            "job-9",
+            "--repo",
+            "/tmp/repo",
+            "--rev",
+            "main",
+            "--image",
+            "local-img:1",
+            "--exit-code",
+            "101",
+            "--signature",
+            "FAILED",
+            "--output",
+            "/tmp/out.json",
+            "--timeout-secs",
+            "120",
+            "--tool",
+            "python3",
+            "--tool",
+            "go version",
+            "--secret",
+            "API_KEY",
+            "--json",
+            "--",
+            "cargo",
+            "test",
+            "{tree}",
+        ]
+        .map(String::from),
+    )
+    .unwrap();
+    assert_eq!(parsed.job, "job-9");
+    assert_eq!(parsed.rev, "main");
+    assert_eq!(parsed.exit_code, 101);
+    assert_eq!(parsed.timeout_secs, 120);
+    assert_eq!(
+        parsed.tools,
+        vec![
+            (String::from("python3"), vec![String::from("--version")]),
+            (String::from("go"), vec![String::from("version")]),
+        ]
+    );
+    assert_eq!(parsed.secrets, vec![String::from("API_KEY")]);
+    assert_eq!(parsed.command, vec!["cargo", "test", "{tree}"]);
+
+    // Reject invalid secret name and missing command.
+    assert!(
+        record_options(
+            &[
+                "job-9",
+                "--repo",
+                "/tmp/repo",
+                "--image",
+                "img",
+                "--exit-code",
+                "1",
+                "--signature",
+                "err",
+                "--output",
+                "/tmp/out.json",
+                "--secret",
+                "BASH_ENV",
+                "--",
+                "true",
+            ]
+            .map(String::from),
+        )
+        .is_err()
+    );
+    assert!(
+        record_options(
+            &[
+                "job-9",
+                "--repo",
+                "/tmp/repo",
+                "--image",
+                "img",
+                "--exit-code",
+                "1",
+                "--signature",
+                "err",
+                "--output",
+                "/tmp/out.json",
+            ]
+            .map(String::from),
+        )
+        .is_err()
+    );
 }
