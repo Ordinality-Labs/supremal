@@ -446,11 +446,13 @@ impl PushRepository {
             .query_row(
                 "SELECT id, git_pid FROM push_records WHERE repository = ?1 AND accepted = 0",
                 [&self.name],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, u32>(1)?)),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<u32>>(1)?)),
             )
             .optional()?;
         if let Some((_, pid)) = pending {
-            wait_for_git(pid)?;
+            if let Some(pid) = pid {
+                wait_for_git(pid)?;
+            }
             remove_if_exists(&self.root.join("reftable/tables.list.lock"))?;
         }
         let objects = self.root.join("objects");

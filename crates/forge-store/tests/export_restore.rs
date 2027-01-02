@@ -733,3 +733,549 @@ fn export_redacts_tokens_in_free_text_and_json_columns() {
     let _ = fs::remove_dir_all(&bundle);
     let _ = fs::remove_dir_all(&dst);
 }
+
+fn write_single_commit(git: &BareGitDataStore, message: &str) -> String {
+    let blob_oid = git
+        .write_object(GitObjectKind::Blob, format!("{message}\n").as_bytes())
+        .unwrap();
+    let mut tree_bytes = b"100644 README.md\0".to_vec();
+    for chunk in blob_oid.as_bytes().as_chunks::<2>().0 {
+        let hex = std::str::from_utf8(chunk).unwrap();
+        tree_bytes.push(u8::from_str_radix(hex, 16).unwrap());
+    }
+    let tree_oid = git.write_object(GitObjectKind::Tree, &tree_bytes).unwrap();
+    let commit_body = format!(
+        "tree {tree_oid}\nauthor Test <test@example.com> 1700000000 +0000\ncommitter Test <test@example.com> 1700000000 +0000\n\n{message}\n"
+    );
+    git.write_object(GitObjectKind::Commit, commit_body.as_bytes())
+        .unwrap()
+}
+
+fn build_single_commit_pack(scratch_git_dir: &Path, message: &str) -> (String, Vec<u8>) {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let src = BareGitDataStore::open(scratch_git_dir).unwrap();
+    let blob = src
+        .write_object(GitObjectKind::Blob, format!("{message}\n").as_bytes())
+        .unwrap();
+    let mut entry = b"100644 sample.txt\0".to_vec();
+    for chunk in blob.as_bytes().as_chunks::<2>().0 {
+        let hex = std::str::from_utf8(chunk).unwrap();
+        entry.push(u8::from_str_radix(hex, 16).unwrap());
+    }
+    let tree = src.write_object(GitObjectKind::Tree, &entry).unwrap();
+    let commit_body = format!(
+        "tree {tree}\nauthor Test <test@example.com> 1700000001 +0000\ncommitter Test <test@example.com> 1700000001 +0000\n\n{message}\n"
+    );
+    let commit = src
+        .write_object(GitObjectKind::Commit, commit_body.as_bytes())
+        .unwrap();
+    let mut child = Command::new("git")
+        .arg("--git-dir")
+        .arg(scratch_git_dir)
+        .args(["pack-objects", "--stdout"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{commit}\n{tree}\n{blob}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "git pack-objects failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (commit, output.stdout)
+}
+
+struct AllowAllPushAuthorizer;
+
+impl forge_store::push::PushAuthorizer for AllowAllPushAuthorizer {
+    fn authorize(
+        &self,
+        _repository: &str,
+        _credential: &str,
+    ) -> Option<forge_core::push::PushAccess> {
+        Some(forge_core::push::PushAccess {
+            actor: "alice".into(),
+            can_write: true,
+            can_update_protected_refs: true,
+        })
+    }
+}
+
+#[test]
+fn export_and_restore_preserves_v20_v21_v23_tables_hosted_repos_redirects_and_deleted_markers() {
+    use forge_core::hosted_repo::{RepoLimits, RepoVisibility};
+    use forge_store::hosted_repo::{NewHostedRepo, RestoreTarget};
+
+    let src = temp_dir("v20-23-src");
+    let bundle = temp_dir("v20-23-bundle");
+    let dst = temp_dir("v20-23-dst");
+    let db_path = src.join("supremal.db");
+
+    let limits = RepoLimits::default();
+    let mut store = SqliteStore::open(&db_path).unwrap();
+
+    // 1. Hosted repos (v23): one active (then renamed to create a redirect), one soft-deleted.
+    let active = store
+        .create_hosted_repo(
+            "alice",
+            NewHostedRepo {
+                owner: "alice",
+                name: "old-name",
+                visibility: RepoVisibility::Private,
+                description: "primary hosted repo",
+            },
+            limits,
+            1_700_000_000_000,
+        )
+        .unwrap();
+    let src_hosted_root = src.join("hosted-repos").join(sha256_hex(b"supremal.db"));
+    let active_git_dir = src_hosted_root.join(format!("{}.git", active.id.0));
+    let active_git = BareGitDataStore::open(&active_git_dir).unwrap();
+    let active_commit = write_single_commit(&active_git, "hosted repo commit");
+    active_git
+        .update_ref_if_expected("refs/heads/main", None, &active_commit)
+        .unwrap();
+
+    let renamed = store
+        .rename_hosted_repo("alice", "alice", "old-name", "new-name", 1_700_000_001_000)
+        .unwrap();
+    assert_eq!(renamed.name, "new-name");
+
+    let _ephemeral = store
+        .create_hosted_repo(
+            "alice",
+            NewHostedRepo {
+                owner: "alice",
+                name: "ephemeral",
+                visibility: RepoVisibility::Public,
+                description: "soft-deleted repo",
+            },
+            limits,
+            1_700_000_002_000,
+        )
+        .unwrap();
+    let deleted_at_ms = 4_000_000_003_000;
+    let deleted = store
+        .delete_hosted_repo("alice", "alice", "ephemeral", deleted_at_ms)
+        .unwrap();
+    drop(store);
+
+    // 2. Seed rate_budgets (v20) and push tables (v21).
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "INSERT INTO rate_budgets (
+            provider, instance, account, hourly_limit, window_start_ms, spent,
+            last_remaining, remote_limit, reset_at_ms, reset_at_raw, updated_at_ms
+         ) VALUES ('github', 'github.com', 'acct-1', 5000, 1700000000000, 42, 4958, 5000, 1700003600000, '1700003600', 1700000005000)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO repo_refs (repository, name, oid) VALUES ('alice/new-name', 'refs/heads/main', ?1)",
+        [&active_commit],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO push_records (id, repository, actor, accepted, git_pid) VALUES (7, 'alice/new-name', 'alice', 1, NULL)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO push_record_refs (push_id, name, old_oid, new_oid) VALUES (7, 'refs/heads/main', NULL, ?1)",
+        [&active_commit],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO push_outbox (push_id, kind) VALUES (7, 'index')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let source = ExportSource::from_data_root(&src);
+    let live_inventory = compute_inventory(&source).unwrap();
+    let manifest = export_bundle(
+        &source,
+        &bundle,
+        ExportOptions {
+            exported_at_ms: 1_700_000_010_000,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(manifest.counts, live_inventory);
+    assert_eq!(manifest.counts.tables["rate_budgets"], 1);
+    assert_eq!(manifest.counts.tables["repo_refs"], 1);
+    assert_eq!(manifest.counts.tables["push_records"], 1);
+    assert_eq!(manifest.counts.tables["push_record_refs"], 1);
+    assert_eq!(manifest.counts.tables["push_outbox"], 1);
+    assert_eq!(manifest.counts.tables["hosted_repos"], 2);
+    assert_eq!(manifest.counts.tables["hosted_repo_redirects"], 1);
+    assert_eq!(manifest.counts.git_repositories, 2);
+    assert_eq!(manifest.counts.git_refs, 1);
+
+    // Restore offline into a clean target directory.
+    let report = restore_bundle(&bundle, &dst).unwrap();
+    assert!(report.inventory_matched);
+    assert_eq!(report.inventory, live_inventory);
+
+    // Verify hosted-repos ownership marker and soft-delete marker.
+    let dst_hosted_root = dst.join("hosted-repos").join(sha256_hex(b"supremal.db"));
+    assert_eq!(
+        fs::read(dst_hosted_root.join(".store")).unwrap(),
+        b"supremal.db"
+    );
+    assert_eq!(
+        fs::read(dst_hosted_root.join(format!("{}.deleted", deleted.id.0))).unwrap(),
+        deleted_at_ms.to_le_bytes()
+    );
+
+    // Verify restored hosted bare repo has the exact original commit.
+    let restored_active_git =
+        BareGitDataStore::open(dst_hosted_root.join(format!("{}.git", active.id.0))).unwrap();
+    assert_eq!(
+        restored_active_git.read_ref("refs/heads/main").unwrap(),
+        Some(active_commit)
+    );
+
+    // Verify hosted repo listing, redirect lookup, and soft-delete restore work immediately.
+    let mut restored_store = SqliteStore::open(dst.join("supremal.db")).unwrap();
+    let visible = restored_store.list_hosted_repos("alice", false).unwrap();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].name, "new-name");
+    let all = restored_store.list_hosted_repos("alice", true).unwrap();
+    assert_eq!(all.len(), 2);
+
+    let lookup = restored_store
+        .get_hosted_repo("alice", "alice", "old-name")
+        .unwrap();
+    assert_eq!(lookup.repo.id, active.id);
+    assert_eq!(lookup.repo.name, "new-name");
+    assert_eq!(lookup.redirected_from.as_deref(), Some("old-name"));
+
+    let undeleted = restored_store
+        .restore_hosted_repo(
+            "alice",
+            RestoreTarget::Id(&deleted.id),
+            None,
+            limits,
+            deleted_at_ms + 1_000,
+        )
+        .unwrap();
+    assert_eq!(undeleted.name, "ephemeral");
+    assert!(
+        !dst_hosted_root
+            .join(format!("{}.deleted", deleted.id.0))
+            .exists()
+    );
+
+    // Verify push_records AUTOINCREMENT sequence advanced past max_id (7).
+    drop(restored_store);
+    let restored_conn = rusqlite::Connection::open(dst.join("supremal.db")).unwrap();
+    restored_conn
+        .execute(
+            "INSERT INTO push_records (repository, actor, accepted) VALUES ('alice/new-name', 'alice', 1)",
+            [],
+        )
+        .unwrap();
+    assert!(restored_conn.last_insert_rowid() > 7);
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle);
+    let _ = fs::remove_dir_all(&dst);
+}
+
+#[test]
+fn export_and_restore_preserves_reftable_format_and_push_repository_reopens_cleanly() {
+    use forge_core::push::{PushPolicy, RefUpdate};
+    use forge_store::push::{PushRepository, PushRequest};
+
+    let src = temp_dir("reftable-src");
+    let scratch = temp_dir("reftable-scratch");
+    let bundle = temp_dir("reftable-bundle");
+    let dst = temp_dir("reftable-dst");
+
+    let db_path = src.join("supremal.db");
+    let repo_dir = src.join("git/pushed.git");
+    let push_repo = PushRepository::open(&db_path, "pushed", &repo_dir).unwrap();
+
+    let policy = PushPolicy {
+        protected_refs: Vec::new(),
+        max_pack_bytes: 10 * 1024 * 1024,
+        max_object_bytes: 1024 * 1024,
+        secret_patterns: Vec::new(),
+        require_signed_commits: false,
+    };
+    let (commit1, pack1) = build_single_commit_pack(&scratch.join("pack1.git"), "first push");
+    let receipt = push_repo
+        .push(
+            &AllowAllPushAuthorizer,
+            &policy,
+            PushRequest::new(
+                "cred",
+                &[RefUpdate {
+                    name: "refs/heads/main".into(),
+                    expected: None,
+                    new: Some(commit1.clone()),
+                }],
+                &pack1,
+            ),
+        )
+        .unwrap();
+    assert!(!receipt.record_pending);
+    drop(push_repo);
+
+    let source = ExportSource::from_data_root(&src);
+    let manifest = export_bundle(
+        &source,
+        &bundle,
+        ExportOptions {
+            exported_at_ms: 1_700_000_010_000,
+        },
+    )
+    .unwrap();
+    let entry = manifest
+        .git_repositories
+        .iter()
+        .find(|r| r.name == "pushed.git")
+        .expect("pushed.git in manifest");
+    assert_eq!(entry.ref_format.as_deref(), Some("reftable"));
+    assert_eq!(manifest.counts.tables["repo_refs"], 1);
+    assert_eq!(manifest.counts.tables["push_records"], 1);
+    assert_eq!(manifest.counts.tables["push_record_refs"], 1);
+    assert_eq!(manifest.counts.tables["push_outbox"], 2);
+
+    let report = restore_bundle(&bundle, &dst).unwrap();
+    assert!(report.inventory_matched);
+
+    // Restored repo must report reftable format.
+    let restored_repo_dir = dst.join("git/pushed.git");
+    let fmt_out = Command::new("git")
+        .arg("--git-dir")
+        .arg(&restored_repo_dir)
+        .args(["rev-parse", "--show-ref-format"])
+        .output()
+        .unwrap();
+    assert!(fmt_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&fmt_out.stdout).trim(), "reftable");
+
+    // PushRepository::open must succeed and accept a new push immediately.
+    let restored_push =
+        PushRepository::open(dst.join("supremal.db"), "pushed", &restored_repo_dir).unwrap();
+    let (commit2, pack2) = build_single_commit_pack(&scratch.join("pack2.git"), "second push");
+    let receipt2 = restored_push
+        .push(
+            &AllowAllPushAuthorizer,
+            &policy,
+            PushRequest::new(
+                "cred",
+                &[RefUpdate {
+                    name: "refs/heads/main".into(),
+                    expected: Some(commit1),
+                    new: Some(commit2.clone()),
+                }],
+                &pack2,
+            ),
+        )
+        .unwrap();
+    assert!(!receipt2.record_pending);
+    assert!(receipt2.id > receipt.id);
+
+    let restored_git = BareGitDataStore::open(&restored_repo_dir).unwrap();
+    assert_eq!(
+        restored_git.read_ref("refs/heads/main").unwrap(),
+        Some(commit2)
+    );
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&scratch);
+    let _ = fs::remove_dir_all(&bundle);
+    let _ = fs::remove_dir_all(&dst);
+}
+
+#[test]
+fn restore_clears_push_records_git_pid_and_repairs_inflight_push_without_waiting() {
+    use forge_store::push::PushRepository;
+
+    let src = temp_dir("gitpid-src");
+    let bundle = temp_dir("gitpid-bundle");
+    let dst = temp_dir("gitpid-dst");
+
+    let db_path = src.join("supremal.db");
+    let repo_dir = src.join("git/inflight.git");
+    let push_repo = PushRepository::open(&db_path, "inflight", &repo_dir).unwrap();
+    drop(push_repo);
+
+    // Simulate an in-flight push captured in a WAL snapshot with a live OS PID.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "INSERT INTO push_records (id, repository, actor, accepted, git_pid) VALUES (1, 'inflight', 'alice', 0, ?1)",
+        [i64::from(std::process::id())],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO push_record_refs (push_id, name, old_oid, new_oid) VALUES (1, 'refs/heads/main', NULL, '1111111111111111111111111111111111111111')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let source = ExportSource::from_data_root(&src);
+    export_bundle(
+        &source,
+        &bundle,
+        ExportOptions {
+            exported_at_ms: 1_700_000_010_000,
+        },
+    )
+    .unwrap();
+
+    let report = restore_bundle(&bundle, &dst).unwrap();
+    assert!(report.inventory_matched);
+
+    // Verify git_pid was sanitized to NULL on restore.
+    let restored_conn = rusqlite::Connection::open(dst.join("supremal.db")).unwrap();
+    let git_pid: Option<i64> = restored_conn
+        .query_row("SELECT git_pid FROM push_records WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(git_pid, None);
+    drop(restored_conn);
+
+    // Opening PushRepository must repair the unpublished in-flight record immediately without waiting.
+    let restored_push = PushRepository::open(
+        dst.join("supremal.db"),
+        "inflight",
+        dst.join("git/inflight.git"),
+    )
+    .unwrap();
+    drop(restored_push);
+
+    let restored_conn = rusqlite::Connection::open(dst.join("supremal.db")).unwrap();
+    let remaining: i64 = restored_conn
+        .query_row("SELECT COUNT(*) FROM push_records", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(remaining, 0);
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle);
+    let _ = fs::remove_dir_all(&dst);
+}
+
+#[test]
+fn verify_and_restore_accept_legacy_pre_v20_bundle_without_newer_tables_or_ref_format() {
+    let src = temp_dir("legacy-src");
+    let bundle = temp_dir("legacy-bundle");
+    let dst = temp_dir("legacy-dst");
+
+    let _ = seed_reference_workload(&src);
+    let source = ExportSource::from_data_root(&src);
+    export_bundle(
+        &source,
+        &bundle,
+        ExportOptions {
+            exported_at_ms: 1_700_000_010_000,
+        },
+    )
+    .unwrap();
+
+    // Rewrite bundle to simulate a schema v19 bundle predating v20, v21, v22, v23 and ref_format.
+    let omitted_tables = [
+        "rate_budgets",
+        "repo_refs",
+        "push_records",
+        "push_record_refs",
+        "push_outbox",
+        "repository_mirrors",
+        "mirror_retained_commits",
+        "mirror_remote_refs",
+        "hosted_repos",
+        "hosted_repo_redirects",
+    ];
+    for table in omitted_tables {
+        fs::remove_file(bundle.join(format!("records/{table}.jsonl"))).unwrap();
+    }
+
+    let manifest_path = bundle.join("manifest.json");
+    let mut manifest_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest_json["schema_version"] = serde_json::json!(19);
+    let tables_obj = manifest_json["counts"]["tables"].as_object_mut().unwrap();
+    for table in omitted_tables {
+        tables_obj.remove(table);
+    }
+    manifest_json["parts"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|part| {
+            let path = part["path"].as_str().unwrap_or("");
+            !omitted_tables
+                .iter()
+                .any(|table| path == format!("records/{table}.jsonl"))
+        });
+    for repo in manifest_json["git_repositories"].as_array_mut().unwrap() {
+        repo.as_object_mut().unwrap().remove("ref_format");
+    }
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest_json).unwrap(),
+    )
+    .unwrap();
+
+    let verified = verify_bundle(&bundle).unwrap();
+    assert_eq!(verified.schema_version, 19);
+    assert_eq!(verified.git_repositories[0].ref_format, None);
+
+    let report = restore_bundle(&bundle, &dst).unwrap();
+    assert!(report.inventory_matched);
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle);
+    let _ = fs::remove_dir_all(&dst);
+}
+
+#[test]
+fn verify_bundle_rejects_invalid_hosted_repo_bundle_name() {
+    let src = temp_dir("bad-hosted-src");
+    let bundle = temp_dir("bad-hosted-bundle");
+    let dst = temp_dir("bad-hosted-dst");
+
+    let _ = seed_reference_workload(&src);
+    let source = ExportSource::from_data_root(&src);
+    export_bundle(
+        &source,
+        &bundle,
+        ExportOptions {
+            exported_at_ms: 1_700_000_010_000,
+        },
+    )
+    .unwrap();
+
+    let manifest_path = bundle.join("manifest.json");
+    let mut manifest_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest_json["git_repositories"][0]["name"] =
+        serde_json::json!("hosted-repos/not-a-valid-hex-id.git");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest_json).unwrap(),
+    )
+    .unwrap();
+
+    let err = restore_bundle(&bundle, &dst).unwrap_err().to_string();
+    assert!(
+        err.contains("invalid hosted repository ID"),
+        "expected invalid hosted repository ID error, got: {err}"
+    );
+    assert!(fs::read_dir(&dst).unwrap().next().is_none());
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle);
+    let _ = fs::remove_dir_all(&dst);
+}

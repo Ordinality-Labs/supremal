@@ -18,7 +18,14 @@ use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde_json::{Map, Value, json};
 
-use crate::migrations::{CURRENT_SCHEMA_VERSION, MIRROR_SCHEMA_VERSION, read_user_version};
+use crate::hosted_repo::{
+    deletion_marker_path, ensure_hosted_root_for_db, hosted_root_for_db, owns_hosted_root_for_db,
+    valid_hosted_repo_id,
+};
+use crate::migrations::{
+    CURRENT_SCHEMA_VERSION, HOSTED_REPOS_SCHEMA_VERSION, MIRROR_SCHEMA_VERSION,
+    PUSH_SCHEMA_VERSION, RATE_BUDGET_SCHEMA_VERSION, read_user_version,
+};
 use crate::mirror::mirror_repository_name;
 use crate::roles::{FileDigest, FileStore};
 use crate::{
@@ -501,13 +508,125 @@ const EXPORT_TABLES: &[TableSpec] = &[
         order_by: "repo_id, ref_name",
         autoincrement_col: None,
     },
+    TableSpec {
+        name: "rate_budgets",
+        columns: &[
+            "provider",
+            "instance",
+            "account",
+            "hourly_limit",
+            "window_start_ms",
+            "spent",
+            "last_remaining",
+            "remote_limit",
+            "reset_at_ms",
+            "reset_at_raw",
+            "updated_at_ms",
+        ],
+        redacted_columns: &[],
+        order_by: "provider, instance, account",
+        autoincrement_col: None,
+    },
+    TableSpec {
+        name: "repo_refs",
+        columns: &["repository", "name", "oid"],
+        redacted_columns: &[],
+        order_by: "repository, name",
+        autoincrement_col: None,
+    },
+    TableSpec {
+        name: "push_records",
+        columns: &["id", "repository", "actor", "accepted", "git_pid"],
+        redacted_columns: &[],
+        order_by: "id",
+        autoincrement_col: Some("id"),
+    },
+    TableSpec {
+        name: "push_record_refs",
+        columns: &["push_id", "name", "old_oid", "new_oid"],
+        redacted_columns: &[],
+        order_by: "push_id, name",
+        autoincrement_col: None,
+    },
+    TableSpec {
+        name: "push_outbox",
+        columns: &["push_id", "kind"],
+        redacted_columns: &[],
+        order_by: "push_id, kind",
+        autoincrement_col: None,
+    },
+    TableSpec {
+        name: "hosted_repos",
+        columns: &[
+            "id",
+            "owner",
+            "owner_canonical",
+            "name",
+            "canonical_name",
+            "visibility",
+            "state",
+            "description",
+            "size_bytes",
+            "created_at_ms",
+            "updated_at_ms",
+            "deleted_at_ms",
+            "purge_after_ms",
+            "restore_state",
+        ],
+        redacted_columns: &["description"],
+        order_by: "id",
+        autoincrement_col: None,
+    },
+    TableSpec {
+        name: "hosted_repo_redirects",
+        columns: &[
+            "owner_canonical",
+            "canonical_name",
+            "display_name",
+            "repo_id",
+            "created_at_ms",
+        ],
+        redacted_columns: &[],
+        order_by: "owner_canonical, canonical_name",
+        autoincrement_col: None,
+    },
 ];
 
-fn mirror_table(name: &str) -> bool {
-    matches!(
-        name,
-        "repository_mirrors" | "mirror_retained_commits" | "mirror_remote_refs"
-    )
+const HOSTED_REPO_BUNDLE_PREFIX: &str = "hosted-repos/";
+
+fn hosted_repository_name(repo_id: &str) -> String {
+    format!("{HOSTED_REPO_BUNDLE_PREFIX}{repo_id}.git")
+}
+
+fn hosted_repo_id_from_bundle_name(name: &str) -> Result<Option<&str>, StoreError> {
+    let Some(rest) = name.strip_prefix(HOSTED_REPO_BUNDLE_PREFIX) else {
+        return Ok(None);
+    };
+    let Some(repo_id) = rest.strip_suffix(".git") else {
+        return Err(damaged(
+            "manifest.json",
+            &format!("invalid hosted repository bundle name '{name}'"),
+        ));
+    };
+    if repo_id.contains('/') || !valid_hosted_repo_id(repo_id) {
+        return Err(damaged(
+            "manifest.json",
+            &format!("invalid hosted repository ID in '{name}'"),
+        ));
+    }
+    Ok(Some(repo_id))
+}
+
+fn table_min_schema_version(name: &str) -> u32 {
+    match name {
+        "rate_budgets" => RATE_BUDGET_SCHEMA_VERSION,
+        "repo_refs" | "push_records" | "push_record_refs" | "push_outbox" => PUSH_SCHEMA_VERSION,
+        "repository_mirrors" | "mirror_retained_commits" | "mirror_remote_refs" => {
+            MIRROR_SCHEMA_VERSION
+        }
+        "hosted_repos" | "hosted_repo_redirects" => HOSTED_REPOS_SCHEMA_VERSION,
+        _ => 0,
+    }
 }
 
 /// Source paths to include in an export bundle.
@@ -668,6 +787,7 @@ pub struct GitRepositoryEntry {
     pub bundle: Option<String>,
     pub empty: bool,
     pub head: Option<String>,
+    pub ref_format: Option<String>,
     pub ref_count: usize,
     pub refs: Vec<(String, String)>,
 }
@@ -684,6 +804,7 @@ impl GitRepositoryEntry {
             "bundle": self.bundle,
             "empty": self.empty,
             "head": self.head,
+            "ref_format": self.ref_format,
             "ref_count": self.ref_count,
             "refs": refs,
         })
@@ -724,6 +845,24 @@ impl GitRepositoryEntry {
                 ));
             }
         };
+        let ref_format = match obj.get("ref_format") {
+            Some(Value::Null) | None => None,
+            Some(Value::String(s)) => {
+                if !matches!(s.as_str(), "files" | "reftable") {
+                    return Err(damaged(
+                        "manifest.json",
+                        &format!("git_repositories[].ref_format has unsupported value '{s}'"),
+                    ));
+                }
+                Some(s.clone())
+            }
+            _ => {
+                return Err(damaged(
+                    "manifest.json",
+                    "git_repositories[].ref_format must be a string or null",
+                ));
+            }
+        };
         let ref_count = usize::try_from(obj.get("ref_count").and_then(Value::as_u64).ok_or_else(
             || {
                 damaged(
@@ -759,6 +898,7 @@ impl GitRepositoryEntry {
             bundle,
             empty,
             head,
+            ref_format,
             ref_count,
             refs,
         })
@@ -1063,7 +1203,7 @@ pub fn export_bundle(
         parts.push(part_for_file(output_dir, &rel_path, "records")?);
     }
 
-    let git_repos = export_git_repos(source.git_dir.as_deref(), &tx)?;
+    let git_repos = export_git_repos(&source.database, source.git_dir.as_deref(), &tx)?;
     collect_reconnect_items(&tx, &mut reconnect)?;
     tx.finish()?;
     drop(conn);
@@ -1117,12 +1257,14 @@ pub fn export_bundle(
         for (repo_name, repo_path) in git_repos {
             let refs = list_bare_repo_refs(&repo_path)?;
             let sym_head = read_symbolic_head(&repo_path)?;
+            let ref_format = read_ref_format(&repo_path)?;
             if refs.is_empty() {
                 git_repositories.push(GitRepositoryEntry {
                     name: repo_name,
                     bundle: None,
                     empty: true,
                     head: sym_head,
+                    ref_format,
                     ref_count: 0,
                     refs: Vec::new(),
                 });
@@ -1164,6 +1306,7 @@ pub fn export_bundle(
                 bundle: Some(bundle_rel),
                 empty: false,
                 head,
+                ref_format,
                 ref_count: bundle_refs.len(),
                 refs: bundle_refs,
             });
@@ -1309,8 +1452,7 @@ pub fn verify_bundle(bundle_dir: impl AsRef<Path>) -> Result<ExportManifest, Sto
     // Verify all required record tables are present and counts match manifest.counts.
     for spec in EXPORT_TABLES {
         let rel = format!("records/{}.jsonl", spec.name);
-        if manifest.schema_version < MIRROR_SCHEMA_VERSION
-            && mirror_table(spec.name)
+        if manifest.schema_version < table_min_schema_version(spec.name)
             && !record_parts.contains_key(spec.name)
             && !manifest.counts.tables.contains_key(spec.name)
         {
@@ -1360,6 +1502,7 @@ pub fn verify_bundle(bundle_dir: impl AsRef<Path>) -> Result<ExportManifest, Sto
     let mut counted_refs = 0usize;
     for repo in &manifest.git_repositories {
         validate_repo_name(&repo.name)?;
+        let _ = hosted_repo_id_from_bundle_name(&repo.name)?;
         if repo.empty {
             if repo.bundle.is_some() || repo.ref_count != 0 || !repo.refs.is_empty() {
                 return Err(damaged(
@@ -1457,8 +1600,7 @@ pub fn restore_bundle(
         if spec.name == "api_events" {
             continue;
         }
-        if manifest.schema_version < MIRROR_SCHEMA_VERSION
-            && mirror_table(spec.name)
+        if manifest.schema_version < table_min_schema_version(spec.name)
             && !manifest.counts.tables.contains_key(spec.name)
         {
             continue;
@@ -1525,8 +1667,19 @@ pub fn restore_bundle(
 
     // 4. Restore bare Git repositories from Git bundles.
     let mut restored_git_refs = 0usize;
+    let mut hosted_root: Option<PathBuf> = None;
     for repo in &manifest.git_repositories {
-        let repo_target = if repo.name == "default" {
+        let repo_target = if let Some(repo_id) = hosted_repo_id_from_bundle_name(&repo.name)? {
+            let root = match &hosted_root {
+                Some(root) => root.clone(),
+                None => {
+                    let root = ensure_hosted_root_for_db(&db_path)?;
+                    hosted_root = Some(root.clone());
+                    root
+                }
+            };
+            root.join(format!("{repo_id}.git"))
+        } else if repo.name == "default" {
             target_dir.join("git")
         } else {
             target_dir.join("git").join(&repo.name)
@@ -1534,7 +1687,7 @@ pub fn restore_bundle(
         if let Some(parent) = repo_target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let _bare = BareGitDataStore::open(&repo_target)?;
+        let _bare = BareGitDataStore::open_with_format(&repo_target, repo.ref_format.as_deref())?;
         if let Some(bundle_rel) = &repo.bundle {
             let bundle_abs = bundle_dir.join(bundle_rel);
             // Verify packfile and prerequisites inside the target bare repo.
@@ -1582,6 +1735,7 @@ pub fn restore_bundle(
     }
 
     restore_mirror_paths(&db_path, target_dir, &manifest.git_repositories)?;
+    restore_hosted_repo_state(&db_path)?;
 
     // 5. Restore optional storage.json configuration.
     if manifest
@@ -1601,8 +1755,8 @@ pub fn restore_bundle(
         restored_git_refs,
     )?;
     let mut expected_counts = manifest.counts.clone();
-    if manifest.schema_version < MIRROR_SCHEMA_VERSION {
-        for spec in EXPORT_TABLES.iter().filter(|spec| mirror_table(spec.name)) {
+    for spec in EXPORT_TABLES {
+        if manifest.schema_version < table_min_schema_version(spec.name) {
             expected_counts
                 .tables
                 .entry(spec.name.to_owned())
@@ -1674,7 +1828,7 @@ pub fn compute_inventory(source: &ExportSource) -> Result<ExportInventory, Store
 
     let mut git_repositories = 0usize;
     let mut git_refs = 0usize;
-    for (_, path) in export_git_repos(source.git_dir.as_deref(), &conn)? {
+    for (_, path) in export_git_repos(&source.database, source.git_dir.as_deref(), &conn)? {
         git_repositories += 1;
         git_refs += list_bare_repo_refs(&path)?.len();
     }
@@ -1745,6 +1899,26 @@ fn default_excluded_items() -> Vec<ExcludedItem> {
             item: "runtime_files".into(),
             category: "runtime".into(),
             reason: "Lock files (*.writer.lock, *.dispatch.lock), WAL/SHM sidecars, and pre-migration backups (*.bak-v*) are excluded.".into(),
+        },
+        ExcludedItem {
+            item: "runners".into(),
+            category: "runtime".into(),
+            reason: "Local runner registrations are coordinator runtime state and must be re-registered after restore.".into(),
+        },
+        ExcludedItem {
+            item: "runner_jobs".into(),
+            category: "runtime".into(),
+            reason: "Transient runner job queue and lease fences are coordinator runtime state.".into(),
+        },
+        ExcludedItem {
+            item: "runner_job_logs".into(),
+            category: "runtime".into(),
+            reason: "Transient runner job execution logs are coordinator runtime state.".into(),
+        },
+        ExcludedItem {
+            item: "runner_report_deliveries".into(),
+            category: "runtime".into(),
+            reason: "In-flight runner result delivery attempts are coordinator runtime state.".into(),
         },
     ]
 }
@@ -1946,6 +2120,12 @@ fn import_table_jsonl(
                 "status_message".into(),
                 Value::String("reconnect after restore (credentials are not exported)".into()),
             );
+        }
+
+        // Clear machine-local OS process IDs from push_records so repair on the restore host
+        // never waits on or signals an unrelated process.
+        if spec.name == "push_records" {
+            obj.insert("git_pid".into(), Value::Null);
         }
 
         let mut params = Vec::with_capacity(spec.columns.len());
@@ -2172,7 +2352,30 @@ fn read_symbolic_head(repo: &Path) -> Result<Option<String>, StoreError> {
     }
 }
 
+fn read_ref_format(repo: &Path) -> Result<Option<String>, StoreError> {
+    let output = git_cmd()
+        .current_dir(repo)
+        .arg("--git-dir=.")
+        .args(["rev-parse", "--show-ref-format"])
+        .output()?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(&output.stdout)
+        .map_err(|_| StoreError::Backend {
+            backend: "bare-git".into(),
+            message: "Git rev-parse --show-ref-format returned invalid UTF-8".into(),
+        })?
+        .trim();
+    if matches!(text, "files" | "reftable") {
+        Ok(Some(text.to_owned()))
+    } else {
+        Ok(None)
+    }
+}
+
 fn export_git_repos(
+    database: &Path,
     git_dir: Option<&Path>,
     conn: &Connection,
 ) -> Result<Vec<(String, PathBuf)>, StoreError> {
@@ -2197,6 +2400,31 @@ fn export_git_repos(
             repos.push((mirror_repository_name(&repo_id), path));
         }
     }
+    if owns_hosted_root_for_db(database)? {
+        let hosted_root = hosted_root_for_db(database);
+        for entry in fs::read_dir(&hosted_root)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            let Some(repo_id) = name_str.strip_suffix(".git") else {
+                continue;
+            };
+            if !valid_hosted_repo_id(repo_id) {
+                continue;
+            }
+            let path = entry.path().canonicalize()?;
+            if !is_bare_repo_dir(&path)? {
+                continue;
+            }
+            repos.retain(|(_, existing)| existing.canonicalize().ok().as_ref() != Some(&path));
+            repos.push((hosted_repository_name(repo_id), path));
+        }
+    }
     repos.sort_by(|a, b| a.0.cmp(&b.0));
     if repos.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return Err(StoreError::InvalidInput(
@@ -2206,17 +2434,59 @@ fn export_git_repos(
     Ok(repos)
 }
 
+fn restore_hosted_repo_state(db: &Path) -> Result<(), StoreError> {
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let rows: Vec<(String, String, Option<i64>)> = {
+        let mut stmt =
+            conn.prepare("SELECT id, state, deleted_at_ms FROM hosted_repos ORDER BY id")?;
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let root = ensure_hosted_root_for_db(db)?;
+    for (id, state, deleted_at_ms) in rows {
+        if !valid_hosted_repo_id(&id) {
+            return Err(damaged(
+                "records/hosted_repos.jsonl",
+                &format!("invalid hosted repository ID '{id}'"),
+            ));
+        }
+        if matches!(state.as_str(), "deleting" | "deleted" | "purging")
+            && let Some(deleted_at_ms) = deleted_at_ms
+        {
+            let marker = deletion_marker_path(&root, &id)?;
+            let mut file = File::create(marker)?;
+            file.write_all(&deleted_at_ms.to_le_bytes())?;
+            file.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
 fn restore_mirror_paths(
     db: &Path,
     target: &Path,
     repositories: &[GitRepositoryEntry],
 ) -> Result<(), StoreError> {
-    let mut store = SqliteStore::open(db)?;
-    let mirrors = store.list_mirrors()?;
-    let tx = store.conn.transaction()?;
-    for mirror in mirrors {
-        let name = mirror_repository_name(&mirror.repo_id);
-        if mirror.local_path != name || !repositories.iter().any(|repo| repo.name == name) {
+    let mut conn = Connection::open(db)?;
+    let mirrors: Vec<(String, String, String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT repo_id, direction, remote_address, local_path FROM repository_mirrors ORDER BY repo_id",
+        )?;
+        stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    if mirrors.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    for (repo_id, direction, remote_address, existing_local_path) in mirrors {
+        let name = mirror_repository_name(&repo_id);
+        if existing_local_path != name || !repositories.iter().any(|repo| repo.name == name) {
             return Err(damaged(
                 "records/repository_mirrors.jsonl",
                 "missing or invalid mirror repository",
@@ -2226,8 +2496,8 @@ fn restore_mirror_paths(
         let local_path = path
             .to_str()
             .ok_or_else(|| StoreError::InvalidInput("mirror path must be UTF-8".into()))?;
-        if let forge_core::mirror::MirrorConfig::Incoming { source } = &mirror.config {
-            forge_git::mirror::protect_incoming(&path, source).map_err(|error| {
+        if direction == "incoming" {
+            forge_git::mirror::protect_incoming(&path, &remote_address).map_err(|error| {
                 StoreError::Backend {
                     backend: "bare-git".into(),
                     message: error.to_string(),
@@ -2236,7 +2506,7 @@ fn restore_mirror_paths(
         }
         tx.execute(
             "UPDATE repository_mirrors SET local_path = ?2 WHERE repo_id = ?1",
-            (&mirror.repo_id, local_path),
+            (&repo_id, local_path),
         )?;
     }
     tx.commit()?;
@@ -2499,5 +2769,79 @@ mod tests {
         let parsed_json_line: Value =
             serde_json::from_str(lines[1]["text"].as_str().unwrap()).unwrap();
         assert_eq!(parsed_json_line["line"], "token=[REDACTED]");
+    }
+
+    #[test]
+    fn sqlite_master_drift_guard_covers_every_migrated_table() {
+        let dir =
+            std::env::temp_dir().join(format!("sup-export-drift-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("supremal.db");
+        let store = SqliteStore::open(&db_path).unwrap();
+
+        let mut stmt = store
+            .conn
+            .prepare(
+                "SELECT name FROM sqlite_master
+                  WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+                  ORDER BY name",
+            )
+            .unwrap();
+        let migrated_tables: BTreeSet<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+
+        let exported: BTreeSet<&str> = EXPORT_TABLES.iter().map(|spec| spec.name).collect();
+        let excluded_items = default_excluded_items();
+        let excluded: BTreeSet<&str> = excluded_items
+            .iter()
+            .map(|entry| entry.item.as_str())
+            .collect();
+
+        let mut unclassified = Vec::new();
+        for table in &migrated_tables {
+            if table == "schema_migrations" {
+                continue;
+            }
+            if !exported.contains(table.as_str()) && !excluded.contains(table.as_str()) {
+                unclassified.push(table.as_str());
+            }
+        }
+        assert!(
+            unclassified.is_empty(),
+            "migrated SQLite tables missing from both EXPORT_TABLES and default_excluded_items(): {unclassified:?}"
+        );
+
+        // Also ensure every table and column declared in EXPORT_TABLES exists in the migrated schema.
+        for spec in EXPORT_TABLES {
+            assert!(
+                migrated_tables.contains(spec.name),
+                "EXPORT_TABLES entry '{}' does not exist in migrated database",
+                spec.name
+            );
+            let mut info = store
+                .conn
+                .prepare(&format!("PRAGMA table_info({})", spec.name))
+                .unwrap();
+            let actual_cols: BTreeSet<String> = info
+                .query_map([], |row| row.get(1))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            for col in spec.columns {
+                assert!(
+                    actual_cols.contains(*col),
+                    "EXPORT_TABLES entry '{}' declares unknown column '{col}'",
+                    spec.name
+                );
+            }
+        }
+
+        drop(stmt);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

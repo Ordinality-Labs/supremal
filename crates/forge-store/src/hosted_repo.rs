@@ -488,65 +488,15 @@ impl SqliteStore {
     }
 
     fn hosted_root(&self) -> PathBuf {
-        let name = self.path().file_name().unwrap_or_default();
-        self.path()
-            .with_file_name("hosted-repos")
-            .join(crate::sha256_hex(name.as_encoded_bytes()))
+        hosted_root_for_db(self.path())
     }
 
     fn owns_hosted_root(&self) -> std::result::Result<bool, StoreError> {
-        let root = self.hosted_root();
-        match self
-            .path()
-            .with_file_name("hosted-repos")
-            .symlink_metadata()
-        {
-            Ok(meta) if !meta.is_dir() => return Err(root_conflict()),
-            Ok(_) => (),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(err) => return Err(err.into()),
-        }
-        match root.symlink_metadata() {
-            Ok(meta) if !meta.is_dir() => return Err(root_conflict()),
-            Ok(_) => (),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
-        }
-        let marker = root.join(".store");
-        match fs::read(marker) {
-            Ok(name) => Ok(self
-                .path()
-                .file_name()
-                .is_some_and(|file| file.as_encoded_bytes() == name)),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(err.into()),
-        }
+        owns_hosted_root_for_db(self.path())
     }
 
-    fn ensure_hosted_root(&self) -> std::result::Result<PathBuf, StoreError> {
-        use std::io::Write;
-
-        let root = self.hosted_root();
-        if self.owns_hosted_root()? {
-            return Ok(root);
-        }
-        fs::create_dir_all(self.path().with_file_name("hosted-repos"))?;
-        match fs::create_dir(&root) {
-            Ok(()) => (),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => (),
-            Err(err) => return Err(err.into()),
-        }
-        let db_name = self.path().file_name().ok_or_else(root_conflict)?;
-        if fs::read_dir(&root)?.next().transpose()?.is_some() {
-            return Err(root_conflict());
-        }
-        let mut marker = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(root.join(".store"))?;
-        marker.write_all(db_name.as_encoded_bytes())?;
-        marker.sync_all()?;
-        Ok(root)
+    pub(crate) fn ensure_hosted_root(&self) -> std::result::Result<PathBuf, StoreError> {
+        ensure_hosted_root_for_db(self.path())
     }
 
     fn require_hosted_writer(&self) -> Result<()> {
@@ -616,7 +566,66 @@ fn root_conflict() -> StoreError {
     StoreError::InvalidInput("hosted-repos directory is not managed by this database".into())
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn hosted_root_for_db(db_path: &Path) -> PathBuf {
+    let name = db_path.file_name().unwrap_or_default();
+    db_path
+        .with_file_name("hosted-repos")
+        .join(crate::sha256_hex(name.as_encoded_bytes()))
+}
+
+pub(crate) fn owns_hosted_root_for_db(db_path: &Path) -> std::result::Result<bool, StoreError> {
+    let root = hosted_root_for_db(db_path);
+    match db_path.with_file_name("hosted-repos").symlink_metadata() {
+        Ok(meta) if !meta.is_dir() => return Err(root_conflict()),
+        Ok(_) => (),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    }
+    match root.symlink_metadata() {
+        Ok(meta) if !meta.is_dir() => return Err(root_conflict()),
+        Ok(_) => (),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
+    let marker = root.join(".store");
+    match fs::read(marker) {
+        Ok(name) => Ok(db_path
+            .file_name()
+            .is_some_and(|file| file.as_encoded_bytes() == name)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub(crate) fn ensure_hosted_root_for_db(
+    db_path: &Path,
+) -> std::result::Result<PathBuf, StoreError> {
+    use std::io::Write;
+
+    let root = hosted_root_for_db(db_path);
+    if owns_hosted_root_for_db(db_path)? {
+        return Ok(root);
+    }
+    fs::create_dir_all(db_path.with_file_name("hosted-repos"))?;
+    match fs::create_dir(&root) {
+        Ok(()) => (),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(err) => return Err(err.into()),
+    }
+    let db_name = db_path.file_name().ok_or_else(root_conflict)?;
+    if fs::read_dir(&root)?.next().transpose()?.is_some() {
+        return Err(root_conflict());
+    }
+    let mut marker = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(root.join(".store"))?;
+    marker.write_all(db_name.as_encoded_bytes())?;
+    marker.sync_all()?;
+    Ok(root)
+}
+
+pub(crate) fn valid_hosted_repo_id(id: &str) -> bool {
     id.len() == 32
         && id
             .bytes()
@@ -624,7 +633,7 @@ fn valid_id(id: &str) -> bool {
 }
 
 fn repo_path(root: &Path, id: &HostedRepoId) -> std::result::Result<PathBuf, StoreError> {
-    if !valid_id(&id.0) {
+    if !valid_hosted_repo_id(&id.0) {
         return Err(StoreError::InvalidInput(
             "invalid hosted repository ID".into(),
         ));
@@ -632,8 +641,20 @@ fn repo_path(root: &Path, id: &HostedRepoId) -> std::result::Result<PathBuf, Sto
     Ok(root.join(format!("{}.git", id.0)))
 }
 
+pub(crate) fn deletion_marker_path(
+    root: &Path,
+    id: &str,
+) -> std::result::Result<PathBuf, StoreError> {
+    if !valid_hosted_repo_id(id) {
+        return Err(StoreError::InvalidInput(
+            "invalid hosted repository ID".into(),
+        ));
+    }
+    Ok(root.join(format!("{id}.deleted")))
+}
+
 fn deletion_marker(root: &Path, id: &HostedRepoId) -> std::result::Result<PathBuf, StoreError> {
-    Ok(repo_path(root, id)?.with_extension("deleted"))
+    deletion_marker_path(root, &id.0)
 }
 
 fn remove_deletion_marker(marker: &Path) -> std::result::Result<(), StoreError> {
