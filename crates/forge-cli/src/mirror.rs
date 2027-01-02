@@ -144,6 +144,14 @@ fn parse(args: &[String]) -> Option<(&str, Options<'_>)> {
     Some((command, options))
 }
 
+fn open_readonly(path: &Path) -> Result<Option<SqliteStore>, StoreError> {
+    if path.try_exists()? {
+        SqliteStore::open_readonly(path).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 fn execute(command: &str, options: &Options<'_>) -> Result<Reply, Box<dyn std::error::Error>> {
     let retention_secs = match options.retention_days {
         None => DEFAULT_RETENTION_SECS,
@@ -180,23 +188,61 @@ fn execute(command: &str, options: &Options<'_>) -> Result<Reply, Box<dyn std::e
         .or_else(SqliteStore::configured_path);
     let root = StorageConfig::data_root(db.as_deref());
     let db = db.unwrap_or_else(|| root.join("supremal.db"));
-    let mut store = SqliteStore::open(db)?;
-    if command == "status" && options.repo.is_none() {
-        let mirrors = store.list_mirrors()?;
-        let text = if mirrors.is_empty() {
-            "No repository mirrors configured.".into()
-        } else {
-            mirrors
-                .iter()
-                .map(status_text)
-                .collect::<Vec<_>>()
-                .join("\n")
+    if matches!(command, "status" | "push-check") {
+        let store = open_readonly(&db)?;
+        if command == "status" && options.repo.is_none() {
+            let mirrors = match store {
+                Some(store) => store.list_mirrors()?,
+                None => Vec::new(),
+            };
+            let text = if mirrors.is_empty() {
+                "No repository mirrors configured.".into()
+            } else {
+                mirrors
+                    .iter()
+                    .map(status_text)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            return Ok(Reply::ok(
+                text,
+                json!({"mirrors": mirrors.iter().map(status_data).collect::<Vec<_>>()}),
+            ));
+        }
+        let repo = options.repo.unwrap();
+        let existing = match store {
+            Some(store) => store.get_mirror(repo)?,
+            None => None,
         };
-        return Ok(Reply::ok(
-            text,
-            json!({"mirrors": mirrors.iter().map(status_data).collect::<Vec<_>>()}),
-        ));
+        let Some(mirror) = existing else {
+            return Ok(Reply::error(
+                EXIT_FAILED,
+                format!("mirror not found: {repo}"),
+            ));
+        };
+        return match command {
+            "status" => Ok(Reply::ok(status_text(&mirror), status_data(&mirror))),
+            "push-check" => match git::check_incoming_push(&mirror.config) {
+                PushDecision::Allowed => Ok(Reply::ok(
+                    "Push allowed: Supremal is authoritative.".into(),
+                    json!({"allowed": true}),
+                )),
+                PushDecision::Refused {
+                    reason,
+                    authoritative_address,
+                } => {
+                    let address = redact_secrets(authoritative_address);
+                    Ok(Reply {
+                        code: EXIT_FAILED,
+                        text: format!("{reason}: {address}"),
+                        data: json!({"allowed": false, "reason": reason, "authoritative_address": address}),
+                    })
+                }
+            },
+            _ => unreachable!(),
+        };
     }
+    let mut store = SqliteStore::open(db)?;
     let repo = options.repo.unwrap();
     let existing = store.get_mirror(repo)?;
     if command == "add" {
@@ -254,24 +300,6 @@ fn execute(command: &str, options: &Options<'_>) -> Result<Reply, Box<dyn std::e
     };
     let path = Path::new(&mirror.local_path);
     match command {
-        "status" => Ok(Reply::ok(status_text(&mirror), status_data(&mirror))),
-        "push-check" => match git::check_incoming_push(&mirror.config) {
-            PushDecision::Allowed => Ok(Reply::ok(
-                "Push allowed: Supremal is authoritative.".into(),
-                json!({"allowed": true}),
-            )),
-            PushDecision::Refused {
-                reason,
-                authoritative_address,
-            } => {
-                let address = redact_secrets(authoritative_address);
-                Ok(Reply {
-                    code: EXIT_FAILED,
-                    text: format!("{reason}: {address}"),
-                    data: json!({"allowed": false, "reason": reason, "authoritative_address": address}),
-                })
-            }
-        },
         "sync" => sync(&mut store, &mirror, options, time),
         "prune-retained" => {
             if store.is_automation_stopped()? {

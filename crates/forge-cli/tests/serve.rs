@@ -325,3 +325,152 @@ fn doctor_cli_and_http_report_identical_hosting_health_while_readonly() {
     drop(child);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn serve_starts_and_serves_reads_under_active_writer_lock() {
+    let root = std::env::temp_dir().join(format!("sup-serve-locked-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let path = root.join("sup.db");
+    let mut writer = SqliteStore::open(&path).unwrap();
+    writer
+        .record_queue_pause("owner/repo", "incident", 42)
+        .unwrap();
+
+    let mut child = Process(
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(["serve", "--bind", "127.0.0.1:0", "--db"])
+            .arg(&path)
+            .arg("--json")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut output = BufReader::new(child.0.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    let startup: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(startup["ok"], true, "{startup}");
+    let addr = startup["data"]["address"].as_str().unwrap();
+    let token = startup["data"]["session_token"].as_str().unwrap();
+
+    let mut conn = TcpStream::connect(addr).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write!(
+        conn,
+        "GET /api/v1/doctor HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = String::new();
+    conn.read_to_string(&mut raw).unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    let http: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(http["ok"], true);
+
+    drop(child);
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn readonly_cli_commands_and_serve_succeed_on_readonly_wal_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    struct RestoreDir(PathBuf);
+    impl Drop for RestoreDir {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!("sup-ro-wal-dir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let _cleanup = RestoreDir(root.clone());
+    let path = root.join("supremal.db");
+
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        store
+            .record_queue_pause("owner/repo", "incident", 42)
+            .unwrap();
+        let outgoing = forge_core::mirror::MirrorConfig::Outgoing {
+            destination: "https://example.invalid/org/repo.git".into(),
+        };
+        store
+            .create_mirror("org/repo", &outgoing, "/tmp/ro-repo.git", 60, 1_000)
+            .unwrap();
+    }
+
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    for args in [
+        vec!["mirror", "status", "--db"],
+        vec!["budget", "list", "--store"],
+        vec!["runner", "list", "--store"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+            .env_remove("SUP_DATA_DIR")
+            .args(&args)
+            .arg(&path)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["ok"], true, "{args:?}: {parsed}");
+    }
+
+    let doctor = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .env("SUP_STORE_PATH", &path)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        doctor.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+    let doctor_json: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(doctor_json["ok"], true);
+
+    let mut child = Process(
+        Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(["serve", "--bind", "127.0.0.1:0", "--db"])
+            .arg(&path)
+            .arg("--json")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut output = BufReader::new(child.0.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    let startup: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(startup["ok"], true, "{startup}");
+    let addr = startup["data"]["address"].as_str().unwrap();
+    let token = startup["data"]["session_token"].as_str().unwrap();
+
+    let mut conn = TcpStream::connect(addr).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write!(
+        conn,
+        "GET /api/v1/doctor HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = String::new();
+    conn.read_to_string(&mut raw).unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    let http: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(http, doctor_json);
+
+    drop(child);
+}

@@ -279,13 +279,19 @@ impl SqliteStore {
 
     /// Open the store read-only without acquiring the writer lock.
     ///
-    /// Reading continues to work even if another process holds the writer lock
-    /// or the disk is full.
+    /// Reading continues to work even if another process holds the writer lock,
+    /// the disk is full, or a cleanly closed WAL database resides in a
+    /// read-only directory.
     pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::descriptor().validate()?;
         let path = path.as_ref().to_path_buf();
-        let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let found = migrations::read_user_version(&conn)?;
+        let (conn, found) = match open_readonly_standard(&path) {
+            Ok(result) => result,
+            Err(err) if is_readonly_or_permission_error(&err) && path.is_file() => {
+                open_readonly_immutable_fallback(&path, err)?
+            }
+            Err(err) => return Err(err.into()),
+        };
         if found > CURRENT_SCHEMA_VERSION {
             return Err(StoreError::SchemaTooNew {
                 found,
@@ -1017,6 +1023,117 @@ fn insert_action_log(conn: &Connection, entry: &NewActionLogEntry) -> Result<(),
         ],
     )?;
     Ok(())
+}
+
+fn open_readonly_standard(path: &Path) -> rusqlite::Result<(Connection, u32)> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let found: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    Ok((conn, found))
+}
+
+fn is_readonly_or_permission_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(inner, _)
+            if matches!(
+                inner.code,
+                rusqlite::ErrorCode::ReadOnly
+                    | rusqlite::ErrorCode::PermissionDenied
+                    | rusqlite::ErrorCode::CannotOpen
+            )
+    )
+}
+
+fn wal_sidecar_path(path: &Path) -> PathBuf {
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    PathBuf::from(wal)
+}
+
+fn open_readonly_immutable_fallback(
+    path: &Path,
+    original_err: rusqlite::Error,
+) -> Result<(Connection, u32), StoreError> {
+    let wal_path = wal_sidecar_path(path);
+    match std::fs::metadata(&wal_path) {
+        Ok(meta) if meta.len() > 0 => {
+            return Err(StoreError::Backend {
+                backend: SqliteStore::descriptor().name.into(),
+                message: format!(
+                    "cannot open WAL database read-only in immutable mode because a non-empty WAL sidecar exists ({}, {} bytes): {original_err}",
+                    wal_path.display(),
+                    meta.len(),
+                ),
+            });
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(original_err.into()),
+    }
+
+    let uri = sqlite_immutable_uri(path);
+    let conn = Connection::open_with_flags(
+        &uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    let found = migrations::read_user_version(&conn)?;
+    Ok((conn, found))
+}
+
+fn sqlite_immutable_uri(path: &Path) -> String {
+    use std::fmt::Write as _;
+
+    #[cfg(windows)]
+    let (is_absolute, raw_bytes): (bool, Vec<u8>) = {
+        let raw = path.as_os_str().to_string_lossy();
+        let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let normalized = trimmed.replace('\\', "/");
+        let is_drive_abs = normalized.as_bytes().get(1) == Some(&b':')
+            && normalized
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic);
+        let is_abs = normalized.starts_with('/') || is_drive_abs;
+        let with_slash = if is_drive_abs {
+            format!("/{normalized}")
+        } else {
+            normalized
+        };
+        (is_abs, with_slash.into_bytes())
+    };
+
+    #[cfg(not(windows))]
+    let (is_absolute, raw_bytes): (bool, Vec<u8>) = {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if bytes.starts_with(b"/") {
+            let trimmed = bytes.iter().position(|&b| b != b'/').unwrap_or(bytes.len());
+            let mut normalized = Vec::with_capacity(bytes.len() - trimmed + 1);
+            normalized.push(b'/');
+            normalized.extend_from_slice(&bytes[trimmed..]);
+            (true, normalized)
+        } else {
+            (false, bytes.to_vec())
+        }
+    };
+
+    let mut uri = String::with_capacity(raw_bytes.len() + 24);
+    if is_absolute {
+        uri.push_str("file://");
+    } else {
+        uri.push_str("file:");
+    }
+    for byte in raw_bytes {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                uri.push(byte as char);
+            }
+            _ => {
+                let _ = write!(uri, "%{byte:02X}");
+            }
+        }
+    }
+    uri.push_str("?immutable=1");
+    uri
 }
 
 #[cfg(test)]
@@ -1781,6 +1898,158 @@ mod tests {
         assert_eq!(store.count_grant_actions_since("grant-2", 50).unwrap(), 1);
 
         drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn sqlite_immutable_uri_percent_encodes_special_characters() {
+        #[cfg(not(windows))]
+        {
+            let abs = Path::new("/tmp/a?b#c%20d/my db/supremal.db");
+            assert_eq!(
+                sqlite_immutable_uri(abs),
+                "file:///tmp/a%3Fb%23c%2520d/my%20db/supremal.db?immutable=1"
+            );
+            let rel = Path::new("sub?dir/file#1%test.db");
+            assert_eq!(
+                sqlite_immutable_uri(rel),
+                "file:sub%3Fdir/file%231%25test.db?immutable=1"
+            );
+        }
+        #[cfg(windows)]
+        {
+            let abs = Path::new(r"C:\tmp\a?b#c%20d\my db\supremal.db");
+            assert_eq!(
+                sqlite_immutable_uri(abs),
+                "file:///C:/tmp/a%3Fb%23c%2520d/my%20db/supremal.db?immutable=1"
+            );
+            let verbatim = Path::new(r"\\?\C:\tmp\a#b%c\supremal.db");
+            assert_eq!(
+                sqlite_immutable_uri(verbatim),
+                "file:///C:/tmp/a%23b%25c/supremal.db?immutable=1"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    struct DirModeGuard(PathBuf);
+
+    #[cfg(unix)]
+    impl DirModeGuard {
+        fn lock(dir: &Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            Self(dir.to_path_buf())
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for DirModeGuard {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_readonly_reads_clean_wal_in_readonly_dir_with_special_uri_chars() {
+        let id = NEXT_DB_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "supremal-ro-dir?special#1%25-{}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("forge?db#1%25.sqlite");
+
+        {
+            let mut store = SqliteStore::open_for_test(&db).unwrap();
+            store
+                .append_observation(&obs("pr/1", r#"{"state":"open"}"#, 100))
+                .unwrap();
+        }
+        assert!(
+            !wal_sidecar_path(&db).exists()
+                || std::fs::metadata(wal_sidecar_path(&db)).unwrap().len() == 0
+        );
+
+        let guard = DirModeGuard::lock(&root);
+        let reader = SqliteStore::open_readonly(&db).unwrap();
+        assert_eq!(reader.observation_count().unwrap(), 1);
+        assert!(reader.integrity_check().unwrap());
+        drop(reader);
+        drop(guard);
+
+        // Newer schema version must still be rejected through the immutable fallback.
+        let conn = Connection::open(&db).unwrap();
+        conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 1)
+            .unwrap();
+        drop(conn);
+
+        let guard = DirModeGuard::lock(&root);
+        let err = match SqliteStore::open_readonly(&db) {
+            Ok(_) => panic!("newer schema should be refused in readonly dir"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            StoreError::SchemaTooNew {
+                found,
+                supported: CURRENT_SCHEMA_VERSION,
+            } if found == CURRENT_SCHEMA_VERSION + 1
+        ));
+        drop(guard);
+        cleanup(&db);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_readonly_refuses_immutable_fallback_when_wal_sidecar_is_non_empty() {
+        let db = temp_db("ro-nonempty-wal");
+        let dir = db.parent().unwrap().to_path_buf();
+
+        // Write observations while holding a read transaction so the WAL
+        // sidecar stays non-empty and uncheckpointed, then copy the live
+        // database and its -wal sidecar into a fresh read-only directory.
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
+        store
+            .append_observation(&obs("pr/1", r#"{"state":"open"}"#, 100))
+            .unwrap();
+        let reader_conn =
+            Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        reader_conn
+            .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM observations;")
+            .unwrap();
+        store
+            .append_observation(&obs("pr/2", r#"{"state":"merged"}"#, 200))
+            .unwrap();
+
+        let wal_src = wal_sidecar_path(&db);
+        assert!(
+            std::fs::metadata(&wal_src).unwrap().len() > 0,
+            "expected non-empty -wal sidecar"
+        );
+
+        let ro_dir = dir.join("readonly-snapshot");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        let ro_db = ro_dir.join("forge.db");
+        std::fs::copy(&db, &ro_db).unwrap();
+        std::fs::copy(&wal_src, wal_sidecar_path(&ro_db)).unwrap();
+
+        drop(reader_conn);
+        drop(store);
+
+        let guard = DirModeGuard::lock(&ro_dir);
+        let err = match SqliteStore::open_readonly(&ro_db) {
+            Ok(_) => panic!("open_readonly must refuse immutable fallback when -wal is non-empty"),
+            Err(err) => err,
+        };
+        let message = err.to_string();
+        assert!(
+            message.contains("non-empty WAL sidecar"),
+            "expected clear WAL sidecar error, got: {message}"
+        );
+        drop(guard);
         cleanup(&db);
     }
 }

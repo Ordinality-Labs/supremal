@@ -848,3 +848,155 @@ fn emergency_stop_pauses_outgoing_mirrors_and_blocks_all_mirror_mutations() {
             .contains("automation is stopped")
     );
 }
+
+#[test]
+fn mirror_status_and_push_check_on_missing_db_do_not_create_files() {
+    let dir = Sandbox::new();
+    let db = dir.0.join("missing.db");
+    let lock = dir.0.join("missing.db.writer.lock");
+
+    let status_out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_DATA_DIR")
+        .args(["mirror", "status", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert!(human(status_out, true).contains("No repository mirrors configured."));
+    assert!(!db.exists(), "status must not create missing database");
+    assert!(!lock.exists(), "status must not create writer lock");
+
+    let status_json = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_DATA_DIR")
+        .args(["mirror", "status", "--db"])
+        .arg(&db)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(json(status_json, true)["mirrors"], serde_json::json!([]));
+    assert!(!db.exists());
+    assert!(!lock.exists());
+
+    let repo_status = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_DATA_DIR")
+        .args(["mirror", "status", "--repo", "org/missing", "--db"])
+        .arg(&db)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        json(repo_status, false)["error"]
+            .as_str()
+            .unwrap()
+            .contains("mirror not found")
+    );
+    assert!(!db.exists());
+    assert!(!lock.exists());
+
+    let push_check = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_DATA_DIR")
+        .args(["mirror", "push-check", "--repo", "org/missing", "--db"])
+        .arg(&db)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        json(push_check, false)["error"]
+            .as_str()
+            .unwrap()
+            .contains("mirror not found")
+    );
+    assert!(!db.exists(), "push-check must not create missing database");
+    assert!(!lock.exists(), "push-check must not create writer lock");
+}
+
+#[test]
+fn mirror_status_and_push_check_succeed_under_writer_lock_and_readonly_dir() {
+    let dir = Sandbox::new();
+    let store_dir = dir.0.join("store");
+    fs::create_dir_all(&store_dir).unwrap();
+    let db = store_dir.join("mirror.db");
+
+    let add = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_DATA_DIR")
+        .args([
+            "mirror",
+            "add",
+            "--repo",
+            "org/out",
+            "--direction",
+            "outgoing",
+            "--remote",
+            "target.git",
+            "--db",
+        ])
+        .arg(&db)
+        .arg("--json")
+        .output()
+        .unwrap();
+    json(add, true);
+
+    // Hold WriterLock in this process and verify read-only mirror commands succeed.
+    let writer = forge_store::SqliteStore::open(&db).unwrap();
+    let status_locked = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_DATA_DIR")
+        .args(["mirror", "status", "--db"])
+        .arg(&db)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(
+        json(status_locked, true)["mirrors"][0]["repo_id"],
+        "org/out"
+    );
+
+    let push_locked = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_DATA_DIR")
+        .args(["mirror", "push-check", "--repo", "org/out", "--db"])
+        .arg(&db)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(json(push_locked, true)["allowed"], true);
+    drop(writer);
+
+    // Lock the store directory to 0o555 and verify read-only mirror commands still succeed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+        fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore = RestoreMode(store_dir.clone());
+
+        let status_ro = Command::new(env!("CARGO_BIN_EXE_sup"))
+            .current_dir(&dir.0)
+            .env_remove("SUP_DATA_DIR")
+            .args(["mirror", "status", "--db"])
+            .arg(&db)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(json(status_ro, true)["mirrors"][0]["repo_id"], "org/out");
+
+        let push_ro = Command::new(env!("CARGO_BIN_EXE_sup"))
+            .current_dir(&dir.0)
+            .env_remove("SUP_DATA_DIR")
+            .args(["mirror", "push-check", "--repo", "org/out", "--db"])
+            .arg(&db)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(json(push_ro, true)["allowed"], true);
+    }
+}
