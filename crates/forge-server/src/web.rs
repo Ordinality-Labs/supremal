@@ -13,6 +13,7 @@ use forge_core::trunk::{CheckVerdict, TrunkHealth};
 use serde_json::{Value, json};
 
 mod redaction;
+use crate::accept::{AcceptBackoff, is_transient_accept_error};
 use crate::api::http::{self, Query, Request};
 use crate::hosted_repo;
 mod snapshot;
@@ -318,18 +319,29 @@ impl WebServer {
 
     pub fn serve(&self) -> io::Result<()> {
         self.listener.set_nonblocking(true)?;
+        let result = self.serve_with(|| self.listener.accept());
+        let _ = self.listener.set_nonblocking(false);
+        result
+    }
+
+    fn serve_with(
+        &self,
+        mut accept_fn: impl FnMut() -> io::Result<(TcpStream, std::net::SocketAddr)>,
+    ) -> io::Result<()> {
         let mut workers: Vec<JoinHandle<()>> = Vec::new();
+        let mut backoff = AcceptBackoff::default();
         let result = loop {
             workers.retain(|worker| !worker.is_finished());
-            if self.state.stop.load(Ordering::Relaxed) {
+            if self.state.stop.load(Ordering::Acquire) {
                 break Ok(());
             }
             if workers.len() >= MAX_CONNECTIONS {
                 thread::park_timeout(POLL);
                 continue;
             }
-            match self.listener.accept() {
+            match accept_fn() {
                 Ok((stream, peer)) if peer.ip().is_loopback() => {
+                    backoff.reset();
                     let state = Arc::clone(&self.state);
                     let worker = thread::Builder::new().spawn(move || {
                         // A malformed or disconnected client must not stop the listener.
@@ -337,27 +349,27 @@ impl WebServer {
                     });
                     match worker {
                         Ok(worker) => workers.push(worker),
-                        Err(error) => break Err(error),
+                        Err(_) => backoff.wait(),
                     }
                 }
-                Ok(_) => {}
+                Ok(_) => backoff.reset(),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    backoff.reset();
                     thread::park_timeout(POLL);
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if is_transient_accept_error(&error) => backoff.wait(),
                 Err(error) => break Err(error),
             }
         };
-        let _ = self.listener.set_nonblocking(false);
         for worker in workers {
             let _ = worker.join();
         }
         result
     }
 
-    #[cfg(test)]
-    fn stop(&self) {
-        self.state.stop.store(true, Ordering::Relaxed);
+    pub fn shutdown(&self) {
+        self.state.stop.store(true, Ordering::Release);
     }
 
     #[cfg(test)]

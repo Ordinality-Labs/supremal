@@ -79,3 +79,49 @@ fn ui_rejects_invalid_ports_and_reports_unreadable_snapshots() {
     assert_eq!(view["ok"], false);
     assert_eq!(view["data"]["error"], "cannot read view snapshot");
 }
+
+#[cfg(unix)]
+#[test]
+fn ui_exits_cleanly_on_sigint_and_sigterm() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    unsafe extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const SIGINT: std::ffi::c_int = 2;
+    const SIGTERM: std::ffi::c_int = 15;
+
+    let root = std::env::temp_dir().join(format!("sup-cli-ui-sig-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = root.join("sup.db");
+
+    for (label, sig) in [("sigint", SIGINT), ("sigterm", SIGTERM)] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(["ui", "--port", "0", "--store"])
+            .arg(&store)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(
+            line.starts_with("Supremal is listening at http://"),
+            "ui {label}: {line}"
+        );
+
+        let pid = std::ffi::c_int::try_from(child.id()).unwrap();
+        assert_eq!(unsafe { kill(pid, sig) }, 0, "failed to signal ui {label}");
+        let status = child.wait().unwrap();
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "sup ui should exit 0 on {label}, got {status:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -1,5 +1,6 @@
 //! Local forge server, stdio MCP, and background service state.
 
+pub(crate) mod accept;
 pub mod api;
 pub mod claims;
 pub mod git_http;

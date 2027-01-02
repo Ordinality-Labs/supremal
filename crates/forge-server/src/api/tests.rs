@@ -891,3 +891,207 @@ fn claims_endpoint_reads_readonly_and_writer_locked_databases() {
         }
     }
 }
+
+#[test]
+fn accept_survives_simulated_transient_errors_and_serves_requests() {
+    let db = Database::new();
+    drop(SqliteStore::open(&db.0).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let storage = StorageConfig::load(&StorageConfig::data_root(Some(&db.0))).unwrap();
+    let state = Arc::new(State {
+        host: addr.to_string(),
+        origin: format!("http://{addr}"),
+        token: "test-token".into(),
+        db: db.0.clone(),
+        storage,
+        stop: AtomicBool::new(false),
+        http_connections: Arc::new(AtomicUsize::new(0)),
+        sse_connections: Arc::new(AtomicUsize::new(0)),
+        actions: None,
+    });
+
+    let mut injected: Vec<io::Error> = vec![
+        io::Error::new(io::ErrorKind::ConnectionAborted, "aborted"),
+        io::Error::new(io::ErrorKind::ConnectionReset, "reset"),
+        io::Error::new(io::ErrorKind::TimedOut, "timed out"),
+    ];
+    #[cfg(unix)]
+    {
+        injected.push(io::Error::from_raw_os_error(24)); // EMFILE
+        injected.push(io::Error::from_raw_os_error(23)); // ENFILE
+    }
+    injected.reverse();
+
+    let server_state = Arc::clone(&state);
+    let handle = thread::spawn(move || {
+        accept_with(
+            || {
+                if let Some(err) = injected.pop() {
+                    Err(err)
+                } else {
+                    listener.accept()
+                }
+            },
+            &server_state,
+        )
+    });
+
+    let mut conn = TcpStream::connect(addr).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write!(
+        conn,
+        "GET /api/v1/trunk HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer test-token\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = String::new();
+    conn.read_to_string(&mut raw).unwrap();
+    assert!(raw.starts_with("HTTP/1.1 200 "), "{raw}");
+    assert!(!state.stop.load(Ordering::Acquire));
+
+    state.stop.store(true, Ordering::Release);
+    handle.join().unwrap().unwrap();
+}
+
+#[test]
+fn thirty_two_idle_sse_clients_do_not_starve_api_requests_and_enforce_sse_cap() {
+    let db = Database::new();
+    let server = db.bind();
+
+    let mut sse_clients = Vec::with_capacity(MAX_HTTP_CONNECTIONS);
+    for _ in 0..MAX_HTTP_CONNECTIONS {
+        let stream = connect(
+            &server,
+            &format!("{}\r\n", head(&server, "GET", "/api/v1/events")),
+        );
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).unwrap();
+        assert!(
+            status_line.starts_with("HTTP/1.1 200 "),
+            "unexpected SSE status: {status_line}"
+        );
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+        }
+        sse_clients.push(reader);
+    }
+
+    assert_eq!(
+        server.state.sse_connections.load(Ordering::Acquire),
+        MAX_HTTP_CONNECTIONS
+    );
+    assert_eq!(server.state.http_connections.load(Ordering::Acquire), 0);
+
+    // Short-lived API requests must succeed without waiting on the 32 open SSE streams.
+    let trunk = get(&server, "/api/v1/trunk");
+    assert_eq!(trunk["ok"], true);
+
+    // Exhaust remaining SSE slots and verify new SSE streams get 503 while HTTP still succeeds.
+    let mut extra_permits = Vec::new();
+    while let Some(permit) =
+        SlotPermit::try_acquire(&server.state.sse_connections, MAX_SSE_CONNECTIONS)
+    {
+        extra_permits.push(permit);
+    }
+    let (status, _, body) = request(
+        &server,
+        &format!("{}\r\n", head(&server, "GET", "/api/v1/events")),
+    );
+    assert_eq!(status, 503, "{body}");
+    let fault: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(fault["error"]["code"], "sse_limit_reached");
+    assert_eq!(get(&server, "/api/v1/trunk")["ok"], true);
+
+    drop(extra_permits);
+    server.shutdown().unwrap();
+    drop(sse_clients);
+}
+
+#[test]
+fn submit_action_fails_fast_with_503_during_shutdown_without_executing_transport() {
+    let db = Database::new();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let server = Server::start(
+        "127.0.0.1:0".parse().unwrap(),
+        &db.0,
+        Some(actions::Actions::new(
+            ActionIdentity {
+                actor: "bot".into(),
+                account: "github:github.com:42".into(),
+            },
+            Box::new(Mock(Arc::clone(&sends))),
+        )),
+    )
+    .unwrap();
+
+    let body = json!({
+        "kind": "add_label",
+        "repository": "org/repo",
+        "subject": "pull/42",
+        "expected_revision": "head",
+        "label": "ready"
+    })
+    .to_string();
+    let req_head = |key: &str| {
+        format!(
+            "{}Idempotency-Key: {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            head(&server, "POST", "/api/v1/actions"),
+            body.len()
+        )
+    };
+
+    // Case 1: state.stop becomes true while waiting on actions.serial.
+    let actions_ref = server.state.actions.as_ref().unwrap();
+    let raw_req = req_head("queued-during-shutdown");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let pair_addr = listener.local_addr().unwrap();
+    let state = Arc::clone(&server.state);
+    let mut client = TcpStream::connect(pair_addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let (accepted, _) = listener.accept().unwrap();
+    client.write_all(raw_req.as_bytes()).unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+
+    let serial_guard = actions_ref.serial.lock().unwrap();
+    let worker = thread::spawn(move || serve(accepted, &state));
+    thread::park_timeout(Duration::from_millis(50));
+    server.state.stop.store(true, Ordering::Release);
+    drop(serial_guard);
+    worker.join().unwrap().unwrap();
+
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 503 "), "{response}");
+    assert!(response.contains("server_shutting_down"), "{response}");
+    assert_eq!(sends.load(Ordering::Relaxed), 0);
+
+    // Case 2: state.stop is already true at start of actions::submit().
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let pair_addr = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(pair_addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let (accepted, _) = listener.accept().unwrap();
+    client
+        .write_all(req_head("already-stopping").as_bytes())
+        .unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    serve(accepted, &server.state).unwrap();
+
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 503 "), "{response}");
+    assert!(response.contains("server_shutting_down"), "{response}");
+    assert_eq!(sends.load(Ordering::Relaxed), 0);
+
+    server.shutdown().unwrap();
+}

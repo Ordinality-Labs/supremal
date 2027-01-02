@@ -13,6 +13,7 @@ use forge_server::git_http::{
 use forge_store::SqliteStore;
 use serde_json::json;
 
+use crate::signal::ShutdownHook;
 use crate::{DEFAULT_STORE_PATH, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 pub fn run(args: &[String]) -> ExitCode {
@@ -85,6 +86,22 @@ pub fn run(args: &[String]) -> ExitCode {
             return ExitCode::from(EXIT_UNREADABLE);
         }
     };
+    let hook = match ShutdownHook::install() {
+        Ok(hook) => hook,
+        Err(error) => {
+            let _ = server.shutdown();
+            if json {
+                emit_json(
+                    "serve",
+                    false,
+                    &json!({"error": error.to_string()}).to_string(),
+                );
+            } else {
+                eprintln!("sup serve: {error}");
+            }
+            return ExitCode::from(EXIT_UNREADABLE);
+        }
+    };
     let address = server.local_addr();
     let token = server.session_token();
     if json {
@@ -96,7 +113,14 @@ pub fn run(args: &[String]) -> ExitCode {
     } else {
         println!("Supremal API: http://{address}/api/v1\nSession token: {token}");
     }
-    if let Err(error) = io::stdout().flush().and_then(|()| server.wait()) {
+    let result = io::stdout().flush().and_then(|()| {
+        if hook.wait_until(|| server.is_finished()) {
+            server.shutdown()
+        } else {
+            server.wait()
+        }
+    });
+    if let Err(error) = result {
         eprintln!("sup serve: {error}");
         return ExitCode::from(EXIT_UNREADABLE);
     }
@@ -113,6 +137,7 @@ fn run_git(args: &[String]) -> ExitCode {
     let json = options.json;
     let https = options.tls.is_some();
     let result = options.start().and_then(|server| {
+        let hook = ShutdownHook::install()?;
         let address = server.local_addr();
         let scheme = if https { "https" } else { "http" };
         if json {
@@ -126,7 +151,11 @@ fn run_git(args: &[String]) -> ExitCode {
             println!("Supremal Git: {scheme}://{address}");
         }
         io::stdout().flush()?;
-        server.wait()
+        if hook.wait_until(|| server.is_finished()) {
+            server.shutdown()
+        } else {
+            server.wait()
+        }
     });
     if let Err(error) = result {
         if json {

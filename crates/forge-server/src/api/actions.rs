@@ -2,6 +2,7 @@ use std::io;
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 
 use forge_connect::GhCliTransport;
 use forge_connect::action::{
@@ -26,7 +27,7 @@ pub struct ActionIdentity {
 pub(super) struct Actions {
     identity: ActionIdentity,
     transport: Box<dyn ActionTransport + Send + Sync>,
-    serial: Mutex<()>,
+    pub(super) serial: Mutex<()>,
 }
 
 impl Actions {
@@ -114,6 +115,9 @@ pub(super) fn submit(
     stream: &mut TcpStream,
     buffered: Vec<u8>,
 ) -> Result<(u16, Value)> {
+    if state.stop.load(Ordering::Acquire) {
+        return Err(shutting_down());
+    }
     let key = request
         .header("idempotency-key")
         .filter(|key| {
@@ -130,6 +134,9 @@ pub(super) fn submit(
     })?;
     let request = prepare(input, &actions.identity, key)?;
     let _lock = actions.serial.lock().map_err(|_| unavailable())?;
+    if state.stop.load(Ordering::Acquire) {
+        return Err(shutting_down());
+    }
     let mut store = SqliteStore::open(&state.db).map_err(Fault::store)?;
     if let Some(previous) = store
         .get_action_by_idempotency_key(key)
@@ -216,6 +223,10 @@ fn prepare(input: Input, identity: &ActionIdentity, key: &str) -> Result<ActionR
 
 fn unavailable() -> Fault {
     Fault::new(503, "action_unavailable", "action could not be confirmed")
+}
+
+fn shutting_down() -> Fault {
+    Fault::new(503, "server_shutting_down", "server is shutting down")
 }
 
 fn result(record: &ActionRecord) -> Result<(u16, Value)> {

@@ -1,12 +1,15 @@
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{self, BufReader, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 use forge_server::web::{Views, WebServer};
 use forge_store::SqliteStore;
 use serde_json::{Value, json};
 
+use crate::signal::ShutdownHook;
 use crate::{DEFAULT_STORE_PATH, EXIT_FAILED, EXIT_OK, EXIT_UNREADABLE, EXIT_USAGE, emit_json};
 
 pub(super) fn run(args: &[String]) -> ExitCode {
@@ -65,8 +68,30 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_PATH));
     match WebServer::bind_with_repositories(port.unwrap_or(0), &views, &store) {
         Ok(server) => {
+            let hook = match ShutdownHook::install() {
+                Ok(hook) => hook,
+                Err(error) => {
+                    eprintln!("Could not start Supremal UI: {error}");
+                    return ExitCode::from(EXIT_FAILED);
+                }
+            };
             println!("Supremal is listening at {}", server.url());
-            if let Err(error) = server.serve() {
+            let _ = io::stdout().flush();
+            let done = AtomicBool::new(false);
+            let result = thread::scope(|scope| {
+                let server_ref = &server;
+                let done_ref = &done;
+                let hook_ref = &hook;
+                scope.spawn(move || {
+                    if hook_ref.wait_until(|| done_ref.load(Ordering::Acquire)) {
+                        server_ref.shutdown();
+                    }
+                });
+                let result = server.serve();
+                done.store(true, Ordering::Release);
+                result
+            });
+            if let Err(error) = result {
                 eprintln!("Could not serve Supremal UI: {error}");
                 return ExitCode::from(EXIT_FAILED);
             }

@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ use forge_store::review::{parse_review_draft, review_draft_json, review_item_jso
 use forge_store::{SqliteStore, StorageConfig};
 use serde_json::{Value, json};
 
+use crate::accept::{AcceptBackoff, is_transient_accept_error};
 use crate::{claims, views};
 use http::{Fault, Request, Result, decode};
 
@@ -29,7 +30,8 @@ pub use contract::openapi_document;
 const POLL: Duration = Duration::from_millis(50);
 const BACKUP_POLL: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_CONNECTIONS: usize = 32;
+const MAX_HTTP_CONNECTIONS: usize = 32;
+const MAX_SSE_CONNECTIONS: usize = 64;
 const MAX_PAGE: usize = 100;
 
 pub struct Server {
@@ -45,7 +47,43 @@ struct State {
     db: PathBuf,
     storage: StorageConfig,
     stop: AtomicBool,
+    http_connections: Arc<AtomicUsize>,
+    sse_connections: Arc<AtomicUsize>,
     actions: Option<actions::Actions>,
+}
+
+struct SlotPermit {
+    active: Arc<AtomicUsize>,
+}
+
+impl SlotPermit {
+    fn try_acquire(active: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut current = active.load(Ordering::Relaxed);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        active: Arc::clone(active),
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for SlotPermit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Server {
@@ -91,6 +129,8 @@ impl Server {
             db: db.to_owned(),
             storage,
             stop: AtomicBool::new(false),
+            http_connections: Arc::new(AtomicUsize::new(0)),
+            sse_connections: Arc::new(AtomicUsize::new(0)),
             actions,
         });
         let thread = {
@@ -114,12 +154,16 @@ impl Server {
         &self.state.token
     }
 
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     pub fn wait(mut self) -> io::Result<()> {
         self.join()
     }
 
     pub fn shutdown(mut self) -> io::Result<()> {
-        self.state.stop.store(true, Ordering::Relaxed);
+        self.state.stop.store(true, Ordering::Release);
         self.join()
     }
 
@@ -134,21 +178,36 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.state.stop.store(true, Ordering::Relaxed);
+        self.state.stop.store(true, Ordering::Release);
         let _ = self.join();
     }
 }
 
 fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
+    accept_with(|| listener.accept(), state)
+}
+
+fn accept_with(
+    mut accept_fn: impl FnMut() -> io::Result<(TcpStream, SocketAddr)>,
+    state: &Arc<State>,
+) -> io::Result<()> {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    let mut backup_worker: Option<JoinHandle<()>> = None;
     let backup_running = Arc::new(AtomicBool::new(false));
     let mut last_backup_check: Option<Instant> = None;
+    let mut backoff = AcceptBackoff::default();
     let result = loop {
         workers.retain(|worker| !worker.is_finished());
-        if state.stop.load(Ordering::Relaxed) {
+        if backup_worker.as_ref().is_some_and(JoinHandle::is_finished)
+            && let Some(worker) = backup_worker.take()
+        {
+            let _ = worker.join();
+        }
+        if state.stop.load(Ordering::Acquire) {
             break Ok(());
         }
-        if !backup_running.load(Ordering::Relaxed)
+        if !backup_running.load(Ordering::Acquire)
+            && backup_worker.is_none()
             && last_backup_check.is_none_or(|t| t.elapsed() >= BACKUP_POLL)
         {
             last_backup_check = Some(Instant::now());
@@ -172,41 +231,64 @@ fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
                     );
                     flag.store(false, Ordering::Release);
                 }) {
-                    workers.push(worker);
+                    backup_worker = Some(worker);
                 } else {
                     backup_running.store(false, Ordering::Release);
                 }
             }
         }
-        if workers.len() >= MAX_CONNECTIONS {
+        if state.http_connections.load(Ordering::Acquire) >= MAX_HTTP_CONNECTIONS {
             thread::park_timeout(POLL);
             continue;
         }
-        match listener.accept() {
+        match accept_fn() {
             Ok((stream, peer)) if peer.ip().is_loopback() => {
+                backoff.reset();
+                let Some(permit) =
+                    SlotPermit::try_acquire(&state.http_connections, MAX_HTTP_CONNECTIONS)
+                else {
+                    thread::park_timeout(POLL);
+                    continue;
+                };
                 let state = Arc::clone(state);
                 let worker = thread::Builder::new().spawn(move || {
-                    let _ = serve(stream, &state);
+                    let _ = serve_with_permit(stream, &state, Some(permit));
                 });
                 match worker {
                     Ok(worker) => workers.push(worker),
-                    Err(error) => break Err(error),
+                    Err(_) => backoff.wait(),
                 }
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::park_timeout(POLL),
+            Ok(_) => backoff.reset(),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                backoff.reset();
+                thread::park_timeout(POLL);
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if is_transient_accept_error(&e) => backoff.wait(),
             Err(e) => break Err(e),
         }
     };
-    state.stop.store(true, Ordering::Relaxed);
+    state.stop.store(true, Ordering::Release);
     for worker in workers {
+        let _ = worker.join();
+    }
+    if let Some(worker) = backup_worker {
         let _ = worker.join();
     }
     result
 }
 
-fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
+#[cfg(test)]
+fn serve(stream: TcpStream, state: &State) -> io::Result<()> {
+    serve_with_permit(stream, state, None)
+}
+
+fn serve_with_permit(
+    mut stream: TcpStream,
+    state: &State,
+    http_permit: Option<SlotPermit>,
+) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -227,6 +309,20 @@ fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
                 .transpose()?;
             let once = params.flag("once")?;
             params.only(&["after", "once"])?;
+            let _sse_permit = if !once {
+                let permit = SlotPermit::try_acquire(&state.sse_connections, MAX_SSE_CONNECTIONS)
+                    .ok_or_else(|| {
+                    Fault::new(
+                        503,
+                        "sse_limit_reached",
+                        "too many concurrent event streams",
+                    )
+                })?;
+                drop(http_permit);
+                Some(permit)
+            } else {
+                None
+            };
             let store = SqliteStore::open_readonly(&state.db).map_err(Fault::store)?;
             let end = if once {
                 store.latest_api_event().map_err(Fault::store)?
@@ -243,6 +339,7 @@ fn serve(mut stream: TcpStream, state: &State) -> io::Result<()> {
             ));
         }
         let response = reply(route, &request, path, params, buffered, &mut stream, state)?;
+        drop(http_permit);
         Ok(http::json_reply(&mut stream, response.0, &response.1))
     })();
     match handled {
@@ -462,7 +559,7 @@ fn events(
 ) -> io::Result<()> {
     http::headers(stream, 200, "text/event-stream", None)?;
     let mut last_write = Instant::now();
-    while !state.stop.load(Ordering::Relaxed) {
+    while !state.stop.load(Ordering::Acquire) {
         let batch = store
             .api_events_after(after, MAX_PAGE as u32)
             .map_err(io::Error::other)?;

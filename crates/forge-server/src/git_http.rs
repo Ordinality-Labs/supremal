@@ -1,6 +1,6 @@
 mod http;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -22,10 +22,20 @@ use native_tls::{Identity, Protocol, TlsAcceptor};
 use serde_json::{Value, json};
 
 use self::http::{Fault, RESPONSE_OVERHEAD, RESPONSE_PAYLOAD, RESPONSE_PREFIX, Request, Stream};
+use crate::accept::{AcceptBackoff, is_transient_accept_error};
 
 const MAX_CONNECTIONS: usize = 64;
 const MAX_PRE_AUTH_CONNECTIONS: usize = 16;
 const POLL: Duration = Duration::from_millis(5);
+const CANCEL_GRACE_PERIOD: Duration = Duration::from_millis(500);
+
+#[cfg(unix)]
+const SIGTERM: std::ffi::c_int = 15;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+}
 
 pub struct TlsConfig(TlsAcceptor);
 
@@ -233,8 +243,41 @@ struct State {
     addr: SocketAddr,
     config: GitHttpConfig,
     users: Mutex<HashMap<String, usize>>,
+    receives: Arc<Mutex<ReceiveTracker>>,
     staged_bytes: AtomicU64,
     stop: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct ReceiveTracker {
+    active: HashMap<PathBuf, usize>,
+    dirty: HashSet<PathBuf>,
+}
+
+impl ReceiveTracker {
+    fn enter(&mut self, repo: &Path) {
+        *self.active.entry(repo.to_path_buf()).or_default() += 1;
+    }
+
+    fn leave(&mut self, repo: &Path, aborted: bool) {
+        if aborted {
+            self.dirty.insert(repo.to_path_buf());
+        }
+        let remaining = match self.active.get_mut(repo) {
+            Some(count) => {
+                *count -= 1;
+                let remaining = *count;
+                if remaining == 0 {
+                    self.active.remove(repo);
+                }
+                remaining
+            }
+            None => 0,
+        };
+        if remaining == 0 && self.dirty.remove(repo) {
+            cleanup_bare_repository(repo);
+        }
+    }
 }
 
 impl GitHttpServer {
@@ -265,6 +308,7 @@ impl GitHttpServer {
             addr,
             config,
             users: Mutex::default(),
+            receives: Arc::default(),
             staged_bytes: AtomicU64::new(0),
             stop: Arc::clone(&stop),
         });
@@ -282,12 +326,16 @@ impl GitHttpServer {
         self.addr
     }
 
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     pub fn wait(mut self) -> io::Result<()> {
         self.join()
     }
 
     pub fn shutdown(mut self) -> io::Result<()> {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         self.join()
     }
 
@@ -302,7 +350,7 @@ impl GitHttpServer {
 
 impl Drop for GitHttpServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         let _ = self.join();
     }
 }
@@ -312,11 +360,19 @@ fn invalid(message: &'static str) -> io::Error {
 }
 
 fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
+    accept_with(|| listener.accept(), state)
+}
+
+fn accept_with(
+    mut accept_fn: impl FnMut() -> io::Result<(TcpStream, SocketAddr)>,
+    state: &Arc<State>,
+) -> io::Result<()> {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     let pre_auth_connections = Arc::new(AtomicUsize::new(0));
+    let mut backoff = AcceptBackoff::default();
     let result = loop {
         workers.retain(|worker| !worker.is_finished());
-        if state.stop.load(Ordering::Relaxed) {
+        if state.stop.load(Ordering::Acquire) {
             break Ok(());
         }
         if workers.len() >= MAX_CONNECTIONS
@@ -325,8 +381,9 @@ fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
             thread::park_timeout(POLL);
             continue;
         }
-        match listener.accept() {
+        match accept_fn() {
             Ok((stream, peer)) => {
+                backoff.reset();
                 if state.addr.ip().is_loopback() && !peer.ip().is_loopback() {
                     continue;
                 }
@@ -335,15 +392,19 @@ fn accept(listener: TcpListener, state: &Arc<State>) -> io::Result<()> {
                 let permit = PreAuthPermit(Arc::clone(&pre_auth_connections));
                 match thread::Builder::new().spawn(move || serve(stream, peer, &state, permit)) {
                     Ok(worker) => workers.push(worker),
-                    Err(error) => break Err(error),
+                    Err(_) => backoff.wait(),
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::park_timeout(POLL),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                backoff.reset();
+                thread::park_timeout(POLL);
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if is_transient_accept_error(&error) => backoff.wait(),
             Err(error) => break Err(error),
         }
     };
-    state.stop.store(true, Ordering::Relaxed);
+    state.stop.store(true, Ordering::Release);
     for worker in workers {
         let _ = worker.join();
     }
@@ -389,23 +450,83 @@ impl Drop for UserTransfer<'_> {
     }
 }
 
-#[derive(Default)]
 struct Transfer {
     child: Mutex<Option<Child>>,
     cancelled: AtomicBool,
+    grace_period: Duration,
+    receive_repo: Mutex<Option<(PathBuf, Arc<Mutex<ReceiveTracker>>)>>,
+}
+
+impl Default for Transfer {
+    fn default() -> Self {
+        Self {
+            child: Mutex::new(None),
+            cancelled: AtomicBool::new(false),
+            grace_period: CANCEL_GRACE_PERIOD,
+            receive_repo: Mutex::new(None),
+        }
+    }
 }
 
 impl Transfer {
+    fn begin_receive(&self, repo: PathBuf, tracker: Arc<Mutex<ReceiveTracker>>) {
+        tracker.lock().unwrap().enter(&repo);
+        *self.receive_repo.lock().unwrap() = Some((repo, tracker));
+    }
+
     fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-        if let Some(child) = self.child.lock().unwrap().as_mut() {
-            let _ = child.kill();
+        self.cancelled.store(true, Ordering::Release);
+        #[cfg(unix)]
+        {
+            let pid = {
+                let mut slot = self.child.lock().unwrap();
+                let Some(child) = slot.as_mut() else {
+                    return;
+                };
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    slot.take();
+                    return;
+                }
+                match std::ffi::c_int::try_from(child.id()) {
+                    Ok(pid) if pid > 0 => pid,
+                    _ => {
+                        let _ = child.kill();
+                        return;
+                    }
+                }
+            };
+            // SAFETY: `pid` is a positive PID owned by our unreaped `Child` process.
+            let _ = unsafe { kill(pid, SIGTERM) };
+            let deadline = Instant::now() + self.grace_period;
+            loop {
+                {
+                    let mut slot = self.child.lock().unwrap();
+                    let Some(child) = slot.as_mut() else {
+                        return;
+                    };
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        slot.take();
+                        return;
+                    }
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        return;
+                    }
+                }
+                thread::park_timeout(POLL);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Some(child) = self.child.lock().unwrap().as_mut() {
+                let _ = child.kill();
+            }
         }
     }
 
     fn start(&self, mut command: Command) -> http::Result<std::process::ChildStdout> {
         let mut slot = self.child.lock().unwrap();
-        if self.cancelled.load(Ordering::Relaxed) {
+        if self.cancelled.load(Ordering::Acquire) {
             return Err(Fault(408));
         }
         let mut child = command.spawn().map_err(|_| Fault(500))?;
@@ -426,7 +547,10 @@ impl Transfer {
         loop {
             {
                 let mut child = self.child.lock().unwrap();
-                if let Some(status) = child.as_mut().unwrap().try_wait().map_err(|_| Fault(500))? {
+                let Some(proc) = child.as_mut() else {
+                    return Err(Fault(408));
+                };
+                if let Some(status) = proc.try_wait().map_err(|_| Fault(500))? {
                     child.take();
                     return Ok(status);
                 }
@@ -436,9 +560,57 @@ impl Transfer {
     }
 
     fn reap(&self) {
-        self.cancel();
-        if let Some(mut child) = self.child.lock().unwrap().take() {
-            let _ = child.wait();
+        let aborted =
+            self.cancelled.load(Ordering::Acquire) || self.child.lock().unwrap().is_some();
+        if aborted {
+            self.cancel();
+            if let Some(mut child) = self.child.lock().unwrap().take() {
+                let _ = child.wait();
+            }
+        }
+        if let Some((repo, tracker)) = self.receive_repo.lock().unwrap().take() {
+            tracker.lock().unwrap().leave(&repo, aborted);
+        }
+    }
+}
+
+fn cleanup_bare_repository(repo: &Path) {
+    let objects = repo.join("objects");
+    if let Ok(entries) = fs::read_dir(&objects) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("incoming-"))
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    sweep_lock_files(repo);
+}
+
+fn sweep_lock_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            sweep_lock_files(&entry.path());
+        } else if kind.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.ends_with(".lock"))
+        {
+            let _ = fs::remove_file(entry.path());
         }
     }
 }
@@ -659,6 +831,9 @@ fn handle<'a>(
         if action == GitAction::Write {
             check_receive_pack(&path, transfer)?;
         }
+    }
+    if action == GitAction::Write && !advertise {
+        transfer.begin_receive(path.clone(), Arc::clone(&state.receives));
     }
     let mut stdout = transfer.start(command)?;
     let mut frame = [0; RESPONSE_PAYLOAD + RESPONSE_OVERHEAD];
@@ -968,5 +1143,192 @@ mod tests {
             https_default,
             false
         ));
+    }
+
+    #[test]
+    fn accept_survives_simulated_transient_errors_without_stopping_state() {
+        let root = std::env::temp_dir().join(format!("sup-git-accept-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(State {
+            addr,
+            config: GitHttpConfig {
+                bind: addr,
+                repos_root: root.canonicalize().unwrap(),
+                tls: None,
+                limits: GitTransferLimits::default(),
+                tokens: Arc::default(),
+                access_log: None,
+            },
+            users: Mutex::default(),
+            receives: Arc::default(),
+            staged_bytes: AtomicU64::new(0),
+            stop: Arc::clone(&stop),
+        });
+
+        let mut injected: Vec<io::Error> = vec![
+            io::Error::new(io::ErrorKind::ConnectionAborted, "aborted"),
+            io::Error::new(io::ErrorKind::ConnectionReset, "reset"),
+            io::Error::new(io::ErrorKind::TimedOut, "timed out"),
+        ];
+        #[cfg(unix)]
+        {
+            injected.push(io::Error::from_raw_os_error(24)); // EMFILE
+            injected.push(io::Error::from_raw_os_error(23)); // ENFILE
+        }
+        injected.reverse();
+
+        let server_state = Arc::clone(&state);
+        let handle = thread::spawn(move || {
+            accept_with(
+                || {
+                    if let Some(err) = injected.pop() {
+                        Err(err)
+                    } else {
+                        listener.accept()
+                    }
+                },
+                &server_state,
+            )
+        });
+
+        let mut conn = TcpStream::connect(addr).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(
+            conn,
+            "GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: {addr}\r\n\r\n"
+        )
+        .unwrap();
+        let mut raw = String::new();
+        conn.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 401 "), "{raw}");
+        assert!(!stop.load(Ordering::Acquire));
+
+        stop.store(true, Ordering::Release);
+        handle.join().unwrap().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transfer_cancel_sends_sigterm_before_escalating_to_sigkill() {
+        use std::io::BufRead;
+
+        // 1. Process traps SIGTERM and exits cleanly within grace period.
+        let transfer = Transfer {
+            grace_period: Duration::from_millis(500),
+            ..Transfer::default()
+        };
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "trap 'echo caught-term; exit 0' TERM; echo ready; while :; do sleep 0.05; done",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        let stdout = transfer.start(cmd).unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "ready");
+
+        transfer.cancel();
+        let mut rest = String::new();
+        reader.read_to_string(&mut rest).unwrap();
+        assert!(
+            rest.contains("caught-term"),
+            "expected process to handle SIGTERM cleanly, got: {rest:?}"
+        );
+        transfer.reap();
+
+        // 2. Process ignores SIGTERM and must be escalated to SIGKILL after grace period.
+        let transfer = Transfer {
+            grace_period: Duration::from_millis(120),
+            ..Transfer::default()
+        };
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "trap '' TERM; echo ready; while :; do sleep 0.05; done",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        let stdout = transfer.start(cmd).unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "ready");
+
+        let started = Instant::now();
+        transfer.cancel();
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "cancel should wait for grace period before SIGKILL"
+        );
+        transfer.reap();
+        assert!(transfer.child.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn aborted_receive_cleans_quarantine_and_locks_without_disturbing_concurrent_push() {
+        let root = std::env::temp_dir().join(format!("sup-git-cleanup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("repo.git");
+        let outside = root.join("outside.lock");
+        let quarantine = repo.join("objects").join("incoming-123456");
+        let refs_heads = repo.join("refs").join("heads");
+        fs::create_dir_all(&quarantine).unwrap();
+        fs::create_dir_all(&refs_heads).unwrap();
+        fs::write(quarantine.join("tmp_pack"), b"partial").unwrap();
+        fs::write(repo.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(repo.join("packed-refs.lock"), b"lock").unwrap();
+        fs::write(
+            refs_heads.join("main"),
+            b"0000000000000000000000000000000000000000\n",
+        )
+        .unwrap();
+        fs::write(refs_heads.join("main.lock"), b"lock").unwrap();
+        fs::write(&outside, b"untouched").unwrap();
+
+        let tracker = Arc::new(Mutex::new(ReceiveTracker::default()));
+        let aborted = Transfer::default();
+        let concurrent = Transfer::default();
+        aborted.begin_receive(repo.clone(), Arc::clone(&tracker));
+        concurrent.begin_receive(repo.clone(), Arc::clone(&tracker));
+
+        // Abort first transfer while second is still active: nothing should be deleted yet.
+        aborted.cancel();
+        aborted.reap();
+        assert!(
+            quarantine.exists(),
+            "must not delete quarantine during concurrent push"
+        );
+        assert!(refs_heads.join("main.lock").exists());
+        assert!(repo.join("packed-refs.lock").exists());
+
+        // Once the concurrent push finishes, deferred cleanup sweeps orphaned state.
+        concurrent.reap();
+        assert!(!quarantine.exists(), "quarantine dir should be removed");
+        assert!(
+            !refs_heads.join("main.lock").exists(),
+            "ref lock should be removed"
+        );
+        assert!(
+            !repo.join("packed-refs.lock").exists(),
+            "packed-refs.lock should be removed"
+        );
+        assert!(refs_heads.join("main").exists(), "real ref must remain");
+        assert!(
+            outside.exists(),
+            "cleanup must stay strictly scoped to bare repo"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

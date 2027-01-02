@@ -192,3 +192,76 @@ fn git_mode_rejects_malformed_options_and_plaintext_remote_bind() {
             .contains("requires TLS")
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn serve_and_git_mode_exit_cleanly_on_sigint_and_sigterm() {
+    unsafe extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const SIGINT: std::ffi::c_int = 2;
+    const SIGTERM: std::ffi::c_int = 15;
+
+    let root = std::env::temp_dir().join(format!("sup-cli-sig-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("sup.db");
+    let repos = root.join("repos");
+    std::fs::create_dir_all(&repos).unwrap();
+
+    for (label, sig) in [("sigint", SIGINT), ("sigterm", SIGTERM)] {
+        // 1. sup serve (API mode)
+        let mut child = Process(
+            Command::new(env!("CARGO_BIN_EXE_sup"))
+                .args(["serve", "--bind", "127.0.0.1:0", "--db"])
+                .arg(&db)
+                .arg("--json")
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut line = String::new();
+        BufReader::new(child.0.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let startup: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(startup["ok"], true, "api {label}: {line}");
+
+        let pid = std::ffi::c_int::try_from(child.0.id()).unwrap();
+        assert_eq!(unsafe { kill(pid, sig) }, 0, "failed to signal api {label}");
+        let status = child.0.wait().unwrap();
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "sup serve should exit 0 on {label}, got {status:?}"
+        );
+
+        // 2. sup serve --git
+        let mut child = Process(
+            Command::new(env!("CARGO_BIN_EXE_sup"))
+                .args(["serve", "--git", "--repos-dir"])
+                .arg(&repos)
+                .arg("--json")
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut line = String::new();
+        BufReader::new(child.0.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let startup: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(startup["ok"], true, "git {label}: {line}");
+
+        let pid = std::ffi::c_int::try_from(child.0.id()).unwrap();
+        assert_eq!(unsafe { kill(pid, sig) }, 0, "failed to signal git {label}");
+        let status = child.0.wait().unwrap();
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "sup serve --git should exit 0 on {label}, got {status:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

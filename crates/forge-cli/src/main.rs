@@ -26,6 +26,7 @@ mod routing;
 mod runner;
 mod runner_report;
 mod serve;
+mod signal;
 mod stop;
 mod suggest;
 mod web;

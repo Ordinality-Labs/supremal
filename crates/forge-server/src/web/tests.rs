@@ -523,7 +523,7 @@ fn serve_handles_concurrent_requests_under_stalled_connection() {
 
         // Close the stalled peer before stopping the server so worker join finishes immediately.
         drop(stalled);
-        server.stop();
+        server.shutdown();
         serve_thread.join().unwrap();
     });
 }
@@ -645,4 +645,57 @@ fn builds_and_serializes_200_rows_under_budget() {
         p95 < Duration::from_secs(1),
         "200-row build and serialization p95: {p95:?}"
     );
+}
+
+#[test]
+fn serve_survives_simulated_transient_accept_errors_and_shuts_down() {
+    let views = Views::from_json(&snapshot()).unwrap();
+    let server = WebServer::bind(0, &views).unwrap();
+    let address = server.listener.local_addr().unwrap();
+    let token = server.session_token().to_owned();
+    server.listener.set_nonblocking(true).unwrap();
+
+    let mut injected: Vec<io::Error> = vec![
+        io::Error::new(io::ErrorKind::ConnectionAborted, "aborted"),
+        io::Error::new(io::ErrorKind::ConnectionReset, "reset"),
+        io::Error::new(io::ErrorKind::TimedOut, "timed out"),
+    ];
+    #[cfg(unix)]
+    {
+        injected.push(io::Error::from_raw_os_error(24)); // EMFILE
+        injected.push(io::Error::from_raw_os_error(23)); // ENFILE
+    }
+    injected.reverse();
+
+    thread::scope(|scope| {
+        let server_ref = &server;
+        let handle = scope.spawn(move || {
+            server_ref.serve_with(|| {
+                if let Some(err) = injected.pop() {
+                    Err(err)
+                } else {
+                    server_ref.listener.accept()
+                }
+            })
+        });
+
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(
+            stream,
+            "GET /api/v1/views/landing HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK\r\n"),
+            "unexpected response: {response}"
+        );
+
+        server.shutdown();
+        handle.join().unwrap().unwrap();
+    });
 }
