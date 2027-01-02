@@ -81,14 +81,28 @@ fn read_and_report(input: impl Read, json: bool) -> ExitCode {
             }
         }
     }
+    let mut warnings = Vec::new();
     for fields in &data {
         let attempt = fields.as_attempt();
         if !seen.insert((attempt.check, attempt.id)) {
             return error(json, "duplicate attempt ID for a check", EXIT_FAILED);
         }
+        if let Some(scope) = attempt.scope
+            && !scope.is_known()
+        {
+            let trust_label = match scope.reporter_trust {
+                ReporterTrust::Trusted => "trusted",
+                ReporterTrust::Untrusted => "untrusted",
+                ReporterTrust::Unknown => "unknown",
+            };
+            warnings.push(format!(
+                "attempt {} / {}: scope excluded from flake detection because reporter_trust is {} (set reporter_trust: \"trusted\" or reporter_trusted: true for trusted CI evidence)",
+                attempt.id, attempt.check, trust_label
+            ));
+        }
         attempts.push(attempt);
     }
-    output(&classify(&attempts), json);
+    output(&classify(&attempts), &warnings, json);
     ExitCode::from(EXIT_OK)
 }
 
@@ -108,14 +122,30 @@ impl<'a> AttemptData<'a> {
         let scope = if scope.is_null() {
             None
         } else {
-            let reporter_trust = match scope.get("reporter_trust") {
-                None | Some(Value::Null) => ReporterTrust::Unknown,
+            if !scope.is_object() {
+                return Err("scope must be an object");
+            }
+            let trust_from_str = match scope.get("reporter_trust") {
+                None | Some(Value::Null) => None,
                 Some(value) => match value.as_str() {
-                    Some("trusted") => ReporterTrust::Trusted,
-                    Some("untrusted") => ReporterTrust::Untrusted,
-                    Some("unknown") => ReporterTrust::Unknown,
+                    Some("trusted") => Some(ReporterTrust::Trusted),
+                    Some("untrusted") => Some(ReporterTrust::Untrusted),
+                    Some("unknown") => Some(ReporterTrust::Unknown),
                     _ => return Err("scope reporter_trust must be trusted, untrusted, or unknown"),
                 },
+            };
+            let trust_from_bool = match scope.get("reporter_trusted") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(true)) => Some(ReporterTrust::Trusted),
+                Some(Value::Bool(false)) => Some(ReporterTrust::Untrusted),
+                Some(_) => return Err("scope reporter_trusted must be a boolean"),
+            };
+            let reporter_trust = match (trust_from_str, trust_from_bool) {
+                (Some(a), Some(b)) if a != b => {
+                    return Err("scope reporter_trust and reporter_trusted conflict");
+                }
+                (Some(trust), _) | (None, Some(trust)) => trust,
+                (None, None) => ReporterTrust::Unknown,
             };
             Some(Scope {
                 tree: string(&scope["tree"]).ok_or("scope must name a tree")?,
@@ -171,7 +201,7 @@ fn strings(value: &Value) -> Option<Vec<&str>> {
     value.as_array()?.iter().map(string).collect()
 }
 
-fn output(report: &Report<'_>, machine: bool) {
+fn output(report: &Report<'_>, warnings: &[String], machine: bool) {
     if machine {
         let failures: Vec<_> = report
             .failures
@@ -209,11 +239,15 @@ fn output(report: &Report<'_>, machine: bool) {
                 })
             })
             .collect();
-        emit_json(
-            "classify",
-            true,
-            &json!({ "failures": failures, "flaky_tests": flaky_tests }).to_string(),
-        );
+        let mut data = json!({ "failures": failures, "flaky_tests": flaky_tests });
+        if !warnings.is_empty() {
+            let redacted: Vec<_> = warnings
+                .iter()
+                .map(|warning| redact_secrets(warning))
+                .collect();
+            data["warnings"] = json!(redacted);
+        }
+        emit_json("classify", true, &data.to_string());
     } else {
         if report.failures.is_empty() {
             println!("No failures recorded.");
@@ -243,6 +277,9 @@ fn output(report: &Report<'_>, machine: bool) {
                 test.passed_attempts,
                 test.delayed_landings,
             );
+        }
+        for warning in warnings {
+            eprintln!("WARNING: {}", redact_secrets(warning));
         }
     }
 }

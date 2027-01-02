@@ -705,3 +705,94 @@ fn rehearsal_distinguishes_clean_incomplete_and_errors() {
     }
     run(&repo.0.join("absent"), "rehearse", &[], 74);
 }
+
+#[test]
+fn live_rehearse_json_pipes_into_suggest_order_and_rehearse_stdin() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let repo = Repo::new();
+    // Create a branch that will conflict with trunk once main advances.
+    repo.branch("stale", "stale-branch\n");
+    repo.git(&["switch", "main"]);
+    fs::write(repo.0.join("path.txt"), "trunk-line\n").unwrap();
+    repo.git(&["add", "path.txt"]);
+    repo.git(&["commit", "-m", "advance main"]);
+
+    // Two branches that pass trunk check cleanly but conflict with each other.
+    repo.git(&["checkout", "-b", "first", "main"]);
+    fs::write(repo.0.join("shared.txt"), "first\n").unwrap();
+    repo.git(&["add", "shared.txt"]);
+    repo.git(&["commit", "-m", "first"]);
+
+    repo.git(&["checkout", "-b", "second", "main"]);
+    fs::write(repo.0.join("shared.txt"), "second\n").unwrap();
+    repo.git(&["add", "shared.txt"]);
+    repo.git(&["commit", "-m", "second"]);
+
+    // An independent branch that conflicts with nothing.
+    repo.git(&["checkout", "-b", "indep", "main"]);
+    fs::write(repo.0.join("indep.txt"), "indep\n").unwrap();
+    repo.git(&["add", "indep.txt"]);
+    repo.git(&["commit", "-m", "indep"]);
+
+    let live = repo.run("rehearse", &["--json"], 0);
+
+    let pipe_to = |args: &[&str]| -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sup"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&live.stdout).unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // Pipe live JSON into `sup suggest order --input -` (text and JSON).
+    let suggest_text = pipe_to(&["suggest", "order", "--input", "-"]);
+    assert_eq!(
+        suggest_text.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&suggest_text.stderr)
+    );
+    let text = String::from_utf8(suggest_text.stdout).unwrap();
+    assert!(text.contains("Advice only. The queue still decides."));
+    assert!(text.contains("Suggested landing order:"));
+    assert!(text.contains("Not rehearsed stale:"));
+    assert!(text.contains("path.txt"));
+
+    let suggest_json = pipe_to(&["suggest", "order", "--input", "-", "--json"]);
+    assert_eq!(suggest_json.status.code(), Some(0));
+    let data = json(&suggest_json, "suggest order", true);
+    assert_eq!(data["advisory"], true);
+    let ordered_ids: Vec<&str> = data["ordered"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ordered_ids.len(), 3);
+    assert!(ordered_ids.contains(&"indep"));
+    assert!(ordered_ids.contains(&"first"));
+    assert!(ordered_ids.contains(&"second"));
+    assert_eq!(data["unrehearsed"].as_array().unwrap().len(), 1);
+    assert_eq!(data["unrehearsed"][0]["id"], "stale");
+    assert!(
+        data["unrehearsed"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("path.txt")
+    );
+
+    // Pipe the same live JSON into `sup rehearse --input - --json`.
+    let rehearse_json = pipe_to(&["rehearse", "--input", "-", "--json"]);
+    assert_eq!(rehearse_json.status.code(), Some(2));
+    let data = json(&rehearse_json, "rehearse", false);
+    assert_eq!(data["incomplete"], true);
+    assert_eq!(data["independent"][0]["id"], "indep");
+    assert_eq!(data["unrehearsed"][0]["id"], "stale");
+    assert_eq!(data["unrehearsed"][0]["reason_code"], "trunk_conflict");
+}

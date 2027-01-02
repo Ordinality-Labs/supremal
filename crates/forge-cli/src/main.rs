@@ -17,6 +17,7 @@ mod packet;
 mod profile;
 mod refresh;
 mod rehearsal;
+mod rehearsal_snapshot;
 mod rehearse;
 mod repo;
 mod reproduce;
@@ -166,7 +167,10 @@ fn main() -> ExitCode {
                 i += 1;
             }
             "--input" if matches!(command, "suggest" | "rehearse") && input.is_none() => {
-                let Some(path) = rest.get(i + 1).filter(|path| !path.starts_with('-')) else {
+                let Some(path) = rest
+                    .get(i + 1)
+                    .filter(|path| *path == "-" || !path.starts_with('-'))
+                else {
                     return if command == "rehearse" {
                         rehearse::usage()
                     } else {

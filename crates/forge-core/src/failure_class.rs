@@ -51,7 +51,7 @@ pub struct Scope<'a> {
 }
 
 impl Scope<'_> {
-    fn is_known(self) -> bool {
+    pub fn is_known(self) -> bool {
         self.reporter_trust == ReporterTrust::Trusted
             && [
                 self.tree,
