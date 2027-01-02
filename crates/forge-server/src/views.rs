@@ -1,5 +1,6 @@
 //! JSON responses shared by the CLI and the local API.
 
+use forge_core::mirror::format_age_secs;
 use forge_store::backup::{BackupState, format_interval, format_utc_timestamp};
 use forge_store::hosting_health::{HostedRepoHealth, HostingHealth, MirrorHealth, PushHealth};
 use forge_store::migrations::{
@@ -305,9 +306,17 @@ fn hosting_section(
 }
 
 fn mirror_section(mirrors: &MirrorHealth, findings: &mut Vec<Value>) -> Value {
-    if mirrors.stopped.is_empty() && mirrors.never_synced.is_empty() {
+    let all_healthy =
+        mirrors.stale.is_empty() && mirrors.stopped.is_empty() && mirrors.never_synced.is_empty();
+    if all_healthy {
         let value = if mirrors.total == 0 {
             "0 configured".to_owned()
+        } else if let Some(oldest) = mirrors.oldest_sync_age_secs {
+            format!(
+                "{} active (oldest sync {} ago)",
+                mirrors.active,
+                format_age_secs(oldest)
+            )
         } else {
             format!("{} active", mirrors.active)
         };
@@ -318,6 +327,20 @@ fn mirror_section(mirrors: &MirrorHealth, findings: &mut Vec<Value>) -> Value {
             "next_step": "none",
         }));
     }
+    for stale in &mirrors.stale {
+        let repo_id = redact_secrets(&stale.repo_id);
+        let age = format_age_secs(stale.last_sync_age_secs);
+        let threshold = format_age_secs(mirrors.stale_after_secs);
+        findings.push(json!({
+            "check": "hosting_mirror",
+            "status": "warning",
+            "value": format!(
+                "mirror {repo_id} ({}) is stale (last synced {age} ago; threshold {threshold})",
+                stale.direction
+            ),
+            "next_step": format!("run sup mirror sync --repo {repo_id}"),
+        }));
+    }
     for stopped in &mirrors.stopped {
         let repo_id = redact_secrets(&stopped.repo_id);
         let reason = redact_secrets(&stopped.reason);
@@ -325,11 +348,15 @@ fn mirror_section(mirrors: &MirrorHealth, findings: &mut Vec<Value>) -> Value {
             Some(n) => format!("{n} refs behind"),
             None => "refs behind unknown".to_owned(),
         };
+        let sync_age = match stopped.last_sync_age_secs {
+            Some(age) => format!("last synced {} ago", format_age_secs(age)),
+            None => "never synced".to_owned(),
+        };
         findings.push(json!({
             "check": "hosting_mirror",
             "status": "warning",
             "value": format!(
-                "mirror {repo_id} ({}) stopped ({lag}): {reason}",
+                "mirror {repo_id} ({}) stopped ({lag}, {sync_age}): {reason}",
                 stopped.direction
             ),
             "next_step": format!(
@@ -349,24 +376,34 @@ fn mirror_section(mirrors: &MirrorHealth, findings: &mut Vec<Value>) -> Value {
             "next_step": format!("run sup mirror sync --repo {repo_id}"),
         }));
     }
-    let status = if mirrors.stopped.is_empty() && mirrors.never_synced.is_empty() {
-        "ok"
-    } else {
-        "warning"
-    };
+    let status = if all_healthy { "ok" } else { "warning" };
     json!({
         "status": status,
         "total": mirrors.total,
         "active": mirrors.active,
+        "stale_after_secs": mirrors.stale_after_secs,
+        "oldest_sync_age_secs": mirrors.oldest_sync_age_secs,
+        "stale": mirrors.stale.iter().map(|s| json!({
+            "repo_id": redact_secrets(&s.repo_id),
+            "direction": s.direction,
+            "last_attempt_at_ms": s.last_attempt_at_ms,
+            "last_success_at_ms": s.last_success_at_ms,
+            "last_sync_age_secs": s.last_sync_age_secs,
+        })).collect::<Vec<_>>(),
         "stopped": mirrors.stopped.iter().map(|s| json!({
             "repo_id": redact_secrets(&s.repo_id),
             "direction": s.direction,
             "reason": redact_secrets(&s.reason),
             "refs_behind": s.refs_behind,
+            "last_attempt_at_ms": s.last_attempt_at_ms,
+            "last_success_at_ms": s.last_success_at_ms,
+            "last_sync_age_secs": s.last_sync_age_secs,
+            "stale": s.stale,
         })).collect::<Vec<_>>(),
         "never_synced": mirrors.never_synced.iter().map(|n| json!({
             "repo_id": redact_secrets(&n.repo_id),
             "direction": n.direction,
+            "last_attempt_at_ms": n.last_attempt_at_ms,
         })).collect::<Vec<_>>(),
     })
 }
@@ -505,8 +542,9 @@ pub use forge_core::packet::redact_secrets;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forge_core::mirror::DEFAULT_STALE_AFTER_SECS;
     use forge_store::hosting_health::{
-        ExpiredDeletedHostedRepo, NeverSyncedMirror, PendingPush, StoppedMirror,
+        ExpiredDeletedHostedRepo, NeverSyncedMirror, PendingPush, StaleMirror, StoppedMirror,
         TransitionalHostedRepo,
     };
 
@@ -522,6 +560,9 @@ mod tests {
             mirrors: Some(MirrorHealth {
                 total: 2,
                 active: 2,
+                stale_after_secs: DEFAULT_STALE_AFTER_SECS,
+                oldest_sync_age_secs: Some(300),
+                stale: Vec::new(),
                 stopped: Vec::new(),
                 never_synced: Vec::new(),
             }),
@@ -541,7 +582,7 @@ mod tests {
         assert_eq!(response["ok"], true);
         let findings = response["data"]["findings"].as_array().unwrap();
         for (check, expected_value) in [
-            ("hosting_mirrors", "2 active"),
+            ("hosting_mirrors", "2 active (oldest sync 5m ago)"),
             ("hosting_pushes", "0 pending"),
             ("hosting_repos", "3 active, 1 archived, 1 deleted"),
         ] {
@@ -554,6 +595,14 @@ mod tests {
             assert_eq!(finding["next_step"], "none");
         }
         assert_eq!(response["data"]["hosting"]["mirrors"]["status"], "ok");
+        assert_eq!(
+            response["data"]["hosting"]["mirrors"]["oldest_sync_age_secs"],
+            300
+        );
+        assert_eq!(
+            response["data"]["hosting"]["mirrors"]["stale_after_secs"],
+            DEFAULT_STALE_AFTER_SECS
+        );
         assert_eq!(response["data"]["hosting"]["pushes"]["status"], "ok");
         assert_eq!(response["data"]["hosting"]["hosted_repos"]["status"], "ok");
     }
@@ -567,15 +616,23 @@ mod tests {
             mirrors: Some(MirrorHealth {
                 total: 2,
                 active: 0,
+                stale_after_secs: DEFAULT_STALE_AFTER_SECS,
+                oldest_sync_age_secs: Some(7_200),
+                stale: Vec::new(),
                 stopped: vec![StoppedMirror {
                     repo_id: "org/mirror-a".into(),
                     direction: "incoming".into(),
                     reason: format!("auth failed with token {credential}"),
                     refs_behind: Some(5),
+                    last_attempt_at_ms: Some(10_000),
+                    last_success_at_ms: Some(2_000),
+                    last_sync_age_secs: Some(7_200),
+                    stale: false,
                 }],
                 never_synced: vec![NeverSyncedMirror {
                     repo_id: "org/mirror-b".into(),
                     direction: "outgoing".into(),
+                    last_attempt_at_ms: None,
                 }],
             }),
             pushes: Some(PushHealth {
@@ -622,6 +679,12 @@ mod tests {
             .expect("stopped mirror finding");
         assert_eq!(stopped["status"], "warning");
         assert!(stopped["value"].as_str().unwrap().contains("5 refs behind"));
+        assert!(
+            stopped["value"]
+                .as_str()
+                .unwrap()
+                .contains("last synced 2h ago")
+        );
         assert!(
             stopped["next_step"]
                 .as_str()
@@ -739,5 +802,62 @@ mod tests {
             .find(|item| item["check"] == "hosting")
             .expect("hosting error finding");
         assert_eq!(finding["status"], "warning");
+    }
+
+    #[test]
+    fn doctor_warns_on_stale_active_mirrors_and_redacts_repo_identifiers() {
+        let config = storage_config();
+        let credential = format!("{}11223344556677889900aabbccddeeff", "ghp_");
+        let health = HostingHealth {
+            schema_version: 23,
+            mirrors: Some(MirrorHealth {
+                total: 2,
+                active: 2,
+                stale_after_secs: DEFAULT_STALE_AFTER_SECS,
+                oldest_sync_age_secs: Some(3 * 86_400),
+                stale: vec![StaleMirror {
+                    repo_id: format!("org/stale-{credential}"),
+                    direction: "incoming".into(),
+                    last_attempt_at_ms: Some(10_000),
+                    last_success_at_ms: Some(10_000),
+                    last_sync_age_secs: 3 * 86_400,
+                }],
+                stopped: Vec::new(),
+                never_synced: Vec::new(),
+            }),
+            pushes: Some(PushHealth::default()),
+            hosted_repos: Some(HostedRepoHealth::default()),
+        };
+
+        let response = doctor(Ok(Vec::new()), Ok(&config), Ok(None), Ok(Some(health)));
+        let serialized = response.to_string();
+        assert!(!serialized.contains(&credential));
+
+        assert_eq!(response["data"]["hosting"]["mirrors"]["status"], "warning");
+        assert_eq!(
+            response["data"]["hosting"]["mirrors"]["stale"][0]["last_sync_age_secs"],
+            3 * 86_400
+        );
+        let findings = response["data"]["findings"].as_array().unwrap();
+        assert!(
+            !findings
+                .iter()
+                .any(|item| item["check"] == "hosting_mirrors")
+        );
+        let stale_finding = findings
+            .iter()
+            .find(|item| item["check"] == "hosting_mirror")
+            .expect("stale mirror finding");
+        assert_eq!(stale_finding["status"], "warning");
+        let value = stale_finding["value"].as_str().unwrap();
+        assert!(value.contains("is stale"));
+        assert!(value.contains("3d ago"));
+        assert!(value.contains("threshold 1d"));
+        assert!(
+            stale_finding["next_step"]
+                .as_str()
+                .unwrap()
+                .contains("sup mirror sync --repo")
+        );
     }
 }

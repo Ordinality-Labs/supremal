@@ -7,11 +7,13 @@ use forge_connect::action::{
 use forge_core::action::{ActionActors, ActionClass, ActionDenial, ActionKind, ActionState};
 use forge_core::mirror::{
     DEFAULT_RETENTION_SECS, MirrorConfig, MirrorState, PushDecision, RepositoryAuthority,
-    mirror_lag,
+    format_age_secs, mirror_freshness, mirror_lag,
 };
 use forge_core::packet::redact_secrets;
 use forge_git::mirror as git;
 use forge_server::{claims::now_ms, views};
+use forge_store::hosting_health::configured_mirror_stale_after_secs;
+use forge_store::migrations::MIRROR_SCHEMA_VERSION;
 use forge_store::mirror::{RepositoryMirror, RetainedCommit, mirror_repository_name};
 use forge_store::{NewAction, NewActionLogEntry, SqliteStore, StorageConfig, StoreError};
 use serde_json::{Value, json};
@@ -25,7 +27,7 @@ const DEFAULT_ACCOUNT: &str = "local:mirror:operator";
 const USAGE: &str = "Usage: sup mirror <command> [--db PATH] [--json]
   add --repo ID --direction incoming|outgoing --remote ADDRESS [--path BARE_PATH] [--retention-days N]
   sync --repo ID [--grant-id ID] [--initiator NAME] [--agent NAME] [--executor NAME] [--account ID] [--idempotency-key KEY]
-  status [--repo ID]
+  status [--repo ID] [--now-ms MS] [--stale-after-secs SECS]
   push-check --repo ID
   prune-retained --repo ID [--now-ms MS]";
 
@@ -37,6 +39,7 @@ struct Options<'a> {
     path: Option<&'a str>,
     retention_days: Option<&'a str>,
     now_ms: Option<&'a str>,
+    stale_after_secs: Option<&'a str>,
     grant_id: Option<&'a str>,
     initiator: Option<&'a str>,
     agent: Option<&'a str>,
@@ -118,7 +121,8 @@ fn parse(args: &[String]) -> Option<(&str, Options<'_>)> {
             "--remote" if command == "add" => &mut options.remote,
             "--path" if command == "add" => &mut options.path,
             "--retention-days" if command == "add" => &mut options.retention_days,
-            "--now-ms" if command == "prune-retained" => &mut options.now_ms,
+            "--now-ms" if matches!(command, "status" | "prune-retained") => &mut options.now_ms,
+            "--stale-after-secs" if command == "status" => &mut options.stale_after_secs,
             "--grant-id" if command == "sync" => &mut options.grant_id,
             "--initiator" if command == "sync" => &mut options.initiator,
             "--agent" if command == "sync" => &mut options.agent,
@@ -174,29 +178,89 @@ fn execute(command: &str, options: &Options<'_>) -> Result<Reply, Box<dyn std::e
             }
         },
     };
+    let stale_after_secs = match options.stale_after_secs {
+        Some(value) => match value.parse::<u64>() {
+            Ok(seconds) => seconds,
+            Err(_) => {
+                return Ok(Reply::error(
+                    EXIT_USAGE,
+                    "--stale-after-secs must be a nonnegative number of seconds",
+                ));
+            }
+        },
+        None => match configured_mirror_stale_after_secs() {
+            Ok(seconds) => seconds,
+            Err(err) => return Ok(Reply::error(EXIT_USAGE, err.to_string())),
+        },
+    };
     let db = options
         .db
         .map(PathBuf::from)
         .or_else(SqliteStore::configured_path);
     let root = StorageConfig::data_root(db.as_deref());
     let db = db.unwrap_or_else(|| root.join("supremal.db"));
-    let mut store = SqliteStore::open(db)?;
-    if command == "status" && options.repo.is_none() {
-        let mirrors = store.list_mirrors()?;
-        let text = if mirrors.is_empty() {
-            "No repository mirrors configured.".into()
+    if command == "status" {
+        if !db.try_exists()? {
+            return if let Some(repo) = options.repo {
+                Ok(Reply::error(
+                    EXIT_FAILED,
+                    format!("mirror not found: {repo}"),
+                ))
+            } else {
+                Ok(Reply::ok(
+                    "No repository mirrors configured.".into(),
+                    json!({"mirrors": []}),
+                ))
+            };
+        }
+        let store = SqliteStore::open_readonly(db)?;
+        if store.schema_version()? < MIRROR_SCHEMA_VERSION {
+            return if let Some(repo) = options.repo {
+                Ok(Reply::error(
+                    EXIT_FAILED,
+                    format!("mirror not found: {repo}"),
+                ))
+            } else {
+                Ok(Reply::ok(
+                    "No repository mirrors configured.".into(),
+                    json!({"mirrors": []}),
+                ))
+            };
+        }
+        return if let Some(repo) = options.repo {
+            let Some(mirror) = store.get_mirror(repo)? else {
+                return Ok(Reply::error(
+                    EXIT_FAILED,
+                    format!("mirror not found: {repo}"),
+                ));
+            };
+            Ok(Reply::ok(
+                status_text(&mirror, time, stale_after_secs),
+                status_data(&mirror, time, stale_after_secs),
+            ))
         } else {
-            mirrors
-                .iter()
-                .map(status_text)
-                .collect::<Vec<_>>()
-                .join("\n")
+            let mirrors = store.list_mirrors()?;
+            let text = if mirrors.is_empty() {
+                "No repository mirrors configured.".into()
+            } else {
+                mirrors
+                    .iter()
+                    .map(|mirror| status_text(mirror, time, stale_after_secs))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            Ok(Reply::ok(
+                text,
+                json!({
+                    "mirrors": mirrors
+                        .iter()
+                        .map(|mirror| status_data(mirror, time, stale_after_secs))
+                        .collect::<Vec<_>>()
+                }),
+            ))
         };
-        return Ok(Reply::ok(
-            text,
-            json!({"mirrors": mirrors.iter().map(status_data).collect::<Vec<_>>()}),
-        ));
     }
+    let mut store = SqliteStore::open(db)?;
     let repo = options.repo.unwrap();
     let existing = store.get_mirror(repo)?;
     if command == "add" {
@@ -242,8 +306,8 @@ fn execute(command: &str, options: &Options<'_>) -> Result<Reply, Box<dyn std::e
         store.create_mirror(repo, &config, path_str, retention_secs, time)?;
         let mirror = store.get_mirror(repo)?.ok_or("mirror was not saved")?;
         return Ok(Reply::ok(
-            format!("Added {}", status_text(&mirror)),
-            status_data(&mirror),
+            format!("Added {}", status_text(&mirror, time, stale_after_secs)),
+            status_data(&mirror, time, stale_after_secs),
         ));
     }
     let Some(mirror) = existing else {
@@ -254,7 +318,6 @@ fn execute(command: &str, options: &Options<'_>) -> Result<Reply, Box<dyn std::e
     };
     let path = Path::new(&mirror.local_path);
     match command {
-        "status" => Ok(Reply::ok(status_text(&mirror), status_data(&mirror))),
         "push-check" => match git::check_incoming_push(&mirror.config) {
             PushDecision::Allowed => Ok(Reply::ok(
                 "Push allowed: Supremal is authoritative.".into(),
@@ -581,13 +644,14 @@ fn record_stopped_outgoing_sync(
     }
 }
 
-fn status_data(mirror: &RepositoryMirror) -> Value {
+fn status_data(mirror: &RepositoryMirror, now_ms: i64, stale_after_secs: u64) -> Value {
     let lag = mirror_lag(
         &mirror.state,
         mirror.last_success_at_ms,
         mirror.last_attempt_at_ms,
         mirror.refs_behind,
     );
+    let freshness = mirror_freshness(mirror.last_success_at_ms, now_ms, stale_after_secs);
     let state = match mirror.state {
         MirrorState::NeverSynced => "never_synced",
         MirrorState::Active => "active",
@@ -608,6 +672,9 @@ fn status_data(mirror: &RepositoryMirror) -> Value {
         "state": state,
         "lag_secs": lag.lag_secs,
         "refs_behind": lag.refs_behind,
+        "last_sync_age_secs": freshness.last_sync_age_secs,
+        "stale": freshness.stale,
+        "stale_after_secs": freshness.stale_after_secs,
         "reason": lag.reason.map(redact_secrets),
         "last_attempt_at_ms": mirror.last_attempt_at_ms,
         "last_success_at_ms": mirror.last_success_at_ms,
@@ -615,8 +682,8 @@ fn status_data(mirror: &RepositoryMirror) -> Value {
     })
 }
 
-fn status_text(mirror: &RepositoryMirror) -> String {
-    let data = status_data(mirror);
+fn status_text(mirror: &RepositoryMirror, now_ms: i64, stale_after_secs: u64) -> String {
+    let data = status_data(mirror, now_ms, stale_after_secs);
     let reason = data["reason"]
         .as_str()
         .map_or_else(String::new, |reason| format!(" — {reason}"));
@@ -626,8 +693,17 @@ fn status_text(mirror: &RepositoryMirror) -> String {
     let lag = data["lag_secs"]
         .as_u64()
         .map_or_else(|| "unknown".into(), |seconds| format!("{seconds}s"));
+    let last_sync = data["last_sync_age_secs"].as_u64().map_or_else(
+        || "never".to_owned(),
+        |seconds| format!("{} ago", format_age_secs(seconds)),
+    );
+    let stale = if data["stale"].as_bool().unwrap_or(false) {
+        " [stale]"
+    } else {
+        ""
+    };
     format!(
-        "{} ({}, {} authority): {}; refs behind: {behind}; lag: {lag}{reason}",
+        "{} ({}, {} authority): {}{stale}; last sync: {last_sync}; refs behind: {behind}; lag: {lag}{reason}",
         data["repo_id"].as_str().unwrap(),
         data["direction"].as_str().unwrap(),
         data["authority"].as_str().unwrap(),

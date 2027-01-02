@@ -1,10 +1,13 @@
 //! One-way repository mirror policy.
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const DEFAULT_RETENTION_SECS: u64 = 14 * 24 * 60 * 60;
+pub const DEFAULT_STALE_AFTER_SECS: u64 = 24 * 60 * 60;
+pub const MIRROR_STALE_AFTER_ENV: &str = "SUP_MIRROR_STALE_AFTER_SECS";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MirrorDirection {
@@ -192,6 +195,91 @@ pub fn mirror_lag<'a>(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirrorFreshnessState {
+    Fresh,
+    Stale,
+    NeverSynced,
+}
+
+impl MirrorFreshnessState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Stale => "stale",
+            Self::NeverSynced => "never_synced",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MirrorFreshness {
+    pub state: MirrorFreshnessState,
+    pub last_sync_age_secs: Option<u64>,
+    pub stale_after_secs: u64,
+    pub stale: bool,
+}
+
+pub fn mirror_freshness(
+    last_success_at_ms: Option<i64>,
+    now_ms: i64,
+    stale_after_secs: u64,
+) -> MirrorFreshness {
+    match last_success_at_ms {
+        None => MirrorFreshness {
+            state: MirrorFreshnessState::NeverSynced,
+            last_sync_age_secs: None,
+            stale_after_secs,
+            stale: false,
+        },
+        Some(success_ms) => {
+            let elapsed_ms = now_ms.saturating_sub(success_ms).max(0) as u64;
+            let age_secs = elapsed_ms / 1_000;
+            let stale = age_secs > stale_after_secs;
+            MirrorFreshness {
+                state: if stale {
+                    MirrorFreshnessState::Stale
+                } else {
+                    MirrorFreshnessState::Fresh
+                },
+                last_sync_age_secs: Some(age_secs),
+                stale_after_secs,
+                stale,
+            }
+        }
+    }
+}
+
+pub fn format_age_secs(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m{rem}s")
+        }
+    } else if secs < 86_400 {
+        let hours = secs / 3_600;
+        let mins = (secs % 3_600) / 60;
+        if mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h{mins}m")
+        }
+    } else {
+        let days = secs / 86_400;
+        let hours = (secs % 86_400) / 3_600;
+        if hours == 0 {
+            format!("{days}d")
+        } else {
+            format!("{days}d{hours}h")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,5 +388,88 @@ mod tests {
             mirror_lag(&stopped, Some(1), Some(10_001), None).lag_secs,
             None
         );
+    }
+
+    #[test]
+    fn freshness_handles_fresh_stale_clock_skew_never_synced_and_offline_stopped() {
+        let last_success = 1_000_000;
+        let threshold = DEFAULT_STALE_AFTER_SECS;
+
+        // Fresh (well within threshold)
+        let fresh = mirror_freshness(Some(last_success), last_success + 300_000, threshold);
+        assert_eq!(fresh.state, MirrorFreshnessState::Fresh);
+        assert_eq!(fresh.state.as_str(), "fresh");
+        assert_eq!(fresh.last_sync_age_secs, Some(300));
+        assert_eq!(fresh.stale_after_secs, threshold);
+        assert!(!fresh.stale);
+
+        // Exact threshold boundary is still fresh
+        let boundary = mirror_freshness(
+            Some(last_success),
+            last_success + (threshold as i64) * 1_000,
+            threshold,
+        );
+        assert_eq!(boundary.state, MirrorFreshnessState::Fresh);
+        assert_eq!(boundary.last_sync_age_secs, Some(threshold));
+        assert!(!boundary.stale);
+
+        // Past threshold is stale even when refs_behind == Some(0)
+        let stale_now = last_success + (3 * 86_400) * 1_000;
+        let stale = mirror_freshness(Some(last_success), stale_now, threshold);
+        assert_eq!(stale.state, MirrorFreshnessState::Stale);
+        assert_eq!(stale.state.as_str(), "stale");
+        assert_eq!(stale.last_sync_age_secs, Some(3 * 86_400));
+        assert!(stale.stale);
+        assert_eq!(
+            mirror_lag(
+                &MirrorState::Active,
+                Some(last_success),
+                Some(last_success),
+                Some(0)
+            )
+            .lag_secs,
+            Some(0)
+        );
+
+        // Clock skew (now_ms < last_success_at_ms) saturates at 0
+        let skewed = mirror_freshness(Some(50_000), 10_000, threshold);
+        assert_eq!(skewed.state, MirrorFreshnessState::Fresh);
+        assert_eq!(skewed.last_sync_age_secs, Some(0));
+        assert!(!skewed.stale);
+
+        let extreme_skew = mirror_freshness(Some(i64::MAX), i64::MIN, threshold);
+        assert_eq!(extreme_skew.last_sync_age_secs, Some(0));
+        assert!(!extreme_skew.stale);
+
+        // Never synced
+        let never = mirror_freshness(None, stale_now, threshold);
+        assert_eq!(never.state, MirrorFreshnessState::NeverSynced);
+        assert_eq!(never.state.as_str(), "never_synced");
+        assert_eq!(never.last_sync_age_secs, None);
+        assert!(!never.stale);
+
+        // Offline stopped mirror with refs_behind == None still reports wall-clock sync age
+        let stopped = MirrorState::Stopped {
+            reason: "lost access to source".into(),
+        };
+        let lag = mirror_lag(&stopped, Some(last_success), Some(stale_now), None);
+        assert_eq!(lag.lag_secs, None);
+        assert_eq!(lag.refs_behind, None);
+        let stopped_freshness = mirror_freshness(Some(last_success), stale_now, threshold);
+        assert_eq!(stopped_freshness.last_sync_age_secs, Some(3 * 86_400));
+        assert!(stopped_freshness.stale);
+    }
+
+    #[test]
+    fn format_age_secs_renders_human_readable_units() {
+        assert_eq!(format_age_secs(0), "0s");
+        assert_eq!(format_age_secs(45), "45s");
+        assert_eq!(format_age_secs(60), "1m");
+        assert_eq!(format_age_secs(90), "1m30s");
+        assert_eq!(format_age_secs(3_600), "1h");
+        assert_eq!(format_age_secs(3_660), "1h1m");
+        assert_eq!(format_age_secs(86_400), "1d");
+        assert_eq!(format_age_secs(90_000), "1d1h");
+        assert_eq!(format_age_secs(3 * 86_400), "3d");
     }
 }

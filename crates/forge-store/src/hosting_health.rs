@@ -2,7 +2,9 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use forge_core::mirror::MirrorState;
+use forge_core::mirror::{
+    DEFAULT_STALE_AFTER_SECS, MIRROR_STALE_AFTER_ENV, MirrorState, mirror_freshness,
+};
 
 use crate::migrations::{HOSTED_REPOS_SCHEMA_VERSION, MIRROR_SCHEMA_VERSION, PUSH_SCHEMA_VERSION};
 use crate::{SqliteStore, StoreError};
@@ -21,8 +23,20 @@ pub struct HostingHealth {
 pub struct MirrorHealth {
     pub total: usize,
     pub active: usize,
+    pub stale_after_secs: u64,
+    pub oldest_sync_age_secs: Option<u64>,
+    pub stale: Vec<StaleMirror>,
     pub stopped: Vec<StoppedMirror>,
     pub never_synced: Vec<NeverSyncedMirror>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleMirror {
+    pub repo_id: String,
+    pub direction: String,
+    pub last_attempt_at_ms: Option<i64>,
+    pub last_success_at_ms: Option<i64>,
+    pub last_sync_age_secs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,12 +45,17 @@ pub struct StoppedMirror {
     pub direction: String,
     pub reason: String,
     pub refs_behind: Option<usize>,
+    pub last_attempt_at_ms: Option<i64>,
+    pub last_success_at_ms: Option<i64>,
+    pub last_sync_age_secs: Option<u64>,
+    pub stale: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NeverSyncedMirror {
     pub repo_id: String,
     pub direction: String,
+    pub last_attempt_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -82,11 +101,16 @@ impl SqliteStore {
     ///
     /// Never acquires the writer lock, reconciles state, or spawns Git.
     pub fn hosting_health(&self) -> Result<HostingHealth, StoreError> {
-        self.hosting_health_at(now_ms())
+        self.hosting_health_at(now_ms(), configured_mirror_stale_after_secs()?)
     }
 
-    /// Inspect hosting tables read-only at an explicit timestamp in milliseconds.
-    pub fn hosting_health_at(&self, now_ms: i64) -> Result<HostingHealth, StoreError> {
+    /// Inspect hosting tables read-only at an explicit timestamp in milliseconds
+    /// and mirror staleness threshold in seconds.
+    pub fn hosting_health_at(
+        &self,
+        now_ms: i64,
+        stale_after_secs: u64,
+    ) -> Result<HostingHealth, StoreError> {
         let schema_version = self.schema_version()?;
         let pushes = if schema_version >= PUSH_SCHEMA_VERSION {
             Some(self.push_health()?)
@@ -94,7 +118,7 @@ impl SqliteStore {
             None
         };
         let mirrors = if schema_version >= MIRROR_SCHEMA_VERSION {
-            Some(self.mirror_health()?)
+            Some(self.mirror_health_at(now_ms, stale_after_secs)?)
         } else {
             None
         };
@@ -111,25 +135,54 @@ impl SqliteStore {
         })
     }
 
-    fn mirror_health(&self) -> Result<MirrorHealth, StoreError> {
+    fn mirror_health_at(
+        &self,
+        now_ms: i64,
+        stale_after_secs: u64,
+    ) -> Result<MirrorHealth, StoreError> {
         let mirrors = self.list_mirrors()?;
         let mut health = MirrorHealth {
             total: mirrors.len(),
+            stale_after_secs,
             ..MirrorHealth::default()
         };
         for mirror in mirrors {
             let direction = mirror.config.direction().as_str().to_owned();
+            let freshness = mirror_freshness(mirror.last_success_at_ms, now_ms, stale_after_secs);
+            if let Some(age) = freshness.last_sync_age_secs {
+                health.oldest_sync_age_secs = Some(
+                    health
+                        .oldest_sync_age_secs
+                        .map_or(age, |prev| prev.max(age)),
+                );
+            }
             match mirror.state {
-                MirrorState::Active => health.active += 1,
+                MirrorState::Active => {
+                    health.active += 1;
+                    if freshness.stale {
+                        health.stale.push(StaleMirror {
+                            repo_id: mirror.repo_id,
+                            direction,
+                            last_attempt_at_ms: mirror.last_attempt_at_ms,
+                            last_success_at_ms: mirror.last_success_at_ms,
+                            last_sync_age_secs: freshness.last_sync_age_secs.unwrap_or(0),
+                        });
+                    }
+                }
                 MirrorState::Stopped { reason } => health.stopped.push(StoppedMirror {
                     repo_id: mirror.repo_id,
                     direction,
                     reason,
                     refs_behind: mirror.refs_behind,
+                    last_attempt_at_ms: mirror.last_attempt_at_ms,
+                    last_success_at_ms: mirror.last_success_at_ms,
+                    last_sync_age_secs: freshness.last_sync_age_secs,
+                    stale: freshness.stale,
                 }),
                 MirrorState::NeverSynced => health.never_synced.push(NeverSyncedMirror {
                     repo_id: mirror.repo_id,
                     direction,
+                    last_attempt_at_ms: mirror.last_attempt_at_ms,
                 }),
             }
         }
@@ -217,15 +270,48 @@ impl SqliteStore {
     }
 }
 
+/// Read the configured mirror staleness threshold from `SUP_MIRROR_STALE_AFTER_SECS`,
+/// falling back to [`DEFAULT_STALE_AFTER_SECS`].
+pub fn configured_mirror_stale_after_secs() -> Result<u64, StoreError> {
+    match std::env::var(MIRROR_STALE_AFTER_ENV) {
+        Ok(raw) if raw.trim().is_empty() => Ok(DEFAULT_STALE_AFTER_SECS),
+        Ok(raw) => raw.trim().parse::<u64>().map_err(|_| {
+            StoreError::InvalidInput(format!(
+                "{MIRROR_STALE_AFTER_ENV} must be a nonnegative integer number of seconds"
+            ))
+        }),
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_STALE_AFTER_SECS),
+        Err(std::env::VarError::NotUnicode(_)) => Err(StoreError::InvalidInput(format!(
+            "{MIRROR_STALE_AFTER_ENV} must be valid UTF-8"
+        ))),
+    }
+}
+
 /// Read hosting health without creating a database or taking the writer lock.
 pub fn hosting_health() -> Result<Option<HostingHealth>, StoreError> {
+    hosting_health_with_options(None, None)
+}
+
+/// Read hosting health without creating a database or taking the writer lock,
+/// allowing optional deterministic timestamp and staleness threshold overrides.
+pub fn hosting_health_with_options(
+    now_ms_override: Option<i64>,
+    stale_after_secs_override: Option<u64>,
+) -> Result<Option<HostingHealth>, StoreError> {
+    let stale_after_secs = match stale_after_secs_override {
+        Some(secs) => secs,
+        None => configured_mirror_stale_after_secs()?,
+    };
     let Some(path) = SqliteStore::configured_path() else {
         return Ok(None);
     };
     if !path.try_exists()? {
         return Ok(None);
     }
-    Ok(Some(SqliteStore::open_readonly(path)?.hosting_health()?))
+    let timestamp = now_ms_override.unwrap_or_else(now_ms);
+    Ok(Some(
+        SqliteStore::open_readonly(path)?.hosting_health_at(timestamp, stale_after_secs)?,
+    ))
 }
 
 #[expect(
@@ -286,12 +372,17 @@ mod tests {
 
         // Keep the writer open and verify read-only inspection succeeds.
         let readonly = SqliteStore::open_readonly(&db).unwrap();
-        let health = readonly.hosting_health_at(5_000).unwrap();
+        let health = readonly
+            .hosting_health_at(5_000, DEFAULT_STALE_AFTER_SECS)
+            .unwrap();
         assert_eq!(health.schema_version, CURRENT_SCHEMA_VERSION);
 
         let mirrors = health.mirrors.expect("mirrors checked");
         assert_eq!(mirrors.total, 1);
         assert_eq!(mirrors.active, 1);
+        assert_eq!(mirrors.stale_after_secs, DEFAULT_STALE_AFTER_SECS);
+        assert_eq!(mirrors.oldest_sync_age_secs, Some(3));
+        assert!(mirrors.stale.is_empty());
         assert!(mirrors.stopped.is_empty());
         assert!(mirrors.never_synced.is_empty());
 
@@ -389,11 +480,16 @@ mod tests {
 
         // Open read-only while writer holds the lock.
         let readonly = SqliteStore::open_readonly(&db).unwrap();
-        let health = readonly.hosting_health_at(5_000).unwrap();
+        let health = readonly
+            .hosting_health_at(5_000, DEFAULT_STALE_AFTER_SECS)
+            .unwrap();
 
         let mirrors = health.mirrors.unwrap();
         assert_eq!(mirrors.total, 2);
         assert_eq!(mirrors.active, 0);
+        assert_eq!(mirrors.stale_after_secs, DEFAULT_STALE_AFTER_SECS);
+        assert_eq!(mirrors.oldest_sync_age_secs, None);
+        assert!(mirrors.stale.is_empty());
         assert_eq!(
             mirrors.stopped,
             vec![StoppedMirror {
@@ -401,6 +497,10 @@ mod tests {
                 direction: "incoming".into(),
                 reason: "remote rejected auth".into(),
                 refs_behind: Some(4),
+                last_attempt_at_ms: Some(2_000),
+                last_success_at_ms: None,
+                last_sync_age_secs: None,
+                stale: false,
             }]
         );
         assert_eq!(
@@ -408,6 +508,7 @@ mod tests {
             vec![NeverSyncedMirror {
                 repo_id: "org/b".into(),
                 direction: "outgoing".into(),
+                last_attempt_at_ms: None,
             }]
         );
 
@@ -474,7 +575,9 @@ mod tests {
             .unwrap();
 
         let readonly = SqliteStore::open_readonly(&db).unwrap();
-        let health = readonly.hosting_health_at(5_000).unwrap();
+        let health = readonly
+            .hosting_health_at(5_000, DEFAULT_STALE_AFTER_SECS)
+            .unwrap();
         assert_eq!(health.schema_version, 20);
         assert!(health.pushes.is_none());
         assert!(health.mirrors.is_none());
@@ -496,10 +599,112 @@ mod tests {
             )
             .unwrap();
         let readonly = SqliteStore::open_readonly(&db).unwrap();
-        let health = readonly.hosting_health_at(5_000).unwrap();
+        let health = readonly
+            .hosting_health_at(5_000, DEFAULT_STALE_AFTER_SECS)
+            .unwrap();
         assert_eq!(health.schema_version, 21);
         assert!(health.pushes.is_some());
         assert!(health.mirrors.is_none());
         assert!(health.hosted_repos.is_none());
+    }
+
+    #[test]
+    fn hosting_health_at_tracks_stale_active_and_offline_stopped_sync_ages_readonly() {
+        let db = crate::tests::temp_db("hosting-health-stale");
+        let mut store = SqliteStore::open(&db).unwrap();
+
+        let incoming_stale = MirrorConfig::Incoming {
+            source: "https://example.invalid/org/stale.git".into(),
+        };
+        let incoming_fresh = MirrorConfig::Incoming {
+            source: "https://example.invalid/org/fresh.git".into(),
+        };
+        let incoming_stopped = MirrorConfig::Incoming {
+            source: "https://example.invalid/org/offline.git".into(),
+        };
+
+        store
+            .create_mirror("org/stale", &incoming_stale, "/tmp/stale.git", 60, 1_000)
+            .unwrap();
+        store
+            .record_mirror_success("org/stale", 10_000, Some(9_000), &[], None)
+            .unwrap();
+
+        store
+            .create_mirror("org/fresh", &incoming_fresh, "/tmp/fresh.git", 60, 1_000)
+            .unwrap();
+        let three_days_ms = 3 * 86_400 * 1_000;
+        let now = 10_000 + three_days_ms;
+        store
+            .record_mirror_success("org/fresh", now - 60_000, Some(now - 65_000), &[], None)
+            .unwrap();
+
+        store
+            .create_mirror(
+                "org/offline",
+                &incoming_stopped,
+                "/tmp/offline.git",
+                60,
+                1_000,
+            )
+            .unwrap();
+        store
+            .record_mirror_success(
+                "org/offline",
+                10_000 + 86_400 * 1_000,
+                Some(9_000),
+                &[],
+                None,
+            )
+            .unwrap();
+        store
+            .record_mirror_stop("org/offline", now - 5_000, "lost access to source", None)
+            .unwrap();
+
+        // Writer lock remains held; read-only inspection must succeed.
+        let readonly = SqliteStore::open_readonly(&db).unwrap();
+        let health = readonly
+            .hosting_health_at(now, DEFAULT_STALE_AFTER_SECS)
+            .unwrap();
+        let mirrors = health.mirrors.expect("mirrors checked");
+        assert_eq!(mirrors.total, 3);
+        assert_eq!(mirrors.active, 2);
+        assert_eq!(mirrors.stale_after_secs, DEFAULT_STALE_AFTER_SECS);
+        assert_eq!(mirrors.oldest_sync_age_secs, Some(3 * 86_400));
+        assert_eq!(
+            mirrors.stale,
+            vec![StaleMirror {
+                repo_id: "org/stale".into(),
+                direction: "incoming".into(),
+                last_attempt_at_ms: Some(10_000),
+                last_success_at_ms: Some(10_000),
+                last_sync_age_secs: 3 * 86_400,
+            }]
+        );
+        assert_eq!(
+            mirrors.stopped,
+            vec![StoppedMirror {
+                repo_id: "org/offline".into(),
+                direction: "incoming".into(),
+                reason: "lost access to source".into(),
+                refs_behind: None,
+                last_attempt_at_ms: Some(now - 5_000),
+                last_success_at_ms: Some(10_000 + 86_400 * 1_000),
+                last_sync_age_secs: Some(2 * 86_400),
+                stale: true,
+            }]
+        );
+
+        // Weekly threshold override (7 days) clears stale warnings for active mirrors.
+        let weekly = readonly.hosting_health_at(now, 7 * 86_400).unwrap();
+        let weekly_mirrors = weekly.mirrors.unwrap();
+        assert_eq!(weekly_mirrors.stale_after_secs, 7 * 86_400);
+        assert!(weekly_mirrors.stale.is_empty());
+        assert_eq!(weekly_mirrors.stopped.len(), 1);
+        assert!(!weekly_mirrors.stopped[0].stale);
+        assert_eq!(
+            weekly_mirrors.stopped[0].last_sync_age_secs,
+            Some(2 * 86_400)
+        );
     }
 }
