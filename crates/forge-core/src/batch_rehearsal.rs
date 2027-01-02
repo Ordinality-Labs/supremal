@@ -6,10 +6,12 @@
 
 extern crate alloc;
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::check_class::CheckClass;
+use crate::rehearsal::ConflictEdge;
 use crate::trunk::{CheckVerdict, NotEvaluatedReason};
 
 /// A queued change awaiting landing, in queue order.
@@ -124,6 +126,87 @@ impl BatchRehearsalReport {
     pub const fn is_flagged(&self) -> bool {
         self.first_breakage.is_some()
     }
+
+    /// Convert check failures recorded in this report into canonicalized
+    /// pairwise [`ConflictEdge`] values carrying `whole_tree_check: Some(check)`.
+    pub fn check_failure_conflict_edges<F>(&self, change_label: F) -> Vec<ConflictEdge>
+    where
+        F: FnMut(u64) -> String,
+    {
+        check_failure_conflict_edges(self, change_label)
+    }
+}
+
+/// Convert `BatchRehearsalReport` entries with `CandidateStatus::CheckFailed` or
+/// `BreakageKind::CheckFailed` into canonicalized, deduplicated [`ConflictEdge`]
+/// values carrying `whole_tree_check: Some(check)`.
+///
+/// For each failing step, pairs every earlier included change in the cumulative
+/// batch with `step.added_change`. Single-change steps (no earlier change to
+/// pair with) and empty/self labels are skipped.
+pub fn check_failure_conflict_edges<F>(
+    report: &BatchRehearsalReport,
+    mut change_label: F,
+) -> Vec<ConflictEdge>
+where
+    F: FnMut(u64) -> String,
+{
+    let mut edges = BTreeSet::<(String, String, String)>::new();
+
+    for step in &report.steps {
+        let mut checks = BTreeSet::<String>::new();
+        if let CandidateStatus::CheckFailed { failing_checks } = &step.status {
+            for check in failing_checks {
+                if !check.trim().is_empty() {
+                    checks.insert(check.clone());
+                }
+            }
+        }
+        if let Some(breakage) = &report.first_breakage
+            && breakage.position == step.position
+            && breakage.change_id == step.added_change
+            && let BreakageKind::CheckFailed { check, .. } = &breakage.kind
+            && !check.trim().is_empty()
+        {
+            checks.insert(check.clone());
+        }
+        if checks.is_empty() {
+            continue;
+        }
+
+        let added = change_label(step.added_change);
+        if added.trim().is_empty() {
+            continue;
+        }
+        for &earlier_id in &step.included_changes {
+            if earlier_id == step.added_change {
+                continue;
+            }
+            let earlier = change_label(earlier_id);
+            if earlier.trim().is_empty() || earlier == added {
+                continue;
+            }
+            let (a, b) = if earlier < added {
+                (earlier, added.clone())
+            } else {
+                (added.clone(), earlier)
+            };
+            for check in &checks {
+                edges.insert((a.clone(), b.clone(), check.clone()));
+            }
+        }
+    }
+
+    edges
+        .into_iter()
+        .map(|(change_a, change_b, check)| ConflictEdge {
+            change_a,
+            change_b,
+            paths: Vec::new(),
+            derived_rule: None,
+            whole_tree_check: Some(check),
+        })
+        .collect()
 }
 
 /// Build cumulative candidates in queue order (`[c0]`, `[c0, c1]`, ...) and run
@@ -562,5 +645,119 @@ mod tests {
             Some(NotEvaluatedReason::SandboxUnavailable)
         );
         assert!(!report.complete);
+    }
+
+    #[test]
+    fn bridges_check_failed_steps_and_first_breakage_to_conflict_edges() {
+        let queue = vec![member(101), member(102), member(103)];
+        let checks = vec![
+            ratchet_spec(),
+            CandidateCheckSpec {
+                name: String::from("workspace-lint"),
+                class: CheckClass::WholeTree,
+                fast: true,
+                requires_sandbox: false,
+            },
+        ];
+
+        let report = rehearse_next_batch(
+            "trunk-0",
+            &queue,
+            &checks,
+            |base, m| CandidateMergeOutcome::CleanTextMerge {
+                tree_oid: format!("{base}+{}", m.change_id),
+            },
+            |tree, spec, _| {
+                let fails = tree.contains("+102") && !tree.contains("+103");
+                CandidateCheckOutcome {
+                    check: spec.name.clone(),
+                    class: spec.class,
+                    verdict: if fails {
+                        CheckVerdict::Fail
+                    } else {
+                        CheckVerdict::Pass
+                    },
+                    reason: None,
+                    used_trusted_trunk_tool: true,
+                    ran_in_sandbox: false,
+                    diagnostic: None,
+                }
+            },
+        );
+
+        let edges = report.check_failure_conflict_edges(|id| format!("pr-{id}"));
+        assert_eq!(
+            edges,
+            vec![
+                ConflictEdge {
+                    change_a: String::from("pr-101"),
+                    change_b: String::from("pr-102"),
+                    paths: Vec::new(),
+                    derived_rule: None,
+                    whole_tree_check: Some(String::from("file-size-ratchet")),
+                },
+                ConflictEdge {
+                    change_a: String::from("pr-101"),
+                    change_b: String::from("pr-102"),
+                    paths: Vec::new(),
+                    derived_rule: None,
+                    whole_tree_check: Some(String::from("workspace-lint")),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn bridge_handles_first_breakage_only_and_skips_solo_or_non_check_steps() {
+        let report = BatchRehearsalReport {
+            trunk_commit: String::from("trunk"),
+            steps: vec![
+                CandidateStepResult {
+                    position: 0,
+                    added_change: 1,
+                    included_changes: vec![1],
+                    merge: CandidateMergeOutcome::CleanTextMerge {
+                        tree_oid: String::from("t1"),
+                    },
+                    checks: Vec::new(),
+                    status: CandidateStatus::CheckFailed {
+                        failing_checks: vec![String::from("solo-check")],
+                    },
+                },
+                CandidateStepResult {
+                    position: 1,
+                    added_change: 2,
+                    included_changes: vec![1, 2],
+                    merge: CandidateMergeOutcome::CleanTextMerge {
+                        tree_oid: String::from("t2"),
+                    },
+                    checks: Vec::new(),
+                    status: CandidateStatus::CleanTextMergeAndChecksPassed,
+                },
+            ],
+            first_breakage: Some(FirstBreakage {
+                position: 1,
+                change_id: 2,
+                kind: BreakageKind::CheckFailed {
+                    check: String::from("file-size-ratchet"),
+                    diagnostic: None,
+                },
+            }),
+            covered_members: 2,
+            total_members: 2,
+            complete: true,
+        };
+
+        let edges = check_failure_conflict_edges(&report, |id| format!("branch-{id}"));
+        assert_eq!(
+            edges,
+            vec![ConflictEdge {
+                change_a: String::from("branch-1"),
+                change_b: String::from("branch-2"),
+                paths: Vec::new(),
+                derived_rule: None,
+                whole_tree_check: Some(String::from("file-size-ratchet")),
+            }]
+        );
     }
 }

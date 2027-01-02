@@ -1,11 +1,16 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use forge_core::batch_rehearsal::check_failure_conflict_edges;
 use forge_core::next_step::{Actor, ChangeState, NextStep, NextStepEvidence, decide_next_step};
+use forge_core::rehearsal::ConflictEdge;
+use forge_core::trunk::{CheckVerdict, NotEvaluatedReason};
 use forge_core::vcs::{
     DisagreementKind, GitBackendLoss, PairVerdict, RehearsalDisagreement, RehearsalOutcome,
     UnsupportedOperation, compare_rehearsal_outcomes, describe_git_backend_losses, track_changes,
@@ -14,8 +19,8 @@ use forge_git::jujutsu::JujutsuAdapter;
 use forge_git::ordinality::OrdinalityAdapter;
 use forge_git::vcs::{VcsAdapter, VcsError, detect_adapter, pair_verdict};
 use forge_git::{
-    CacheKey, Comparison, MergeKind, Rehearsal, RehearsalCache, RehearsalLimits, TrialMergeResult,
-    safe_git_command,
+    CacheKey, Comparison, ManagedMirror, MergeKind, QueuedHead, Rehearsal, RehearsalCache,
+    RehearsalLimits, TrialMergeResult, safe_git_command,
 };
 use forge_store::{CachedMerge, RehearsalKey, RehearsalKind, SqliteStore};
 use serde_json::{Value, json};
@@ -33,6 +38,7 @@ struct Options<'a> {
     limits: RehearsalLimits,
     db: Option<PathBuf>,
     landing_order: bool,
+    checks: bool,
     output_limit: Option<usize>,
 }
 
@@ -46,6 +52,7 @@ impl<'a> Options<'a> {
             limits: RehearsalLimits::default(),
             db: None,
             landing_order: false,
+            checks: false,
             output_limit: None,
         };
         let mut args = args.iter().map(String::as_str);
@@ -53,6 +60,7 @@ impl<'a> Options<'a> {
             match arg {
                 "--json" => options.json = true,
                 "--landing-order" if command == "rehearse" => options.landing_order = true,
+                "--checks" if command == "rehearse" => options.checks = true,
                 "--repo" | "--trunk" | "--head" | "--db" | "--max-heads" | "--timeout-secs"
                 | "--limit" => {
                     let value = args
@@ -196,14 +204,280 @@ fn run_local(
         Ok(ord) => ord,
         Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
     };
+    let checks = if options.checks {
+        match run_trunk_checks(git_repo, &trunk, &labels, &report, &remaining) {
+            Ok(checks) => Some(checks),
+            Err(error) => return failure(command, options.json, EXIT_FAILED, &error),
+        }
+    } else {
+        None
+    };
     output_rehearsal(
         options.json,
         &trunk,
         &labels,
         &report,
         ord.as_ref(),
+        checks.as_ref(),
         backend.as_ref(),
     )
+}
+
+static NEXT_CHECKS_MIRROR_ID: AtomicU64 = AtomicU64::new(0);
+
+struct TempMirrorDir(PathBuf);
+
+impl TempMirrorDir {
+    fn new() -> io::Result<Self> {
+        let id = NEXT_CHECKS_MIRROR_ID.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("sup-rehearse-checks-{}-{id}", std::process::id()));
+        fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempMirrorDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct UnevaluatedCheckRecord {
+    changes: Vec<String>,
+    check: String,
+    reason: &'static str,
+}
+
+struct TrunkChecksRehearsal {
+    trunk_failed_checks: HashMap<String, Vec<String>>,
+    pair_failed_checks: HashMap<(String, String), Vec<String>>,
+    check_conflicts: Vec<ConflictEdge>,
+    unevaluated_checks: Vec<UnevaluatedCheckRecord>,
+    complete: bool,
+    hit_time_limit: bool,
+}
+
+fn run_trunk_checks(
+    git_repo: &Path,
+    trunk: &str,
+    labels: &Labels,
+    report: &Rehearsal,
+    remaining: &dyn Fn() -> Duration,
+) -> Result<TrunkChecksRehearsal, String> {
+    let temp_dir = TempMirrorDir::new().map_err(|err| err.to_string())?;
+    let mirror = ManagedMirror::ensure_from_local(&temp_dir.0, "rehearse", git_repo)
+        .map_err(|err| err.to_string())?;
+    let fast_checks: Vec<_> = mirror
+        .load_trunk_checks(trunk)
+        .map_err(|err| err.to_string())?
+        .into_iter()
+        .filter(|check| check.spec.fast && check.spec.class.must_run_on_every_candidate())
+        .collect();
+
+    let mut result = TrunkChecksRehearsal {
+        trunk_failed_checks: HashMap::new(),
+        pair_failed_checks: HashMap::new(),
+        check_conflicts: Vec::new(),
+        unevaluated_checks: Vec::new(),
+        complete: true,
+        hit_time_limit: false,
+    };
+
+    if fast_checks.is_empty() {
+        return Ok(result);
+    }
+
+    if report.coverage.hit_time_limit || remaining().is_zero() {
+        result.complete = false;
+        result.hit_time_limit = true;
+        return Ok(result);
+    }
+
+    let mut checked_heads: HashSet<&str> = HashSet::new();
+    let mut seen_conflicts: BTreeSet<(String, String, String)> = BTreeSet::new();
+
+    for row in report.pairs.iter().filter(|row| row.result.clean) {
+        let rem = remaining();
+        if rem.is_zero() {
+            result.complete = false;
+            result.hit_time_limit = true;
+            break;
+        }
+        let budgeted_checks: Vec<_> = fast_checks
+            .iter()
+            .cloned()
+            .map(|mut check| {
+                check.timeout = check.timeout.min(rem);
+                check
+            })
+            .collect();
+        let queue = [
+            QueuedHead {
+                change_id: 0,
+                revision: row.left_commit.clone(),
+            },
+            QueuedHead {
+                change_id: 1,
+                revision: row.right_commit.clone(),
+            },
+        ];
+        let batch = mirror
+            .rehearse_next_batch(trunk, &queue, &budgeted_checks)
+            .map_err(|err| err.to_string())?;
+        checked_heads.insert(row.left_commit.as_str());
+        checked_heads.insert(row.right_commit.as_str());
+
+        let label_for = |id: u64| match id {
+            0 => labels[&row.left_commit].clone(),
+            _ => labels[&row.right_commit].clone(),
+        };
+        if !batch.complete {
+            result.complete = false;
+        }
+        for step in &batch.steps {
+            if step.position == 0
+                && let forge_core::batch_rehearsal::CandidateStatus::CheckFailed { failing_checks } =
+                    &step.status
+            {
+                let entry = result
+                    .trunk_failed_checks
+                    .entry(row.left_commit.clone())
+                    .or_default();
+                for check in failing_checks {
+                    if !entry.contains(check) {
+                        entry.push(check.clone());
+                    }
+                }
+                entry.sort();
+            }
+            for outcome in &step.checks {
+                if outcome.verdict == CheckVerdict::NotEvaluated {
+                    result.complete = false;
+                    if outcome.reason == Some(NotEvaluatedReason::TimedOut) {
+                        result.hit_time_limit = true;
+                    }
+                    result.unevaluated_checks.push(UnevaluatedCheckRecord {
+                        changes: step
+                            .included_changes
+                            .iter()
+                            .copied()
+                            .map(&label_for)
+                            .collect(),
+                        check: outcome.check.clone(),
+                        reason: not_evaluated_reason_code(outcome.reason),
+                    });
+                }
+            }
+        }
+
+        let edges = check_failure_conflict_edges(&batch, label_for);
+        if !edges.is_empty() {
+            let mut failed_names = BTreeSet::new();
+            for edge in edges {
+                if let Some(check) = &edge.whole_tree_check {
+                    failed_names.insert(check.clone());
+                    let key = (edge.change_a.clone(), edge.change_b.clone(), check.clone());
+                    if seen_conflicts.insert(key) {
+                        result.check_conflicts.push(edge);
+                    }
+                }
+            }
+            if !failed_names.is_empty() {
+                result.pair_failed_checks.insert(
+                    (row.left_commit.clone(), row.right_commit.clone()),
+                    failed_names.into_iter().collect(),
+                );
+            }
+        }
+    }
+
+    if !result.hit_time_limit {
+        for row in report
+            .trunk
+            .iter()
+            .filter(|row| row.result.clean && !checked_heads.contains(row.right_commit.as_str()))
+        {
+            let rem = remaining();
+            if rem.is_zero() {
+                result.complete = false;
+                result.hit_time_limit = true;
+                break;
+            }
+            let budgeted_checks: Vec<_> = fast_checks
+                .iter()
+                .cloned()
+                .map(|mut check| {
+                    check.timeout = check.timeout.min(rem);
+                    check
+                })
+                .collect();
+            let queue = [QueuedHead {
+                change_id: 0,
+                revision: row.right_commit.clone(),
+            }];
+            let batch = mirror
+                .rehearse_next_batch(trunk, &queue, &budgeted_checks)
+                .map_err(|err| err.to_string())?;
+            if !batch.complete {
+                result.complete = false;
+            }
+            for step in &batch.steps {
+                if step.position == 0
+                    && let forge_core::batch_rehearsal::CandidateStatus::CheckFailed {
+                        failing_checks,
+                    } = &step.status
+                {
+                    let entry = result
+                        .trunk_failed_checks
+                        .entry(row.right_commit.clone())
+                        .or_default();
+                    for check in failing_checks {
+                        if !entry.contains(check) {
+                            entry.push(check.clone());
+                        }
+                    }
+                    entry.sort();
+                }
+                for outcome in &step.checks {
+                    if outcome.verdict == CheckVerdict::NotEvaluated {
+                        result.complete = false;
+                        if outcome.reason == Some(NotEvaluatedReason::TimedOut) {
+                            result.hit_time_limit = true;
+                        }
+                        result.unevaluated_checks.push(UnevaluatedCheckRecord {
+                            changes: vec![labels[&row.right_commit].clone()],
+                            check: outcome.check.clone(),
+                            reason: not_evaluated_reason_code(outcome.reason),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(result)
+}
+
+fn not_evaluated_reason_code(reason: Option<NotEvaluatedReason>) -> &'static str {
+    match reason {
+        Some(NotEvaluatedReason::Skipped) => "skipped",
+        Some(NotEvaluatedReason::Neutral) => "neutral",
+        Some(NotEvaluatedReason::Cancelled) => "cancelled",
+        Some(NotEvaluatedReason::Absent) => "absent",
+        Some(NotEvaluatedReason::TimedOut) => "timed_out",
+        Some(NotEvaluatedReason::MemoryLimit) => "memory_limit",
+        Some(NotEvaluatedReason::DiskLimit) => "disk_limit",
+        Some(NotEvaluatedReason::ProcessLimit) => "process_limit",
+        Some(NotEvaluatedReason::NetworkBlocked) => "network_blocked",
+        Some(NotEvaluatedReason::SandboxUnavailable) => "sandbox_unavailable",
+        Some(NotEvaluatedReason::CheckerModifiedByChange) => "checker_modified_by_change",
+        Some(NotEvaluatedReason::UntrustedTool) => "untrusted_tool",
+        Some(NotEvaluatedReason::InputsChanged) => "inputs_changed",
+        Some(NotEvaluatedReason::UntrustedReporter) => "untrusted_reporter",
+        Some(NotEvaluatedReason::UnknownConclusion) => "unknown_conclusion",
+        None => "not_evaluated",
+    }
 }
 
 fn discovery_failure(command: &str, json: bool, error: &VcsError) -> ExitCode {
@@ -440,16 +714,22 @@ fn output_rehearsal(
     labels: &Labels,
     report: &Rehearsal,
     ord: Option<&OrdRehearsal>,
+    checks: Option<&TrunkChecksRehearsal>,
     jj: Option<&JujutsuGitBackend>,
 ) -> ExitCode {
     let coverage = &report.coverage;
-    let complete = coverage.complete() && ord.is_none_or(|ord| ord.complete);
+    let complete = coverage.complete()
+        && ord.is_none_or(|ord| ord.complete)
+        && checks.is_none_or(|checks| checks.complete);
     let conflicts = report
         .trunk
         .iter()
         .chain(&report.pairs)
         .filter(|row| !row.result.clean)
         .count();
+    let check_conflicts = checks.map_or(0, |checks| {
+        checks.check_conflicts.len() + checks.trunk_failed_checks.len()
+    });
     let ord_conflicts = ord.is_some_and(|ord| {
         ord.pairs
             .iter()
@@ -465,12 +745,56 @@ fn output_rehearsal(
         )
     } else if disagreements {
         ("conflicts", "conflicts; Git and Ordinality disagree")
-    } else if conflicts > 0 {
+    } else if conflicts == 0 && check_conflicts > 0 {
+        ("conflicts", "Git clean text merge, trunk checks failed")
+    } else if conflicts > 0 || check_conflicts > 0 {
         ("conflicts", "conflicts")
     } else {
         ("clean_text_merge", "clean text merge")
     };
     if json {
+        let pairs_json = report
+            .pairs
+            .iter()
+            .map(|row| {
+                let mut obj = comparison(
+                    row,
+                    Some(&labels[&row.left_commit]),
+                    Some(&labels[&row.right_commit]),
+                );
+                if let Some(checks) = checks
+                    && let Some(failed) = checks
+                        .pair_failed_checks
+                        .get(&(row.left_commit.clone(), row.right_commit.clone()))
+                {
+                    obj["failed_checks"] = json!(
+                        failed
+                            .iter()
+                            .map(|name| redact_secrets(name))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                obj
+            })
+            .collect::<Vec<_>>();
+        let trunk_json = report
+            .trunk
+            .iter()
+            .map(|row| {
+                let mut obj = comparison(row, None, Some(&labels[&row.right_commit]));
+                if let Some(checks) = checks
+                    && let Some(failed) = checks.trunk_failed_checks.get(&row.right_commit)
+                {
+                    obj["failed_checks"] = json!(
+                        failed
+                            .iter()
+                            .map(|name| redact_secrets(name))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                obj
+            })
+            .collect::<Vec<_>>();
         let mut data = json!({
             "status": status,
             "trunk_commit": trunk,
@@ -480,9 +804,39 @@ fn output_rehearsal(
                 "hit_head_limit": coverage.hit_head_limit, "hit_time_limit": coverage.hit_time_limit,
                 "complete": coverage.complete(),
             },
-            "trunk": report.trunk.iter().map(|row| comparison(row, None, Some(&labels[&row.right_commit]))).collect::<Vec<_>>(),
-            "pairs": report.pairs.iter().map(|row| comparison(row, Some(&labels[&row.left_commit]), Some(&labels[&row.right_commit]))).collect::<Vec<_>>(),
+            "trunk": trunk_json,
+            "pairs": pairs_json,
         });
+        if let Some(checks) = checks {
+            data["incomplete"] = json!(!complete);
+            data["check_conflicts"] = json!(
+                checks
+                    .check_conflicts
+                    .iter()
+                    .map(|edge| json!({
+                        "change_a": redact_secrets(&edge.change_a),
+                        "change_b": redact_secrets(&edge.change_b),
+                        "paths": edge.paths.iter().map(|p| redact_secrets(p)).collect::<Vec<_>>(),
+                        "whole_tree_check": edge.whole_tree_check.as_deref().map(redact_secrets),
+                    }))
+                    .collect::<Vec<_>>()
+            );
+            data["checks"] = json!({
+                "enabled": true,
+                "complete": checks.complete,
+                "incomplete": !checks.complete,
+                "hit_time_limit": checks.hit_time_limit,
+                "unevaluated_checks": checks
+                    .unevaluated_checks
+                    .iter()
+                    .map(|row| json!({
+                        "changes": row.changes.iter().map(|c| redact_secrets(c)).collect::<Vec<_>>(),
+                        "check": redact_secrets(&row.check),
+                        "reason": row.reason,
+                    }))
+                    .collect::<Vec<_>>(),
+            });
+        }
         if let Some(landing) = &report.landing_order {
             data["landing_order"] = json!({
                 "direct_conflicts": landing.direct_conflicts,
@@ -554,6 +908,33 @@ fn output_rehearsal(
                 labels[&row.right_commit],
                 paths(row)
             );
+        }
+        if let Some(checks) = checks {
+            if checks.hit_time_limit {
+                println!("Check time limit reached.");
+            }
+            for edge in &checks.check_conflicts {
+                if let Some(check) = &edge.whole_tree_check {
+                    println!(
+                        "{} vs {}: whole-tree check {}",
+                        redact_secrets(&edge.change_a),
+                        redact_secrets(&edge.change_b),
+                        redact_secrets(check),
+                    );
+                }
+            }
+            for row in &checks.unevaluated_checks {
+                println!(
+                    "Check {} not evaluated ({}) for {}.",
+                    redact_secrets(&row.check),
+                    row.reason,
+                    row.changes
+                        .iter()
+                        .map(|c| redact_secrets(c))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+            }
         }
         if let Some(landing) = &report.landing_order {
             println!(
@@ -1182,6 +1563,7 @@ mod tests {
             },
             db: None,
             landing_order: false,
+            checks: false,
             output_limit: None,
         }
     }

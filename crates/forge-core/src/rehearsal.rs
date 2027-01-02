@@ -424,27 +424,30 @@ pub fn advise_rehearsal(
 
         if let Some(adj) = neighbors.get(chosen_id) {
             for (&neighbor_id, evidence) in adj {
-                avoided_paths.extend(evidence.paths.iter().cloned());
-                avoided_checks.extend(evidence.whole_tree_checks.iter().cloned());
-                evidence_parts.insert(describe_evidence(evidence, &configured_derived));
                 if let Some(deg) = remaining.get_mut(neighbor_id) {
                     *deg = deg.saturating_sub(1);
+                    avoided_paths.extend(evidence.paths.iter().cloned());
+                    avoided_checks.extend(evidence.whole_tree_checks.iter().cloned());
+                    evidence_parts.insert(describe_evidence(evidence, &configured_derived));
                 }
             }
         }
 
-        let summary = if evidence_parts.is_empty() {
-            "unidentified paths or checks".to_string()
+        let reason = if active_blocks == 0 {
+            "Blocks 0 remaining changes; no remaining conflicts to avoid.".to_string()
         } else {
-            evidence_parts.into_iter().collect::<Vec<_>>().join("; ")
+            let summary = if evidence_parts.is_empty() {
+                "unidentified paths or checks".to_string()
+            } else {
+                evidence_parts.into_iter().collect::<Vec<_>>().join("; ")
+            };
+            let noun = if active_blocks == 1 {
+                "change"
+            } else {
+                "changes"
+            };
+            format!("Blocks {active_blocks} remaining {noun}; avoids conflicts on {summary}.")
         };
-        let noun = if active_blocks == 1 {
-            "change"
-        } else {
-            "changes"
-        };
-        let reason =
-            format!("Blocks {active_blocks} remaining {noun}; avoids conflicts on {summary}.");
 
         ordered.push(OrderedChange {
             id: chosen_id.to_string(),
@@ -838,8 +841,42 @@ mod tests {
         }
         assert!(advice.ordered[0].reason.contains("src/alpha.rs"));
         assert!(advice.ordered[0].reason.contains("src/beta line.rs"));
+        assert_eq!(
+            advice.ordered[0].avoided_paths,
+            vec!["src/alpha.rs", "src/beta line.rs"]
+        );
+        assert!(advice.ordered[0].avoided_checks.is_empty());
         assert!(advice.ordered[1].reason.contains("file-size-ratchet"));
-        assert!(advice.ordered[2].reason.contains("file-size-ratchet"));
+        assert!(advice.ordered[1].avoided_paths.is_empty());
+        assert_eq!(advice.ordered[1].avoided_checks, vec!["file-size-ratchet"]);
+        assert_eq!(advice.ordered[2].active_blocks, 0);
+        assert!(advice.ordered[2].avoided_paths.is_empty());
+        assert!(advice.ordered[2].avoided_checks.is_empty());
+        assert!(!advice.ordered[2].reason.contains("file-size-ratchet"));
+    }
+
+    #[test]
+    fn final_ordered_change_with_zero_active_blocks_reports_empty_avoidance() {
+        let changes = vec![rehearsed("pr-1", 10), rehearsed("pr-2", 20)];
+        let graph = ConflictGraph::new([ConflictEdge {
+            change_a: "pr-1".into(),
+            change_b: "pr-2".into(),
+            paths: vec!["src/lib.rs".into()],
+            derived_rule: None,
+            whole_tree_check: Some("file-size-ratchet".into()),
+        }]);
+        let advice = advise_rehearsal(&changes, &graph, &RehearsalConfig::default());
+        assert_eq!(advice.ordered.len(), 2);
+
+        assert_eq!(advice.ordered[0].id, "pr-1");
+        assert_eq!(advice.ordered[0].active_blocks, 1);
+        assert_eq!(advice.ordered[0].avoided_paths, vec!["src/lib.rs"]);
+        assert_eq!(advice.ordered[0].avoided_checks, vec!["file-size-ratchet"]);
+
+        assert_eq!(advice.ordered[1].id, "pr-2");
+        assert_eq!(advice.ordered[1].active_blocks, 0);
+        assert!(advice.ordered[1].avoided_paths.is_empty());
+        assert!(advice.ordered[1].avoided_checks.is_empty());
     }
 
     #[test]

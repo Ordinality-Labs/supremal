@@ -296,6 +296,7 @@ fn parse_live_rehearsal(data: &Value) -> Result<ParsedSnapshot, &'static str> {
     }
 
     let mut conflicts = Vec::new();
+    let mut seen_check_conflicts: BTreeSet<(String, String, String)> = BTreeSet::new();
     for row in pair_rows {
         let left = comparison_label(row, "left", "left_commit")?;
         let right = comparison_label(row, "right", "right_commit")?;
@@ -315,25 +316,86 @@ fn parse_live_rehearsal(data: &Value) -> Result<ParsedSnapshot, &'static str> {
         let clean = row["clean"]
             .as_bool()
             .ok_or("expected boolean clean in pair comparison")?;
+        let mut failed_checks = if row["failed_checks"].is_null() {
+            Vec::new()
+        } else {
+            parse_array(&row["failed_checks"], parse_string)?
+        };
+        if let Some(single) = optional_string(&row["whole_tree_check"])?
+            .or(optional_string(&row["check"])?)
+            .filter(|check| !check.trim().is_empty())
+        {
+            failed_checks.push(single);
+        }
         if !clean {
             let paths = if row["conflict_paths"].is_null() {
                 Vec::new()
             } else {
                 parse_array(&row["conflict_paths"], parse_string)?
             };
-            let check = if paths.iter().any(|path| !path.trim().is_empty()) {
+            let check = if paths.iter().any(|path| !path.trim().is_empty())
+                || failed_checks.iter().any(|check| !check.trim().is_empty())
+            {
                 None
             } else {
                 Some("merge-conflict".to_owned())
             };
-            conflicts.push(ParsedConflict {
-                change_a: left,
-                change_b: right,
-                paths,
-                check,
-                derived_rule: None,
-                collision_count: 1,
-            });
+            if paths.iter().any(|path| !path.trim().is_empty()) || check.is_some() {
+                conflicts.push(ParsedConflict {
+                    change_a: left.clone(),
+                    change_b: right.clone(),
+                    paths,
+                    check,
+                    derived_rule: None,
+                    collision_count: 1,
+                });
+            }
+        }
+        for check in failed_checks {
+            if check.trim().is_empty() {
+                continue;
+            }
+            let key = canonical_check_key(&left, &right, &check);
+            if seen_check_conflicts.insert(key) {
+                conflicts.push(ParsedConflict {
+                    change_a: left.clone(),
+                    change_b: right.clone(),
+                    paths: Vec::new(),
+                    check: Some(check),
+                    derived_rule: None,
+                    collision_count: 1,
+                });
+            }
+        }
+    }
+
+    if !data["check_conflicts"].is_null() {
+        for edge in parse_array(&data["check_conflicts"], parse_conflict)? {
+            for id in [&edge.change_a, &edge.change_b] {
+                if !seen.contains_key(id) {
+                    let position = changes.len();
+                    seen.insert(id.clone(), position);
+                    changes.push(ParsedChange {
+                        id: id.clone(),
+                        agent: None,
+                        diff_size: 0,
+                        queue_position: position,
+                        status: RehearsalStatus::Rehearsed,
+                    });
+                }
+            }
+            if let Some(check) = &edge.check
+                && edge.paths.is_empty()
+                && edge.derived_rule.is_none()
+                && !seen_check_conflicts.insert(canonical_check_key(
+                    &edge.change_a,
+                    &edge.change_b,
+                    check,
+                ))
+            {
+                continue;
+            }
+            conflicts.push(edge);
         }
     }
 
@@ -342,6 +404,14 @@ fn parse_live_rehearsal(data: &Value) -> Result<ParsedSnapshot, &'static str> {
         conflicts,
         config: RehearsalConfig::default(),
     })
+}
+
+fn canonical_check_key(a: &str, b: &str, check: &str) -> (String, String, String) {
+    if a <= b {
+        (a.to_owned(), b.to_owned(), check.to_owned())
+    } else {
+        (b.to_owned(), a.to_owned(), check.to_owned())
+    }
 }
 
 fn comparison_label(
@@ -606,6 +676,77 @@ mod tests {
             RehearsalState::NotRehearsed {
                 reason: "Skipped because rehearsal timeout (30s) was reached.".to_owned()
             }
+        );
+    }
+
+    #[test]
+    fn parses_live_rehearse_envelope_with_failed_checks_and_check_conflicts_deduplicated() {
+        let live = json!({
+            "schema": "ordinality.forge.v1",
+            "command": "rehearse",
+            "ok": true,
+            "data": {
+                "status": "conflicts",
+                "trunk_commit": "0000000000000000000000000000000000000001",
+                "trunk": [
+                    {
+                        "left_commit": "0000000000000000000000000000000000000001",
+                        "right_commit": "0000000000000000000000000000000000000002",
+                        "left": null,
+                        "right": "pr-1",
+                        "clean": true,
+                        "tree_oid": "0000000000000000000000000000000000000010",
+                        "conflict_paths": []
+                    },
+                    {
+                        "left_commit": "0000000000000000000000000000000000000001",
+                        "right_commit": "0000000000000000000000000000000000000003",
+                        "left": null,
+                        "right": "pr-2",
+                        "clean": true,
+                        "tree_oid": "0000000000000000000000000000000000000011",
+                        "conflict_paths": []
+                    }
+                ],
+                "pairs": [
+                    {
+                        "left_commit": "0000000000000000000000000000000000000002",
+                        "right_commit": "0000000000000000000000000000000000000003",
+                        "left": "pr-1",
+                        "right": "pr-2",
+                        "clean": true,
+                        "tree_oid": "0000000000000000000000000000000000000012",
+                        "conflict_paths": [],
+                        "failed_checks": ["file-size-ratchet"]
+                    }
+                ],
+                "check_conflicts": [
+                    {
+                        "change_a": "pr-1",
+                        "change_b": "pr-2",
+                        "paths": [],
+                        "whole_tree_check": "file-size-ratchet"
+                    },
+                    {
+                        "change_a": "pr-2",
+                        "change_b": "pr-1",
+                        "paths": [],
+                        "whole_tree_check": "workspace-lint"
+                    }
+                ]
+            }
+        });
+
+        let snapshot = ParsedSnapshot::parse(&live).unwrap();
+        snapshot.validate().unwrap();
+        assert_eq!(snapshot.conflicts.len(), 2);
+        assert_eq!(
+            snapshot.conflicts[0].check.as_deref(),
+            Some("file-size-ratchet")
+        );
+        assert_eq!(
+            snapshot.conflicts[1].check.as_deref(),
+            Some("workspace-lint")
         );
     }
 }

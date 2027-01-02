@@ -1547,4 +1547,79 @@ fn suggest_order_and_rehearse_share_snapshot_variants_and_stdin() {
     let rehearse_min_body: serde_json::Value =
         serde_json::from_slice(&rehearse_min.stdout).unwrap();
     assert_eq!(rehearse_min_body["data"]["independent"][0]["id"], "solo");
+
+    // 4. Two-change conflict chain reports avoided_paths and avoided_checks on pr-1
+    //    (active_blocks: 1) and empty arrays on pr-2 (active_blocks: 0).
+    let two_change_repro = serde_json::json!({
+        "changes": [
+            {"id": "pr-1", "diff_size": 10, "queue_position": 0, "rehearsal": {"state": "rehearsed"}},
+            {"id": "pr-2", "diff_size": 20, "queue_position": 1, "rehearsal": {"state": "rehearsed"}}
+        ],
+        "conflicts": [
+            {
+                "change_a": "pr-1",
+                "change_b": "pr-2",
+                "paths": ["src/lib.rs"],
+                "whole_tree_check": "file-size-ratchet"
+            }
+        ]
+    })
+    .to_string();
+
+    let suggest_repro = run_stdin(
+        &["suggest", "order", "--input", "-", "--json"],
+        &two_change_repro,
+    );
+    assert_eq!(suggest_repro.status.code(), Some(0));
+    let suggest_repro_body: serde_json::Value =
+        serde_json::from_slice(&suggest_repro.stdout).unwrap();
+    assert_eq!(suggest_repro_body["data"]["ordered"][0]["id"], "pr-1");
+    assert_eq!(
+        suggest_repro_body["data"]["ordered"][0]["avoided_paths"],
+        serde_json::json!(["src/lib.rs"])
+    );
+    assert_eq!(
+        suggest_repro_body["data"]["ordered"][0]["avoided_checks"],
+        serde_json::json!(["file-size-ratchet"])
+    );
+    assert_eq!(suggest_repro_body["data"]["ordered"][1]["id"], "pr-2");
+    assert_eq!(
+        suggest_repro_body["data"]["ordered"][1]["avoided_paths"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        suggest_repro_body["data"]["ordered"][1]["avoided_checks"],
+        serde_json::json!([])
+    );
+
+    let rehearse_repro = run_stdin(&["rehearse", "--input", "-", "--json"], &two_change_repro);
+    assert_eq!(rehearse_repro.status.code(), Some(0));
+    let rehearse_repro_body: serde_json::Value =
+        serde_json::from_slice(&rehearse_repro.stdout).unwrap();
+    assert_eq!(rehearse_repro_body["data"]["ordered"][0]["id"], "pr-1");
+    assert_eq!(
+        rehearse_repro_body["data"]["ordered"][0]["active_blocks"],
+        1
+    );
+    assert_eq!(
+        rehearse_repro_body["data"]["ordered"][0]["avoided_paths"],
+        serde_json::json!(["src/lib.rs"])
+    );
+    assert_eq!(
+        rehearse_repro_body["data"]["ordered"][0]["avoided_checks"],
+        serde_json::json!(["file-size-ratchet"])
+    );
+    assert_eq!(rehearse_repro_body["data"]["ordered"][1]["id"], "pr-2");
+    assert_eq!(
+        rehearse_repro_body["data"]["ordered"][1]["active_blocks"],
+        0
+    );
+    assert_eq!(
+        rehearse_repro_body["data"]["ordered"][1]["avoided_paths"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        rehearse_repro_body["data"]["ordered"][1]["avoided_checks"],
+        serde_json::json!([])
+    );
 }

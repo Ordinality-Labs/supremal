@@ -28,7 +28,10 @@ pub(super) fn run(json: bool, input: Option<&str>) -> ExitCode {
             "advisory": advice.advisory,
             "notice": advice.notice,
             "ordered": advice.ordered.iter().map(|row| json!({
-                "id": redact_secrets(&row.id), "reason": redact_secrets(&row.reason),
+                "id": redact_secrets(&row.id),
+                "avoided_paths": row.avoided_paths.iter().map(|p| redact_secrets(p)).collect::<Vec<_>>(),
+                "avoided_checks": row.avoided_checks.iter().map(|c| redact_secrets(c)).collect::<Vec<_>>(),
+                "reason": redact_secrets(&row.reason),
             })).collect::<Vec<_>>(),
             "combine": advice.combine.iter().map(|row| json!({
                 "change_a": redact_secrets(&row.change_a), "change_b": redact_secrets(&row.change_b),

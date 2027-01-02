@@ -875,3 +875,105 @@ fn preserves_non_ascii_and_edge_whitespace_conflict_paths_and_clean_merges() {
     assert_eq!(fs::read_dir(mirror.scratch_dir()).unwrap().count(), 0);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn batch_check_failures_bridge_to_conflict_edges_and_checker_edit_stays_incomplete() {
+    let root = temp_dir("bridge-conflict-edges");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    let trunk = init_ratchet_repo(&source);
+
+    // pr-1 and pr-2 pass alone, fail together on file-size-ratchet.
+    git_ok(&source, &["checkout", "-b", "pr-1", &trunk]);
+    fs::write(source.join("a.txt"), "a1\na2\na3\n").unwrap();
+    git_ok(&source, &["add", "a.txt"]);
+    git_ok(&source, &["commit", "-m", "pr 1"]);
+    let pr_1 = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "-b", "pr-2", &trunk]);
+    fs::write(source.join("b.txt"), "b1\nb2\nb3\n").unwrap();
+    git_ok(&source, &["add", "b.txt"]);
+    git_ok(&source, &["commit", "-m", "pr 2"]);
+    let pr_2 = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // pr-edit modifies the checker script itself.
+    git_ok(&source, &["checkout", "-b", "pr-edit", &trunk]);
+    fs::write(
+        source.join("scripts").join("check_ratchet.py"),
+        "import sys\nsys.exit(0)\n",
+    )
+    .unwrap();
+    git_ok(&source, &["add", "scripts/check_ratchet.py"]);
+    git_ok(&source, &["commit", "-m", "edit checker"]);
+    let pr_edit = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "bridge", &source).unwrap();
+    let checks = vec![ratchet_check_cmd(
+        vec![String::from("scripts/check_ratchet.py")],
+        Duration::from_secs(15),
+    )];
+
+    let combined = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[
+                QueuedHead {
+                    change_id: 1,
+                    revision: pr_1.clone(),
+                },
+                QueuedHead {
+                    change_id: 2,
+                    revision: pr_2,
+                },
+            ],
+            &checks,
+        )
+        .unwrap();
+    assert!(combined.complete);
+    let edges = combined.check_failure_conflict_edges(|id| format!("pr-{id}"));
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].change_a, "pr-1");
+    assert_eq!(edges[0].change_b, "pr-2");
+    assert_eq!(
+        edges[0].whole_tree_check.as_deref(),
+        Some("file-size-ratchet")
+    );
+
+    // Checker-editing branch must be refused without sandbox and marked incomplete.
+    let edited = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[
+                QueuedHead {
+                    change_id: 1,
+                    revision: pr_1,
+                },
+                QueuedHead {
+                    change_id: 3,
+                    revision: pr_edit,
+                },
+            ],
+            &checks,
+        )
+        .unwrap();
+    assert!(!edited.complete);
+    assert_eq!(
+        edited.steps[1].checks[0].verdict,
+        CheckVerdict::NotEvaluated
+    );
+    assert_eq!(
+        edited.steps[1].checks[0].reason,
+        Some(NotEvaluatedReason::CheckerModifiedByChange)
+    );
+    assert!(
+        edited
+            .check_failure_conflict_edges(|id| format!("pr-{id}"))
+            .is_empty()
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

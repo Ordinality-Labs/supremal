@@ -284,6 +284,7 @@ fn is_git_rehearsal_arg(arg: &str) -> bool {
             | "--max-heads"
             | "--timeout-secs"
             | "--landing-order"
+            | "--checks"
     )
 }
 
