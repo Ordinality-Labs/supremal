@@ -875,3 +875,229 @@ fn preserves_non_ascii_and_edge_whitespace_conflict_paths_and_clean_merges() {
     assert_eq!(fs::read_dir(mirror.scratch_dir()).unwrap().count(), 0);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn rehearse_next_batch_isolates_unrelated_history_candidates_without_aborting() {
+    let root = temp_dir("unrelated-batch");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    let trunk = init_ratchet_repo(&source);
+
+    git_ok(&source, &["checkout", "-b", "pr-valid", &trunk]);
+    fs::write(source.join("a.txt"), "a1\na2\n").unwrap();
+    git_ok(&source, &["add", "a.txt"]);
+    git_ok(&source, &["commit", "-m", "valid pr"]);
+    let pr_valid = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    let pr_orphan = commit_tree_entries(
+        &source,
+        None,
+        &[("orphan.txt", "unrelated root\n")],
+        "orphan pr",
+    );
+    git_ok(&source, &["update-ref", "refs/heads/pr-orphan", &pr_orphan]);
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "unrelated-batch", &source).unwrap();
+    let checks = vec![ratchet_check_cmd(
+        vec![String::from("scripts/check_ratchet.py")],
+        Duration::from_secs(15),
+    )];
+
+    // Valid head followed by orphan head: step 0 succeeds and runs checks, step 1 records a
+    // non-fatal MergeConflict with empty paths instead of aborting the batch with Err.
+    let valid_then_orphan = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[
+                QueuedHead {
+                    change_id: 1,
+                    revision: pr_valid.clone(),
+                },
+                QueuedHead {
+                    change_id: 2,
+                    revision: pr_orphan.clone(),
+                },
+            ],
+            &checks,
+        )
+        .unwrap();
+    assert!(valid_then_orphan.is_flagged());
+    assert!(valid_then_orphan.complete);
+    assert_eq!(valid_then_orphan.steps.len(), 2);
+    assert_eq!(
+        valid_then_orphan.steps[0].status,
+        CandidateStatus::CleanTextMergeAndChecksPassed
+    );
+    assert_eq!(
+        valid_then_orphan.steps[0].checks[0].verdict,
+        CheckVerdict::Pass
+    );
+    assert_eq!(
+        valid_then_orphan.steps[1].status,
+        CandidateStatus::MergeConflict
+    );
+    assert_eq!(
+        valid_then_orphan.steps[1].merge,
+        CandidateMergeOutcome::Conflict { paths: Vec::new() }
+    );
+    let breakage = valid_then_orphan.first_breakage.as_ref().unwrap();
+    assert_eq!(breakage.position, 1);
+    assert_eq!(breakage.change_id, 2);
+    assert_eq!(
+        breakage.kind,
+        BreakageKind::MergeConflict { paths: Vec::new() }
+    );
+
+    // Orphan head first: records MergeConflict at position 0 and returns Ok (incomplete).
+    let orphan_first = mirror
+        .rehearse_next_batch(
+            &trunk,
+            &[
+                QueuedHead {
+                    change_id: 2,
+                    revision: pr_orphan,
+                },
+                QueuedHead {
+                    change_id: 1,
+                    revision: pr_valid,
+                },
+            ],
+            &checks,
+        )
+        .unwrap();
+    assert!(orphan_first.is_flagged());
+    assert!(!orphan_first.complete);
+    assert_eq!(orphan_first.steps.len(), 1);
+    assert_eq!(orphan_first.steps[0].status, CandidateStatus::MergeConflict);
+    assert_eq!(
+        orphan_first.steps[0].merge,
+        CandidateMergeOutcome::Conflict { paths: Vec::new() }
+    );
+
+    assert_eq!(fs::read_dir(mirror.scratch_dir()).unwrap().count(), 0);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rehearse_next_batch_pins_trunk_gitattributes_across_cumulative_steps() {
+    let root = temp_dir("batch-attrs");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    git_ok(&source, &["init", "-b", "main"]);
+    git_ok(&source, &["config", "user.name", "Test"]);
+    git_ok(&source, &["config", "user.email", "test@example.invalid"]);
+    fs::write(source.join("hello.txt"), "base\n").unwrap();
+    git_ok(&source, &["add", "hello.txt"]);
+    git_ok(&source, &["commit", "-m", "initial trunk"]);
+    let plain_trunk = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Candidate 1 introduces merge=union in .gitattributes; candidates 2 and 3 edit hello.txt.
+    git_ok(&source, &["checkout", "-b", "pr-attrs", &plain_trunk]);
+    fs::write(source.join(".gitattributes"), "hello.txt merge=union\n").unwrap();
+    git_ok(&source, &["add", ".gitattributes"]);
+    git_ok(&source, &["commit", "-m", "add union attr"]);
+    let pr_attrs = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "-b", "pr-a", &plain_trunk]);
+    fs::write(source.join("hello.txt"), "a\n").unwrap();
+    git_ok(&source, &["add", "hello.txt"]);
+    git_ok(&source, &["commit", "-m", "edit a"]);
+    let pr_a = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "-b", "pr-b", &plain_trunk]);
+    fs::write(source.join("hello.txt"), "b\n").unwrap();
+    git_ok(&source, &["add", "hello.txt"]);
+    git_ok(&source, &["commit", "-m", "edit b"]);
+    let pr_b = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    // Trunk that already commits merge=union allows pr_union_a + pr_union_b to merge cleanly.
+    git_ok(&source, &["checkout", "-b", "union-trunk", &pr_attrs]);
+    let union_trunk = git_ok(&source, &["rev-parse", "HEAD"]);
+    git_ok(&source, &["checkout", "-b", "pr-union-a", &union_trunk]);
+    fs::write(source.join("hello.txt"), "a\n").unwrap();
+    git_ok(&source, &["add", "hello.txt"]);
+    git_ok(&source, &["commit", "-m", "union edit a"]);
+    let pr_union_a = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    git_ok(&source, &["checkout", "-b", "pr-union-b", &union_trunk]);
+    fs::write(source.join("hello.txt"), "b\n").unwrap();
+    git_ok(&source, &["add", "hello.txt"]);
+    git_ok(&source, &["commit", "-m", "union edit b"]);
+    let pr_union_b = git_ok(&source, &["rev-parse", "HEAD"]);
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "batch-attrs", &source).unwrap();
+
+    // Unmerged .gitattributes from pr_attrs must not affect later steps because
+    // GIT_ATTR_SOURCE is pinned to trunk_oid.
+    let pinned = mirror
+        .rehearse_next_batch(
+            &plain_trunk,
+            &[
+                QueuedHead {
+                    change_id: 1,
+                    revision: pr_attrs,
+                },
+                QueuedHead {
+                    change_id: 2,
+                    revision: pr_a,
+                },
+                QueuedHead {
+                    change_id: 3,
+                    revision: pr_b,
+                },
+            ],
+            &[],
+        )
+        .unwrap();
+    assert!(pinned.is_flagged());
+    assert_eq!(pinned.steps.len(), 3);
+    assert_eq!(
+        pinned.steps[0].status,
+        CandidateStatus::CleanTextMergeAndChecksPassed
+    );
+    assert_eq!(
+        pinned.steps[1].status,
+        CandidateStatus::CleanTextMergeAndChecksPassed
+    );
+    assert_eq!(pinned.steps[2].status, CandidateStatus::MergeConflict);
+    assert_eq!(
+        pinned.steps[2].merge,
+        CandidateMergeOutcome::Conflict {
+            paths: vec![String::from("hello.txt")],
+        }
+    );
+
+    // Trunk's own committed .gitattributes IS honored during batch rehearsal.
+    let honored = mirror
+        .rehearse_next_batch(
+            &union_trunk,
+            &[
+                QueuedHead {
+                    change_id: 10,
+                    revision: pr_union_a,
+                },
+                QueuedHead {
+                    change_id: 11,
+                    revision: pr_union_b,
+                },
+            ],
+            &[],
+        )
+        .unwrap();
+    assert!(!honored.is_flagged());
+    assert!(honored.complete);
+    assert_eq!(honored.steps.len(), 2);
+    assert_eq!(
+        honored.steps[1].status,
+        CandidateStatus::CleanTextMergeAndChecksPassed
+    );
+
+    assert_eq!(fs::read_dir(mirror.scratch_dir()).unwrap().count(), 0);
+    let _ = fs::remove_dir_all(&root);
+}

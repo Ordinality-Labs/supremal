@@ -341,12 +341,24 @@ fn compare<'a>(
             expired = true;
             break;
         }
-        let result = match cache.as_ref() {
+        let mut result = match cache.as_ref() {
             Some(cache) => cache.get(key).map_err(RehearsalError::Cache)?,
             None => None,
         };
         if result.is_none() {
-            missing.push((slots.len(), key));
+            if repo.share_history(key.left_commit, key.right_commit)? {
+                missing.push((slots.len(), key));
+            } else {
+                let unrelated = TrialMergeResult {
+                    clean: false,
+                    tree_oid: None,
+                    conflict_paths: Vec::new(),
+                };
+                if let Some(cache) = cache.as_mut() {
+                    cache.put(key, &unrelated).map_err(RehearsalError::Cache)?;
+                }
+                result = Some(unrelated);
+            }
         }
         slots.push((key, result));
     }
@@ -424,6 +436,15 @@ impl Repository {
             .env("GIT_ATTR_NOSYSTEM", "1")
             .env_remove("GIT_ATTR_SOURCE");
         command
+    }
+
+    fn share_history(&self, left: &str, right: &str) -> Result<bool, GitError> {
+        let args = ["merge-base", left, right];
+        let out = self.command(&args).output()?;
+        if out.status.code() == Some(1) {
+            return Ok(false);
+        }
+        checked_output(&args, out).map(|_| true)
     }
 
     fn merge<'a>(

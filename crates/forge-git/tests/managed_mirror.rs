@@ -1405,6 +1405,11 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
         Some(&Some("1".to_owned()))
     );
     assert_eq!(
+        anon_envs.get("GIT_ATTR_NOSYSTEM"),
+        Some(&Some("1".to_owned()))
+    );
+    assert_eq!(anon_envs.get("GIT_ATTR_SOURCE"), Some(&None));
+    assert_eq!(
         anon_envs.get("GIT_TERMINAL_PROMPT"),
         Some(&Some("0".to_owned()))
     );
@@ -1447,6 +1452,11 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
         gh_default_envs.get("GIT_CONFIG_NOSYSTEM"),
         Some(&Some("1".to_owned()))
     );
+    assert_eq!(
+        gh_default_envs.get("GIT_ATTR_NOSYSTEM"),
+        Some(&Some("1".to_owned()))
+    );
+    assert_eq!(gh_default_envs.get("GIT_ATTR_SOURCE"), Some(&None));
     assert!(gh_default_envs.contains_key("GIT_CONFIG_GLOBAL"));
     assert!(!gh_default_envs.contains_key("GH_CONFIG_DIR"));
     assert_eq!(gh_default_envs.get("GIT_ASKPASS"), Some(&None));
@@ -1473,4 +1483,206 @@ fn safe_git_command_scopes_gh_credentials_while_keeping_hardening_flags() {
     assert_eq!(gh_scoped_envs.get("GITHUB_TOKEN"), Some(&None));
     assert_eq!(gh_scoped_envs.get("GIT_ASKPASS"), Some(&None));
     assert_eq!(gh_scoped_envs.get("SSH_ASKPASS"), Some(&None));
+}
+
+fn create_orphan_commit(dir: &Path, branch: &str, file: &str, contents: &str) -> String {
+    git_ok(dir, &["checkout", "--orphan", branch]);
+    git_ok(dir, &["rm", "-rf", "--quiet", "."]);
+    fs::write(dir.join(file), contents).unwrap();
+    git_ok(dir, &["add", "--", file]);
+    git_ok(dir, &["commit", "-m", "orphan"]);
+    git_ok(dir, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn rehearsal_isolates_unrelated_history_heads_and_multi_root_pairs() {
+    let dir = temp_dir("rehearsal-unrelated");
+    let base = init_repo(&dir);
+    let trunk = edit_from(&dir, &base, "trunk.txt", "trunk\n");
+    let valid_a = edit_from(&dir, &base, "shared.txt", "a\n");
+    let valid_b = edit_from(&dir, &base, "shared.txt", "b\n");
+    let orphan = create_orphan_commit(&dir, "orphan-branch", "orphan.txt", "orphan\n");
+    git_ok(&dir, &["checkout", "main"]);
+
+    let mut cache = MemoryCache::default();
+    let heads = vec![orphan.clone(), valid_a.clone(), valid_b.clone()];
+    let report = rehearse(
+        &dir,
+        &trunk,
+        &heads,
+        RehearsalLimits::default(),
+        Some(&mut cache),
+        true,
+    )
+    .unwrap();
+    assert!(report.coverage.complete());
+    assert_eq!(report.coverage.heads_total, 3);
+    assert_eq!(report.coverage.heads_checked, 3);
+    assert_eq!(report.coverage.pairs_total, 1);
+    assert_eq!(report.coverage.pairs_checked, 1);
+    assert_eq!(
+        report.trunk[0].result,
+        TrialMergeResult {
+            clean: false,
+            tree_oid: None,
+            conflict_paths: Vec::new(),
+        }
+    );
+    assert!(report.trunk[1].result.clean);
+    assert!(report.trunk[2].result.clean);
+    assert_eq!(report.pairs.len(), 1);
+    assert!(!report.pairs[0].result.clean);
+    assert_eq!(report.pairs[0].result.conflict_paths, ["shared.txt"]);
+    assert_eq!(
+        report.landing_order.unwrap(),
+        LandingComparison {
+            direct_conflicts: 1,
+            landing_order_conflicts: 1,
+            ..Default::default()
+        }
+    );
+
+    // Cached re-run returns the same results without invoking merge-tree on the orphan.
+    cache.writes.clear();
+    let cached_report = rehearse(
+        &dir,
+        &trunk,
+        &heads,
+        RehearsalLimits::default(),
+        Some(&mut cache),
+        false,
+    )
+    .unwrap();
+    assert!(cached_report.coverage.complete());
+    assert!(cache.writes.is_empty());
+    assert_eq!(
+        cached_report.trunk[0].result,
+        TrialMergeResult {
+            clean: false,
+            tree_oid: None,
+            conflict_paths: Vec::new(),
+        }
+    );
+
+    // Multi-root trunk: both heads share history with the merged trunk, but not with each other.
+    let from_root1 = edit_from(&dir, &base, "r1.txt", "root1\n");
+    let from_root2 = edit_from(&dir, &orphan, "r2.txt", "root2\n");
+    git_ok(&dir, &["checkout", "--detach", &trunk]);
+    git_ok(
+        &dir,
+        &[
+            "merge",
+            "--allow-unrelated-histories",
+            "-m",
+            "merge roots",
+            &orphan,
+        ],
+    );
+    let multi_root_trunk = git_ok(&dir, &["rev-parse", "HEAD"]);
+
+    let multi_root_report = rehearse(
+        &dir,
+        &multi_root_trunk,
+        &[from_root1, from_root2],
+        RehearsalLimits::default(),
+        None,
+        true,
+    )
+    .unwrap();
+    assert!(multi_root_report.coverage.complete());
+    assert_eq!(multi_root_report.coverage.heads_checked, 2);
+    assert!(multi_root_report.trunk.iter().all(|row| row.result.clean));
+    assert_eq!(multi_root_report.coverage.pairs_total, 1);
+    assert_eq!(multi_root_report.coverage.pairs_checked, 1);
+    assert_eq!(
+        multi_root_report.pairs[0].result,
+        TrialMergeResult {
+            clean: false,
+            tree_oid: None,
+            conflict_paths: Vec::new(),
+        }
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn trial_merge_handles_unrelated_histories_and_pins_base_attributes() {
+    let root = temp_dir("trial-merge-unrelated-attrs");
+    let source = root.join("source");
+    let data = root.join("data");
+    fs::create_dir_all(&source).unwrap();
+
+    let base = init_repo(&source);
+    let rules = edit_from(&source, &base, ".gitattributes", "hello.txt merge=union\n");
+    let union_a = edit_from(&source, &rules, "hello.txt", "a\n");
+    let union_b = edit_from(&source, &rules, "hello.txt", "b\n");
+
+    // Trunk without union rules conflicts with a head that adds merge=union on its own branch.
+    let plain_trunk = edit_from(&source, &base, "hello.txt", "trunk\n");
+    git_ok(&source, &["checkout", "--detach", &base]);
+    fs::write(source.join(".gitattributes"), "hello.txt merge=union\n").unwrap();
+    fs::write(source.join("hello.txt"), "head\n").unwrap();
+    git_ok(&source, &["add", ".gitattributes", "hello.txt"]);
+    git_ok(&source, &["commit", "-m", "head with union attr"]);
+    let head_with_union = git_ok(&source, &["rev-parse", "HEAD"]);
+
+    let orphan = create_orphan_commit(&source, "orphan-branch", "orphan.txt", "orphan\n");
+    git_ok(&source, &["update-ref", "refs/heads/union-a", &union_a]);
+    git_ok(&source, &["update-ref", "refs/heads/union-b", &union_b]);
+    git_ok(
+        &source,
+        &["update-ref", "refs/heads/plain-trunk", &plain_trunk],
+    );
+    git_ok(
+        &source,
+        &["update-ref", "refs/heads/head-with-union", &head_with_union],
+    );
+    git_ok(&source, &["checkout", "main"]);
+
+    let mirror = ManagedMirror::ensure_from_local(&data, "attrs", &source).unwrap();
+
+    // Unrelated histories map exit code 128 to a non-fatal unclean result.
+    let unrelated = mirror.trial_merge(&plain_trunk, &orphan).unwrap();
+    assert_eq!(
+        unrelated,
+        TrialMergeResult {
+            clean: false,
+            tree_oid: None,
+            conflict_paths: Vec::new(),
+        }
+    );
+
+    // Base commit's .gitattributes (merge=union) is honored without a working tree.
+    let union_merge = mirror.trial_merge(&union_a, &union_b).unwrap();
+    assert!(union_merge.clean);
+    assert!(union_merge.tree_oid.is_some());
+
+    // Head's unmerged .gitattributes is ignored because GIT_ATTR_SOURCE is pinned to base.
+    let pinned_conflict = mirror.trial_merge(&plain_trunk, &head_with_union).unwrap();
+    assert!(!pinned_conflict.clean);
+    assert_eq!(pinned_conflict.conflict_paths, ["hello.txt"]);
+
+    // Genuine fatal exit-128 errors (e.g. a missing tree object in a related-history merge)
+    // still return Err(GitError::CommandFailed) rather than being treated as unrelated histories.
+    let corrupt_commit = edit_from(&source, &base, "corrupt.txt", "unique-corrupt-blob\n");
+    git_ok(
+        &source,
+        &["update-ref", "refs/heads/corrupt-branch", &corrupt_commit],
+    );
+    let mirror = ManagedMirror::ensure_from_local(&data, "attrs", &source).unwrap();
+    let tree_oid = git_ok(
+        &source,
+        &["rev-parse", &format!("{corrupt_commit}^{{tree}}")],
+    );
+    let rel_obj = Path::new(&tree_oid[..2]).join(&tree_oid[2..]);
+    let _ = fs::remove_file(source.join(".git/objects").join(&rel_obj));
+    let _ = fs::remove_file(mirror.mirror_dir().join("objects").join(&rel_obj));
+    assert!(matches!(
+        mirror.trial_merge(&plain_trunk, &corrupt_commit),
+        Err(GitError::CommandFailed { .. })
+    ));
+
+    assert!(fs::read_dir(mirror.scratch_dir()).unwrap().next().is_none());
+    let _ = fs::remove_dir_all(&root);
 }
