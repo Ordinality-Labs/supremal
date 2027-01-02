@@ -191,7 +191,7 @@ fn file_json(file: &FileDiff, mode: DiffMode) -> Value {
         })
         .collect();
     json!({
-        "path": file.path, "old_path": file.old_path, "change_kind": change, "similarity": similarity,
+        "path": file.path, "old_path": file.old_path, "base_path": file.base_path, "change_kind": change, "similarity": similarity,
         "file_kind": kind, "mime": mime,
         "derived_rule": file.derived_rule.map(derived_name),
         "collapsed_by_default": file.collapsed_by_default,
@@ -258,5 +258,33 @@ fn print_summary(review: &ReviewDiff) {
             print!(" [truncated: {reason}]");
         }
         println!();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use forge_core::derived::DerivedFileConfig;
+    use forge_core::diff::{DiffLimits, DiffMode, diff_since_last_review, parse_unified_diff};
+
+    use super::file_json;
+
+    #[test]
+    fn file_json_serializes_base_path_on_follow_up_rename() {
+        let parse = |patch| {
+            parse_unified_diff(patch, &DerivedFileConfig::default(), &DiffLimits::default())
+        };
+        let old = parse("diff --git a/a b/b\nsimilarity index 100%\nrename from a\nrename to b\n");
+        let new = parse("diff --git a/a b/c\nsimilarity index 100%\nrename from a\nrename to c\n");
+        let review = diff_since_last_review(&old, &new, "old", "new");
+
+        let serialized = file_json(&review.files[0], DiffMode::Unified);
+        assert_eq!(serialized["path"], "c");
+        assert_eq!(serialized["old_path"], "b");
+        assert_eq!(serialized["base_path"], "a");
+
+        let initial = file_json(&old[0], DiffMode::Unified);
+        assert_eq!(initial["path"], "b");
+        assert_eq!(initial["old_path"], "a");
+        assert!(initial["base_path"].is_null());
     }
 }

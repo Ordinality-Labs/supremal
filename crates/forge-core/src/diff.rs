@@ -152,6 +152,7 @@ impl Default for DiffLimits {
 pub struct FileDiff {
     pub path: String,
     pub old_path: Option<String>,
+    pub base_path: Option<String>,
     pub change_kind: FileChangeKind,
     pub file_kind: FileKind,
     pub derived_rule: Option<DerivedRuleKind>,
@@ -223,6 +224,7 @@ impl PatchFile {
             diff: FileDiff {
                 path,
                 old_path: None,
+                base_path: None,
                 change_kind: FileChangeKind::Modified,
                 file_kind: FileKind::Text,
                 derived_rule: None,
@@ -781,7 +783,16 @@ fn same_change_kind(old: &FileDiff, new: &FileDiff) -> bool {
 fn review_file(old: &FileDiff, new: &FileDiff) -> Option<FileDiff> {
     let mut diff = new.clone();
     let renamed = old.path != new.path && matches!(new.change_kind, FileChangeKind::Renamed { .. });
-    if renamed && let FileChangeKind::Renamed { similarity, .. } = new.change_kind {
+    if renamed
+        && let FileChangeKind::Renamed {
+            ref from,
+            similarity,
+        } = new.change_kind
+    {
+        let base = new.old_path.as_deref().unwrap_or(from.as_str());
+        if base != old.path {
+            diff.base_path = Some(base.into());
+        }
         diff.old_path = Some(old.path.clone());
         diff.change_kind = FileChangeKind::Renamed {
             from: old.path.clone(),
@@ -1408,6 +1419,7 @@ mod tests {
         assert_eq!(review.total_files, 1);
         assert_eq!(review.files[0].path, "c");
         assert_eq!(review.files[0].old_path.as_deref(), Some("b"));
+        assert_eq!(review.files[0].base_path.as_deref(), Some("a"));
         assert_eq!(
             review.files[0].change_kind,
             FileChangeKind::Renamed {
@@ -1415,6 +1427,12 @@ mod tests {
                 similarity: 100
             }
         );
+
+        let initial = parse("diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+mid\n");
+        let first_rename = diff_since_last_review(&initial, &rename("b"), "old", "new");
+        assert_eq!(first_rename.files[0].path, "b");
+        assert_eq!(first_rename.files[0].old_path.as_deref(), Some("a"));
+        assert_eq!(first_rename.files[0].base_path, None);
     }
 
     #[test]

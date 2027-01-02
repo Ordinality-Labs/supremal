@@ -1133,6 +1133,91 @@ mod tests {
     }
 
     #[test]
+    fn compare_since_last_review_preserves_base_path_on_follow_up_rename_for_old_side_comments() {
+        let repo = Repo::new();
+        repo.put(
+            "a.txt",
+            "header\nold-target\nfooter\nstable line 1\nstable line 2\nstable line 3\n",
+        );
+        let base = repo.commit();
+
+        repo.git(&["checkout", "-b", "review"]);
+        repo.git(&["mv", "a.txt", "b.txt"]);
+        repo.put(
+            "b.txt",
+            "header\nmid-target\nfooter\nstable line 1\nstable line 2\nstable line 3\n",
+        );
+        let old_head = repo.commit();
+
+        repo.git(&["mv", "b.txt", "c.txt"]);
+        repo.put(
+            "c.txt",
+            "header\nnew-target\nfooter\nstable line 1\nstable line 2\nstable line 3\n",
+        );
+        let new_head = repo.commit();
+
+        let anchors = [
+            CommentAnchor {
+                id: "old-on-base".into(),
+                author: "Reviewer".into(),
+                body: "Check base line".into(),
+                path: "a.txt".into(),
+                revision: base.clone(),
+                side: CommentSide::Old,
+                line: 2,
+                target_line: "old-target".into(),
+                context_before: vec!["header".into()],
+                context_after: vec!["footer".into()],
+            },
+            CommentAnchor {
+                id: "new-on-head".into(),
+                author: "Reviewer".into(),
+                body: "Check footer".into(),
+                path: "b.txt".into(),
+                revision: old_head.clone(),
+                side: CommentSide::New,
+                line: 3,
+                target_line: "footer".into(),
+                context_before: vec![],
+                context_after: vec!["stable line 1".into()],
+            },
+        ];
+
+        let review = compare_since_last_review(
+            &repo.0.path,
+            &base,
+            &old_head,
+            &base,
+            &new_head,
+            &DerivedFileConfig::default(),
+            &DiffLimits::default(),
+            &anchors,
+        )
+        .unwrap();
+
+        assert_eq!(review.files.len(), 1);
+        assert_eq!(review.files[0].path, "c.txt");
+        assert_eq!(review.files[0].old_path.as_deref(), Some("b.txt"));
+        assert_eq!(review.files[0].base_path.as_deref(), Some("a.txt"));
+        assert_eq!(
+            review.comments[0].placement,
+            CommentPlacement::Current {
+                path: "a.txt".into(),
+                line: 2,
+                side: CommentSide::Old,
+            }
+        );
+        assert_eq!(
+            review.comments[1].placement,
+            CommentPlacement::Current {
+                path: "c.txt".into(),
+                line: 3,
+                side: CommentSide::New,
+            }
+        );
+    }
+
+    #[test]
     fn rejects_option_like_and_unresolvable_revisions() {
         let repo = Repo::new();
         assert!(matches!(

@@ -929,6 +929,81 @@ test("Reviews handles unselected, collapsed derived, non-text, row-based, and in
   assert.deepEqual(withClass(rowsFile, "review-comment").map(el => el.textContent), ["new line 5 · Derived: inline on derived"]);
 });
 
+test("Reviews routes old-side comments inline on renamed files, follow-up renames, and rename-plus-add collisions", () => {
+  const root = dom.createElement("main");
+  const renamedRows = [{ left: movedLines[0], right: movedLines[1] }];
+  const addedOldPathLines = [{ kind: "added", old_line: null, new_line: 3, text: "brand new file at old.rs" }];
+
+  // 1. Renamed file (hunk.lines and hunk.rows) + follow-up rename with base_path + newly added file at old.rs
+  renderReviews(root, comparison([
+    textFile("new.rs", movedLines, { old_path: "old.rs", similarity: 93 }),
+    { path: "rows-new.rs", old_path: "rows-old.rs", similarity: 90, file_kind: "text", hunks: [{ header: "@@ -3 +5 @@", rows: renamedRows }] },
+    textFile("c.rs", movedLines, { old_path: "b.rs", base_path: "a.rs", similarity: 88 }),
+    textFile("old.rs", addedOldPathLines),
+  ], {
+    comments: [
+      { author: "Old on rename", body: "check old.rs line 3", placement: { kind: "current", path: "old.rs", side: "old", line: 3 } },
+      { author: "New on rename", body: "check new.rs line 5", placement: { kind: "current", path: "new.rs", side: "new", line: 5 } },
+      { author: "Old on rows rename", body: "check rows-old.rs line 3", placement: { kind: "current", path: "rows-old.rs", side: "old", line: 3 } },
+      { author: "Old on follow-up", body: "check base a.rs line 3", placement: { kind: "current", path: "a.rs", side: "old", line: 3 } },
+      { author: "New on follow-up", body: "check head c.rs line 5", placement: { kind: "current", path: "c.rs", side: "new", line: 5 } },
+      { author: "New on added old.rs", body: "check added old.rs line 3", placement: { kind: "current", path: "old.rs", side: "new", line: 3 } },
+    ],
+  }));
+
+  const assertAllFiles = () => {
+    const unshownSection = nodes(root, el => el.tagName === "section" && el.attributes.get("aria-labelledby") === "unshownComments-heading")[0];
+    assert.equal(unshownSection, undefined);
+
+    const fileSection = () => nodes(root, el => el.tagName === "section" && el.attributes.get("aria-labelledby") === "reviewFile-heading")[0];
+
+    selectFile(root, 0);
+    assert.match(fileSection().querySelector("h2").textContent, /old\.rs → new\.rs \(93%\)/);
+    assert.deepEqual(withClass(fileSection(), "review-comment").map(el => el.textContent), [
+      "old line 3 · Old on rename: check old.rs line 3",
+      "new line 5 · New on rename: check new.rs line 5",
+    ]);
+
+    selectFile(root, 1);
+    assert.match(fileSection().querySelector("h2").textContent, /rows-old\.rs → rows-new\.rs \(90%\)/);
+    assert.deepEqual(withClass(fileSection(), "review-comment").map(el => el.textContent), [
+      "old line 3 · Old on rows rename: check rows-old.rs line 3",
+    ]);
+
+    selectFile(root, 2);
+    assert.match(fileSection().querySelector("h2").textContent, /b\.rs → c\.rs \(88%\)/);
+    assert.deepEqual(withClass(fileSection(), "review-comment").map(el => el.textContent), [
+      "old line 3 · Old on follow-up: check base a.rs line 3",
+      "new line 5 · New on follow-up: check head c.rs line 5",
+    ]);
+
+    selectFile(root, 3);
+    assert.equal(fileSection().querySelector("h2").textContent, "old.rs");
+    assert.deepEqual(withClass(fileSection(), "review-comment").map(el => el.textContent), [
+      "new line 3 · New on added old.rs: check added old.rs line 3",
+    ]);
+  };
+
+  assertAllFiles();
+  button(root, "Split").onclick();
+  assertAllFiles();
+  button(root, "Unified").onclick();
+  assertAllFiles();
+
+  // 2. Empty base_path falls back to old_path, and missing old_path falls back to path
+  renderReviews(root, comparison([
+    textFile("dest.rs", movedLines, { old_path: "src.rs", base_path: "", similarity: 95 }),
+  ], {
+    comments: [
+      { author: "Fallback", body: "falls back to old_path", placement: { kind: "current", path: "src.rs", side: "old", line: 3 } },
+    ],
+  }));
+  const fileSection = nodes(root, el => el.tagName === "section" && el.attributes.get("aria-labelledby") === "reviewFile-heading")[0];
+  assert.deepEqual(withClass(fileSection, "review-comment").map(el => el.textContent), [
+    "old line 3 · Fallback: falls back to old_path",
+  ]);
+});
+
 test("Reviews renders allowed raster data and plain fallbacks without accepting remote or SVG sources", () => {
   const root = dom.createElement("main");
   const png = { mime: "image/png", data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", byte_size: 68 };

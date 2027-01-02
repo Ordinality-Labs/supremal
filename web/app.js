@@ -325,6 +325,12 @@ function diffPath(file, format) {
   return { old: format(file.old_path), path: format(file.path), similarity: file.similarity ?? 0 };
 }
 
+function fileOldPath(file) {
+  return (typeof file.base_path === "string" && file.base_path)
+    || (typeof file.old_path === "string" && file.old_path)
+    || file.path;
+}
+
 function renderReviews(root, diff) {
   root.replaceChildren();
   if (!diff) {
@@ -338,15 +344,20 @@ function renderReviews(root, diff) {
   }
 
   const files = list(diff.files).filter(file => typeof file?.path === "string");
-  const visibleAnchors = new Map();
+  const visibleAnchors = { old: new Map(), new: new Map() };
+  const addAnchors = (side, path, lines) => {
+    if (!lines.size) return;
+    const byPath = visibleAnchors[side];
+    const existing = byPath.get(path);
+    if (existing) for (const line of lines) existing.add(line);
+    else byPath.set(path, lines);
+  };
   for (const file of files) {
     const keys = anchorKeys(file);
-    if (!keys.size) continue;
-    const existing = visibleAnchors.get(file.path);
-    if (existing) for (const key of keys) existing.add(key);
-    else visibleAnchors.set(file.path, keys);
+    addAnchors("old", fileOldPath(file), keys.old);
+    addAnchors("new", file.path, keys.new);
   }
-  const comments = new Map();
+  const comments = { old: new Map(), new: new Map() };
   let unshown;
   let outdated;
   for (const comment of list(diff.comments)) {
@@ -359,13 +370,15 @@ function renderReviews(root, diff) {
       });
       appendComment(node(outdated, "p", "review-comment"), comment);
     } else if (placement?.kind === "current") {
-      const key = `${placement.side}:${placement.line}`;
-      if (typeof placement.path === "string" && (placement.side === "old" || placement.side === "new")
-          && placement.line != null && visibleAnchors.get(placement.path)?.has(key)) {
-        const byLine = comments.get(placement.path) ?? new Map();
-        if (!byLine.has(key)) byLine.set(key, []);
-        byLine.get(key).push(comment);
-        comments.set(placement.path, byLine);
+      const side = placement.side;
+      const line = placement.line == null ? null : String(placement.line);
+      if (typeof placement.path === "string" && (side === "old" || side === "new")
+          && line != null && visibleAnchors[side].get(placement.path)?.has(line)) {
+        const byPath = comments[side];
+        const byLine = byPath.get(placement.path) ?? new Map();
+        if (!byLine.has(line)) byLine.set(line, []);
+        byLine.get(line).push(comment);
+        byPath.set(placement.path, byLine);
       } else {
         unshown ??= commentCard(root, "unshownComments");
         appendMessage(node(unshown, "p", "meta"), "unshownLocation", {
@@ -446,7 +459,10 @@ function renderReviews(root, diff) {
       const additions = file.additions ?? 0;
       const deletions = file.deletions ?? 0;
       node(body, "p", "", t("diffSummary", { additions, deletions }));
-      const rows = reviewRows(file, mode, comments.get(file.path));
+      const rows = reviewRows(file, mode, {
+        old: comments.old.get(fileOldPath(file)),
+        new: comments.new.get(file.path),
+      });
       if (rows.length) windowRows(body, rows, mode);
       else node(body, "p", "muted", t("noTextChanges"));
     }
@@ -508,11 +524,11 @@ function splitRows(lines) {
 }
 
 function anchorKeys(file) {
-  const keys = new Set();
+  const keys = { old: new Set(), new: new Set() };
   if (file.file_kind === "binary" || file.file_kind === "image") return keys;
   const addLine = line => {
-    if (line?.old_line != null) keys.add(`old:${line.old_line}`);
-    if (line?.new_line != null) keys.add(`new:${line.new_line}`);
+    if (line?.old_line != null) keys.old.add(String(line.old_line));
+    if (line?.new_line != null) keys.new.add(String(line.new_line));
   };
   for (const hunk of list(file.hunks)) {
     if (!hunk) continue;
@@ -520,9 +536,9 @@ function anchorKeys(file) {
       for (const line of hunk.lines) addLine(line);
     } else {
       for (const row of list(hunk.rows)) {
-        if (row?.left?.old_line != null) keys.add(`old:${row.left.old_line}`);
-        if (row?.left?.kind === "context" && row?.left?.new_line != null) keys.add(`new:${row.left.new_line}`);
-        if (row?.right?.new_line != null) keys.add(`new:${row.right.new_line}`);
+        if (row?.left?.old_line != null) keys.old.add(String(row.left.old_line));
+        if (row?.left?.kind === "context" && row?.left?.new_line != null) keys.new.add(String(row.left.new_line));
+        if (row?.right?.new_line != null) keys.new.add(String(row.right.new_line));
       }
     }
   }
@@ -532,6 +548,9 @@ function anchorKeys(file) {
 function reviewRows(file, mode, comments) {
   const rows = [];
   const added = new Set();
+  const oldComments = comments?.old;
+  const newComments = comments?.new;
+  const hasComments = Boolean(oldComments?.size || newComments?.size);
   for (const hunk of list(file.hunks)) {
     if (!hunk) continue;
     rows.push({ header: hunk.header ?? "" });
@@ -544,13 +563,18 @@ function reviewRows(file, mode, comments) {
       })).map(line => [line]);
     for (const pair of pairs) {
       rows.push({ pair });
-      if (!comments?.size) continue;
+      if (!hasComments) continue;
       const [left, right] = pair;
-      for (const [side, number] of [["old", left?.old_line], ["new", (mode === "split" ? right : left)?.new_line]]) {
-        const key = `${side}:${number}`;
-        if (!added.has(key) && comments.has(key)) {
+      for (const [side, number, byLine] of [
+        ["old", left?.old_line, oldComments],
+        ["new", (mode === "split" ? right : left)?.new_line, newComments],
+      ]) {
+        if (number == null || !byLine?.size) continue;
+        const lineKey = String(number);
+        const key = `${side}:${lineKey}`;
+        if (!added.has(key) && byLine.has(lineKey)) {
           added.add(key);
-          for (const comment of comments.get(key)) rows.push({ comment, anchor: t(side === "old" ? "oldLine" : "newLine", { number }) });
+          for (const comment of byLine.get(lineKey)) rows.push({ comment, anchor: t(side === "old" ? "oldLine" : "newLine", { number }) });
         }
       }
     }
