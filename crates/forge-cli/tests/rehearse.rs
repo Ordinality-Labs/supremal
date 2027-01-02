@@ -315,13 +315,22 @@ fn next_sibling_conflicts_are_independent_of_head_order() {
     );
 
     let find = |data: &Value, name: &str| {
-        data["items"]
+        let mut item = data["items"]
             .as_array()
             .unwrap()
             .iter()
             .find(|item| item["change"] == name)
             .unwrap()
-            .clone()
+            .clone();
+        let since = item["evidence"]["since"]
+            .as_str()
+            .expect("Rule 1 decision must include RFC 3339 since timestamp");
+        assert!(
+            since.ends_with('Z') && forge_connect::parse_rfc3339_ms(since).is_some(),
+            "invalid RFC 3339 UTC timestamp: {since}"
+        );
+        item["evidence"]["since"] = Value::String("<normalized>".to_owned());
+        item
     };
     assert_eq!(find(&ab, "alpha"), find(&ba, "alpha"));
     assert_eq!(find(&ab, "beta"), find(&ba, "beta"));
@@ -459,7 +468,13 @@ fn python_bin() -> &'static str {
     })
 }
 
-fn run_with_mock_ord(repo: &Repo, scenario: &str, args: &[&str], exit_code: i32) -> Output {
+fn run_command_with_mock_ord(
+    repo: &Repo,
+    command: &str,
+    scenario: &str,
+    args: &[&str],
+    exit_code: i32,
+) -> Output {
     let python = python_bin();
     fs::write(
         repo.0.join("mock_ord.py"),
@@ -482,7 +497,7 @@ fn run_with_mock_ord(repo: &Repo, scenario: &str, args: &[&str], exit_code: i32)
     }
     let out = Command::new(env!("CARGO_BIN_EXE_sup"))
         .env("SUP_ORD_BIN", &shim)
-        .args(["rehearse", "--repo"])
+        .args([command, "--repo"])
         .arg(&repo.0)
         .args(args)
         .output()
@@ -495,6 +510,10 @@ fn run_with_mock_ord(repo: &Repo, scenario: &str, args: &[&str], exit_code: i32)
         String::from_utf8_lossy(&out.stderr)
     );
     out
+}
+
+fn run_with_mock_ord(repo: &Repo, scenario: &str, args: &[&str], exit_code: i32) -> Output {
+    run_command_with_mock_ord(repo, "rehearse", scenario, args, exit_code)
 }
 
 #[test]
@@ -795,4 +814,174 @@ fn live_rehearse_json_pipes_into_suggest_order_and_rehearse_stdin() {
     assert_eq!(data["independent"][0]["id"], "indep");
     assert_eq!(data["unrehearsed"][0]["id"], "stale");
     assert_eq!(data["unrehearsed"][0]["reason_code"], "trunk_conflict");
+}
+
+fn assert_rfc3339_utc(value: &Value) {
+    let ts = value
+        .as_str()
+        .expect("expected non-null RFC 3339 UTC timestamp");
+    assert!(
+        ts.ends_with('Z') && forge_connect::parse_rfc3339_ms(ts).is_some(),
+        "expected valid RFC 3339 UTC timestamp, got {ts:?}"
+    );
+}
+
+#[test]
+fn next_runs_ordinality_rehearsal_and_surfaces_disagreements_and_incomplete_status() {
+    let repo = repo_with_clean_git_pair();
+
+    // Plain Git omits Ordinality fields.
+    let plain = json(
+        &run_command_with_mock_ord(&repo, "next", "plain", &["--json"], 0),
+        "next",
+        true,
+    );
+    assert!(plain.get("ord_rehearsal").is_none());
+    assert!(plain.get("disagreements").is_none());
+
+    // Colocated Ordinality surfaces pair verdicts and disagreements in JSON and text.
+    let data = json(
+        &run_command_with_mock_ord(&repo, "next", "colocated", &["--json"], 0),
+        "next",
+        true,
+    );
+    assert_eq!(data["partial"], false);
+    assert_eq!(data["ord_rehearsal"][0]["outcome"]["status"], "conflict");
+    assert_eq!(data["disagreements"][0]["kind"], "git_clean_vcs_conflict");
+    assert_eq!(data["disagreements"][0]["ord"]["paths"][0], "a.txt");
+    for item in data["items"].as_array().unwrap() {
+        assert_eq!(item["evidence"]["source"], "ci_and_queue");
+        assert_rfc3339_utc(&item["evidence"]["since"]);
+        assert_eq!(item["evidence_age_ms"], 0);
+    }
+
+    let text =
+        String::from_utf8(run_command_with_mock_ord(&repo, "next", "colocated", &[], 0).stdout)
+            .unwrap();
+    assert!(text.contains("Ordinality rehearsal: 1 pair(s)."));
+    assert!(text.contains("Disagreement,"));
+    assert!(text.contains("Git clean; ord conflict (a.txt)."));
+
+    // Incomplete Ordinality marks `sup next` partial, exits 2, and labels affected heads `rehearsal`.
+    let incomplete = json(
+        &run_command_with_mock_ord(&repo, "next", "pair-incomplete", &["--json"], 2),
+        "next",
+        false,
+    );
+    assert_eq!(incomplete["partial"], true);
+    assert_eq!(incomplete["disagreements"][0]["kind"], "engine_error");
+    for item in incomplete["items"].as_array().unwrap() {
+        assert_eq!(item["evidence"]["source"], "rehearsal");
+        assert_rfc3339_utc(&item["evidence"]["since"]);
+        assert_eq!(item["evidence_age_ms"], 0);
+    }
+}
+
+#[test]
+fn next_preserves_same_commit_branches_and_explicit_heads_in_items_and_sibling_conflicts() {
+    let repo = Repo::new();
+    repo.branch("alpha", "alpha\n");
+    repo.git(&["branch", "alias", "alpha"]);
+    repo.branch("peer", "peer\n");
+
+    for args in [
+        &["--json"][..],
+        &[
+            "--head", "alpha", "--head", "alias", "--head", "peer", "--json",
+        ][..],
+    ] {
+        let data = json(&repo.run("next", args, 0), "next", true);
+        assert_eq!(data["total"], 3);
+        assert_eq!(data["shown"], 3);
+        let items = data["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+
+        let find = |name: &str| {
+            items
+                .iter()
+                .find(|item| item["change"] == name)
+                .unwrap_or_else(|| panic!("missing item `{name}` in {items:?}"))
+        };
+        let alpha = find("alpha");
+        let alias = find("alias");
+        let peer = find("peer");
+
+        assert_eq!(alpha["commit"], alias["commit"]);
+        assert_eq!(alpha["sibling_conflicts"][0]["change"], "peer");
+        assert_eq!(alias["sibling_conflicts"][0]["change"], "peer");
+
+        let peer_siblings: Vec<&str> = peer["sibling_conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["change"].as_str().unwrap())
+            .collect();
+        assert_eq!(peer_siblings, vec!["alias", "alpha"]);
+    }
+}
+
+#[test]
+fn next_bounded_runs_compute_per_head_missing_source_since_and_nullable_age() {
+    let repo = repo_with_clean_git_pair();
+
+    let bounded = json(
+        &repo.run(
+            "next",
+            &[
+                "--head",
+                "first",
+                "--head",
+                "second",
+                "--max-heads",
+                "1",
+                "--json",
+            ],
+            2,
+        ),
+        "next",
+        false,
+    );
+    assert_eq!(bounded["partial"], true);
+    assert_eq!(bounded["total"], 2);
+    assert_eq!(bounded["shown"], 2);
+
+    let first = &bounded["items"][0];
+    assert_eq!(first["change"], "first");
+    assert_eq!(first["step"], "unknown");
+    assert_eq!(first["reason_code"], "data_missing_or_stale");
+    assert_eq!(first["evidence"]["source"], "ci_and_queue");
+    assert_rfc3339_utc(&first["evidence"]["since"]);
+    assert_eq!(first["evidence_age_ms"], 0);
+
+    let second = &bounded["items"][1];
+    assert_eq!(second["change"], "second");
+    assert_eq!(second["step"], "unknown");
+    assert_eq!(second["reason_code"], "data_missing_or_stale");
+    assert_eq!(second["evidence"]["source"], "rehearsal");
+    assert_rfc3339_utc(&second["evidence"]["since"]);
+    assert_eq!(second["evidence_age_ms"], Value::Null);
+
+    let timed_out = json(
+        &repo.run(
+            "next",
+            &[
+                "--head",
+                "first",
+                "--head",
+                "second",
+                "--timeout-secs",
+                "0",
+                "--json",
+            ],
+            2,
+        ),
+        "next",
+        false,
+    );
+    assert_eq!(timed_out["partial"], true);
+    for item in timed_out["items"].as_array().unwrap() {
+        assert_eq!(item["evidence"]["source"], "rehearsal");
+        assert_rfc3339_utc(&item["evidence"]["since"]);
+        assert_eq!(item["evidence_age_ms"], Value::Null);
+    }
 }

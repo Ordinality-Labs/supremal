@@ -134,7 +134,7 @@ fn main() -> ExitCode {
         return web::run(rest);
     }
     if (command == "rehearse" && rest.iter().any(|arg| is_git_rehearsal_arg(arg)))
-        || (command == "next" && rest.iter().any(|arg| arg == "--head"))
+        || (command == "next" && rest.iter().any(|arg| is_local_next_arg(arg)))
     {
         return rehearsal::run(command, rest);
     }
@@ -275,15 +275,13 @@ fn main() -> ExitCode {
 }
 
 fn is_git_rehearsal_arg(arg: &str) -> bool {
+    is_local_next_arg(arg) || arg == "--landing-order"
+}
+
+fn is_local_next_arg(arg: &str) -> bool {
     matches!(
         arg,
-        "--repo"
-            | "--trunk"
-            | "--head"
-            | "--db"
-            | "--max-heads"
-            | "--timeout-secs"
-            | "--landing-order"
+        "--repo" | "--trunk" | "--head" | "--db" | "--max-heads" | "--timeout-secs"
     )
 }
 

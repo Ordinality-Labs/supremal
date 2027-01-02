@@ -1351,6 +1351,105 @@ fn next_schema_rejects_malformed_or_incomplete_decision_items() {
 }
 
 #[test]
+fn next_schema_accepts_null_evidence_age_and_ordinality_fields() {
+    let schema = load_next_schema();
+    let dir = std::env::temp_dir().join(format!(
+        "sup-cli-next-schema-bounded-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    git(&["commit", "--allow-empty", "-m", "base"]);
+    git(&["checkout", "-b", "first", "main"]);
+    std::fs::write(dir.join("first.txt"), "first\n").unwrap();
+    git(&["add", "first.txt"]);
+    git(&["commit", "-m", "first"]);
+    git(&["checkout", "-b", "second", "main"]);
+    std::fs::write(dir.join("second.txt"), "second\n").unwrap();
+    git(&["add", "second.txt"]);
+    git(&["commit", "-m", "second"]);
+
+    let repo = dir.to_str().unwrap();
+    let out = run(&[
+        "next",
+        "--repo",
+        repo,
+        "--head",
+        "first",
+        "--head",
+        "second",
+        "--max-heads",
+        "1",
+        "--json",
+    ]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(2));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse bounded next --json output");
+    assert_eq!(payload["data"]["items"][0]["evidence_age_ms"], 0);
+    assert_eq!(
+        payload["data"]["items"][1]["evidence_age_ms"],
+        serde_json::Value::Null
+    );
+    validate_against_schema(&schema, &schema, &payload, "$")
+        .expect("bounded next --json output with null evidence_age_ms must satisfy schema");
+
+    let ord_payload = serde_json::json!({
+        "schema": "ordinality.forge.v1",
+        "command": "next",
+        "ok": false,
+        "data": {
+            "items": [],
+            "total": 0,
+            "shown": 0,
+            "partial": true,
+            "ord_rehearsal_incomplete_reason": "Ordinality rehearsal time limit reached",
+            "ord_rehearsal": [
+                {
+                    "left_commit": "1111111111111111111111111111111111111111",
+                    "right_commit": "2222222222222222222222222222222222222222",
+                    "left": "first",
+                    "right": "second",
+                    "outcome": { "status": "conflict", "paths": ["a.txt"] }
+                }
+            ],
+            "disagreements": [
+                {
+                    "left_commit": "1111111111111111111111111111111111111111",
+                    "right_commit": "2222222222222222222222222222222222222222",
+                    "left": "first",
+                    "right": "second",
+                    "engine": "ord",
+                    "kind": "git_clean_vcs_conflict",
+                    "git": { "status": "clean" },
+                    "ord": { "status": "conflict", "paths": ["a.txt"] }
+                }
+            ]
+        }
+    });
+    validate_against_schema(&schema, &schema, &ord_payload, "$")
+        .expect("next --json payload with Ordinality fields must satisfy schema");
+
+    let mut invalid_disagreement = ord_payload;
+    invalid_disagreement["data"]["disagreements"][0]["kind"] = serde_json::json!("unknown_kind");
+    assert!(
+        validate_against_schema(&schema, &schema, &invalid_disagreement, "$").is_err(),
+        "unknown disagreement kind must be rejected"
+    );
+}
+
+#[test]
 fn rehearse_without_observations_emits_v1_envelope_and_exits_0() {
     let text = run(&["rehearse"]);
     assert_eq!(text.status.code(), Some(0));
