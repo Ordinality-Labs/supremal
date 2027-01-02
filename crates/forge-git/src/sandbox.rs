@@ -183,6 +183,16 @@ fn validate_local_docker_host(raw: &str, os: TargetOs) -> Result<String, Sandbox
     }
 }
 
+fn join_unix_path(base: &Path, rel: &str) -> Option<String> {
+    let base = base.to_str()?;
+    if !base.starts_with('/') || base.contains(['\0', '\r', '\n']) {
+        return None;
+    }
+    let trimmed = base.trim_end_matches('/');
+    let rel = rel.trim_start_matches('/');
+    Some(format!("{trimmed}/{rel}"))
+}
+
 fn docker_candidate_endpoints(
     os: TargetOs,
     docker_host: Option<&str>,
@@ -195,11 +205,8 @@ fn docker_candidate_endpoints(
         return Ok(vec![validate_local_docker_host(host, os)?]);
     }
     let mut endpoints = Vec::new();
-    let mut push_unix = |path: PathBuf| {
-        if let Some(text) = path.to_str()
-            && text.starts_with('/')
-            && !text.contains(['\0', '\r', '\n'])
-        {
+    let mut push_unix = |text: String| {
+        if text.starts_with('/') && !text.contains(['\0', '\r', '\n']) {
             let endpoint = format!("unix://{text}");
             if !endpoints.contains(&endpoint) {
                 endpoints.push(endpoint);
@@ -208,24 +215,40 @@ fn docker_candidate_endpoints(
     };
     match os {
         TargetOs::Linux => {
-            push_unix(PathBuf::from("/var/run/docker.sock"));
-            if let Some(dir) = xdg_runtime_dir {
-                push_unix(dir.join("docker.sock"));
+            push_unix(String::from("/var/run/docker.sock"));
+            if let Some(dir) = xdg_runtime_dir
+                && let Some(joined) = join_unix_path(dir, "docker.sock")
+            {
+                push_unix(joined);
             }
             if let Some(home) = home {
-                push_unix(home.join(".docker/desktop/docker.sock"));
-                push_unix(home.join(".colima/default/docker.sock"));
-                push_unix(home.join(".config/colima/default/docker.sock"));
+                for rel in [
+                    ".docker/desktop/docker.sock",
+                    ".colima/default/docker.sock",
+                    ".config/colima/default/docker.sock",
+                ] {
+                    if let Some(joined) = join_unix_path(home, rel) {
+                        push_unix(joined);
+                    }
+                }
             }
         }
         TargetOs::MacOs => {
-            if let Some(home) = home {
-                push_unix(home.join(".docker/run/docker.sock"));
+            if let Some(home) = home
+                && let Some(joined) = join_unix_path(home, ".docker/run/docker.sock")
+            {
+                push_unix(joined);
             }
-            push_unix(PathBuf::from("/var/run/docker.sock"));
+            push_unix(String::from("/var/run/docker.sock"));
             if let Some(home) = home {
-                push_unix(home.join(".colima/default/docker.sock"));
-                push_unix(home.join(".config/colima/default/docker.sock"));
+                for rel in [
+                    ".colima/default/docker.sock",
+                    ".config/colima/default/docker.sock",
+                ] {
+                    if let Some(joined) = join_unix_path(home, rel) {
+                        push_unix(joined);
+                    }
+                }
             }
         }
         TargetOs::Windows => {

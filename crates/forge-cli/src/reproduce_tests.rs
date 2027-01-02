@@ -137,10 +137,11 @@ fn wrapper_distinguishes_pass_wrong_failure_missing_tool_and_literal_signature()
 fn wrapper_allows_files_larger_than_32_mib_up_to_512_mib_limit() {
     let scratch = Scratch::new().unwrap();
     let python = if cfg!(windows) { "python" } else { "python3" };
-    // Write a 36 MiB file inside TMPDIR (exceeds the old 32 MiB ulimit -f 65536 cap).
+    let target = scratch.0.join("large-artifact.bin");
+    // Write a 36 MiB file inside scratch (exceeds the old 32 MiB ulimit -f 65536 cap).
     let script = r#"
-import os, pathlib, sys
-target = pathlib.Path(os.environ["TMPDIR"]) / "large-artifact.bin"
+import pathlib, sys
+target = pathlib.Path(sys.argv[1])
 chunk = b"x" * (1024 * 1024)
 with target.open("wb") as handle:
     for _ in range(36):
@@ -154,7 +155,7 @@ sys.exit(1)
         1,
         "wrote 36 MiB artifact",
         python,
-        &["-c", script],
+        &["-c", script, target.to_str().unwrap()],
     );
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(
