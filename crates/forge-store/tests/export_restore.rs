@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use forge_core::auth::{CredentialRef, CredentialStatus, Provider};
+use forge_core::mirror::MirrorConfig;
 use forge_store::backup::{
     BackupState, configure_backup_schedule, run_scheduled_backup, test_restore_backup,
 };
@@ -732,4 +733,181 @@ fn export_redacts_tokens_in_free_text_and_json_columns() {
     let _ = fs::remove_dir_all(&src);
     let _ = fs::remove_dir_all(&bundle);
     let _ = fs::remove_dir_all(&dst);
+}
+
+#[test]
+fn export_redacts_mirror_remote_address_and_keyed_json_secrets_preserving_json() {
+    let src = temp_dir("redact-mirror-json-src");
+    let bundle = temp_dir("redact-mirror-json-bundle");
+    let db_path = src.join("supremal.db");
+
+    let opaque_access = ["exportOpaqueAccess", "11223344aabb"].concat();
+    let opaque_api_key = ["exportOpaqueApiKey", "55667788ccdd"].concat();
+    let opaque_auth_tok = ["exportOpaqueAuthTok", "9900aabbccdd"].concat();
+    let opaque_cookie = ["session=exportCookieVal", "778899aabb; HttpOnly"].concat();
+    let mirror_pass = ["exportMirrorPass", "44556677eeff"].concat();
+    let cred_mirror_url = format!("https://bot:{mirror_pass}@git.example.test/org/private.git");
+    let plain_mirror_url = "https://git.example.test/org/public.git".to_owned();
+
+    let private_mirror_dir = src.join("export-private-mirror.git");
+    BareGitDataStore::open(&private_mirror_dir).unwrap();
+    let public_mirror_dir = src.join("export-public-mirror.git");
+    BareGitDataStore::open(&public_mirror_dir).unwrap();
+
+    let mut store = SqliteStore::open(&db_path).unwrap();
+    store
+        .create_mirror(
+            "repo:private-mirror",
+            &MirrorConfig::Incoming {
+                source: cred_mirror_url,
+            },
+            private_mirror_dir.to_str().unwrap(),
+            3600,
+            1_700_000_001_000,
+        )
+        .unwrap();
+    store
+        .create_mirror(
+            "repo:public-mirror",
+            &MirrorConfig::Outgoing {
+                destination: plain_mirror_url.clone(),
+            },
+            public_mirror_dir.to_str().unwrap(),
+            3600,
+            1_700_000_001_000,
+        )
+        .unwrap();
+
+    let write_time_payload = serde_json::json!({
+        "access_token": opaque_access,
+        "x-api-key": opaque_api_key,
+        "Authorization": format!("token {opaque_auth_tok}"),
+        "Set-Cookie": [opaque_cookie, "", "[REDACTED]"],
+        "password": "",
+        "token": "page-cursor-42",
+        "sig": "ed25519-v1"
+    })
+    .to_string();
+    store
+        .append_observation(&obs(
+            "obs-keyed-write",
+            1_700_000_002_000,
+            &write_time_payload,
+        ))
+        .unwrap();
+    drop(store);
+
+    // Also insert an unredacted JSON observation directly via raw SQLite to prove
+    // export-time redaction scrubs legacy pre-existing rows while preserving JSON.
+    let legacy_payload = serde_json::json!({
+        "access_token": opaque_access,
+        "headers": {
+            "X-API-Key": opaque_api_key,
+            "Authorization": format!("token {opaque_auth_tok}"),
+            "Set-Cookie": [opaque_cookie, "", "[REDACTED]"]
+        },
+        "token": "page-cursor-99",
+        "sig": "sha256-label"
+    })
+    .to_string();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "INSERT INTO observations (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
+         VALUES ('github', 'github.com', 'acct-1', 'obs-keyed-legacy', 1700000003000, 1700000003000, ?1, ?2)",
+        rusqlite::params![sha256_hex(legacy_payload.as_bytes()), &legacy_payload],
+    )
+    .unwrap();
+    drop(conn);
+
+    let source = ExportSource::from_data_root(&src);
+    let live_inventory = compute_inventory(&source).unwrap();
+    export_bundle(
+        &source,
+        &bundle,
+        ExportOptions {
+            exported_at_ms: 1_700_000_010_000,
+        },
+    )
+    .unwrap();
+
+    for needle in [
+        &opaque_access,
+        &opaque_api_key,
+        &opaque_auth_tok,
+        &opaque_cookie,
+        &mirror_pass,
+    ] {
+        assert!(
+            !dir_contains_bytes(&bundle, needle.as_bytes()),
+            "raw secret leaked into export bundle"
+        );
+    }
+
+    // Verify repository_mirrors.jsonl redacts credentialed URLs and keeps plain URLs intact.
+    let mirrors_content =
+        fs::read_to_string(bundle.join("records/repository_mirrors.jsonl")).unwrap();
+    let mirror_rows: Vec<serde_json::Value> = mirrors_content
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(mirror_rows.len(), 2);
+    let private_row = mirror_rows
+        .iter()
+        .find(|row| row["repo_id"] == "repo:private-mirror")
+        .unwrap();
+    assert_eq!(
+        private_row["remote_address"],
+        "https://[REDACTED]@git.example.test/org/private.git"
+    );
+    let public_row = mirror_rows
+        .iter()
+        .find(|row| row["repo_id"] == "repo:public-mirror")
+        .unwrap();
+    assert_eq!(public_row["remote_address"], plain_mirror_url);
+
+    // Verify observations.jsonl redacts both write-time and legacy export-time JSON secrets.
+    let obs_content = fs::read_to_string(bundle.join("records/observations.jsonl")).unwrap();
+    let obs_rows: Vec<serde_json::Value> = obs_content
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(obs_rows.len(), 2);
+
+    let write_row = obs_rows
+        .iter()
+        .find(|row| row["native_id"] == "obs-keyed-write")
+        .unwrap();
+    let write_json: serde_json::Value =
+        serde_json::from_str(write_row["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(write_json["access_token"], "[REDACTED]");
+    assert_eq!(write_json["x-api-key"], "[REDACTED]");
+    assert_eq!(write_json["Authorization"], "[REDACTED]");
+    assert_eq!(write_json["Set-Cookie"][0], "[REDACTED]");
+    assert_eq!(write_json["Set-Cookie"][1], "");
+    assert_eq!(write_json["Set-Cookie"][2], "[REDACTED]");
+    assert_eq!(write_json["password"], "");
+    assert_eq!(write_json["token"], "page-cursor-42");
+    assert_eq!(write_json["sig"], "ed25519-v1");
+
+    let legacy_row = obs_rows
+        .iter()
+        .find(|row| row["native_id"] == "obs-keyed-legacy")
+        .unwrap();
+    let legacy_json: serde_json::Value =
+        serde_json::from_str(legacy_row["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(legacy_json["access_token"], "[REDACTED]");
+    assert_eq!(legacy_json["headers"]["X-API-Key"], "[REDACTED]");
+    assert_eq!(legacy_json["headers"]["Authorization"], "[REDACTED]");
+    assert_eq!(legacy_json["headers"]["Set-Cookie"][0], "[REDACTED]");
+    assert_eq!(legacy_json["headers"]["Set-Cookie"][1], "");
+    assert_eq!(legacy_json["headers"]["Set-Cookie"][2], "[REDACTED]");
+    assert_eq!(legacy_json["token"], "page-cursor-99");
+    assert_eq!(legacy_json["sig"], "sha256-label");
+
+    // Bundle verification must succeed cleanly.
+    let verified = verify_bundle(&bundle).unwrap();
+    assert_eq!(verified.counts, live_inventory);
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&bundle);
 }

@@ -35,7 +35,7 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use forge_core::packet::redact_secrets;
+use forge_core::packet::{redact_secret_for_key, redact_secrets};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 pub use automation::{AutomationFence, StopStoreSummary};
@@ -54,7 +54,7 @@ pub use storage_config::{RoleStatus, StorageConfig};
 
 pub(crate) fn redact_stored_text(text: &str) -> String {
     if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(text) {
-        if redact_json_strings(&mut parsed) {
+        if redact_json_strings(&mut parsed, None) {
             return serde_json::to_string(&parsed).unwrap_or_else(|_| redact_secrets(text));
         }
         return text.to_owned();
@@ -62,10 +62,13 @@ pub(crate) fn redact_stored_text(text: &str) -> String {
     redact_secrets(text)
 }
 
-fn redact_json_strings(value: &mut serde_json::Value) -> bool {
+fn redact_json_strings(value: &mut serde_json::Value, parent_key: Option<&str>) -> bool {
     match value {
         serde_json::Value::String(text) => {
-            let scrubbed = redact_secrets(text);
+            let scrubbed = match parent_key {
+                Some(key) => redact_secret_for_key(key, text),
+                None => redact_secrets(text),
+            };
             if scrubbed != *text {
                 *text = scrubbed;
                 true
@@ -76,14 +79,14 @@ fn redact_json_strings(value: &mut serde_json::Value) -> bool {
         serde_json::Value::Array(items) => {
             let mut changed = false;
             for item in items {
-                changed |= redact_json_strings(item);
+                changed |= redact_json_strings(item, parent_key);
             }
             changed
         }
         serde_json::Value::Object(map) => {
             let mut changed = false;
-            for item in map.values_mut() {
-                changed |= redact_json_strings(item);
+            for (key, item) in map.iter_mut() {
+                changed |= redact_json_strings(item, Some(key.as_str()));
             }
             changed
         }
@@ -1749,5 +1752,42 @@ mod tests {
 
         drop(store);
         cleanup(&db);
+    }
+
+    #[test]
+    fn redact_stored_text_is_key_aware_and_preserves_benign_fields() {
+        let payload = serde_json::json!({
+            "access_token": "sample-val-11",
+            "x-api-key": "sample-val-22",
+            "Authorization": "token sample-val-33",
+            "Set-Cookie": ["session=abc; HttpOnly", "", "[REDACTED]"],
+            "empty_password": "",
+            "password": "",
+            "already": {
+                "client_secret": "[REDACTED]"
+            },
+            "token": "next-page-cursor",
+            "sig": "ed25519",
+            "note": "plain text"
+        })
+        .to_string();
+
+        let redacted = redact_stored_text(&payload);
+        let parsed: serde_json::Value = serde_json::from_str(&redacted).unwrap();
+        assert_eq!(parsed["access_token"], "[REDACTED]");
+        assert_eq!(parsed["x-api-key"], "[REDACTED]");
+        assert_eq!(parsed["Authorization"], "[REDACTED]");
+        assert_eq!(parsed["Set-Cookie"][0], "[REDACTED]");
+        assert_eq!(parsed["Set-Cookie"][1], "");
+        assert_eq!(parsed["Set-Cookie"][2], "[REDACTED]");
+        assert_eq!(parsed["password"], "");
+        assert_eq!(parsed["already"]["client_secret"], "[REDACTED]");
+        assert_eq!(parsed["token"], "next-page-cursor");
+        assert_eq!(parsed["sig"], "ed25519");
+        assert_eq!(parsed["note"], "plain text");
+
+        // Unchanged JSON (already redacted / empty) must be returned verbatim.
+        let unchanged = r#"{ "access_token": "[REDACTED]", "password": "", "token": "cursor-1" }"#;
+        assert_eq!(redact_stored_text(unchanged), unchanged);
     }
 }

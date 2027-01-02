@@ -3,11 +3,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use forge_core::auth::{CredentialRef, CredentialStatus, Provider};
+use forge_core::mirror::MirrorConfig;
 use forge_store::export::{ExportOptions, ExportSource, export_bundle};
 use forge_store::roles::RecordsStore;
 use forge_store::{
-    DerivedRecord, NewAction, NewActionLogEntry, ObservationInput, RecordKind, SqliteStore,
-    sha256_hex,
+    BareGitDataStore, DerivedRecord, NewAction, NewActionLogEntry, ObservationInput, RecordKind,
+    SqliteStore, sha256_hex,
 };
 
 struct CanaryToken {
@@ -131,6 +132,34 @@ fn seeded_canaries_never_reach_sqlite_wal_or_export_bundle() {
     let db_path = data_dir.join("supremal.db");
 
     let mut store = SqliteStore::open(&db_path).unwrap();
+    let opaque_access = ["canaryAccess_", "9a8b", "7c6d", "5e4f"].concat();
+    let opaque_api_key = ["canaryApiKey_", "1f2e", "3d4c", "5b6a"].concat();
+    let opaque_auth_tok = ["canaryAuthTok_", "7e6d", "5c4b", "3a29"].concat();
+    let keyed_canaries = vec![
+        CanaryToken {
+            kind: "json_access_token",
+            value: opaque_access.clone(),
+            marker: opaque_access.clone(),
+        },
+        CanaryToken {
+            kind: "json_x_api_key",
+            value: opaque_api_key.clone(),
+            marker: opaque_api_key.clone(),
+        },
+        CanaryToken {
+            kind: "json_authorization_token",
+            value: format!("token {opaque_auth_tok}"),
+            marker: opaque_auth_tok.clone(),
+        },
+    ];
+    let mirror_pass = ["canaryMirrorPass", "0a1b2c3d4e5f"].concat();
+    let mirror_url = format!("https://mirror-bot:{mirror_pass}@git.example.test/org/repo.git");
+    let mirror_canaries = vec![CanaryToken {
+        kind: "mirror_remote_address",
+        value: mirror_url.clone(),
+        marker: mirror_pass.clone(),
+    }];
+
     for (idx, token) in tokens.iter().enumerate() {
         let ts = 1_700_000_000_000 + (idx as i64) * 1_000;
         let obs_payload = format!(
@@ -210,8 +239,107 @@ fn seeded_canaries_never_reach_sqlite_wal_or_export_bundle() {
             .unwrap();
     }
 
+    // Seed JSON payloads with opaque key-dependent secrets (redacted at write-time and export-time).
+    let keyed_ts = 1_700_000_050_000;
+    let keyed_obs_payload = serde_json::json!({
+        "kind": "oauth_exchange",
+        "access_token": opaque_access,
+        "headers": {
+            "x-api-key": opaque_api_key,
+            "Authorization": format!("token {opaque_auth_tok}"),
+        },
+        "token": "page-cursor-keep"
+    })
+    .to_string();
+    let keyed_seq = store
+        .append_observation(&ObservationInput {
+            provider: "github".into(),
+            instance: "github.com".into(),
+            account: "acct-canary".into(),
+            native_id: "obs-canary-keyed-json".into(),
+            observed_at_ms: keyed_ts,
+            occurred_at_ms: keyed_ts,
+            payload_digest: sha256_hex(keyed_obs_payload.as_bytes()),
+            payload: keyed_obs_payload,
+        })
+        .unwrap()
+        .unwrap();
+    store
+        .upsert_view(&DerivedRecord {
+            kind: RecordKind::Incident,
+            id: "inc-canary-keyed-json".into(),
+            source_seq: keyed_seq,
+            payload: serde_json::json!({
+                "access_token": opaque_access,
+                "x-api-key": opaque_api_key,
+                "Authorization": format!("token {opaque_auth_tok}")
+            })
+            .to_string(),
+        })
+        .unwrap();
+    store
+        .record_action(&NewAction {
+            id: "act-canary-keyed-json".into(),
+            idempotency_key: "idem-canary-keyed-json".into(),
+            action_class: "local_write".into(),
+            state: "done".into(),
+            actor: "human:reviewer".into(),
+            account: "acct-canary".into(),
+            grant_id: None,
+            payload: serde_json::json!({
+                "access_token": opaque_access,
+                "x-api-key": opaque_api_key
+            })
+            .to_string(),
+            outcome: Some(
+                serde_json::json!({
+                    "Authorization": format!("token {opaque_auth_tok}")
+                })
+                .to_string(),
+            ),
+            created_at_ms: keyed_ts,
+            updated_at_ms: keyed_ts + 50,
+        })
+        .unwrap();
+    store
+        .append_action_log(&NewActionLogEntry {
+            action_id: "act-canary-keyed-json".into(),
+            idempotency_key: "idem-canary-keyed-json".into(),
+            event_kind: "completed".into(),
+            state: "done".into(),
+            initiator: "human:reviewer".into(),
+            agent: None,
+            executor: "local".into(),
+            account: "acct-canary".into(),
+            grant_id: None,
+            detail: serde_json::json!({
+                "access_token": opaque_access,
+                "x-api-key": opaque_api_key,
+                "Authorization": format!("token {opaque_auth_tok}")
+            })
+            .to_string(),
+            created_at_ms: keyed_ts + 50,
+        })
+        .unwrap();
+
+    // Seed a credentialed mirror URL (stored for sync, must be redacted on export).
+    let mirror_repo_dir = data_dir.join("canary-mirror.git");
+    BareGitDataStore::open(&mirror_repo_dir).unwrap();
+    store
+        .create_mirror(
+            "repo:canary-mirror",
+            &MirrorConfig::Incoming { source: mirror_url },
+            mirror_repo_dir.to_str().unwrap(),
+            3600,
+            keyed_ts,
+        )
+        .unwrap();
+
+    let mut all_stored_canaries = tokens;
+    all_stored_canaries.extend(keyed_canaries);
+
     // Check raw SQLite database and live WAL sidecars before closing the writer.
-    let active_leaks = find_canary_leaks(&data_dir, &tokens);
+    let active_leaks = find_canary_leaks(&data_dir, &all_stored_canaries);
     assert!(
         active_leaks.is_empty(),
         "raw canary bytes found in active SQLite/WAL files: {active_leaks:?}"
@@ -220,7 +348,7 @@ fn seeded_canaries_never_reach_sqlite_wal_or_export_bundle() {
     drop(store);
 
     // Check raw SQLite database bytes again after writer close/checkpoint.
-    let closed_leaks = find_canary_leaks(&data_dir, &tokens);
+    let closed_leaks = find_canary_leaks(&data_dir, &all_stored_canaries);
     assert!(
         closed_leaks.is_empty(),
         "raw canary bytes found in closed SQLite files: {closed_leaks:?}"
@@ -236,33 +364,42 @@ fn seeded_canaries_never_reach_sqlite_wal_or_export_bundle() {
         },
     )
     .unwrap();
+    assert_eq!(manifest.counts.tables.get("observations").copied(), Some(7));
+    assert_eq!(manifest.counts.tables.get("actions").copied(), Some(7));
+    assert_eq!(manifest.counts.tables.get("action_log").copied(), Some(7));
     assert_eq!(
-        manifest.counts.tables.get("observations").copied(),
-        Some(tokens.len())
-    );
-    assert_eq!(
-        manifest.counts.tables.get("actions").copied(),
-        Some(tokens.len())
-    );
-    assert_eq!(
-        manifest.counts.tables.get("action_log").copied(),
-        Some(tokens.len())
+        manifest.counts.tables.get("repository_mirrors").copied(),
+        Some(1)
     );
 
-    let export_leaks = find_canary_leaks(&bundle_dir, &tokens);
+    let mut all_export_canaries = all_stored_canaries;
+    all_export_canaries.extend(mirror_canaries);
+    let export_leaks = find_canary_leaks(&bundle_dir, &all_export_canaries);
     assert!(
         export_leaks.is_empty(),
         "raw canary bytes found in exported bundle: {export_leaks:?}"
     );
 
     // Confirm redaction placeholders actually reached persisted records and exported JSONL.
-    for table in ["observations", "view_incidents", "actions", "action_log"] {
+    for table in [
+        "observations",
+        "view_incidents",
+        "actions",
+        "action_log",
+        "repository_mirrors",
+    ] {
         let jsonl = fs::read_to_string(bundle_dir.join(format!("records/{table}.jsonl"))).unwrap();
         assert!(
             jsonl.contains("[REDACTED]"),
             "expected [REDACTED] placeholder in records/{table}.jsonl"
         );
     }
+    let mirrors_jsonl =
+        fs::read_to_string(bundle_dir.join("records/repository_mirrors.jsonl")).unwrap();
+    assert!(
+        mirrors_jsonl.contains("https://[REDACTED]@git.example.test/org/repo.git"),
+        "expected redacted mirror URL in records/repository_mirrors.jsonl, got: {mirrors_jsonl}"
+    );
 
     fs::remove_dir_all(&data_dir).unwrap();
     fs::remove_dir_all(&bundle_dir).unwrap();

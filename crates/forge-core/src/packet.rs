@@ -268,6 +268,61 @@ fn exact_list(values: &[String]) -> Result<Vec<String>, PacketError> {
     values.iter().map(|value| exact(value)).collect()
 }
 
+const SENSITIVE_HEADERS: &[&str] = &[
+    "private-token",
+    "x-api-key",
+    "x-auth-token",
+    "x-access-token",
+    "set-cookie",
+    "cookie",
+];
+
+const SECRET_NAMED_FIELDS: &[&str] = &[
+    "aws_secret_access_key",
+    "refresh_token",
+    "client_secret",
+    "access_token",
+    "id_token",
+    "password",
+];
+
+fn is_sensitive_secret_key(key: &str) -> bool {
+    SENSITIVE_HEADERS
+        .iter()
+        .chain(SECRET_NAMED_FIELDS.iter())
+        .any(|candidate| key.eq_ignore_ascii_case(candidate))
+}
+
+fn is_authorization_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("authorization") || key.eq_ignore_ascii_case("proxy-authorization")
+}
+
+/// Redacts a string value associated with a structured field or header key
+/// (such as a JSON object property name).
+pub fn redact_secret_for_key(key: &str, value: &str) -> String {
+    if is_sensitive_secret_key(key) {
+        if value.is_empty() || value == "[REDACTED]" {
+            String::from(value)
+        } else {
+            String::from("[REDACTED]")
+        }
+    } else if is_authorization_key(key) {
+        if value.is_empty() || value == "[REDACTED]" {
+            String::from(value)
+        } else {
+            let synthetic = alloc::format!("Authorization: {value}");
+            let scrubbed = redact_secrets(&synthetic);
+            String::from(
+                scrubbed
+                    .strip_prefix("Authorization: ")
+                    .unwrap_or(&scrubbed),
+            )
+        }
+    } else {
+        redact_secrets(value)
+    }
+}
+
 pub fn redact_secrets(input: &str) -> String {
     const PREFIXES: &[&str] = &[
         "ghp_",
@@ -446,15 +501,7 @@ fn credentialed_url_span(orig: &str) -> Option<(usize, usize)> {
 }
 
 fn sensitive_header_span(rest: &str, orig: &str) -> Option<(usize, usize)> {
-    const HEADERS: &[&str] = &[
-        "private-token",
-        "x-api-key",
-        "x-auth-token",
-        "x-access-token",
-        "set-cookie",
-        "cookie",
-    ];
-    let header_len = HEADERS
+    let header_len = SENSITIVE_HEADERS
         .iter()
         .find_map(|header| rest.starts_with(header).then_some(header.len()))?;
     let after_header = &rest[header_len..];
@@ -481,17 +528,9 @@ fn sensitive_header_span(rest: &str, orig: &str) -> Option<(usize, usize)> {
 }
 
 fn secret_field_span(prefix: &str, rest: &str, orig: &str) -> Option<(usize, usize)> {
-    const NAMED_FIELDS: &[&str] = &[
-        "aws_secret_access_key",
-        "refresh_token",
-        "client_secret",
-        "access_token",
-        "id_token",
-        "password",
-    ];
     const QUERY_FIELDS: &[&str] = &["token", "sig"];
 
-    let (field_len, require_equals) = if let Some(len) = NAMED_FIELDS
+    let (field_len, require_equals) = if let Some(len) = SECRET_NAMED_FIELDS
         .iter()
         .find_map(|field| rest.starts_with(field).then_some(field.len()))
     {
@@ -982,6 +1021,74 @@ mod tests {
 
         let utf8_quoted = r#"{"password": "🦀s\"ecretψ"}"#;
         assert_eq!(redact_secrets(utf8_quoted), r#"{"password": "[REDACTED]"}"#);
+    }
+
+    #[test]
+    fn redact_secret_for_key_handles_sensitive_fields_headers_and_authorization() {
+        for key in [
+            "access_token",
+            "ACCESS_TOKEN",
+            "refresh_token",
+            "client_secret",
+            "id_token",
+            "password",
+            "aws_secret_access_key",
+            "private-token",
+            "X-API-Key",
+            "x-auth-token",
+            "X-Access-Token",
+            "Cookie",
+            "Set-Cookie",
+        ] {
+            assert_eq!(
+                redact_secret_for_key(key, "opaque-value-123"),
+                "[REDACTED]",
+                "expected key `{key}` to redact opaque value"
+            );
+            assert_eq!(
+                redact_secret_for_key(key, ""),
+                "",
+                "expected key `{key}` to preserve empty string"
+            );
+            assert_eq!(
+                redact_secret_for_key(key, "[REDACTED]"),
+                "[REDACTED]",
+                "expected key `{key}` to preserve existing placeholder"
+            );
+        }
+
+        for auth_key in ["Authorization", "authorization", "Proxy-Authorization"] {
+            assert_eq!(
+                redact_secret_for_key(auth_key, "token opaqueForgejo456"),
+                "[REDACTED]"
+            );
+            assert_eq!(
+                redact_secret_for_key(auth_key, "Bearer opaqueBearer789"),
+                "[REDACTED]"
+            );
+            assert_eq!(
+                redact_secret_for_key(auth_key, "Basic dXNlcjpwYXNz"),
+                "[REDACTED]"
+            );
+            assert_eq!(redact_secret_for_key(auth_key, ""), "");
+            assert_eq!(redact_secret_for_key(auth_key, "[REDACTED]"), "[REDACTED]");
+            assert_eq!(
+                redact_secret_for_key(auth_key, "none"),
+                "none",
+                "non-scheme authorization metadata should stay intact"
+            );
+        }
+
+        // Bare query-only keys (`token`, `sig`) must not redact benign JSON values.
+        assert_eq!(
+            redact_secret_for_key("token", "page-cursor-2"),
+            "page-cursor-2"
+        );
+        assert_eq!(redact_secret_for_key("sig", "sha256-label"), "sha256-label");
+        assert_eq!(
+            redact_secret_for_key("url", "https://example.com/?token=opaque999&sig=abc123"),
+            "https://example.com/?token=[REDACTED]&sig=[REDACTED]"
+        );
     }
 
     #[test]

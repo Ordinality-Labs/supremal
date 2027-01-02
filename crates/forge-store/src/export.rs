@@ -474,7 +474,7 @@ const EXPORT_TABLES: &[TableSpec] = &[
             "created_at_ms",
             "updated_at_ms",
         ],
-        redacted_columns: &["stopped_reason", "lag_reason"],
+        redacted_columns: &["remote_address", "stopped_reason", "lag_reason"],
         order_by: "repo_id",
         autoincrement_col: None,
     },
@@ -1964,43 +1964,7 @@ fn import_table_jsonl(
 }
 
 fn redact_exported_text(text: &str) -> String {
-    if let Ok(mut parsed) = serde_json::from_str::<Value>(text) {
-        if redact_json_value(&mut parsed) {
-            return serde_json::to_string(&parsed)
-                .unwrap_or_else(|_| forge_core::packet::redact_secrets(text));
-        }
-        return text.to_owned();
-    }
-    forge_core::packet::redact_secrets(text)
-}
-
-fn redact_json_value(value: &mut Value) -> bool {
-    match value {
-        Value::String(s) => {
-            let scrubbed = forge_core::packet::redact_secrets(s);
-            if scrubbed != *s {
-                *s = scrubbed;
-                true
-            } else {
-                false
-            }
-        }
-        Value::Array(items) => {
-            let mut changed = false;
-            for item in items {
-                changed |= redact_json_value(item);
-            }
-            changed
-        }
-        Value::Object(map) => {
-            let mut changed = false;
-            for item in map.values_mut() {
-                changed |= redact_json_value(item);
-            }
-            changed
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => false,
-    }
+    crate::redact_stored_text(text)
 }
 
 fn sql_ref_to_json(value: ValueRef<'_>) -> Result<Value, StoreError> {
