@@ -213,7 +213,7 @@ fn config_validate_exits_0_on_valid_config_and_matches_schema() {
         "trunk_checks": [
             {
                 "name": "file-size-ratchet",
-                "run": ["python3", "{tool}/scripts/check-file-size-ratchet.py", "--check-slack"],
+                "run": ["python3", "{tool}/scripts/check-file-size-ratchet.py", "--root", "{tree}", "--check-slack"],
                 "subject": "{tree}",
                 "class": "whole-tree",
                 "checker_paths": ["scripts/check-file-size-ratchet.py"],

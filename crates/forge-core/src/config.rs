@@ -41,12 +41,13 @@ const FORBIDDEN_SHELLS: &[&str] = &[
     "env",
 ];
 
-/// Supported numeric table formats for derived files.
+/// Supported formats for derived files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DerivedFileFormat {
     #[default]
     Table,
     FileSizeRatchet,
+    Opaque,
 }
 
 impl DerivedFileFormat {
@@ -54,6 +55,24 @@ impl DerivedFileFormat {
         match self {
             Self::Table => "table",
             Self::FileSizeRatchet => "file_size_ratchet",
+            Self::Opaque => "opaque",
+        }
+    }
+}
+
+/// How a `regenerate` command emits rebuilt bytes for a derived file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DerivedFileOutput {
+    #[default]
+    Stdout,
+    InPlace,
+}
+
+impl DerivedFileOutput {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::InPlace => "in_place",
         }
     }
 }
@@ -64,6 +83,7 @@ pub struct DerivedFileEntry {
     pub path: String,
     pub rule: DerivedRuleKind,
     pub format: DerivedFileFormat,
+    pub output: DerivedFileOutput,
     pub check: Vec<String>,
     pub generate: Option<Vec<String>>,
 }
@@ -388,6 +408,22 @@ pub fn validate_config(config: &RepositoryConfig) -> Vec<ConfigValidationError> 
                 ));
             }
         }
+        if entry.rule == DerivedRuleKind::AddDifferences
+            && entry.format == DerivedFileFormat::Opaque
+        {
+            errors.push(ConfigValidationError::new(
+                format!("{prefix}.format"),
+                "opaque format requires rule `regenerate` and cannot be used with `add_differences`",
+            ));
+        }
+        if entry.rule == DerivedRuleKind::AddDifferences
+            && entry.output == DerivedFileOutput::InPlace
+        {
+            errors.push(ConfigValidationError::new(
+                format!("{prefix}.output"),
+                "output mode `in_place` requires rule `regenerate` and cannot be used with `add_differences`",
+            ));
+        }
     }
 
     // Validate trunk_checks
@@ -424,6 +460,17 @@ pub fn validate_config(config: &RepositoryConfig) -> Vec<ConfigValidationError> 
                     format!(
                         "subject must be `{{tree}}` or `{{tree}}/<safe-path>`, got `{subject}`"
                     ),
+                ));
+            }
+            let has_explicit_placement = check
+                .run
+                .iter()
+                .skip(1)
+                .any(|arg| arg.contains("{subject}") || arg.contains("{tree}"));
+            if !has_explicit_placement {
+                errors.push(ConfigValidationError::new(
+                    format!("{prefix}.run"),
+                    "when `subject` is set, `run` must explicitly place `{subject}` or `{tree}`",
                 ));
             }
         }
@@ -554,6 +601,7 @@ mod tests {
                 path: "scripts/file-size-ratchet-baseline.json".into(),
                 rule: DerivedRuleKind::AddDifferences,
                 format: DerivedFileFormat::FileSizeRatchet,
+                output: DerivedFileOutput::Stdout,
                 check: vec![
                     "python3".into(),
                     "{tool}/scripts/check-file-size-ratchet.py".into(),
@@ -567,6 +615,8 @@ mod tests {
                 run: vec![
                     "python3".into(),
                     "{tool}/scripts/check-file-size-ratchet.py".into(),
+                    "--root".into(),
+                    "{tree}".into(),
                     "--check-slack".into(),
                 ],
                 subject: Some("{tree}".into()),
@@ -662,5 +712,74 @@ mod tests {
         assert!(paths.contains(&"policy.priority_labels[1]"));
         assert!(paths.contains(&"policy.batch_size_min"));
         assert!(paths.contains(&"policy.solo_paths[0]"));
+    }
+
+    #[test]
+    fn rejects_opaque_or_in_place_on_add_differences_and_implicit_subject() {
+        let cfg = RepositoryConfig {
+            schema: None,
+            schema_version: Some(1),
+            derived_files: vec![
+                DerivedFileEntry {
+                    path: "Cargo.lock".into(),
+                    rule: DerivedRuleKind::AddDifferences,
+                    format: DerivedFileFormat::Opaque,
+                    output: DerivedFileOutput::InPlace,
+                    check: vec!["{tool}/scripts/check-lock".into(), "{tree}".into()],
+                    generate: None,
+                },
+                DerivedFileEntry {
+                    path: "site/try-fixtures.generated.json".into(),
+                    rule: DerivedRuleKind::Regenerate,
+                    format: DerivedFileFormat::Opaque,
+                    output: DerivedFileOutput::InPlace,
+                    check: vec!["{tool}/scripts/check-fixtures".into(), "{tree}".into()],
+                    generate: Some(vec!["{tool}/scripts/gen-fixtures".into(), "{tree}".into()]),
+                },
+            ],
+            trunk_checks: vec![
+                TrunkCheckConfig {
+                    name: "implicit-subject".into(),
+                    run: vec![
+                        "python3".into(),
+                        "{tool}/scripts/check-file-size-ratchet.py".into(),
+                        "--check-slack".into(),
+                    ],
+                    subject: Some("{tree}".into()),
+                    class: CheckClass::WholeTree,
+                    checker_paths: Vec::new(),
+                    timeout_secs: 30,
+                    fast: true,
+                    inputs: Vec::new(),
+                },
+                TrunkCheckConfig {
+                    name: "explicit-subject".into(),
+                    run: vec![
+                        "python3".into(),
+                        "{tool}/scripts/check-file-size-ratchet.py".into(),
+                        "--root".into(),
+                        "{subject}".into(),
+                        "--check-slack".into(),
+                    ],
+                    subject: Some("{tree}".into()),
+                    class: CheckClass::WholeTree,
+                    checker_paths: Vec::new(),
+                    timeout_secs: 30,
+                    fast: true,
+                    inputs: Vec::new(),
+                },
+            ],
+            policy: LandingPolicy::default(),
+        };
+        let errors = validate_config(&cfg);
+        let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "derived_files[0].format",
+                "derived_files[0].output",
+                "trunk_checks[0].run",
+            ]
+        );
     }
 }

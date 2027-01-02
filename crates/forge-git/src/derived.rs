@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::Ordering;
 
+use forge_core::config::DerivedFileOutput;
 use forge_core::derived::{InvalidBudget, LooserCap, add_differences, check_looseness};
 
 use crate::{
@@ -246,24 +247,29 @@ impl ManagedMirror {
             {
                 continue;
             }
-            let mut tables = BTreeMap::new();
-            for blob in blobs.values().map(Option::as_deref) {
-                if let std::collections::btree_map::Entry::Vacant(entry) = tables.entry(blob) {
-                    entry.insert(git.table(path, blob, tools.format)?);
-                }
-            }
             let original = &blobs[&trunk];
-            let refs: Vec<_> = snapshots
-                .iter()
-                .map(|(base, head)| (&tables[base], &tables[head]))
-                .collect();
-            let budget =
-                add_differences(&tables[&original.as_deref()], &refs).map_err(|error| {
-                    DerivedMergeError::InvalidBudget {
-                        path: path.clone(),
-                        error,
+            let budget = if tools.format == Format::Opaque {
+                None
+            } else {
+                let mut tables = BTreeMap::new();
+                for blob in blobs.values().map(Option::as_deref) {
+                    if let std::collections::btree_map::Entry::Vacant(entry) = tables.entry(blob) {
+                        entry.insert(git.table(path, blob, tools.format)?);
                     }
-                })?;
+                }
+                let refs: Vec<_> = snapshots
+                    .iter()
+                    .map(|(base, head)| (&tables[base], &tables[head]))
+                    .collect();
+                Some(
+                    add_differences(&tables[&original.as_deref()], &refs).map_err(|error| {
+                        DerivedMergeError::InvalidBudget {
+                            path: path.clone(),
+                            error,
+                        }
+                    })?,
+                )
+            };
             files.push(Resolution {
                 path,
                 tools,
@@ -300,7 +306,7 @@ impl ManagedMirror {
 
         for file in &files {
             if let Some(generator) = &file.tools.generator {
-                let data = git
+                let stdout = git
                     .run_tool(
                         generator,
                         &trunk,
@@ -312,9 +318,33 @@ impl ManagedMirror {
                         path: file.path.to_owned(),
                         detail,
                     })?;
-                let proposed = parse_table(file.path, file.tools.format, &data)?;
-                file.compare(&proposed)?;
-                git.require_unchanged(candidate.path(), &tree)?;
+                let data = match file.tools.output {
+                    DerivedFileOutput::Stdout => {
+                        git.require_unchanged(candidate.path(), &tree)?;
+                        stdout
+                    }
+                    DerivedFileOutput::InPlace => {
+                        git.require_only_path_changed(candidate.path(), &tree, file.path)?;
+                        let target = candidate.path().join(file.path);
+                        let meta = fs::symlink_metadata(&target).map_err(|_| {
+                            unsafe_candidate(format!(
+                                "in-place generator did not leave a regular file at {}",
+                                file.path
+                            ))
+                        })?;
+                        if !meta.file_type().is_file() {
+                            return Err(unsafe_candidate(format!(
+                                "in-place generator replaced {} with a non-regular file",
+                                file.path
+                            )));
+                        }
+                        fs::read(&target)?
+                    }
+                };
+                if file.tools.format != Format::Opaque {
+                    let proposed = parse_table(file.path, file.tools.format, &data)?;
+                    file.compare(&proposed)?;
+                }
                 let blob = git.hash_blob(&data)?;
                 git.set_file(file.path, file.mode, Some(&blob))?;
                 tree = git.proposed_tree()?;
@@ -322,9 +352,11 @@ impl ManagedMirror {
             }
         }
         for file in &files {
-            let path = candidate.path().join(file.path);
-            let proposed = parse_table(file.path, file.tools.format, &fs::read(path)?)?;
-            file.compare(&proposed)?;
+            if file.tools.format != Format::Opaque {
+                let path = candidate.path().join(file.path);
+                let proposed = parse_table(file.path, file.tools.format, &fs::read(path)?)?;
+                file.compare(&proposed)?;
+            }
             git.run_tool(
                 &file.tools.check,
                 &trunk,
@@ -371,15 +403,22 @@ struct Resolution<'a> {
     path: &'a str,
     tools: &'a RuleTools,
     original: Option<String>,
-    budget: Table,
+    budget: Option<Table>,
     mode: &'static str,
 }
 
 impl Resolution<'_> {
     fn render(&self) -> Result<Vec<u8>> {
+        let budget = self
+            .budget
+            .as_ref()
+            .ok_or_else(|| DerivedMergeError::InvalidTable {
+                path: self.path.to_owned(),
+                detail: "opaque derived file cannot be rendered as a numeric table".into(),
+            })?;
         self.tools
             .format
-            .render(&self.budget)
+            .render(budget)
             .map_err(|detail| DerivedMergeError::InvalidTable {
                 path: self.path.to_owned(),
                 detail,
@@ -387,7 +426,10 @@ impl Resolution<'_> {
     }
 
     fn compare(&self, proposed: &Table) -> Result<()> {
-        check_looseness(&self.budget, proposed).map_err(|violations| DerivedMergeError::Refused {
+        let Some(budget) = self.budget.as_ref() else {
+            return Ok(());
+        };
+        check_looseness(budget, proposed).map_err(|violations| DerivedMergeError::Refused {
             path: self.path.to_owned(),
             violations,
         })
@@ -665,6 +707,39 @@ impl CandidateGit<'_> {
                 .is_empty()
         {
             return Err(unsafe_candidate("a derived tool modified the candidate"));
+        }
+        Ok(())
+    }
+
+    fn require_only_path_changed(&self, cwd: &Path, tree: &str, allowed_path: &str) -> Result<()> {
+        if self.write_tree(cwd)? != tree {
+            return Err(unsafe_candidate(
+                "an in-place derived generator modified the candidate index",
+            ));
+        }
+        let modified = self.checked(Some(cwd), &["diff-files", "--name-only", "-z", "--"])?;
+        for entry in modified
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+        {
+            let path = text(entry)?;
+            if path != allowed_path {
+                return Err(unsafe_candidate(format!(
+                    "in-place derived generator modified unexpected path `{path}` (only `{allowed_path}` is permitted)"
+                )));
+            }
+        }
+        let untracked = self.checked(Some(cwd), &["ls-files", "--others", "-z", "--"])?;
+        for entry in untracked
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+        {
+            let path = text(entry)?;
+            if path != allowed_path {
+                return Err(unsafe_candidate(format!(
+                    "in-place derived generator created unexpected untracked file `{path}` (only `{allowed_path}` is permitted)"
+                )));
+            }
         }
         Ok(())
     }

@@ -109,7 +109,7 @@ A repository's `.supremal.json` configuration on trusted trunk names fast checks
   "trunk_checks": [
     {
       "name": "file-size-ratchet",
-      "run": ["python", "{tool}/scripts/check-file-size-ratchet.py", "--check-slack"],
+      "run": ["python", "{tool}/scripts/check-file-size-ratchet.py", "--root", "{tree}", "--check-slack"],
       "subject": "{tree}",
       "class": "whole-tree",
       "checker_paths": ["scripts/check-file-size-ratchet.py"],

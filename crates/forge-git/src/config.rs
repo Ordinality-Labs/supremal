@@ -8,8 +8,8 @@ use forge_core::batch_rehearsal::CandidateCheckSpec;
 use forge_core::check_class::CheckClass;
 use forge_core::config::{
     ConfigValidationError, DEFAULT_CHECK_TIMEOUT_SECS, DerivedFileEntry, DerivedFileFormat,
-    LandingPolicy, MergeMethod, RepositoryConfig, TrunkCheckConfig, format_validation_errors,
-    trusted_tool_path, validate_config,
+    DerivedFileOutput, LandingPolicy, MergeMethod, RepositoryConfig, TrunkCheckConfig,
+    format_validation_errors, trusted_tool_path, validate_config,
 };
 use forge_core::derived::DerivedRuleKind;
 use serde_json::{Map, Value};
@@ -30,7 +30,8 @@ const ALLOWED_TOP_LEVEL_KEYS: &[&str] = &[
     "policy",
 ];
 
-const ALLOWED_DERIVED_FILE_KEYS: &[&str] = &["path", "rule", "format", "check", "generate"];
+const ALLOWED_DERIVED_FILE_KEYS: &[&str] =
+    &["path", "rule", "format", "output", "check", "generate"];
 
 const ALLOWED_TRUNK_CHECK_KEYS: &[&str] = &[
     "name",
@@ -236,16 +237,36 @@ fn parse_derived_files(
 
         let format = match obj.get("format") {
             None => DerivedFileFormat::Table,
+            Some(val) if val.as_str() == Some("table") => DerivedFileFormat::Table,
             Some(val) if val.as_str() == Some("file_size_ratchet") => {
                 DerivedFileFormat::FileSizeRatchet
             }
+            Some(val) if val.as_str() == Some("opaque") => DerivedFileFormat::Opaque,
             Some(val) => {
                 errors.push(ConfigValidationError::new(
                     format!("{prefix}.format"),
-                    format!("unknown derived file format: {val}; expected `file_size_ratchet`"),
+                    format!(
+                        "unknown derived file format: {val}; expected `table`, `file_size_ratchet`, or `opaque`"
+                    ),
                 ));
                 item_valid = false;
                 DerivedFileFormat::Table
+            }
+        };
+
+        let output = match obj.get("output") {
+            None => DerivedFileOutput::Stdout,
+            Some(val) if val.as_str() == Some("stdout") => DerivedFileOutput::Stdout,
+            Some(val) if val.as_str() == Some("in_place") => DerivedFileOutput::InPlace,
+            Some(val) => {
+                errors.push(ConfigValidationError::new(
+                    format!("{prefix}.output"),
+                    format!(
+                        "unknown derived file output mode: {val}; expected `stdout` or `in_place`"
+                    ),
+                ));
+                item_valid = false;
+                DerivedFileOutput::Stdout
             }
         };
 
@@ -281,6 +302,7 @@ fn parse_derived_files(
                 path,
                 rule,
                 format,
+                output,
                 check,
                 generate,
             });
@@ -587,7 +609,7 @@ pub fn to_trunk_check_command(check: &TrunkCheckConfig) -> Option<TrunkCheckComm
         }
         let already_has_tree = args.iter().any(|arg| arg.contains("{tree}"));
         if !substituted_placeholder && !already_has_tree {
-            args.push(subject.clone());
+            return None;
         }
     }
 

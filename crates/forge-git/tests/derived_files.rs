@@ -643,6 +643,348 @@ fn duplicate_nested_caps_are_not_silently_discarded() {
     ));
 }
 
+#[test]
+fn ratchet_rendering_prunes_stale_caps_at_or_below_max_lines_and_keeps_inline_tests() {
+    let repo = Repo::new();
+    let lines_850: String = (0..850).map(|n| format!("line {n}\n")).collect();
+    let lines_810: String = (0..810).map(|n| format!("line {n}\n")).collect();
+    let lines_780: String = (0..780).map(|n| format!("line {n}\n")).collect();
+    let lines_800: String = (0..800).map(|n| format!("line {n}\n")).collect();
+    repo.write("legacy.txt", &lines_850);
+    repo.write("legacy_test.txt", &lines_810);
+    repo.write(
+        "check.py",
+        r#"
+import json, pathlib, sys
+tree = pathlib.Path(sys.argv[1])
+data = json.loads((tree / sys.argv[2]).read_text())
+assert data["max_lines"] == 800, data
+assert data["allowlist"] == {}, data
+assert data["test_allowlist"] == {}, data
+assert data["inline_test_allowlist"] == {"inline.txt": 25}, data
+"#,
+    );
+    repo.config(BASELINE, "add_differences", Some("file_size_ratchet"), None);
+    repo.write(
+        BASELINE,
+        r#"{
+  "max_lines": 800,
+  "allowlist": {
+    "legacy.txt": 850
+  },
+  "test_allowlist": {
+    "legacy_test.txt": 810
+  },
+  "inline_test_allowlist": {
+    "inline.txt": 25
+  }
+}
+"#,
+    );
+    repo.commit("trunk");
+
+    // Left PR trims 40 lines from legacy.txt (850 -> 810) and 10 from legacy_test.txt (810 -> 800).
+    repo.git(&["switch", "-c", "left"]);
+    let lines_810_left: String = (40..850).map(|n| format!("line {n}\n")).collect();
+    repo.write("legacy.txt", &lines_810_left);
+    repo.write("legacy_test.txt", &lines_800);
+    repo.write(
+        BASELINE,
+        r#"{
+  "max_lines": 800,
+  "allowlist": {
+    "legacy.txt": 810
+  },
+  "test_allowlist": {},
+  "inline_test_allowlist": {
+    "inline.txt": 25
+  }
+}
+"#,
+    );
+    repo.commit("left");
+
+    // Right PR trims 30 lines from the end of legacy.txt (850 -> 820).
+    // Combined: 850 - 40 - 30 = 780 <= 800, so legacy.txt must be pruned.
+    repo.git(&["switch", "-c", "right", "main"]);
+    let lines_820_right: String = (0..820).map(|n| format!("line {n}\n")).collect();
+    repo.write("legacy.txt", &lines_820_right);
+    repo.write(
+        BASELINE,
+        r#"{
+  "max_lines": 800,
+  "allowlist": {
+    "legacy.txt": 820
+  },
+  "test_allowlist": {
+    "legacy_test.txt": 810
+  },
+  "inline_test_allowlist": {
+    "inline.txt": 25
+  }
+}
+"#,
+    );
+    repo.commit("right");
+
+    let patch = repo
+        .mirror()
+        .resolve_derived_files("main", &["left", "right"])
+        .unwrap()
+        .unwrap();
+    repo.apply(&patch);
+    assert_eq!(
+        fs::read_to_string(repo.source.join("legacy.txt"))
+            .unwrap()
+            .lines()
+            .count(),
+        lines_780.lines().count()
+    );
+    let after: Value =
+        serde_json::from_slice(&fs::read(repo.source.join(BASELINE)).unwrap()).unwrap();
+    assert_eq!(
+        after,
+        json!({
+            "max_lines": 800,
+            "allowlist": {},
+            "test_allowlist": {},
+            "inline_test_allowlist": {
+                "inline.txt": 25
+            }
+        })
+    );
+}
+
+#[test]
+fn opaque_in_place_regenerator_rebuilds_nested_json_and_toml_files() {
+    let repo = Repo::new();
+    repo.write("src.txt", "alpha\n");
+    repo.write(
+        "scripts/visibility-ratchet-baseline.json",
+        r#"{"schema": 1, "entries": {"alpha": {"pub_items": 1}}}"#,
+    );
+    repo.write(
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"alpha\"\n",
+    );
+    repo.write(
+        "gen_json.py",
+        r#"
+import json, pathlib, sys
+tree = pathlib.Path(sys.argv[1])
+names = [line.strip() for line in (tree / "src.txt").read_text().splitlines() if line.strip()]
+payload = {"schema": 1, "entries": {n: {"pub_items": len(n)} for n in names}}
+(tree / "scripts/visibility-ratchet-baseline.json").write_text(json.dumps(payload, indent=2) + "\n")
+print("Wrote visibility baseline in-place")
+"#,
+    );
+    repo.write(
+        "check_json.py",
+        r#"
+import json, pathlib, sys
+tree = pathlib.Path(sys.argv[1])
+names = [line.strip() for line in (tree / "src.txt").read_text().splitlines() if line.strip()]
+expected = {"schema": 1, "entries": {n: {"pub_items": len(n)} for n in names}}
+actual = json.loads((tree / "scripts/visibility-ratchet-baseline.json").read_text())
+assert actual == expected, (actual, expected)
+"#,
+    );
+    repo.write(
+        "gen_toml.py",
+        r#"
+import pathlib, sys
+tree = pathlib.Path(sys.argv[1])
+names = [line.strip() for line in (tree / "src.txt").read_text().splitlines() if line.strip()]
+blocks = ["version = 4"] + [f'[[package]]\nname = "{n}"' for n in names]
+(tree / "Cargo.lock").write_text("\n\n".join(blocks) + "\n")
+print("Updated Cargo.lock in-place")
+"#,
+    );
+    repo.write(
+        "check_toml.py",
+        r#"
+import pathlib, sys
+tree = pathlib.Path(sys.argv[1])
+names = [line.strip() for line in (tree / "src.txt").read_text().splitlines() if line.strip()]
+text = (tree / "Cargo.lock").read_text()
+for n in names:
+    assert f'name = "{n}"' in text, text
+"#,
+    );
+    repo.write(
+        CONFIG,
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "derived_files": [
+                {
+                    "path": "scripts/visibility-ratchet-baseline.json",
+                    "rule": "regenerate",
+                    "format": "opaque",
+                    "output": "in_place",
+                    "generate": [python(), "{tool}/gen_json.py", "{tree}"],
+                    "check": [python(), "{tool}/check_json.py", "{tree}"]
+                },
+                {
+                    "path": "Cargo.lock",
+                    "rule": "regenerate",
+                    "format": "opaque",
+                    "output": "in_place",
+                    "generate": [python(), "{tool}/gen_toml.py", "{tree}"],
+                    "check": [python(), "{tool}/check_toml.py", "{tree}"]
+                }
+            ]
+        }))
+        .unwrap(),
+    );
+    repo.commit("trunk");
+
+    repo.git(&["switch", "-c", "change"]);
+    repo.write("src.txt", "alpha\nbeta\n");
+    repo.commit("change");
+
+    let patch = repo
+        .mirror()
+        .resolve_derived_files("main", &["change"])
+        .unwrap()
+        .unwrap();
+    repo.apply(&patch);
+
+    let json_after: Value = serde_json::from_slice(
+        &fs::read(repo.source.join("scripts/visibility-ratchet-baseline.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        json_after,
+        json!({
+            "schema": 1,
+            "entries": {
+                "alpha": {"pub_items": 5},
+                "beta": {"pub_items": 4}
+            }
+        })
+    );
+    let lock_after = fs::read_to_string(repo.source.join("Cargo.lock")).unwrap();
+    assert!(lock_after.contains("name = \"alpha\""));
+    assert!(lock_after.contains("name = \"beta\""));
+}
+
+#[test]
+fn in_place_regenerator_rejects_out_of_target_writes_with_unsafe_candidate() {
+    let cases = [
+        (
+            "modified_other_tracked",
+            r#"
+import pathlib, sys
+tree = pathlib.Path(sys.argv[1])
+(tree / "derived.toml").write_text("v = 2\n")
+(tree / "other.txt").write_text("tampered\n")
+"#,
+        ),
+        (
+            "deleted_other_tracked",
+            r#"
+import pathlib, sys
+tree = pathlib.Path(sys.argv[1])
+(tree / "derived.toml").write_text("v = 2\n")
+(tree / "other.txt").unlink()
+"#,
+        ),
+        (
+            "created_untracked",
+            r#"
+import pathlib, sys
+tree = pathlib.Path(sys.argv[1])
+(tree / "derived.toml").write_text("v = 2\n")
+(tree / "stray.tmp").write_text("untracked\n")
+"#,
+        ),
+        (
+            "deleted_target",
+            r#"
+import pathlib, sys
+tree = pathlib.Path(sys.argv[1])
+(tree / "derived.toml").unlink()
+"#,
+        ),
+    ];
+
+    for (label, script) in cases {
+        let repo = Repo::new();
+        repo.write("other.txt", "clean\n");
+        repo.write("derived.toml", "v = 1\n");
+        repo.write("gen.py", script);
+        repo.write("check.py", "pass\n");
+        repo.write(
+            CONFIG,
+            serde_json::to_vec(&json!({
+                "derived_files": [{
+                    "path": "derived.toml",
+                    "rule": "regenerate",
+                    "format": "opaque",
+                    "output": "in_place",
+                    "generate": [python(), "{tool}/gen.py", "{tree}"],
+                    "check": [python(), "{tool}/check.py", "{tree}"]
+                }]
+            }))
+            .unwrap(),
+        );
+        repo.commit("trunk");
+        repo.git(&["switch", "-c", "change"]);
+        repo.write("other.txt", "clean-updated\n");
+        repo.commit("change");
+
+        let err = repo
+            .mirror()
+            .resolve_derived_files("main", &["change"])
+            .unwrap_err();
+        assert!(
+            matches!(err, DerivedMergeError::UnsafeCandidate { .. }),
+            "case `{label}` expected UnsafeCandidate, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn numeric_in_place_regenerator_still_enforces_cap_budget() {
+    let repo = Repo::new();
+    repo.write("counts.json", r#"{"total": 1}"#);
+    repo.write("check.py", "pass\n");
+    repo.write(
+        "gen.py",
+        r#"
+import pathlib, sys
+tree = pathlib.Path(sys.argv[1])
+(tree / "counts.json").write_text('{"total": 5}\n')
+"#,
+    );
+    repo.write(
+        CONFIG,
+        serde_json::to_vec(&json!({
+            "derived_files": [{
+                "path": "counts.json",
+                "rule": "regenerate",
+                "output": "in_place",
+                "generate": [python(), "{tool}/gen.py", "{tree}"],
+                "check": [python(), "{tool}/check.py", "{tree}"]
+            }]
+        }))
+        .unwrap(),
+    );
+    repo.commit("trunk");
+    repo.git(&["switch", "-c", "change"]);
+    repo.write("counts.json", r#"{"total": 2}"#);
+    repo.commit("change");
+
+    let err = repo
+        .mirror()
+        .resolve_derived_files("main", &["change"])
+        .unwrap_err();
+    assert!(
+        matches!(err, DerivedMergeError::Refused { ref path, .. } if path == "counts.json"),
+        "expected Refused, got {err:?}"
+    );
+}
+
 fn large_file() -> String {
     (0..1000).map(|n| format!("line {n}\n")).collect()
 }
