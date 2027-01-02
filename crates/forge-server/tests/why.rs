@@ -338,3 +338,38 @@ fn open_ratchet_broken_incident_is_flagged_even_without_pr_opened() {
     assert_eq!(landed.reason_code, "landed");
     assert!(!landed.do_not_push);
 }
+
+#[test]
+fn unqueued_change_with_open_incident_and_uncompared_failed_check_keeps_push_hold() {
+    let events = r#"
+{"kind":"pr_opened","number":42,"timestamp_ms":1000,"sequence":0}
+{"kind":"revision","number":42,"timestamp_ms":1000,"sequence":1,"oid":"head","index":0}
+{"kind":"main","timestamp_ms":2000,"sequence":2,"ratchet_broken":true,"ratchet_files":["broken.rs"]}
+{"kind":"pr_check","number":42,"index":0,"timestamp_ms":3000,"sequence":3,"name":"check (linux)","conclusion":"FAILURE"}
+"#;
+    let change = WhyReplay::read(Cursor::new(events)).unwrap().explain("42");
+    assert_eq!(change.step, NextStep::Unknown);
+    assert_eq!(change.reason_code, "data_missing_or_stale");
+    assert!(change.do_not_push);
+    assert!(
+        change
+            .summary
+            .contains("Do not push while an incident is open.")
+    );
+    assert!(!change.summary.contains("queue"));
+
+    let json: Value = serde_json::from_str(&render_change_json(&change)).unwrap();
+    assert_eq!(json["data"]["step"], "unknown");
+    assert_eq!(json["data"]["do_not_push"], true);
+    let json_summary = json["data"]["summary"].as_str().unwrap();
+    assert!(json_summary.contains("Do not push while an incident is open."));
+    assert!(!json_summary.contains("queue"));
+
+    let text = render_change_text(&change);
+    assert!(text.contains("Do not push while an incident is open."));
+    assert!(!text.contains("loses its place in the queue"));
+
+    let html = render_change_page_html(&change);
+    assert!(html.contains("Do not push while an incident is open."));
+    assert!(!html.contains("loses its place in the queue"));
+}

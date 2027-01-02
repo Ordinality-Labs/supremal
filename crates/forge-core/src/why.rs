@@ -232,7 +232,20 @@ pub fn explain_change(mut evidence: ChangeEvidence<'_>) -> ChangeExplanation {
         )
     } else if decision.step == NextStep::Unknown {
         let summary = if decision.do_not_push {
-            "The current reason is unknown; refresh the evidence before acting. Do not push; pushing loses its place in the queue."
+            match (queued, evidence.incident_open) {
+                (true, true) => {
+                    "The current reason is unknown; refresh the evidence before acting. Do not push while an incident is open; pushing also loses its place in the queue."
+                }
+                (true, false) => {
+                    "The current reason is unknown; refresh the evidence before acting. Do not push; pushing loses its place in the queue."
+                }
+                (false, true) => {
+                    "The current reason is unknown; refresh the evidence before acting. Do not push while an incident is open."
+                }
+                (false, false) => {
+                    "The current reason is unknown; refresh the evidence before acting. Do not push."
+                }
+            }
         } else {
             "The current reason is unknown; refresh the evidence before acting."
         };
@@ -483,6 +496,77 @@ mod tests {
         assert_eq!(
             unqueued_stale.summary,
             "The current reason is unknown; refresh the evidence before acting."
+        );
+    }
+
+    #[test]
+    fn incident_unknown_states_preserve_push_hold_and_distinguish_warnings() {
+        let unqueued_stale_incident = explain_change(ChangeEvidence {
+            as_of_ms: 10,
+            incident_open: true,
+            stale: true,
+            timeline: vec![entry("current", 1, 0, TimelineKind::Revision)],
+            ..ChangeEvidence::default()
+        });
+        assert_eq!(unqueued_stale_incident.step, NextStep::Unknown);
+        assert_eq!(unqueued_stale_incident.reason_code, "data_missing_or_stale");
+        assert!(unqueued_stale_incident.do_not_push);
+        assert_eq!(
+            unqueued_stale_incident.summary,
+            "The current reason is unknown; refresh the evidence before acting. Do not push while an incident is open."
+        );
+        assert!(!unqueued_stale_incident.summary.contains("queue"));
+
+        let unqueued_uncompared_incident = explain_change(ChangeEvidence {
+            as_of_ms: 10,
+            incident_open: true,
+            timeline: vec![entry("current", 1, 0, TimelineKind::Revision)],
+            observations: vec![RevisionObservation {
+                oid: "current",
+                timestamp_ms: 2,
+                sequence: 1,
+                fact: RevisionFact::Check {
+                    name: "test",
+                    failed: true,
+                    trunk_passes: None,
+                },
+            }],
+            ..ChangeEvidence::default()
+        });
+        assert_eq!(unqueued_uncompared_incident.step, NextStep::Unknown);
+        assert_eq!(
+            unqueued_uncompared_incident.reason_code,
+            "data_missing_or_stale"
+        );
+        assert!(unqueued_uncompared_incident.do_not_push);
+        assert_eq!(
+            unqueued_uncompared_incident.summary,
+            "The current reason is unknown; refresh the evidence before acting. Do not push while an incident is open."
+        );
+        assert!(!unqueued_uncompared_incident.summary.contains("queue"));
+
+        let queued_stale_incident = explain_change(ChangeEvidence {
+            as_of_ms: 10,
+            incident_open: true,
+            stale: true,
+            timeline: vec![entry("current", 1, 0, TimelineKind::Revision)],
+            observations: vec![RevisionObservation {
+                oid: "current",
+                timestamp_ms: 2,
+                sequence: 1,
+                fact: RevisionFact::QueueAttempt {
+                    batch: 51,
+                    active: true,
+                },
+            }],
+            ..ChangeEvidence::default()
+        });
+        assert_eq!(queued_stale_incident.step, NextStep::Unknown);
+        assert_eq!(queued_stale_incident.reason_code, "data_missing_or_stale");
+        assert!(queued_stale_incident.do_not_push);
+        assert_eq!(
+            queued_stale_incident.summary,
+            "The current reason is unknown; refresh the evidence before acting. Do not push while an incident is open; pushing also loses its place in the queue."
         );
     }
 }
