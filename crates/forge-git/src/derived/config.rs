@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use forge_core::config::{DerivedFileFormat, format_validation_errors, is_safe_repo_path};
+use forge_core::config::{
+    DerivedFileFormat, DerivedFileOutput, format_validation_errors, is_safe_repo_path,
+};
 use forge_core::derived::DerivedFileConfig;
 
 use super::format::Format;
@@ -15,6 +17,7 @@ pub(super) struct Config {
 
 pub(super) struct RuleTools {
     pub(super) format: Format,
+    pub(super) output: DerivedFileOutput,
     pub(super) check: Vec<String>,
     pub(super) generator: Option<Vec<String>>,
 }
@@ -29,11 +32,13 @@ impl Config {
             let format = match entry.format {
                 DerivedFileFormat::Table => Format::Table,
                 DerivedFileFormat::FileSizeRatchet => Format::FileSizeRatchet,
+                DerivedFileFormat::Opaque => Format::Opaque,
             };
             tools.insert(
                 entry.path,
                 RuleTools {
                     format,
+                    output: entry.output,
                     check: entry.check,
                     generator: entry.generate,
                 },

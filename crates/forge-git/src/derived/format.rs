@@ -17,6 +17,7 @@ const SECTIONS: [&str; 3] = ["allowlist", "test_allowlist", "inline_test_allowli
 pub(super) enum Format {
     Table,
     FileSizeRatchet,
+    Opaque,
 }
 
 impl Format {
@@ -55,6 +56,7 @@ impl Format {
                 }
                 Ok(result)
             }
+            Self::Opaque => Err("opaque format cannot be parsed as a numeric table".into()),
         }
     }
 
@@ -73,10 +75,14 @@ impl Format {
                     .ok_or_else(|| format!("missing required ratchet field: {DEFAULT_LIMIT}"))?;
                 let mut fields = vec![(DEFAULT_LIMIT, limit.to_string())];
                 for section in SECTIONS {
+                    let min_threshold = match section {
+                        "allowlist" | "test_allowlist" => *limit,
+                        _ => 0,
+                    };
                     let entries: Map<String, Value> = table
                         .iter()
                         .filter_map(|(key, &value)| match &key[..] {
-                            [field, name] if field == section && value > 0 => {
+                            [field, name] if field == section && value > min_threshold => {
                                 Some((name.clone(), Value::from(value)))
                             }
                             _ => None,
@@ -95,6 +101,9 @@ impl Format {
                         .join(",\n  ")
                 )
                 .into_bytes()
+            }
+            Self::Opaque => {
+                return Err("opaque format cannot be rendered as a numeric table".into());
             }
         };
         bytes.push(b'\n');
@@ -127,5 +136,55 @@ impl<'de, V: Deserialize<'de>> Deserialize<'de> for UniqueMap<V> {
         }
 
         deserializer.deserialize_map(MapVisitor(PhantomData))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn file_size_ratchet_render_prunes_stale_caps_at_or_below_max_lines() {
+        let mut table = Table::new();
+        table.insert(vec!["max_lines".into()], 800);
+        table.insert(vec!["allowlist".into(), "still_over.rs".into()], 801);
+        table.insert(vec!["allowlist".into(), "at_limit.rs".into()], 800);
+        table.insert(vec!["allowlist".into(), "below_limit.rs".into()], 780);
+        table.insert(vec!["test_allowlist".into(), "big_test.rs".into()], 950);
+        table.insert(
+            vec!["test_allowlist".into(), "at_limit_test.rs".into()],
+            800,
+        );
+        table.insert(
+            vec!["test_allowlist".into(), "below_limit_test.rs".into()],
+            750,
+        );
+        table.insert(
+            vec!["inline_test_allowlist".into(), "has_inline.rs".into()],
+            15,
+        );
+        table.insert(
+            vec!["inline_test_allowlist".into(), "zero_inline.rs".into()],
+            0,
+        );
+
+        let rendered = Format::FileSizeRatchet.render(&table).unwrap();
+        let parsed: Value = serde_json::from_slice(&rendered).unwrap();
+        assert_eq!(
+            parsed,
+            json!({
+                "max_lines": 800,
+                "allowlist": {
+                    "still_over.rs": 801
+                },
+                "test_allowlist": {
+                    "big_test.rs": 950
+                },
+                "inline_test_allowlist": {
+                    "has_inline.rs": 15
+                }
+            })
+        );
     }
 }

@@ -60,8 +60,14 @@
           "description": "Resolution strategy for the derived file."
         },
         "format": {
-          "enum": ["file_size_ratchet"],
-          "description": "Optional structured table format. Omit for a flat JSON object of unsigned integer caps."
+          "enum": ["table", "file_size_ratchet", "opaque"],
+          "default": "table",
+          "description": "Optional derived file format. Omit or use `table` for a flat JSON object of unsigned integer caps, `file_size_ratchet` for Ordinality ratchet baselines, or `opaque` for non-numeric regenerated files."
+        },
+        "output": {
+          "enum": ["stdout", "in_place"],
+          "default": "stdout",
+          "description": "How a `regenerate` command emits rebuilt bytes: `stdout` (default) or `in_place` at `{tree}/{path}`. Forbidden for `add_differences`."
         },
         "check": {
           "$ref": "#/$defs/safe_command",
@@ -88,7 +94,11 @@
             "required": ["rule"]
           },
           "then": {
-            "not": { "required": ["generate"] }
+            "not": { "required": ["generate"] },
+            "properties": {
+              "format": { "enum": ["table", "file_size_ratchet"] },
+              "output": { "const": "stdout" }
+            }
           }
         }
       ]
@@ -110,7 +120,7 @@
         "subject": {
           "type": "string",
           "pattern": "^\\{tree\\}(/.*)?$",
-          "description": "Candidate tree target passed as data (`{tree}` or `{tree}/<subpath>`)."
+          "description": "Candidate tree target passed as data (`{tree}` or `{tree}/<subpath>`). When set, `run` must explicitly place `{subject}` or `{tree}`."
         },
         "class": {
           "enum": ["local", "composable", "whole-tree", "external"],

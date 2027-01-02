@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use forge_core::batch_rehearsal::CandidateStatus;
 use forge_core::check_class::CheckClass;
-use forge_core::config::{DerivedFileFormat, MergeMethod};
+use forge_core::config::{DerivedFileFormat, DerivedFileOutput, MergeMethod};
 use forge_core::derived::DerivedRuleKind;
 use forge_core::trunk::CheckVerdict;
-use forge_git::config::{CONFIG_PATH, parse_config, trunk_check_commands};
+use forge_git::config::{CONFIG_PATH, parse_config, to_trunk_check_command, trunk_check_commands};
 use forge_git::{ManagedMirror, QueuedHead};
 use serde_json::json;
 
@@ -70,7 +70,7 @@ fn parses_unified_config_with_all_sections_and_maps_trunk_checks() {
         "trunk_checks": [
             {
                 "name": "file-size-ratchet",
-                "run": ["python3", "{tool}/scripts/check-file-size-ratchet.py", "--check-slack"],
+                "run": ["python3", "{tool}/scripts/check-file-size-ratchet.py", "--root", "{subject}", "--check-slack"],
                 "subject": "{tree}",
                 "class": "whole-tree",
                 "checker_paths": ["scripts/check-file-size-ratchet.py"],
@@ -109,6 +109,7 @@ fn parses_unified_config_with_all_sections_and_maps_trunk_checks() {
         cfg.derived_files[0].format,
         DerivedFileFormat::FileSizeRatchet
     );
+    assert_eq!(cfg.derived_files[0].output, DerivedFileOutput::Stdout);
 
     assert_eq!(cfg.trunk_checks.len(), 2);
     let cmds = trunk_check_commands(&cfg);
@@ -122,8 +123,9 @@ fn parses_unified_config_with_all_sections_and_maps_trunk_checks() {
         cmds[0].args,
         vec![
             "{tool}/scripts/check-file-size-ratchet.py",
+            "--root",
+            "{tree}",
             "--check-slack",
-            "{tree}"
         ]
     );
     assert_eq!(
@@ -247,7 +249,7 @@ if (tree / "forbidden.txt").exists():
         "trunk_checks": [
             {
                 "name": "forbid-marker",
-                "run": [python_exe(), "{tool}/scripts/check_forbidden.py"],
+                "run": [python_exe(), "{tool}/scripts/check_forbidden.py", "{subject}"],
                 "subject": "{tree}",
                 "class": "whole-tree",
                 "checker_paths": ["scripts/check_forbidden.py"],
@@ -277,7 +279,7 @@ if (tree / "forbidden.txt").exists():
         "trunk_checks": [
             {
                 "name": "forbid-marker",
-                "run": [python_exe(), "{tool}/scripts/always_pass.py"],
+                "run": [python_exe(), "{tool}/scripts/always_pass.py", "{subject}"],
                 "subject": "{tree}",
                 "class": "local",
                 "timeout_secs": 15,
@@ -328,4 +330,81 @@ if (tree / "forbidden.txt").exists():
     assert!(report.first_breakage.is_some());
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn validates_opaque_in_place_and_explicit_subject_rules() {
+    let valid = json!({
+        "schema_version": 1,
+        "derived_files": [
+            {
+                "path": "Cargo.lock",
+                "rule": "regenerate",
+                "format": "opaque",
+                "output": "in_place",
+                "generate": ["{tool}/scripts/gen-lock", "{tree}"],
+                "check": ["{tool}/scripts/check-lock", "{tree}"]
+            }
+        ],
+        "trunk_checks": [
+            {
+                "name": "file-size-ratchet",
+                "run": ["python3", "{tool}/scripts/check-file-size-ratchet.py", "--root", "{tree}", "--check-slack"],
+                "subject": "{tree}",
+                "class": "whole-tree"
+            }
+        ]
+    });
+    let parsed = parse_config(valid.to_string().as_bytes()).expect("valid opaque in_place config");
+    assert_eq!(parsed.derived_files[0].format, DerivedFileFormat::Opaque);
+    assert_eq!(parsed.derived_files[0].output, DerivedFileOutput::InPlace);
+
+    let invalid = json!({
+        "schema_version": 1,
+        "derived_files": [
+            {
+                "path": "Cargo.lock",
+                "rule": "add_differences",
+                "format": "opaque",
+                "output": "in_place",
+                "check": ["{tool}/scripts/check-lock", "{tree}"]
+            }
+        ],
+        "trunk_checks": [
+            {
+                "name": "file-size-ratchet",
+                "run": ["python3", "{tool}/scripts/check-file-size-ratchet.py", "--check-slack"],
+                "subject": "{tree}",
+                "class": "whole-tree"
+            }
+        ]
+    });
+    let errors = parse_config(invalid.to_string().as_bytes()).expect_err("must reject invalid");
+    let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
+    assert!(
+        paths.contains(&"derived_files[0].format"),
+        "errors: {errors:?}"
+    );
+    assert!(
+        paths.contains(&"derived_files[0].output"),
+        "errors: {errors:?}"
+    );
+    assert!(paths.contains(&"trunk_checks[0].run"), "errors: {errors:?}");
+
+    // Even if constructed directly, to_trunk_check_command must not append subject positionally.
+    let unvalidated = forge_core::config::TrunkCheckConfig {
+        name: "file-size-ratchet".into(),
+        run: vec![
+            "python3".into(),
+            "{tool}/scripts/check-file-size-ratchet.py".into(),
+            "--check-slack".into(),
+        ],
+        subject: Some("{tree}".into()),
+        class: CheckClass::WholeTree,
+        checker_paths: Vec::new(),
+        timeout_secs: 30,
+        fast: true,
+        inputs: Vec::new(),
+    };
+    assert!(to_trunk_check_command(&unvalidated).is_none());
 }
