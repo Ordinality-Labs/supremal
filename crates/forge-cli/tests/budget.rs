@@ -291,3 +291,98 @@ fn concurrent_cli_processes_keep_one_shared_budget_without_overbooking() {
     let list = cli.run(&["list"], 0);
     assert_eq!(list["budgets"][0]["reserved"]["usd_micros"], "30");
 }
+
+#[test]
+fn budget_reads_handle_missing_readonly_and_writer_locked_databases() {
+    let cli = BudgetCli::new("readonly");
+    let db = cli.0.join("budget.db");
+
+    assert_eq!(cli.run(&["list"], 0), json!({"budgets": []}));
+    assert!(!db.exists());
+    assert_eq!(
+        cli.run(&["credit", "--provider", "ci", "--account", "shared"], 0),
+        json!({"credit": null})
+    );
+    assert!(!db.exists());
+    assert_eq!(
+        cli.run(&["status", "--id", "missing"], 1),
+        json!({"error": "invalid store input: unknown job ID"})
+    );
+    assert!(!db.exists());
+
+    cli.run(
+        &["set", "--day", "daily", "--money", "10", "--minutes", "20"],
+        0,
+    );
+    cli.run(
+        &[
+            "credit",
+            "--provider",
+            "ci",
+            "--account",
+            "shared",
+            "--balance",
+            "4",
+            "--expires-at-ms",
+            "253402300799999",
+        ],
+        0,
+    );
+    let job = cli.reserve(
+        "ro-job",
+        &["--money", "5", "--minutes", "2", "--quota-minutes", "10"],
+    );
+
+    let writer = forge_store::SqliteStore::open(&db).unwrap();
+    assert_eq!(
+        cli.run(&["list"], 0)["budgets"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        cli.run(&["credit", "--provider", "ci", "--account", "shared"], 0)["credit"]["balance_usd_micros"],
+        4
+    );
+    assert_eq!(cli.run(&["status", "--id", "ro-job"], 0), job);
+    drop(writer);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = std::fs::metadata(&db).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&db, perms).unwrap();
+    }
+    assert_eq!(
+        cli.run(&["list"], 0)["budgets"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        cli.run(&["credit", "--provider", "ci", "--account", "shared"], 0)["credit"]["balance_usd_micros"],
+        4
+    );
+    assert_eq!(cli.run(&["status", "--id", "ro-job"], 0), job);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut candidate = db.as_os_str().to_os_string();
+        candidate.push(suffix);
+        let candidate = PathBuf::from(candidate);
+        if candidate.exists() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            }
+            #[cfg(not(unix))]
+            {
+                let mut perms = std::fs::metadata(&candidate).unwrap().permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                std::fs::set_permissions(&candidate, perms).unwrap();
+            }
+        }
+    }
+}

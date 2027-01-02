@@ -128,6 +128,10 @@ impl BudgetStore {
         Ok(Self(connection))
     }
 
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Ok(Self(SqliteStore::open_readonly(path)?.conn))
+    }
+
     fn write(&mut self) -> Result<Transaction<'_>, StoreError> {
         Ok(self
             .0
@@ -1184,6 +1188,88 @@ mod tests {
             JobState::PendingApproval
         );
         drop(store);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn open_readonly_reads_readonly_and_writer_locked_db_and_rejects_newer_schema() {
+        let db = temp_db("budget-readonly");
+        let mut store = BudgetStore::open(&db).unwrap();
+        let scope = Scope {
+            period: Period::Daily,
+            repository: Some("org/repo"),
+            provider: Some("ci"),
+            agent: Some("bot"),
+        };
+        store.set_budget(scope, LIMITS).unwrap();
+        store
+            .set_credit("ci", "account", credit(6, NOW + 5), &[])
+            .unwrap();
+        let reserved = store.reserve(job("ro-job"), || Ok(NOW)).unwrap();
+        drop(store);
+
+        let writer = SqliteStore::open(&db).unwrap();
+        let mut reader = BudgetStore::open_readonly(&db).unwrap();
+        assert_eq!(reader.list(1).unwrap().len(), 1);
+        assert_eq!(
+            reader.credit("ci", "account").unwrap(),
+            Some(credit(6, NOW + 5))
+        );
+        assert_eq!(reader.status("ro-job").unwrap(), Some(reserved));
+        drop(reader);
+        drop(writer);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = std::fs::metadata(&db).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&db, perms).unwrap();
+        }
+        let mut reader = BudgetStore::open_readonly(&db).unwrap();
+        assert_eq!(reader.list(1).unwrap().len(), 1);
+        assert_eq!(
+            reader.credit("ci", "account").unwrap(),
+            Some(credit(6, NOW + 5))
+        );
+        assert!(reader.status("ro-job").unwrap().is_some());
+        drop(reader);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut candidate = db.as_os_str().to_os_string();
+            candidate.push(suffix);
+            let candidate = std::path::PathBuf::from(candidate);
+            if candidate.exists() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                }
+                #[cfg(not(unix))]
+                {
+                    let mut perms = std::fs::metadata(&candidate).unwrap().permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    std::fs::set_permissions(&candidate, perms).unwrap();
+                }
+            }
+        }
+
+        let conn = Connection::open(&db).unwrap();
+        conn.pragma_update(None, "user_version", crate::CURRENT_SCHEMA_VERSION + 1)
+            .unwrap();
+        drop(conn);
+        assert!(matches!(
+            BudgetStore::open_readonly(&db),
+            Err(StoreError::SchemaTooNew {
+                found,
+                supported: crate::CURRENT_SCHEMA_VERSION,
+            }) if found == crate::CURRENT_SCHEMA_VERSION + 1
+        ));
         cleanup(&db);
     }
 }

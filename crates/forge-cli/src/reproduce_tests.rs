@@ -111,3 +111,129 @@ fn wrapper_distinguishes_pass_wrong_failure_missing_tool_and_literal_signature()
     assert_eq!(output.status.code(), Some(3));
     assert!(!scratch.0.join("injected").exists());
 }
+
+#[test]
+fn batch_version_probe_handles_mixed_statuses_and_shell_metacharacters() {
+    let scratch = Scratch::new().unwrap();
+    let tricky = "{tree} {tool} [.*] $(touch injected) `touch injected` ; | ' \"";
+    let args = vec![
+        "3".to_owned(),
+        literal("v1.0.0"),
+        "sh".to_owned(),
+        "-c".to_owned(),
+        "printf 'v1.0.0\\n'".to_owned(),
+        "3".to_owned(),
+        literal("v1.0.0"),
+        "sh".to_owned(),
+        "-c".to_owned(),
+        "printf 'v2.0.0\\n'".to_owned(),
+        "1".to_owned(),
+        literal("1.0"),
+        "supremal-nonexistent-program".to_owned(),
+        "3".to_owned(),
+        literal("noisy"),
+        "sh".to_owned(),
+        "-c".to_owned(),
+        "echo noisy stdout; echo noisy stderr >&2; exit 2".to_owned(),
+        "5".to_owned(),
+        literal(tricky),
+        "sh".to_owned(),
+        "-c".to_owned(),
+        "printf '%s\\n' \"$1\"".to_owned(),
+        "_".to_owned(),
+        tricky.to_owned(),
+    ];
+    let output = Command::new("sh")
+        .current_dir(&scratch.0)
+        .args(["-c", BATCH_VERSION_PROBE, "test"])
+        .args(&args)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout, "0\n1\n3\n3\n0\n");
+    assert_eq!(
+        parse_batch_probe_output(Some(0), Some(&stdout), 5),
+        vec![Some(0), Some(1), Some(3), Some(3), Some(0)]
+    );
+    assert!(!scratch.0.join("injected").exists());
+}
+
+#[test]
+fn parse_batch_probe_output_handles_truncated_malformed_and_failed_runs() {
+    assert_eq!(
+        parse_batch_probe_output(Some(0), Some("0\n1\n3\n"), 3),
+        vec![Some(0), Some(1), Some(3)]
+    );
+    assert_eq!(
+        parse_batch_probe_output(Some(0), Some("0\n"), 3),
+        vec![Some(0), None, None]
+    );
+    assert_eq!(
+        parse_batch_probe_output(Some(0), Some("0\n1"), 2),
+        vec![Some(0), None]
+    );
+    assert_eq!(
+        parse_batch_probe_output(Some(0), Some(""), 2),
+        vec![None, None]
+    );
+    assert_eq!(
+        parse_batch_probe_output(Some(0), Some("0\n1\n0\n"), 2),
+        vec![None, None]
+    );
+    assert_eq!(
+        parse_batch_probe_output(Some(0), Some("0\n2\nfoo\n"), 3),
+        vec![Some(0), None, None]
+    );
+    assert_eq!(
+        parse_batch_probe_output(Some(1), Some("0\n1\n"), 2),
+        vec![None, None]
+    );
+    assert_eq!(
+        parse_batch_probe_output(None, Some("0\n1\n"), 2),
+        vec![None, None]
+    );
+    assert_eq!(parse_batch_probe_output(Some(0), None, 2), vec![None, None]);
+}
+
+#[test]
+fn build_batch_probe_args_encodes_arch_and_tools() {
+    let recording = Recording {
+        commit: "a".repeat(40),
+        tree: "b".repeat(40),
+        command: vec!["true".into()],
+        signature: "err".into(),
+        expected_exit: 1,
+        timeout: 10,
+        platform: "linux".into(),
+        arch: "x86_64".into(),
+        image: "img".into(),
+        tools: vec![
+            (
+                "python3".into(),
+                vec!["--version".into()],
+                "Python 3.12".into(),
+            ),
+            ("tool-no-args".into(), vec![], "1.0".into()),
+        ],
+        services: vec![],
+        secrets: vec![],
+    };
+    assert_eq!(
+        build_batch_probe_args(&recording),
+        vec![
+            "2".to_owned(),
+            literal("x86_64"),
+            "uname".to_owned(),
+            "-m".to_owned(),
+            "2".to_owned(),
+            literal("Python 3.12"),
+            "python3".to_owned(),
+            "--version".to_owned(),
+            "1".to_owned(),
+            literal("1.0"),
+            "tool-no-args".to_owned(),
+        ]
+    );
+}

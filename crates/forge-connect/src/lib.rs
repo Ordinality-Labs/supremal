@@ -1,6 +1,5 @@
 //! External forge and service integrations.
 
-pub mod account;
 pub mod action;
 pub mod auth;
 pub mod azure_devops;
@@ -20,10 +19,6 @@ pub mod review;
 pub mod runner_report;
 pub mod stop;
 
-pub use account::{
-    AccountIdentity, CredentialRef, CredentialStore, CredentialStoreError, CredentialToken,
-    ForgeProvider, InMemoryCredentialStore,
-};
 pub use azure_devops::AzureDevOpsConnector;
 pub use contract::{
     ActionResult, CapabilityDenial, CapabilityEntry as ConnectorCapabilityEntry, CapabilityKind,

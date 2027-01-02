@@ -216,3 +216,427 @@ fn sup_mcp_uses_session_identity_and_shares_cli_claims() {
     assert_eq!(data(6)["released"], true);
     assert_eq!(store.run("claims", &[], 0), json!({"claims":[]}));
 }
+
+#[test]
+fn sup_claims_reads_missing_readonly_and_writer_locked_databases() {
+    let store = TestStore::new("readonly");
+    let db = store.0.join("claims.db");
+
+    assert_eq!(store.run("claims", &[], 0), json!({"claims": []}));
+    assert!(!db.exists());
+
+    store.run("delegate", ISSUE, 0);
+    let claim = store.run("claim", CLAIM, 0);
+
+    let writer = forge_store::SqliteStore::open(&db).unwrap();
+    assert_eq!(store.run("claims", &[], 0)["claims"], json!([claim]));
+    drop(writer);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = std::fs::metadata(&db).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&db, perms).unwrap();
+    }
+    assert_eq!(store.run("claims", &[], 0)["claims"], json!([claim]));
+    for suffix in ["", "-wal", "-shm"] {
+        let mut candidate = db.as_os_str().to_os_string();
+        candidate.push(suffix);
+        let candidate = PathBuf::from(candidate);
+        if candidate.exists() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            }
+            #[cfg(not(unix))]
+            {
+                let mut perms = std::fs::metadata(&candidate).unwrap().permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                std::fs::set_permissions(&candidate, perms).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn sup_mcp_without_actor_runs_read_only_without_creating_sqlite_store() {
+    let dir = TestStore::new("mcp-readonly");
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_STORE_PATH")
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = proc.stdin.take().unwrap();
+    for request in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"forge_trunk","arguments":{}}
+        }),
+        json!({
+            "jsonrpc":"2.0","id":4,"method":"tools/call",
+            "params":{"name":"forge_claim","arguments":{}}
+        }),
+        json!({"jsonrpc":"2.0","id":"probe","method":"ping"}),
+    ] {
+        writeln!(stdin, "{request}").unwrap();
+    }
+    drop(stdin);
+    let out = proc.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 5);
+    assert_eq!(lines[4], json!({"jsonrpc":"2.0","id":"probe","result":{}}));
+
+    let tool_names: Vec<&str> = lines[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tool_names,
+        vec![
+            "forge_trunk",
+            "forge_next",
+            "forge_why",
+            "forge_packet",
+            "forge_rehearse",
+        ]
+    );
+    assert_eq!(lines[2]["result"]["isError"], false);
+    assert_eq!(lines[3]["result"]["isError"], true);
+    assert!(
+        lines[3]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unknown or disallowed tool: forge_claim")
+    );
+    assert!(!dir.0.join(".supremal").exists());
+}
+
+#[test]
+fn bare_sup_mcp_validates_forge_next_limit_and_isolates_output() {
+    let dir = TestStore::new("mcp-readonly-next");
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_STORE_PATH")
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = proc.stdin.take().unwrap();
+    let call = |id, name, arguments| {
+        json!({
+            "jsonrpc":"2.0", "id":id, "method":"tools/call",
+            "params":{"name":name,"arguments":arguments}
+        })
+    };
+    for request in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        call(3, "forge_next", json!({})),
+        call(4, "forge_next", json!({"limit": 3})),
+        call(5, "forge_next", json!({"limit": 0})),
+        call(6, "forge_next", json!({"limit": "three"})),
+        call(7, "forge_claim", json!({})),
+    ] {
+        writeln!(stdin, "{request}").unwrap();
+    }
+    drop(stdin);
+    let out = proc.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        !dir.0.join(".supremal").exists(),
+        "read-only sup mcp must not open or create a claims store"
+    );
+
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 7);
+    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "sup");
+
+    let tools = lines[1]["result"]["tools"].as_array().unwrap();
+    let next_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "forge_next")
+        .unwrap();
+    assert_eq!(
+        next_tool["inputSchema"]["properties"]["limit"],
+        json!({"type": "integer", "minimum": 1})
+    );
+
+    for idx in [2, 3] {
+        assert_eq!(lines[idx]["result"]["isError"], false);
+        let envelope: Value =
+            serde_json::from_str(lines[idx]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(envelope["schema"], "ordinality.forge.v1");
+        assert_eq!(envelope["command"], "next");
+        assert_eq!(envelope["ok"], true);
+        assert_eq!(
+            envelope["data"],
+            json!({
+                "items": [],
+                "total": 0,
+                "shown": 0,
+                "partial": false,
+                "next_cursor": null,
+                "has_more": false,
+                "untrusted_context": []
+            })
+        );
+    }
+
+    assert_eq!(lines[4]["result"]["isError"], true);
+    assert_eq!(lines[5]["result"]["isError"], true);
+    assert_eq!(lines[6]["result"]["isError"], true);
+}
+
+#[test]
+fn sup_mcp_without_actor_supports_events_replay_and_rejects_unreadable_events() {
+    let dir = TestStore::new("mcp-readonly-events");
+    let events_path = dir.0.join("events.jsonl");
+    std::fs::write(
+        &events_path,
+        "{\"kind\":\"pr_landed\",\"number\":42,\"timestamp_ms\":1,\"sequence\":0}\n",
+    )
+    .unwrap();
+
+    let mut proc = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_STORE_PATH")
+        .args(["mcp", "--events", events_path.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = proc.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"forge_why","arguments":{"change":"42"}}
+        })
+    )
+    .unwrap();
+    drop(stdin);
+    let out = proc.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let response: Value =
+        serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(response["result"]["isError"], false);
+    let envelope: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope["data"]["reason_code"], "landed");
+    assert_eq!(envelope["data"]["untrusted_context"][0]["text"], "#42");
+    assert!(!dir.0.join(".supremal").exists());
+
+    let missing = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_STORE_PATH")
+        .args(["mcp", "--events", "missing-events.jsonl"])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(74), "{missing:?}");
+    assert!(!dir.0.join(".supremal").exists());
+}
+
+#[test]
+fn sup_mcp_store_without_actor_exits_with_usage_error() {
+    let dir = TestStore::new("mcp-store-no-actor");
+    let out = Command::new(env!("CARGO_BIN_EXE_sup"))
+        .current_dir(&dir.0)
+        .env_remove("SUP_STORE_PATH")
+        .args(["mcp", "--store", "claims.db"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(64), "{out:?}");
+    assert!(!dir.0.join("claims.db").exists());
+    assert!(!dir.0.join(".supremal").exists());
+}
+
+#[test]
+fn sup_cli_rejects_oversized_claim_ttls_while_allowing_long_delegations() {
+    let store = TestStore::new("cli-ttl-cap");
+    // 1-hour delegation (3600000 ms) remains allowed even though claim leases are capped at 30 minutes.
+    assert_eq!(store.run("delegate", ISSUE, 0)["issued_by"], "oncall");
+
+    assert_eq!(
+        store.run(
+            "claim",
+            &[
+                "--actor",
+                "bot",
+                "--scope",
+                "incident",
+                "--repository",
+                "org/repo",
+                "--target",
+                "1",
+                "--delegation-id",
+                "d1",
+                "--ttl-ms",
+                "1800001",
+            ],
+            1
+        ),
+        json!({"reason_code": "invalid_input", "decision_required": false})
+    );
+    assert_eq!(store.run("claims", &[], 0), json!({"claims": []}));
+
+    let claim = store.run("claim", CLAIM, 0);
+    let id = claim["claim_id"].to_string();
+    assert_eq!(
+        store.run(
+            "heartbeat",
+            &["--actor", "bot", "--claim-id", &id, "--ttl-ms", "1800001",],
+            1
+        )["reason_code"],
+        "invalid_input"
+    );
+    assert_eq!(
+        store.run(
+            "takeover",
+            &[
+                "--human",
+                "oncall",
+                "--claim-id",
+                &id,
+                "--ttl-ms",
+                "1800001",
+            ],
+            1
+        )["reason_code"],
+        "invalid_input"
+    );
+    assert_eq!(store.run("claims", &[], 0)["claims"], json!([claim]));
+}
+
+#[test]
+fn sup_mcp_rejects_oversized_claim_heartbeat_and_takeover_ttls() {
+    let store = TestStore::new("mcp-ttl-cap");
+    store.run("delegate", ISSUE, 0);
+
+    let call = |id: i64, name: &str, arguments: Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        })
+    };
+    let run_mcp = |identity: &[&str], requests: Vec<Value>| -> Vec<Value> {
+        let mut proc = store
+            .command("mcp")
+            .args(identity)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = proc.stdin.take().unwrap();
+        for request in requests {
+            writeln!(stdin, "{request}").unwrap();
+        }
+        drop(stdin);
+        let out = proc.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let data = |line: &Value| -> Value {
+        let envelope: Value =
+            serde_json::from_str(line["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        envelope["data"].clone()
+    };
+
+    let agent_lines = run_mcp(
+        &["--actor", "bot"],
+        vec![
+            call(
+                1,
+                "forge_claim",
+                json!({
+                    "scope": "incident",
+                    "repository": "org/repo",
+                    "target": "1",
+                    "delegation_id": "d1",
+                    "ttl_ms": 1_800_001
+                }),
+            ),
+            call(
+                2,
+                "forge_claim",
+                json!({
+                    "scope": "incident",
+                    "repository": "org/repo",
+                    "target": "1",
+                    "delegation_id": "d1",
+                    "ttl_ms": 1_800_000
+                }),
+            ),
+            call(
+                3,
+                "forge_heartbeat",
+                json!({"claim_id": 1, "ttl_ms": 1_800_001}),
+            ),
+        ],
+    );
+    assert_eq!(agent_lines[0]["result"]["isError"], true);
+    assert_eq!(data(&agent_lines[0])["reason_code"], "invalid_input");
+    assert_eq!(agent_lines[1]["result"]["isError"], false);
+    assert_eq!(data(&agent_lines[1])["owner"], "bot");
+    assert_eq!(agent_lines[2]["result"]["isError"], true);
+    assert_eq!(data(&agent_lines[2])["reason_code"], "invalid_input");
+
+    let human_lines = run_mcp(
+        &["--human", "oncall"],
+        vec![
+            call(
+                1,
+                "forge_takeover",
+                json!({"claim_id": 1, "ttl_ms": 1_800_001}),
+            ),
+            call(
+                2,
+                "forge_takeover",
+                json!({"claim_id": 1, "ttl_ms": 1_800_000}),
+            ),
+            call(
+                3,
+                "forge_heartbeat",
+                json!({"claim_id": 1, "ttl_ms": 1_800_001}),
+            ),
+        ],
+    );
+    assert_eq!(human_lines[0]["result"]["isError"], true);
+    assert_eq!(data(&human_lines[0])["reason_code"], "invalid_input");
+    assert_eq!(human_lines[1]["result"]["isError"], false);
+    assert_eq!(data(&human_lines[1])["owner"], "oncall");
+    assert_eq!(human_lines[2]["result"]["isError"], true);
+    assert_eq!(data(&human_lines[2])["reason_code"], "invalid_input");
+}

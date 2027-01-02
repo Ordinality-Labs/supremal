@@ -17,7 +17,9 @@
         },
         "total": { "type": "integer", "minimum": 0 },
         "shown": { "type": "integer", "minimum": 0 },
-        "partial": { "type": "boolean" }
+        "partial": { "type": "boolean" },
+        "next_cursor": { "type": ["string", "null"] },
+        "has_more": { "type": "boolean" }
       }
     }
   },
@@ -57,7 +59,28 @@
         "actor": { "enum": ["agent", "maintainer", "none"] },
         "do_not_push": { "type": "boolean" },
         "evidence_age_ms": { "type": "integer", "minimum": 0 },
-        "evidence": { "$ref": "#/$defs/evidence" }
+        "evidence": { "$ref": "#/$defs/evidence" },
+        "conflict_paths": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "sibling_conflicts": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/sibling_conflict" }
+        }
+      }
+    },
+    "sibling_conflict": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["change", "commit", "conflict_paths"],
+      "properties": {
+        "change": { "type": "string", "minLength": 1 },
+        "commit": { "type": "string", "minLength": 1 },
+        "conflict_paths": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
       }
     },
     "evidence": {

@@ -22,7 +22,7 @@ const VERDICTS = new Map([
 const SECTIONS = [
   ["trunkState", "openIncident", "changes"],
   ["verdicts", "breakages", "exposure"],
-  ["reviewFile", "outdatedComments"],
+  ["reviewFile", "unshownComments", "outdatedComments"],
   [],
 ];
 const LOCAL_TIME = new Intl.DateTimeFormat(undefined, {
@@ -273,7 +273,7 @@ function filterCommands(commands, value) {
   return commands.filter(command => terms.every(term => command.label.toLocaleLowerCase().includes(term)));
 }
 
-const ROW_HEIGHT = 28;
+const DEFAULT_ROW_HEIGHT = 28;
 const WINDOW_SIZE = 120;
 const OVERSCAN = 12;
 const RASTER_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/avif"]);
@@ -338,32 +338,58 @@ function renderReviews(root, diff) {
   }
 
   const files = list(diff.files).filter(file => typeof file?.path === "string");
+  let filesByPath;
+  let visibleAnchors;
+  function anchorsFor(path) {
+    visibleAnchors ??= new Map();
+    if (visibleAnchors.has(path)) return visibleAnchors.get(path);
+    if (!filesByPath) {
+      filesByPath = new Map();
+      for (const file of files) {
+        const entries = filesByPath.get(file.path);
+        if (entries) entries.push(file);
+        else filesByPath.set(file.path, [file]);
+      }
+    }
+    const keys = new Set();
+    for (const file of filesByPath.get(path) ?? []) anchorKeys(file, keys);
+    visibleAnchors.set(path, keys);
+    return keys;
+  }
   const comments = new Map();
+  let unshown;
   let outdated;
   for (const comment of list(diff.comments)) {
     const placement = comment?.placement;
     if (placement?.kind === "outdated") {
-      outdated ??= root.ownerDocument.createElement("section");
-      outdated.className = "card";
-      if (!outdated.firstChild) {
-        outdated.setAttribute("aria-labelledby", "outdatedComments-heading");
-        reviewHeading(outdated, "outdatedComments", t("outdatedComments"));
-      }
+      outdated ??= commentCard(root, "outdatedComments");
       appendMessage(node(outdated, "p", "meta"), "outdatedLocation", {
         revision: placement.original_revision ?? "", path: placement.original_path ?? "",
         line: placement.original_line ?? "", reason: placement.reason ?? "",
       });
       appendComment(node(outdated, "p", "review-comment"), comment);
     } else if (placement?.kind === "current") {
-      const byLine = comments.get(placement.path) ?? new Map();
       const key = `${placement.side}:${placement.line}`;
-      if (!byLine.has(key)) byLine.set(key, []);
-      byLine.get(key).push(comment);
-      comments.set(placement.path, byLine);
+      if (typeof placement.path === "string" && (placement.side === "old" || placement.side === "new")
+          && placement.line != null && anchorsFor(placement.path).has(key)) {
+        const byLine = comments.get(placement.path) ?? new Map();
+        if (!byLine.has(key)) byLine.set(key, []);
+        byLine.get(key).push(comment);
+        comments.set(placement.path, byLine);
+      } else {
+        unshown ??= commentCard(root, "unshownComments");
+        appendMessage(node(unshown, "p", "meta"), "unshownLocation", {
+          path: placement.path || t("unknown"),
+          side: placement.side || t("unknown"),
+          line: placement.line == null || placement.line === "" ? t("unknown") : placement.line,
+        });
+        appendComment(node(unshown, "p", "review-comment"), comment);
+      }
     }
   }
   if (!files.length) {
     node(root, "p", "muted", t(sinceReview ? "noChangesSinceReview" : "noChangedFiles"));
+    if (unshown) root.append(unshown);
     if (outdated) root.append(outdated);
     return;
   }
@@ -384,8 +410,10 @@ function renderReviews(root, diff) {
   }
   const body = node(root, "section", "card review-file");
   body.setAttribute("aria-labelledby", "reviewFile-heading");
+  if (unshown) root.append(unshown);
   if (outdated) root.append(outdated);
   let mode = "unified";
+  let cleanupScroll;
   const expanded = new Set();
   for (const button of [unified, split]) button.type = "button";
   unified.onclick = () => { mode = "unified"; paintFile(); };
@@ -393,6 +421,8 @@ function renderReviews(root, diff) {
   fileSelect.onchange = paintFile;
 
   function paintFile() {
+    cleanupScroll?.();
+    cleanupScroll = undefined;
     unified.setAttribute("aria-pressed", String(mode === "unified"));
     split.setAttribute("aria-pressed", String(mode === "split"));
     const file = files[Number(fileSelect.value)] ?? files[0];
@@ -430,11 +460,19 @@ function renderReviews(root, diff) {
       const deletions = file.deletions ?? 0;
       node(body, "p", "", t("diffSummary", { additions, deletions }));
       const rows = reviewRows(file, mode, comments.get(file.path));
-      if (rows.length) windowRows(body, rows, mode);
+      if (rows.length) cleanupScroll = windowRows(body, rows, mode);
       else node(body, "p", "muted", t("noTextChanges"));
     }
   }
   paintFile();
+}
+
+function commentCard(root, id) {
+  const card = root.ownerDocument.createElement("section");
+  card.className = "card";
+  card.setAttribute("aria-labelledby", `${id}-heading`);
+  reviewHeading(card, id, t(id));
+  return card;
 }
 
 function reviewHeading(parent, id, text, className = "") {
@@ -482,6 +520,27 @@ function splitRows(lines) {
   return rows;
 }
 
+function anchorKeys(file, keys = new Set()) {
+  if (file.file_kind === "binary" || file.file_kind === "image") return keys;
+  const addLine = line => {
+    if (line?.old_line != null) keys.add(`old:${line.old_line}`);
+    if (line?.new_line != null) keys.add(`new:${line.new_line}`);
+  };
+  for (const hunk of list(file.hunks)) {
+    if (!hunk) continue;
+    if (Array.isArray(hunk.lines)) {
+      for (const line of hunk.lines) addLine(line);
+    } else {
+      for (const row of list(hunk.rows)) {
+        if (row?.left?.old_line != null) keys.add(`old:${row.left.old_line}`);
+        if (row?.left?.kind === "context" && row?.left?.new_line != null) keys.add(`new:${row.left.new_line}`);
+        if (row?.right?.new_line != null) keys.add(`new:${row.right.new_line}`);
+      }
+    }
+  }
+  return keys;
+}
+
 function reviewRows(file, mode, comments) {
   const rows = [];
   const added = new Set();
@@ -511,6 +570,65 @@ function reviewRows(file, mode, comments) {
   return rows;
 }
 
+function createHeightIndex(count, defaultHeight) {
+  const heights = new Float64Array(count);
+  const tree = new Float64Array(count + 1);
+  let total = 0;
+  let maxBit = 1;
+  while ((maxBit << 1) <= count) maxBit <<= 1;
+  function reset() {
+    heights.fill(defaultHeight);
+    tree.fill(0);
+    for (let i = 1; i <= count; i++) {
+      tree[i] += defaultHeight;
+      const parent = i + (i & -i);
+      if (parent <= count) tree[parent] += tree[i];
+    }
+    total = count * defaultHeight;
+  }
+  reset();
+  return {
+    get: index => heights[index],
+    total: () => total,
+    reset,
+    set(index, height) {
+      const delta = height - heights[index];
+      if (Math.abs(delta) < 0.01) return 0;
+      heights[index] = height;
+      total += delta;
+      for (let i = index + 1; i <= count; i += i & -i) tree[i] += delta;
+      return delta;
+    },
+    offset(index) {
+      let sum = 0;
+      for (let i = Math.min(index, count); i > 0; i -= i & -i) sum += tree[i];
+      return sum;
+    },
+    findIndex(scrollOffset) {
+      if (count <= 0 || scrollOffset <= 0) return 0;
+      if (scrollOffset >= total) return count - 1;
+      let index = 0;
+      let remaining = scrollOffset;
+      for (let bit = maxBit; bit > 0; bit >>= 1) {
+        const next = index + bit;
+        if (next <= count && tree[next] <= remaining) {
+          remaining -= tree[next];
+          index = next;
+        }
+      }
+      return Math.min(index, count - 1);
+    },
+  };
+}
+
+function measureRow(element) {
+  const rectHeight = typeof element?.getBoundingClientRect === "function"
+    ? element.getBoundingClientRect().height
+    : 0;
+  const height = rectHeight || element?.offsetHeight || 0;
+  return Number.isFinite(height) && height > 0 ? height : 0;
+}
+
 function windowRows(parent, rows, mode) {
   const scroller = node(parent, "div", "diff-scroll");
   scroller.tabIndex = 0;
@@ -519,14 +637,41 @@ function windowRows(parent, rows, mode) {
   const before = node(scroller, "div", "");
   const mounted = node(scroller, "div", mode === "split" ? "diff-split" : "");
   const after = node(scroller, "div", "");
+  const heights = createHeightIndex(rows.length, DEFAULT_ROW_HEIGHT);
   let start = -1;
+  let end = 0;
+  function syncSpacers() {
+    before.style.height = `${heights.offset(start)}px`;
+    after.style.height = `${Math.max(0, heights.total() - heights.offset(end))}px`;
+  }
+  function measure(anchorRow) {
+    let changed = false;
+    let scrollDelta = 0;
+    const children = mounted.children;
+    for (let i = 0; i < children.length; i++) {
+      const rowIndex = start + i;
+      const measured = measureRow(children[i]);
+      if (measured <= 0) continue;
+      const delta = heights.set(rowIndex, measured);
+      if (delta !== 0) {
+        changed = true;
+        if (anchorRow >= 0 && scroller.scrollTop > 0 && rowIndex < anchorRow) scrollDelta += delta;
+      }
+    }
+    if (changed) {
+      syncSpacers();
+      if (scrollDelta !== 0 && scroller.scrollTop > 0) {
+        scroller.scrollTop = Math.max(0, scroller.scrollTop + scrollDelta);
+      }
+    }
+  }
   function update() {
-    const next = Math.max(0, Math.min(rows.length - 1, Math.floor(scroller.scrollTop / ROW_HEIGHT) - OVERSCAN));
+    const firstVisible = heights.findIndex(scroller.scrollTop);
+    const next = Math.max(0, Math.min(rows.length - 1, firstVisible - OVERSCAN));
     if (next === start) return;
     start = next;
-    const end = Math.min(rows.length, start + WINDOW_SIZE);
-    before.style.height = `${start * ROW_HEIGHT}px`;
-    after.style.height = `${(rows.length - end) * ROW_HEIGHT}px`;
+    end = Math.min(rows.length, start + WINDOW_SIZE);
+    syncSpacers();
     const window = parent.ownerDocument.createDocumentFragment();
     for (let i = start; i < end; i++) {
       const row = rows[i];
@@ -563,9 +708,32 @@ function windowRows(parent, rows, mode) {
       }
     }
     mounted.replaceChildren(window);
+    measure(firstVisible);
+  }
+  let observer;
+  let lastWidth = scroller.clientWidth || 0;
+  if (typeof ResizeObserver === "function") {
+    observer = new ResizeObserver(() => {
+      if (scroller.isConnected === false) {
+        observer.disconnect();
+        return;
+      }
+      const width = scroller.clientWidth || 0;
+      if (width <= 0) return;
+      const anchor = heights.findIndex(scroller.scrollTop);
+      const anchorOffset = scroller.scrollTop - heights.offset(anchor);
+      if (lastWidth > 0 && width !== lastWidth) heights.reset();
+      lastWidth = width;
+      measure(-1);
+      syncSpacers();
+      if (scroller.scrollTop > 0) scroller.scrollTop = Math.max(0, heights.offset(anchor) + anchorOffset);
+      update();
+    });
+    observer.observe(scroller);
   }
   scroller.addEventListener("scroll", update, { passive: true });
   update();
+  return () => observer?.disconnect();
 }
 
 const REPO_STATES = { active: "repoStateActive", archived: "repoStateArchived", deleted: "repoStateDeleted" };
@@ -580,7 +748,7 @@ function repoSettings(repo) {
   };
 }
 
-function renderRepositories(data) {
+function renderRepositories(data, now = Date.now(), { showUtc = false } = {}) {
   if (!data) return "";
   if (!data.items.length) return `<p>${t("repoEmpty")}</p>`;
   return `<ul class="repo-list">${data.items.map(repo => {
@@ -589,13 +757,13 @@ function renderRepositories(data) {
     const id = escapeHtml(repo.id);
     const address = `data-owner="${escapeHtml(repo.owner)}" data-name="${escapeHtml(repo.name)}" data-id="${id}"`;
     const form = (action, key, input = "") => `<form data-repo-action="${action}" ${address}>${input}
-      <button id="repo-${action}-${id}" type="submit" aria-label="${escapeHtml(`${t(key)} ${settings.repo}`)}">${t(key)}</button></form>`;
+      <button id="repo-${action}-${id}" type="submit" aria-label="${escapeHtml(`${t(key)} ${plainText(settings.repo)}`)}">${t(key)}</button></form>`;
     const field = (prefix, key, required) => `<label for="${prefix}-${id}">${t(key)}</label>
       <input id="${prefix}-${id}" name="new_name" maxlength="100"${required ? " required" : ""}>`;
     const deleted = repo.state === "deleted";
     const own = repo.owner.toLowerCase() === data.actor.toLowerCase();
     const deadline = deleted && Number.isFinite(repo.purge_after_ms)
-      ? `<p>${escapeHtml(t("repoRecoverUntil", { date: LOCAL_TIME.format(repo.purge_after_ms) }))}</p>` : "";
+      ? `<p>${t("repoRecoverUntil", { date: formatAge(repo.purge_after_ms, now, { showUtc }) })}</p>` : "";
     const actions = !own ? "" : deleted
       ? form("restore", "repoRestore", field("restore-name", "repoRestoreName", false))
       : form("rename", "repoRename", field("rename-name", "repoNewName", true)) +
@@ -689,7 +857,7 @@ function start() {
         if (focused) (document.getElementById(focused.id) ?? panel).focus();
       }
     } else {
-      const markupView = repositories ? renderRepositories(data) : renderers[active](data, Date.now(), { showUtc });
+      const markupView = repositories ? renderRepositories(data, Date.now(), { showUtc }) : renderers[active](data, Date.now(), { showUtc });
       if (content.innerHTML !== markupView) {
         const focused = content.contains(document.activeElement) ? document.activeElement : null;
         content.innerHTML = markupView;
@@ -767,18 +935,24 @@ function start() {
         const response = await fetch(url, options);
         const value = await response.json();
         if (!response.ok) {
-          result.textContent = value.error?.message ?? t("repoError");
+          result.textContent = plainText(value.error?.message ?? t("repoError"));
           return;
         }
         if (action === "show") {
-          const found = t("repoFound", repoSettings(value.data.repo));
-          result.textContent = value.data.redirected_from
-            ? `${found} ${t("repoRedirected", { name: value.data.redirected_from })}` : found;
+          const settings = repoSettings(value.data.repo);
+          const found = t("repoFound", {
+            repo: safeText(settings.repo),
+            visibility: escapeHtml(settings.visibility),
+            state: escapeHtml(settings.state),
+            description: settings.description ? safeText(settings.description) : "",
+          }).trimEnd();
+          result.innerHTML = value.data.redirected_from
+            ? `${found} ${t("repoRedirected", { name: safeText(value.data.redirected_from) })}` : found;
         } else {
           form.reset();
           await pending.get(repoIndex);
           await load(repoIndex, true);
-          result.textContent = t("repoUpdated", repoSettings(value.data));
+          result.textContent = plainText(t("repoUpdated", repoSettings(value.data)));
         }
       } catch {
         result.textContent = t("repoError");
@@ -827,7 +1001,13 @@ function start() {
     } catch {}
     utcButton.setAttribute("aria-pressed", String(showUtc));
     paint();
-    if (tabs[active].dataset.view === "reviews") {
+    const view = tabs[active].dataset.view;
+    const hasTimestamps = view === "reviews"
+      ? false
+      : view === "repositories"
+        ? Boolean(panels[active].querySelector(".content")?.querySelector("time"))
+        : true;
+    if (!hasTimestamps) {
       announce(showUtc ? "utcSavedOn" : "utcSavedOff");
     } else {
       announce(showUtc ? "utcOn" : "utcOff");

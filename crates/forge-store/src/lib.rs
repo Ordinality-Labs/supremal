@@ -17,6 +17,7 @@ mod git_data;
 pub mod hosted_repo;
 pub mod migrations;
 pub mod mirror;
+mod process;
 pub mod profile;
 pub mod push;
 mod queue_pauses;
@@ -35,6 +36,7 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use forge_core::packet::redact_secrets;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 pub use automation::{AutomationFence, StopStoreSummary};
@@ -51,16 +53,81 @@ pub use rehearsal::{CachedMerge, RehearsalKey, RehearsalKind};
 pub use sqlite_roles::{SqliteRelationshipStore, SqliteSearchStore};
 pub use storage_config::{RoleStatus, StorageConfig};
 
+pub(crate) fn redact_stored_text(text: &str) -> String {
+    if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(text) {
+        if redact_json_strings(&mut parsed) {
+            return serde_json::to_string(&parsed).unwrap_or_else(|_| redact_secrets(text));
+        }
+        return text.to_owned();
+    }
+    redact_secrets(text)
+}
+
+fn redact_json_strings(value: &mut serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => {
+            let scrubbed = redact_secrets(text);
+            if scrubbed != *text {
+                *text = scrubbed;
+                true
+            } else {
+                false
+            }
+        }
+        serde_json::Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= redact_json_strings(item);
+            }
+            changed
+        }
+        serde_json::Value::Object(map) => {
+            let mut changed = false;
+            for item in map.values_mut() {
+                changed |= redact_json_strings(item);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteBoundary {
     Prepared,
     Durable,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SynchronousMode {
+    Full,
+    #[cfg(test)]
+    Off,
+}
+
+impl SynchronousMode {
+    fn pragma_value(self) -> &'static str {
+        match self {
+            Self::Full => "FULL",
+            #[cfg(test)]
+            Self::Off => "OFF",
+        }
+    }
+}
+
 /// Exclusive OS file lock held for the lifetime of a writer [`SqliteStore`].
 struct WriterLock {
-    _file: File,
+    file: File,
     _path: PathBuf,
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        // A process spawned by another thread can briefly inherit this open
+        // description before exec closes it. Closing only our handle would
+        // leave that copy holding the exclusive lock after the guard drops.
+        let _ = self.file.unlock();
+    }
 }
 
 impl WriterLock {
@@ -83,7 +150,7 @@ impl WriterLock {
             .open(&lock_path)?;
         match file.try_lock() {
             Ok(()) => Ok(Self {
-                _file: file,
+                file,
                 _path: lock_path,
             }),
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -148,6 +215,20 @@ impl SqliteStore {
     /// Refuses databases whose schema version is newer than
     /// [`CURRENT_SCHEMA_VERSION`] without modifying them.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_with_synchronous(path, SynchronousMode::Full)
+    }
+
+    /// Open the store for non-durability unit tests with `PRAGMA synchronous = OFF`
+    /// to avoid per-transaction fsync overhead during migrations and test writes.
+    #[cfg(test)]
+    pub(crate) fn open_for_test(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_with_synchronous(path, SynchronousMode::Off)
+    }
+
+    fn open_with_synchronous(
+        path: impl AsRef<Path>,
+        synchronous: SynchronousMode,
+    ) -> Result<Self, StoreError> {
         Self::descriptor().validate()?;
         let path = path.as_ref().to_path_buf();
         #[cfg(unix)]
@@ -176,11 +257,12 @@ impl SqliteStore {
             profile.secure_database_files()?;
         }
         let mut conn = Connection::open(&path)?;
-        conn.execute_batch(
+        conn.execute_batch(&format!(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
+             PRAGMA synchronous = {};
              PRAGMA foreign_keys = ON;",
-        )?;
+            synchronous.pragma_value(),
+        ))?;
         migrations::migrate(&mut conn, &path)?;
 
         let mut store = Self {
@@ -237,21 +319,73 @@ impl SqliteStore {
         self.append_traced(obs, |_| Ok(()))
     }
 
+    /// Append a batch of observations in order inside a single transaction,
+    /// deduplicating each entry against the latest stored observation for the
+    /// same `(provider, instance, account, native_id)`.
+    ///
+    /// Returns one entry per input: `Some(seq)` when appended, or `None` when
+    /// unchanged.
+    pub fn append_observations(
+        &mut self,
+        observations: &[ObservationInput],
+    ) -> Result<Vec<Option<i64>>, StoreError> {
+        for obs in observations {
+            validate_observation(obs)?;
+        }
+        if observations.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let tx = self.conn.transaction()?;
+        let mut results = Vec::with_capacity(observations.len());
+        {
+            let mut latest_stmt = tx.prepare(
+                "SELECT payload_digest
+                   FROM observations
+                  WHERE provider = ?1 AND instance = ?2 AND account = ?3 AND native_id = ?4
+                  ORDER BY seq DESC
+                  LIMIT 1",
+            )?;
+            let mut insert_stmt = tx.prepare(
+                "INSERT INTO observations
+                    (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+
+            for obs in observations {
+                let latest_digest: Option<String> = latest_stmt
+                    .query_row(
+                        params![obs.provider, obs.instance, obs.account, obs.native_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if latest_digest.as_deref() == Some(obs.payload_digest.as_str()) {
+                    results.push(None);
+                    continue;
+                }
+                insert_stmt.execute(params![
+                    obs.provider,
+                    obs.instance,
+                    obs.account,
+                    obs.native_id,
+                    obs.observed_at_ms,
+                    obs.occurred_at_ms,
+                    obs.payload_digest,
+                    obs.payload,
+                ])?;
+                results.push(Some(tx.last_insert_rowid()));
+            }
+        }
+        tx.commit()?;
+        Ok(results)
+    }
+
     pub(crate) fn append_traced(
         &mut self,
         obs: &ObservationInput,
         mut checkpoint: impl FnMut(WriteBoundary) -> Result<(), StoreError>,
     ) -> Result<Option<i64>, StoreError> {
-        if obs.provider.is_empty()
-            || obs.instance.is_empty()
-            || obs.account.is_empty()
-            || obs.native_id.is_empty()
-            || obs.payload_digest.is_empty()
-        {
-            return Err(StoreError::InvalidInput(
-                "observation identity fields and payload_digest must not be empty".to_owned(),
-            ));
-        }
+        validate_observation(obs)?;
 
         let tx = self.conn.transaction()?;
         let latest_digest: Option<String> = tx
@@ -270,6 +404,7 @@ impl SqliteStore {
             return Ok(None);
         }
 
+        let payload = redact_stored_text(&obs.payload);
         tx.execute(
             "INSERT INTO observations
                 (provider, instance, account, native_id, observed_at_ms, occurred_at_ms, payload_digest, payload)
@@ -282,7 +417,7 @@ impl SqliteStore {
                 obs.observed_at_ms,
                 obs.occurred_at_ms,
                 obs.payload_digest,
-                obs.payload,
+                payload,
             ],
         )?;
         let seq = tx.last_insert_rowid();
@@ -733,6 +868,20 @@ impl SqliteStore {
     }
 }
 
+fn validate_observation(obs: &ObservationInput) -> Result<(), StoreError> {
+    if obs.provider.is_empty()
+        || obs.instance.is_empty()
+        || obs.account.is_empty()
+        || obs.native_id.is_empty()
+        || obs.payload_digest.is_empty()
+    {
+        return Err(StoreError::InvalidInput(
+            "observation identity fields and payload_digest must not be empty".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 const ACTION_SELECT: &str =
     "SELECT id, idempotency_key, action_class, state, actor, account, grant_id, payload,
             outcome, created_at_ms, updated_at_ms FROM actions";
@@ -793,6 +942,8 @@ fn insert_action(conn: &Connection, action: &NewAction) -> Result<(), StoreError
             "action id and idempotency_key must not be empty".to_owned(),
         ));
     }
+    let payload = redact_stored_text(&action.payload);
+    let outcome = action.outcome.as_deref().map(redact_stored_text);
     conn.execute(
         "INSERT INTO actions
             (id, idempotency_key, action_class, state, actor, account, grant_id, payload,
@@ -806,8 +957,8 @@ fn insert_action(conn: &Connection, action: &NewAction) -> Result<(), StoreError
             action.actor,
             action.account,
             action.grant_id,
-            action.payload,
-            action.outcome,
+            payload,
+            outcome,
             action.created_at_ms,
             action.updated_at_ms
         ],
@@ -821,6 +972,7 @@ fn update_action_with_log(
     outcome: Option<&str>,
     entry: &NewActionLogEntry,
 ) -> Result<(), StoreError> {
+    let outcome = outcome.map(redact_stored_text);
     let changed = conn.execute(
         "UPDATE actions SET state = ?1, outcome = ?2, updated_at_ms = ?3
           WHERE id = ?4 AND idempotency_key = ?5 AND state = ?6",
@@ -842,6 +994,7 @@ fn update_action_with_log(
 }
 
 fn insert_action_log(conn: &Connection, entry: &NewActionLogEntry) -> Result<(), StoreError> {
+    let detail = redact_stored_text(&entry.detail);
     conn.execute(
         "INSERT INTO action_log
             (action_id, idempotency_key, event_kind, state, initiator, agent, executor,
@@ -857,7 +1010,7 @@ fn insert_action_log(conn: &Connection, entry: &NewActionLogEntry) -> Result<(),
             entry.executor,
             entry.account,
             entry.grant_id,
-            entry.detail,
+            detail,
             entry.created_at_ms
         ],
     )?;
@@ -911,7 +1064,7 @@ mod tests {
     #[test]
     fn deduplicates_unchanged_observations() {
         let db = temp_db("dedup");
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
 
         let first = store
             .append_observation(&obs("pr/1", r#"{"state":"open"}"#, 100))
@@ -938,7 +1091,7 @@ mod tests {
     #[test]
     fn rebuild_views_is_deterministic_and_leaves_actions_untouched() {
         let db = temp_db("rebuild");
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
 
         store
             .append_observation(&obs("pr/1", r#"{"title":"a"}"#, 10))
@@ -997,10 +1150,10 @@ mod tests {
     #[test]
     fn enforces_single_writer_lock_while_allowing_readonly() {
         let db = temp_db("lock");
-        let mut writer = SqliteStore::open(&db).unwrap();
+        let mut writer = SqliteStore::open_for_test(&db).unwrap();
         writer.append_observation(&obs("pr/1", "{}", 10)).unwrap();
 
-        let err = match SqliteStore::open(&db) {
+        let err = match SqliteStore::open_for_test(&db) {
             Ok(_) => panic!("second writer should have been rejected"),
             Err(err) => err,
         };
@@ -1012,6 +1165,27 @@ mod tests {
 
         drop(reader);
         drop(writer);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn writer_lock_drop_unlocks_even_with_cloned_handle() {
+        let db = temp_db("lock-drop-cloned");
+        let lock = WriterLock::acquire(&db).unwrap();
+        let inherited = lock.file.try_clone().unwrap();
+
+        let err = match WriterLock::acquire(&db) {
+            Ok(_) => panic!("second lock should fail while first is held"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, StoreError::WriterLocked { .. }));
+
+        drop(lock);
+
+        let reacquired = WriterLock::acquire(&db)
+            .expect("dropping WriterLock should unlock even while a cloned handle stays open");
+        drop(reacquired);
+        drop(inherited);
         cleanup(&db);
     }
 
@@ -1028,7 +1202,7 @@ mod tests {
         .unwrap();
         drop(v1);
 
-        let store = SqliteStore::open(&db).unwrap();
+        let store = SqliteStore::open_for_test(&db).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert_eq!(
             store.get_action("id").unwrap().unwrap().outcome.as_deref(),
@@ -1088,7 +1262,7 @@ mod tests {
     #[test]
     fn full_disk_stops_writing_cleanly_and_reading_still_works() {
         let db = temp_db("full");
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
         store.append_observation(&obs("pr/1", "seed", 1)).unwrap();
 
         // Cap pages right at current size so a large write triggers SQLITE_FULL.
@@ -1118,17 +1292,92 @@ mod tests {
         let db = temp_db("thousand");
         {
             let mut store = SqliteStore::open(&db).unwrap();
-            for i in 0..1_000_i64 {
-                let payload = format!(r#"{{"n":{i}}}"#);
-                store
-                    .append_observation(&obs(&format!("pr/{i}"), &payload, i))
-                    .unwrap();
-            }
+            let batch: Vec<ObservationInput> = (0..1_000_i64)
+                .map(|i| {
+                    let payload = format!(r#"{{"n":{i}}}"#);
+                    obs(&format!("pr/{i}"), &payload, i)
+                })
+                .collect();
+            let seqs = store.append_observations(&batch).unwrap();
+            assert_eq!(seqs.len(), 1_000);
+            assert!(seqs.iter().all(Option::is_some));
         }
         let reopened = SqliteStore::open_readonly(&db).unwrap();
         assert_eq!(reopened.observation_count().unwrap(), 1_000);
         assert!(reopened.integrity_check().unwrap());
         drop(reopened);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn full_sync_individual_writes_remain_durable_across_reopen() {
+        let db = temp_db("full-sync");
+        {
+            let mut store = SqliteStore::open(&db).unwrap();
+            let synchronous: i64 = store
+                .conn
+                .query_row("PRAGMA synchronous", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(synchronous, 2, "production open must enforce FULL sync");
+
+            for i in 0..5_i64 {
+                let payload = format!(r#"{{"n":{i}}}"#);
+                assert!(
+                    store
+                        .append_observation(&obs(&format!("pr/{i}"), &payload, i))
+                        .unwrap()
+                        .is_some()
+                );
+            }
+        }
+        let reopened = SqliteStore::open_readonly(&db).unwrap();
+        assert_eq!(reopened.observation_count().unwrap(), 5);
+        assert!(reopened.integrity_check().unwrap());
+        drop(reopened);
+        cleanup(&db);
+    }
+
+    #[test]
+    fn append_observations_batches_and_deduplicates_atomically() {
+        let db = temp_db("batch-dedup");
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
+
+        assert!(store.append_observations(&[]).unwrap().is_empty());
+
+        let first_batch = vec![
+            obs("pr/1", r#"{"state":"open"}"#, 100),
+            obs("pr/1", r#"{"state":"open"}"#, 200),
+            obs("pr/1", r#"{"state":"merged"}"#, 300),
+            obs("pr/1", r#"{"state":"open"}"#, 400),
+            obs("pr/2", r#"{"state":"open"}"#, 500),
+        ];
+        let results = store.append_observations(&first_batch).unwrap();
+        assert_eq!(results.len(), 5);
+        assert!(results[0].is_some());
+        assert!(results[1].is_none());
+        assert!(results[2].is_some());
+        assert!(results[3].is_some());
+        assert!(results[4].is_some());
+        assert_eq!(store.observation_count().unwrap(), 4);
+
+        let second_batch = vec![
+            obs("pr/1", r#"{"state":"open"}"#, 600),
+            obs("pr/2", r#"{"state":"closed"}"#, 700),
+        ];
+        let second_results = store.append_observations(&second_batch).unwrap();
+        assert!(second_results[0].is_none());
+        assert!(second_results[1].is_some());
+        assert_eq!(store.observation_count().unwrap(), 5);
+
+        let mut invalid = obs("pr/3", r#"{"state":"open"}"#, 800);
+        invalid.native_id.clear();
+        let err = store
+            .append_observations(&[obs("pr/3", r#"{"state":"open"}"#, 800), invalid])
+            .unwrap_err();
+        assert!(matches!(err, StoreError::InvalidInput(_)), "got {err:?}");
+        assert_eq!(store.observation_count().unwrap(), 5);
+
+        drop(store);
         cleanup(&db);
     }
 
@@ -1160,7 +1409,7 @@ mod tests {
         };
 
         {
-            let mut store = SqliteStore::open(&db).unwrap();
+            let mut store = SqliteStore::open_for_test(&db).unwrap();
             assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
             assert!(!backup_path_for(&db, 1).exists());
             assert!(
@@ -1199,7 +1448,7 @@ mod tests {
         }
 
         // Reopen and verify persistence across restarts.
-        let reopened = SqliteStore::open(&db).unwrap();
+        let reopened = SqliteStore::open_for_test(&db).unwrap();
         assert_eq!(
             reopened
                 .load_rate_budget("github", "github.com", "acct-1")
@@ -1215,7 +1464,7 @@ mod tests {
     #[test]
     fn rate_budget_rejects_empty_identity_fields() {
         let db = temp_db("budget-invalid");
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
 
         let mut empty_provider = sample_budget("acct-1", 1);
         empty_provider.provider.clear();
@@ -1310,7 +1559,7 @@ mod tests {
             conn.execute_batch("PRAGMA user_version = 1;").unwrap();
         }
 
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         assert!(store.integrity_check().unwrap());
 
@@ -1355,7 +1604,7 @@ mod tests {
     #[test]
     fn full_disk_rate_budget_write_fails_cleanly_while_readonly_works() {
         let db = temp_db("budget-full");
-        let mut store = SqliteStore::open(&db).unwrap();
+        let mut store = SqliteStore::open_for_test(&db).unwrap();
         let seed = sample_budget("acct-1", 10);
         store.upsert_rate_budget(&seed).unwrap();
 

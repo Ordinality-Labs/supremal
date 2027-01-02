@@ -1,5 +1,6 @@
 //! Authenticated publishing of revision-bound runner results.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use forge_core::ci_evidence::ReporterTrust;
@@ -10,7 +11,13 @@ use forge_store::runner::RunnerStoreError;
 use forge_store::{SqliteStore, StoreError, runner_report::StartDelivery, sha256_hex};
 use serde_json::{Value, json};
 
-use crate::{ForgejoHttpResponse, TransportError, forgejo::http};
+use crate::{
+    ForgejoHttpResponse, RateBudget, RateLimitSnapshot, RequestPriority, TransportError,
+    forgejo::http, parse_rfc3339_ms,
+};
+
+pub const MAX_PAGES: u32 = 20;
+const TOKEN_REFRESH_LEAD_MS: i64 = 60_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Host {
@@ -31,6 +38,65 @@ pub enum Authorization<'a> {
     GitHubApp { installation_id: u64, jwt: &'a str },
     GitLabToken(&'a str),
     ForgejoToken(&'a str),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct GitHubAppSessionKey {
+    origin: String,
+    installation_id: u64,
+    repository: String,
+}
+
+struct CachedGitHubToken {
+    app_id: u64,
+    token: String,
+    expires_at_ms: i64,
+}
+
+/// In-memory cache of GitHub App identities and installation access tokens.
+///
+/// Tokens are kept strictly in process memory and never persisted to `SqliteStore`.
+#[derive(Default)]
+pub struct GitHubAppSession {
+    tokens: HashMap<GitHubAppSessionKey, CachedGitHubToken>,
+}
+
+impl fmt::Debug for GitHubAppSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GitHubAppSession")
+            .field("cached_tokens", &self.tokens.len())
+            .finish()
+    }
+}
+
+impl GitHubAppSession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn get(&self, key: &GitHubAppSessionKey, now_ms: i64) -> Option<(u64, &str)> {
+        let entry = self.tokens.get(key)?;
+        if now_ms < entry.expires_at_ms.saturating_sub(TOKEN_REFRESH_LEAD_MS) {
+            Some((entry.app_id, entry.token.as_str()))
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, key: GitHubAppSessionKey, app_id: u64, token: String, expires_at_ms: i64) {
+        self.tokens.insert(
+            key,
+            CachedGitHubToken {
+                app_id,
+                token,
+                expires_at_ms,
+            },
+        );
+    }
+
+    fn invalidate(&mut self, key: &GitHubAppSessionKey) {
+        self.tokens.remove(key);
+    }
 }
 
 pub trait Transport {
@@ -160,6 +226,7 @@ impl Destination {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn publish(
     store: &mut SqliteStore,
     transport: &mut impl Transport,
@@ -168,6 +235,9 @@ pub fn publish(
     report: &RunnerReport<'_>,
     job_id: &str,
     fence: u64,
+    session: &mut GitHubAppSession,
+    budget: &mut RateBudget,
+    now_ms: i64,
 ) -> Result<Outcome, ReportError> {
     verify_finished_job(store, report, job_id, fence)?;
     let result = report.result();
@@ -191,7 +261,19 @@ pub fn publish(
         StartDelivery::Superseded => return Ok(Outcome::Superseded),
         StartDelivery::Send => {}
     }
-    let delivery = send(transport, destination, authorization, report, &stream);
+    let mut ctx = ReportContext {
+        transport,
+        budget,
+        now_ms,
+    };
+    let delivery = send(
+        &mut ctx,
+        destination,
+        authorization,
+        report,
+        &stream,
+        session,
+    );
     let recorded = store.finish_runner_delivery(
         &stream,
         result.attempt,
@@ -320,12 +402,32 @@ fn verify_finished_job(
     Ok(())
 }
 
-fn send(
-    transport: &mut impl Transport,
+struct ReportContext<'a, T> {
+    transport: &'a mut T,
+    budget: &'a mut RateBudget,
+    now_ms: i64,
+}
+
+enum ApiError {
+    Unauthorized(TransportError),
+    Other(TransportError),
+}
+
+impl ApiError {
+    fn into_transport(self) -> TransportError {
+        match self {
+            Self::Unauthorized(err) | Self::Other(err) => err,
+        }
+    }
+}
+
+fn send<T: Transport>(
+    ctx: &mut ReportContext<'_, T>,
     dest: &Destination,
     auth: Authorization<'_>,
     report: &RunnerReport<'_>,
     stream: &str,
+    session: &mut GitHubAppSession,
 ) -> Result<(), TransportError> {
     let result = report.result();
     let summary = format!(
@@ -342,96 +444,39 @@ fn send(
                 jwt,
             },
         ) if installation_id > 0 && valid_token(jwt) => {
-            let bearer = format!("Bearer {jwt}");
-            let app = request(
-                transport,
-                "GET",
-                &format!("{}/app", dest.origin),
-                &bearer,
-                None,
-            )?;
-            let app_id = app["id"]
-                .as_u64()
-                .filter(|id| *id != 0)
-                .ok_or_else(|| failed("GitHub App identity has no ID"))?;
-            let repo = dest
-                .repository
-                .split_once('/')
-                .expect("validated repository")
-                .1;
-            let minted = request(
-                transport,
-                "POST",
-                &format!(
-                    "{}/app/installations/{installation_id}/access_tokens",
-                    dest.origin
-                ),
-                &bearer,
-                Some(&json!({"repositories": [repo], "permissions": {"checks": "write"}})),
-            )?;
-            let token = minted["token"]
-                .as_str()
-                .filter(|value| valid_token(value))
-                .ok_or_else(|| failed("GitHub App did not return an installation token"))?;
-            let auth = format!("Bearer {token}");
-            let base = format!("{}/repos/{}", dest.origin, dest.repository);
-            for page in 1.. {
-                let response = request(
-                    transport,
-                    "GET",
-                    &format!(
-                        "{base}/commits/{}/check-runs?filter=all&check_name={}&per_page=100&page={page}",
-                        result.tested.commit,
-                        report.name().replace('/', "%2F")
-                    ),
-                    &auth,
-                    None,
-                )?;
-                let runs = array(&response["check_runs"])?;
-                if let Some(run) = runs.iter().find(|run| {
-                    run["external_id"].as_str() == Some(stream)
-                        && run["app"]["id"].as_u64() == Some(app_id)
-                }) {
-                    let id = run["id"]
-                        .as_u64()
-                        .filter(|id| *id != 0)
-                        .ok_or_else(|| failed("matched GitHub check run has no ID"))?;
-                    let fields = json!({
-                        "name": report.name(), "status": "completed", "conclusion": result.conclusion.as_str(),
-                        "details_url": result.log_url, "output": {"title": "Supremal runner result", "summary": summary},
-                    });
-                    if run["status"] == fields["status"]
-                        && run["conclusion"] == fields["conclusion"]
-                        && run["details_url"] == fields["details_url"]
-                        && run["output"]["summary"] == fields["output"]["summary"]
-                    {
-                        return Ok(());
-                    }
-                    request(
-                        transport,
-                        "PATCH",
-                        &format!("{base}/check-runs/{id}"),
-                        &auth,
-                        Some(&fields),
-                    )?;
-                    return Ok(());
+            let key = GitHubAppSessionKey {
+                origin: dest.origin.clone(),
+                installation_id,
+                repository: dest.repository.clone(),
+            };
+            let mut used_cache = false;
+            let (app_id, token) = if let Some((id, cached_token)) = session.get(&key, ctx.now_ms) {
+                used_cache = true;
+                (id, cached_token.to_owned())
+            } else {
+                mint_github_token(ctx, dest, installation_id, jwt, session, &key)
+                    .map_err(ApiError::into_transport)?
+            };
+            match deliver_github_check(ctx, dest, report, stream, &summary, app_id, &token) {
+                Ok(()) => Ok(()),
+                Err(ApiError::Unauthorized(_)) if used_cache => {
+                    session.invalidate(&key);
+                    let (refreshed_app_id, refreshed_token) =
+                        mint_github_token(ctx, dest, installation_id, jwt, session, &key)
+                            .map_err(ApiError::into_transport)?;
+                    deliver_github_check(
+                        ctx,
+                        dest,
+                        report,
+                        stream,
+                        &summary,
+                        refreshed_app_id,
+                        &refreshed_token,
+                    )
+                    .map_err(ApiError::into_transport)
                 }
-                if runs.len() < 100 {
-                    break;
-                }
+                Err(err) => Err(err.into_transport()),
             }
-            let fields = json!({
-                "name": report.name(), "head_sha": result.tested.commit, "external_id": stream,
-                "status": "completed", "conclusion": result.conclusion.as_str(),
-                "details_url": result.log_url, "output": {"title": "Supremal runner result", "summary": summary},
-            });
-            request(
-                transport,
-                "POST",
-                &format!("{base}/check-runs"),
-                &auth,
-                Some(&fields),
-            )?;
         }
         (Host::GitLab, Authorization::GitLabToken(token)) if valid_token(token) => {
             let auth = format!("Bearer {token}");
@@ -457,7 +502,7 @@ fn send(
                 list.push_str("&ref=");
                 list.push_str(&crate::gitlab::segment(source_ref));
             }
-            let statuses = request(transport, "GET", &list, &auth, None)?;
+            let statuses = request(ctx, "GET", &list, &auth, None)?;
             if let Some(status) = array(&statuses)?.iter().find(|status| {
                 status["name"] == wanted["name"]
                     && (dest.source_ref.is_none() || status["ref"] == wanted["ref"])
@@ -467,12 +512,13 @@ fn send(
                 return Ok(());
             }
             request(
-                transport,
+                ctx,
                 "POST",
                 &format!("{base}/statuses/{sha}"),
                 &auth,
                 Some(&wanted),
             )?;
+            Ok(())
         }
         (Host::Forgejo, Authorization::ForgejoToken(token)) if valid_token(token) => {
             let auth = format!("token {token}");
@@ -488,9 +534,10 @@ fn send(
                 "description": summary,
                 "target_url": result.log_url,
             });
-            for page in 1.. {
+            let mut exhausted = false;
+            for page in 1..=MAX_PAGES {
                 let statuses = request(
-                    transport,
+                    ctx,
                     "GET",
                     &format!(
                         "{base}/commits/{sha}/statuses?sort=highestindex&limit=50&page={page}"
@@ -506,26 +553,155 @@ fn send(
                     if status["status"] == wanted["state"] && same_details(status, &wanted) {
                         return Ok(());
                     }
+                    exhausted = true;
                     break;
                 }
                 if statuses.len() < 50 {
+                    exhausted = true;
                     break;
                 }
             }
+            if !exhausted {
+                return Err(failed(&format!(
+                    "Forgejo commit status lookup exceeded {MAX_PAGES} pages without finding a matching status"
+                )));
+            }
             request(
-                transport,
+                ctx,
                 "POST",
                 &format!("{base}/statuses/{sha}"),
                 &auth,
                 Some(&wanted),
             )?;
+            Ok(())
         }
-        _ => {
-            return Err(failed(
-                "missing or invalid credentials for runner result host",
-            ));
+        _ => Err(failed(
+            "missing or invalid credentials for runner result host",
+        )),
+    }
+}
+
+fn mint_github_token<T: Transport>(
+    ctx: &mut ReportContext<'_, T>,
+    dest: &Destination,
+    installation_id: u64,
+    jwt: &str,
+    session: &mut GitHubAppSession,
+    key: &GitHubAppSessionKey,
+) -> Result<(u64, String), ApiError> {
+    let bearer = format!("Bearer {jwt}");
+    let app = request_api(ctx, "GET", &format!("{}/app", dest.origin), &bearer, None)?;
+    let app_id = app["id"]
+        .as_u64()
+        .filter(|id| *id != 0)
+        .ok_or_else(|| ApiError::Other(failed("GitHub App identity has no ID")))?;
+    let repo = dest
+        .repository
+        .split_once('/')
+        .expect("validated repository")
+        .1;
+    let minted = request_api(
+        ctx,
+        "POST",
+        &format!(
+            "{}/app/installations/{installation_id}/access_tokens",
+            dest.origin
+        ),
+        &bearer,
+        Some(&json!({"repositories": [repo], "permissions": {"checks": "write"}})),
+    )?;
+    let token = minted["token"]
+        .as_str()
+        .filter(|value| valid_token(value))
+        .ok_or_else(|| {
+            ApiError::Other(failed("GitHub App did not return an installation token"))
+        })?;
+    let expires_at_ms = minted["expires_at"].as_str().and_then(parse_rfc3339_ms);
+    if let Some(expires_at_ms) = expires_at_ms
+        && ctx.now_ms < expires_at_ms.saturating_sub(TOKEN_REFRESH_LEAD_MS)
+    {
+        session.insert(key.clone(), app_id, token.to_owned(), expires_at_ms);
+    } else {
+        session.invalidate(key);
+    }
+    Ok((app_id, token.to_owned()))
+}
+
+fn deliver_github_check<T: Transport>(
+    ctx: &mut ReportContext<'_, T>,
+    dest: &Destination,
+    report: &RunnerReport<'_>,
+    stream: &str,
+    summary: &str,
+    app_id: u64,
+    token: &str,
+) -> Result<(), ApiError> {
+    let result = report.result();
+    let auth = format!("Bearer {token}");
+    let base = format!("{}/repos/{}", dest.origin, dest.repository);
+    let mut exhausted = false;
+    for page in 1..=MAX_PAGES {
+        let response = request_api(
+            ctx,
+            "GET",
+            &format!(
+                "{base}/commits/{}/check-runs?filter=all&check_name={}&per_page=100&page={page}",
+                result.tested.commit,
+                report.name().replace('/', "%2F")
+            ),
+            &auth,
+            None,
+        )?;
+        let runs = array(&response["check_runs"]).map_err(ApiError::Other)?;
+        if let Some(run) = runs.iter().find(|run| {
+            run["external_id"].as_str() == Some(stream) && run["app"]["id"].as_u64() == Some(app_id)
+        }) {
+            let id = run["id"]
+                .as_u64()
+                .filter(|id| *id != 0)
+                .ok_or_else(|| ApiError::Other(failed("matched GitHub check run has no ID")))?;
+            let fields = json!({
+                "name": report.name(), "status": "completed", "conclusion": result.conclusion.as_str(),
+                "details_url": result.log_url, "output": {"title": "Supremal runner result", "summary": summary},
+            });
+            if run["status"] == fields["status"]
+                && run["conclusion"] == fields["conclusion"]
+                && run["details_url"] == fields["details_url"]
+                && run["output"]["summary"] == fields["output"]["summary"]
+            {
+                return Ok(());
+            }
+            request_api(
+                ctx,
+                "PATCH",
+                &format!("{base}/check-runs/{id}"),
+                &auth,
+                Some(&fields),
+            )?;
+            return Ok(());
+        }
+        if runs.len() < 100 {
+            exhausted = true;
+            break;
         }
     }
+    if !exhausted {
+        return Err(ApiError::Other(failed(&format!(
+            "GitHub check-run lookup exceeded {MAX_PAGES} pages without finding a matching run"
+        ))));
+    }
+    let fields = json!({
+        "name": report.name(), "head_sha": result.tested.commit, "external_id": stream,
+        "status": "completed", "conclusion": result.conclusion.as_str(),
+        "details_url": result.log_url, "output": {"title": "Supremal runner result", "summary": summary},
+    });
+    request_api(
+        ctx,
+        "POST",
+        &format!("{base}/check-runs"),
+        &auth,
+        Some(&fields),
+    )?;
     Ok(())
 }
 
@@ -533,22 +709,104 @@ fn same_details(status: &Value, wanted: &Value) -> bool {
     status["description"] == wanted["description"] && status["target_url"] == wanted["target_url"]
 }
 
-fn request(
-    transport: &mut impl Transport,
+fn request<T: Transport>(
+    ctx: &mut ReportContext<'_, T>,
     method: &str,
     url: &str,
     auth: &str,
     body: Option<&Value>,
 ) -> Result<Value, TransportError> {
-    let response = transport.request(method, url, auth, body)?;
-    if !(200..300).contains(&response.status) {
-        return Err(failed(&format!(
-            "{method} runner reporting API returned HTTP {}",
-            response.status
+    request_api(ctx, method, url, auth, body).map_err(ApiError::into_transport)
+}
+
+fn request_api<T: Transport>(
+    ctx: &mut ReportContext<'_, T>,
+    method: &str,
+    url: &str,
+    auth: &str,
+    body: Option<&Value>,
+) -> Result<Value, ApiError> {
+    if !ctx
+        .budget
+        .can_spend_for(1, RequestPriority::Foreground, ctx.now_ms)
+    {
+        return Err(ApiError::Other(failed(
+            "runner reporting API rate-limit budget exhausted",
         )));
     }
+    let response = ctx
+        .transport
+        .request(method, url, auth, body)
+        .map_err(ApiError::Other)?;
+    let reset_at = reset_at_from_response(&response, ctx.now_ms);
+    if response.status == 429 || response.rate_limit_remaining == Some(0) {
+        ctx.budget
+            .record_remote_exhausted(0, reset_at.as_deref(), ctx.now_ms);
+        return Err(ApiError::Other(failed(&format!(
+            "{method} runner reporting API rate-limited (HTTP {})",
+            response.status
+        ))));
+    }
+    if let Some(remaining) = response.rate_limit_remaining {
+        let limit = ctx
+            .budget
+            .remote_limit()
+            .unwrap_or_else(|| ctx.budget.hourly_limit().max(remaining));
+        ctx.budget.record(
+            &RateLimitSnapshot {
+                cost: 1,
+                remaining,
+                limit,
+                reset_at,
+            },
+            ctx.now_ms,
+        );
+    }
+    if response.status == 401 {
+        return Err(ApiError::Unauthorized(failed(&format!(
+            "{method} runner reporting API returned HTTP 401"
+        ))));
+    }
+    if !(200..300).contains(&response.status) {
+        return Err(ApiError::Other(failed(&format!(
+            "{method} runner reporting API returned HTTP {}",
+            response.status
+        ))));
+    }
     serde_json::from_str(&response.body)
-        .map_err(|_| failed("invalid runner reporting API response"))
+        .map_err(|_| ApiError::Other(failed("invalid runner reporting API response")))
+}
+
+fn reset_at_from_response(response: &ForgejoHttpResponse, now_ms: i64) -> Option<String> {
+    let retry_epoch = response.retry_after.map(|secs| {
+        now_ms
+            .div_euclid(1_000)
+            .saturating_add(i64::try_from(secs).unwrap_or(i64::MAX))
+    });
+    let reset_epoch = match (response.rate_limit_reset, retry_epoch) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    reset_epoch.map(format_rfc3339_from_epoch_secs)
+}
+
+fn format_rfc3339_from_epoch_secs(epoch_secs: i64) -> String {
+    let days = epoch_secs.div_euclid(86_400);
+    let secs_of_day = epoch_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 fn array(value: &Value) -> Result<&[Value], TransportError> {
@@ -576,4 +834,17 @@ fn fingerprint(fields: &[&str]) -> String {
 
 fn failed(reason: &str) -> TransportError {
     TransportError::Failed(reason.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339_epoch_round_trip() {
+        for epoch_secs in [0, 1_700_000_000, 1_798_761_600, 1_893_456_000] {
+            let formatted = format_rfc3339_from_epoch_secs(epoch_secs);
+            assert_eq!(parse_rfc3339_ms(&formatted), Some(epoch_secs * 1_000));
+        }
+    }
 }

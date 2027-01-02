@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -167,13 +168,29 @@ fn run_local(
         Ok(report) => report,
         Err(error) => return failure(command, options.json, EXIT_FAILED, &error.to_string()),
     };
-    if let Some(cache) = cache
-        && let Err(error) = cache.flush()
-    {
-        return failure(command, options.json, EXIT_FAILED, &error.to_string());
-    }
+    let cache_timestamps = if let Some(mut cache) = cache {
+        if let Err(error) = cache.flush() {
+            return failure(command, options.json, EXIT_FAILED, &error.to_string());
+        }
+        cache.into_timestamps()
+    } else {
+        HashMap::new()
+    };
     if command == "next" {
-        return output_next(&options, &heads, &labels, &report, backend.as_ref());
+        let now_ms = if cache_timestamps.is_empty() {
+            0
+        } else {
+            cache_timestamp_ms().unwrap_or(0)
+        };
+        return output_next(
+            &options,
+            &heads,
+            &labels,
+            &report,
+            &cache_timestamps,
+            now_ms,
+            backend.as_ref(),
+        );
     }
     let ord = match ord_rehearsal(options.repo, &trunk, &heads, &report, ord, remaining()) {
         Ok(ord) => ord,
@@ -681,11 +698,141 @@ fn evidence_json(evidence: NextStepEvidence<'_>) -> Value {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SiblingConflict {
+    change: String,
+    commit: String,
+    conflict_paths: Vec<String>,
+}
+
+fn redacted_sorted_paths(paths: &[String]) -> Vec<String> {
+    let mut redacted: Vec<String> = paths.iter().map(|path| redact_secrets(path)).collect();
+    redacted.sort();
+    redacted.dedup();
+    redacted
+}
+
+fn collect_sibling_conflicts<'a>(
+    report: &'a Rehearsal,
+    labels: &Labels,
+) -> HashMap<&'a str, Vec<SiblingConflict>> {
+    let mut by_head: HashMap<&'a str, Vec<SiblingConflict>> = HashMap::new();
+    for row in report.pairs.iter().filter(|row| !row.result.clean) {
+        let paths = redacted_sorted_paths(&row.result.conflict_paths);
+        by_head
+            .entry(row.left_commit.as_str())
+            .or_default()
+            .push(SiblingConflict {
+                change: labels[&row.right_commit].clone(),
+                commit: row.right_commit.clone(),
+                conflict_paths: paths.clone(),
+            });
+        by_head
+            .entry(row.right_commit.as_str())
+            .or_default()
+            .push(SiblingConflict {
+                change: labels[&row.left_commit].clone(),
+                commit: row.left_commit.clone(),
+                conflict_paths: paths,
+            });
+    }
+    for conflicts in by_head.values_mut() {
+        conflicts.sort_by(|a, b| (&a.change, &a.commit).cmp(&(&b.change, &b.commit)));
+        conflicts.dedup_by(|a, b| {
+            if a.change == b.change && a.commit == b.commit {
+                b.conflict_paths.extend(a.conflict_paths.iter().cloned());
+                b.conflict_paths.sort();
+                b.conflict_paths.dedup();
+                true
+            } else {
+                false
+            }
+        });
+    }
+    by_head
+}
+
+fn head_evidence_age_ms(
+    head: &str,
+    report: &Rehearsal,
+    cache_timestamps: &CacheTimestamps,
+    now_ms: i64,
+) -> u64 {
+    if cache_timestamps.is_empty() {
+        return 0;
+    }
+    let trunk_ts = report
+        .trunk
+        .iter()
+        .filter(|row| row.right_commit == head)
+        .filter_map(|row| {
+            cache_timestamps.get(&cache_timestamp_key(
+                MergeKind::Trunk,
+                &row.left_commit,
+                &row.right_commit,
+            ))
+        });
+    let pair_ts = report
+        .pairs
+        .iter()
+        .filter(|row| row.left_commit == head || row.right_commit == head)
+        .filter_map(|row| {
+            cache_timestamps.get(&cache_timestamp_key(
+                MergeKind::Pair,
+                &row.left_commit,
+                &row.right_commit,
+            ))
+        });
+    let Some(&oldest_ms) = trunk_ts.chain(pair_ts).min() else {
+        return 0;
+    };
+    u64::try_from(now_ms.saturating_sub(oldest_ms).max(0)).unwrap_or(0)
+}
+
+fn format_next_text_line(
+    label: &str,
+    message: &str,
+    trunk_conflict_paths: &[String],
+    sibling_conflicts: &[SiblingConflict],
+) -> String {
+    let mut details = Vec::new();
+    if !trunk_conflict_paths.is_empty() {
+        details.push(format!(
+            "trunk conflicts: {}",
+            trunk_conflict_paths.join(", ")
+        ));
+    }
+    if !sibling_conflicts.is_empty() {
+        let peers: Vec<String> = sibling_conflicts
+            .iter()
+            .map(|conflict| {
+                if conflict.conflict_paths.is_empty() {
+                    conflict.change.clone()
+                } else {
+                    format!(
+                        "{} ({})",
+                        conflict.change,
+                        conflict.conflict_paths.join(", ")
+                    )
+                }
+            })
+            .collect();
+        details.push(format!("sibling conflicts: {}", peers.join("; ")));
+    }
+    if details.is_empty() {
+        format!("{label}: {message}")
+    } else {
+        format!("{label}: {message} [{}]", details.join("; "))
+    }
+}
+
 fn output_next(
     options: &Options<'_>,
     heads: &[String],
     labels: &Labels,
     report: &Rehearsal,
+    cache_timestamps: &CacheTimestamps,
+    now_ms: i64,
     jj: Option<&JujutsuGitBackend>,
 ) -> ExitCode {
     if !options.json
@@ -693,85 +840,65 @@ fn output_next(
     {
         jj.print();
     }
-    let mut earlier_conflict: HashMap<usize, (usize, Vec<String>)> = HashMap::new();
-    let indices: HashMap<_, _> = heads
-        .iter()
-        .enumerate()
-        .map(|(i, head)| (head, i))
-        .collect();
-    for row in report.pairs.iter().filter(|row| !row.result.clean) {
-        let left = indices[&row.left_commit];
-        let right = indices[&row.right_commit];
-        let (earlier, later) = if left < right {
-            (left, right)
-        } else {
-            (right, left)
-        };
-        let redacted: Vec<String> = row
-            .result
-            .conflict_paths
-            .iter()
-            .map(|path| redact_secrets(path))
-            .collect();
-        earlier_conflict
-            .entry(later)
-            .and_modify(|existing| {
-                if earlier < existing.0 {
-                    *existing = (earlier, redacted.clone());
-                }
-            })
-            .or_insert((earlier, redacted));
-    }
+    let sibling_conflicts_by_head = collect_sibling_conflicts(report, labels);
     let trunk: HashMap<_, _> = report
         .trunk
         .iter()
         .map(|row| {
-            let redacted: Vec<String> = row
-                .result
-                .conflict_paths
-                .iter()
-                .map(|path| redact_secrets(path))
-                .collect();
-            (&row.right_commit, (row.result.clean, redacted))
+            (
+                &row.right_commit,
+                (
+                    row.result.clean,
+                    redacted_sorted_paths(&row.result.conflict_paths),
+                ),
+            )
         })
         .collect();
     let shown = options.output_limit.unwrap_or(heads.len()).min(heads.len());
-    let partial = shown < heads.len() || !report.coverage.complete();
+    let has_more = shown < heads.len();
+    let partial = has_more || !report.coverage.complete();
     let items: Vec<_> = heads
         .iter()
         .take(shown)
-        .enumerate()
-        .map(|(i, head)| {
+        .map(|head| {
             let trunk_entry = trunk.get(head);
             let conflicts_with_trunk = matches!(trunk_entry, Some((false, _)));
-            let trunk_paths: Vec<&str> = trunk_entry
-                .map(|(_, paths)| paths.iter().map(String::as_str).collect())
-                .unwrap_or_default();
-            let sibling_entry = earlier_conflict.get(&i);
-            let conflicts_with_change_ahead = sibling_entry.is_some();
-            let blocking_change =
-                sibling_entry.map(|(earlier, _)| labels[&heads[*earlier]].as_str());
-            let sibling_paths: Vec<&str> = sibling_entry
-                .map(|(_, paths)| paths.iter().map(String::as_str).collect())
-                .unwrap_or_default();
-            let data_missing_or_stale = !report.coverage.complete()
-                && !conflicts_with_trunk
-                && !conflicts_with_change_ahead;
+            let trunk_conflict_paths: &[String] = trunk_entry
+                .filter(|(clean, _)| !clean)
+                .map_or(&[], |(_, paths)| paths.as_slice());
+            let trunk_paths: Vec<&str> = trunk_conflict_paths.iter().map(String::as_str).collect();
+            let head_sibling_conflicts: &[SiblingConflict] = sibling_conflicts_by_head
+                .get(head.as_str())
+                .map_or(&[], Vec::as_slice);
+            let data_missing_or_stale = !conflicts_with_trunk;
+            let missing_source = if !data_missing_or_stale {
+                None
+            } else if !report.coverage.complete() {
+                Some("rehearsal")
+            } else {
+                Some("ci_and_queue")
+            };
+            let evidence_age_ms = head_evidence_age_ms(head, report, cache_timestamps, now_ms);
             let decision = decide_next_step(&ChangeState {
                 data_missing_or_stale,
-                missing_source: data_missing_or_stale.then_some("rehearsal"),
+                missing_source,
                 conflicts_with_trunk,
                 trunk_conflict_paths: &trunk_paths,
-                conflicts_with_change_ahead,
-                blocking_change,
-                sibling_conflict_paths: &sibling_paths,
-                queued: true,
-                queue_position: u32::try_from(i + 1).ok(),
-                evidence_age_ms: 0,
+                conflicts_with_change_ahead: false,
+                queued: false,
+                evidence_age_ms,
                 ..ChangeState::EMPTY
             });
             if !options.json {
-                println!("{}: {}", labels[head], decision.message);
+                println!(
+                    "{}",
+                    format_next_text_line(
+                        &labels[head],
+                        decision.message,
+                        trunk_conflict_paths,
+                        head_sibling_conflicts,
+                    )
+                );
             }
             json!({
                 "change": labels[head],
@@ -789,12 +916,26 @@ fn output_next(
                 "do_not_push": decision.do_not_push,
                 "evidence_age_ms": decision.evidence_age_ms,
                 "evidence": evidence_json(decision.evidence),
+                "conflict_paths": trunk_conflict_paths,
+                "sibling_conflicts": head_sibling_conflicts
+                    .iter()
+                    .map(|conflict| json!({
+                        "change": conflict.change,
+                        "commit": conflict.commit,
+                        "conflict_paths": conflict.conflict_paths,
+                    }))
+                    .collect::<Vec<_>>(),
             })
         })
         .collect();
     if options.json {
         let mut data = json!({
-            "items": items, "total": heads.len(), "shown": shown, "partial": partial,
+            "items": items,
+            "total": heads.len(),
+            "shown": shown,
+            "partial": partial,
+            "next_cursor": Value::Null,
+            "has_more": has_more,
         });
         if let Some(jj) = jj {
             data["jujutsu_git_backend"] = jj.json();
@@ -809,9 +950,20 @@ fn output_next(
     ExitCode::from(if partial { EXIT_INCOMPLETE } else { EXIT_OK })
 }
 
+type CacheTimestampKey = (MergeKind, String, String);
+type CacheTimestamps = HashMap<CacheTimestampKey, i64>;
+
+fn cache_timestamp_key(kind: MergeKind, left: &str, right: &str) -> CacheTimestampKey {
+    match kind {
+        MergeKind::Pair if left > right => (kind, right.to_owned(), left.to_owned()),
+        _ => (kind, left.to_owned(), right.to_owned()),
+    }
+}
+
 struct PersistentCache {
     store: SqliteStore,
     pending: Vec<PendingMerge>,
+    timestamps: RefCell<CacheTimestamps>,
 }
 
 struct PendingMerge {
@@ -839,14 +991,15 @@ impl PersistentCache {
         Self {
             store,
             pending: Vec::new(),
+            timestamps: RefCell::new(HashMap::new()),
         }
     }
 
-    fn flush(mut self) -> Result<(), forge_store::StoreError> {
+    fn flush(&mut self) -> Result<(), forge_store::StoreError> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let pending = self.pending;
+        let pending = std::mem::take(&mut self.pending);
         self.store.put_rehearsal_batch(pending.iter().map(|entry| {
             (
                 store_key(CacheKey {
@@ -858,6 +1011,10 @@ impl PersistentCache {
                 &entry.result,
             )
         }))
+    }
+
+    fn into_timestamps(self) -> CacheTimestamps {
+        self.timestamps.into_inner()
     }
 }
 
@@ -874,14 +1031,17 @@ impl RehearsalCache for PersistentCache {
         &self,
         key: CacheKey<'_>,
     ) -> Result<Option<TrialMergeResult>, Box<dyn std::error::Error>> {
-        Ok(self
-            .store
-            .get_rehearsal(store_key(key))?
-            .map(|entry| TrialMergeResult {
+        Ok(self.store.get_rehearsal(store_key(key))?.map(|entry| {
+            self.timestamps.borrow_mut().insert(
+                cache_timestamp_key(key.kind, key.left_commit, key.right_commit),
+                entry.computed_at_ms,
+            );
+            TrialMergeResult {
                 clean: entry.clean,
                 tree_oid: entry.tree_oid,
                 conflict_paths: entry.conflict_paths,
-            }))
+            }
+        }))
     }
 
     fn put(
@@ -889,6 +1049,11 @@ impl RehearsalCache for PersistentCache {
         key: CacheKey<'_>,
         result: &TrialMergeResult,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let computed_at_ms = cache_timestamp_ms()?;
+        self.timestamps.borrow_mut().insert(
+            cache_timestamp_key(key.kind, key.left_commit, key.right_commit),
+            computed_at_ms,
+        );
         self.pending.push(PendingMerge {
             kind: key.kind,
             left: key.left_commit.to_owned(),
@@ -898,7 +1063,7 @@ impl RehearsalCache for PersistentCache {
                 clean: result.clean,
                 tree_oid: result.tree_oid.clone(),
                 conflict_paths: result.conflict_paths.clone(),
-                computed_at_ms: cache_timestamp_ms()?,
+                computed_at_ms,
             },
         });
         Ok(())
@@ -1116,5 +1281,54 @@ mod tests {
             ExitCode::from(EXIT_INCOMPLETE)
         );
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn head_evidence_age_uses_oldest_timestamp_and_clamps_negative_skew() {
+        let report = Rehearsal {
+            trunk: vec![Comparison {
+                left_commit: "t".repeat(40),
+                right_commit: "a".repeat(40),
+                result: TrialMergeResult {
+                    clean: true,
+                    tree_oid: None,
+                    conflict_paths: Vec::new(),
+                },
+            }],
+            pairs: vec![Comparison {
+                left_commit: "b".repeat(40),
+                right_commit: "a".repeat(40),
+                result: TrialMergeResult {
+                    clean: false,
+                    tree_oid: None,
+                    conflict_paths: vec!["path.txt".into()],
+                },
+            }],
+            ..Rehearsal::default()
+        };
+        let mut timestamps = CacheTimestamps::new();
+        timestamps.insert(
+            cache_timestamp_key(MergeKind::Trunk, &"t".repeat(40), &"a".repeat(40)),
+            10_000,
+        );
+        // Inserted in reversed pair order to verify normalization.
+        timestamps.insert(
+            cache_timestamp_key(MergeKind::Pair, &"a".repeat(40), &"b".repeat(40)),
+            12_000,
+        );
+        assert_eq!(
+            head_evidence_age_ms(&"a".repeat(40), &report, &timestamps, 15_500),
+            5_500
+        );
+        // Future timestamp (clock skew) clamps to 0.
+        assert_eq!(
+            head_evidence_age_ms(&"a".repeat(40), &report, &timestamps, 9_000),
+            0
+        );
+        // Missing cache returns 0.
+        assert_eq!(
+            head_evidence_age_ms(&"a".repeat(40), &report, &CacheTimestamps::new(), 15_500),
+            0
+        );
     }
 }

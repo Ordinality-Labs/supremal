@@ -167,9 +167,20 @@ fn execute(args: &[String]) -> Result<Value, Error> {
             };
             Ok(wire::runner(&runner))
         }
-        ("list", []) => Ok(Value::Array(
-            open()?.list_runners()?.iter().map(wire::runner).collect(),
-        )),
+        ("list", []) => {
+            let path = std::path::Path::new(path);
+            if !path.try_exists().map_err(|err| Error::Store(err.into()))? {
+                return Ok(Value::Array(Vec::new()));
+            }
+            Ok(Value::Array(
+                SqliteStore::open_readonly(path)
+                    .map_err(Error::Store)?
+                    .list_runners()?
+                    .iter()
+                    .map(wire::runner)
+                    .collect(),
+            ))
+        }
         ("enqueue", [trunk]) => enqueue(&mut open()?, trunk, None),
         ("enqueue", [trunk, change]) => enqueue(&mut open()?, trunk, Some(change)),
         ("lease", [runner, duration]) => {

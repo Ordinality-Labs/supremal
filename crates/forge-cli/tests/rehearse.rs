@@ -209,16 +209,239 @@ fn rehearsal_discovers_heads_caches_pairs_and_surfaces_queue_guidance() {
 
     let queue = ["--head", "second", "--head", "first", "--db", db];
     let text = String::from_utf8(repo.run("next", &queue, 0).stdout).unwrap();
-    assert!(text.contains("first: Will conflict with a change ahead of it."));
+    assert!(text.contains("second: Required data is missing or too old to decide safely."));
+    assert!(text.contains("first: Required data is missing or too old to decide safely."));
+    assert!(text.contains("sibling conflicts: first (path.txt)"));
+    assert!(text.contains("sibling conflicts: second (path.txt)"));
     let mut args = queue.to_vec();
     args.push("--json");
     let data = json(&repo.run("next", &args, 0), "next", true);
-    assert_eq!(data["items"][0]["reason_code"], "queued_or_running");
-    assert_eq!(data["items"][1]["reason_code"], "queued_sibling_conflict");
-    assert_eq!(data["items"][1]["do_not_push"], true);
+    assert_eq!(data["next_cursor"], serde_json::Value::Null);
+    assert_eq!(data["has_more"], false);
+    assert_eq!(data["items"][0]["step"], "unknown");
+    assert_eq!(data["items"][0]["reason_code"], "data_missing_or_stale");
+    assert_eq!(data["items"][0]["do_not_push"], false);
+    assert_eq!(data["items"][0]["conflict_paths"], serde_json::json!([]));
+    assert_eq!(data["items"][0]["sibling_conflicts"][0]["change"], "first");
+    assert_eq!(
+        data["items"][0]["sibling_conflicts"][0]["conflict_paths"],
+        serde_json::json!(["path.txt"])
+    );
+    assert_eq!(data["items"][1]["step"], "unknown");
+    assert_eq!(data["items"][1]["reason_code"], "data_missing_or_stale");
+    assert_eq!(data["items"][1]["do_not_push"], false);
+    assert_eq!(data["items"][1]["conflict_paths"], serde_json::json!([]));
+    assert_eq!(data["items"][1]["sibling_conflicts"][0]["change"], "second");
+    assert_eq!(
+        data["items"][1]["sibling_conflicts"][0]["conflict_paths"],
+        serde_json::json!(["path.txt"])
+    );
     args.extend(["--limit", "1"]);
     let data = json(&repo.run("next", &args, 2), "next", false);
     assert_eq!(data["shown"], 1);
+    assert_eq!(data["has_more"], true);
+    assert_eq!(data["next_cursor"], serde_json::Value::Null);
+}
+
+#[test]
+fn next_clean_branch_returns_unknown_without_db_and_zero_age() {
+    let repo = Repo::new();
+    repo.branch("clean", "clean\n");
+    let data = json(
+        &repo.run("next", &["--head", "clean", "--json"], 0),
+        "next",
+        true,
+    );
+    assert_eq!(data["total"], 1);
+    assert_eq!(data["shown"], 1);
+    assert_eq!(data["partial"], false);
+    assert_eq!(data["has_more"], false);
+    assert_eq!(data["next_cursor"], serde_json::Value::Null);
+    let item = &data["items"][0];
+    assert_eq!(item["change"], "clean");
+    assert_eq!(item["step"], "unknown");
+    assert_eq!(item["actor"], "none");
+    assert_eq!(item["reason_code"], "data_missing_or_stale");
+    assert_eq!(item["do_not_push"], false);
+    assert_eq!(item["evidence_age_ms"], 0);
+    assert_eq!(item["conflict_paths"], serde_json::json!([]));
+    assert_eq!(item["sibling_conflicts"], serde_json::json!([]));
+}
+
+#[test]
+fn next_trunk_conflict_returns_repair_with_conflict_paths() {
+    let repo = Repo::new();
+    repo.branch("conflicting", "branch\n");
+    repo.git(&["switch", "main"]);
+    fs::write(repo.0.join("path.txt"), "trunk\n").unwrap();
+    repo.git(&["add", "path.txt"]);
+    repo.git(&["commit", "-m", "trunk"]);
+
+    let text = String::from_utf8(repo.run("next", &["--head", "conflicting"], 0).stdout).unwrap();
+    assert!(text.contains("conflicting: Change conflicts with the trunk."));
+    assert!(text.contains("trunk conflicts: path.txt"));
+
+    let data = json(
+        &repo.run("next", &["--head", "conflicting", "--json"], 0),
+        "next",
+        true,
+    );
+    let item = &data["items"][0];
+    assert_eq!(item["step"], "repair");
+    assert_eq!(item["actor"], "agent");
+    assert_eq!(item["reason_code"], "conflicts_with_trunk");
+    assert_eq!(item["do_not_push"], false);
+    assert_eq!(item["conflict_paths"], serde_json::json!(["path.txt"]));
+    assert_eq!(item["evidence"]["kind"], "conflicts_with_trunk");
+    assert_eq!(item["evidence"]["paths"], serde_json::json!(["path.txt"]));
+    assert_eq!(item["sibling_conflicts"], serde_json::json!([]));
+}
+
+#[test]
+fn next_sibling_conflicts_are_independent_of_head_order() {
+    let repo = Repo::new();
+    repo.branch("alpha", "alpha\n");
+    repo.branch("beta", "beta\n");
+
+    let ab = json(
+        &repo.run("next", &["--head", "alpha", "--head", "beta", "--json"], 0),
+        "next",
+        true,
+    );
+    let ba = json(
+        &repo.run("next", &["--head", "beta", "--head", "alpha", "--json"], 0),
+        "next",
+        true,
+    );
+
+    let find = |data: &Value, name: &str| {
+        data["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["change"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(find(&ab, "alpha"), find(&ba, "alpha"));
+    assert_eq!(find(&ab, "beta"), find(&ba, "beta"));
+}
+
+#[test]
+fn next_reports_cached_evidence_age_and_clamps_future_timestamps() {
+    use forge_store::{CachedMerge, RehearsalKey, RehearsalKind, SqliteStore};
+
+    let repo = Repo::new();
+    repo.branch("first", "first\n");
+    repo.branch("second", "second\n");
+
+    let rev = |name: &str| -> String {
+        let out = Command::new("git")
+            .current_dir(&repo.0)
+            .args(["rev-parse", name])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let trunk_oid = rev("main");
+    let first_oid = rev("first");
+    let second_oid = rev("second");
+
+    let db = repo.0.join("cache-age.db");
+    let db_str = db.to_str().unwrap();
+
+    // Populate the SQLite rehearsal cache.
+    repo.run(
+        "next",
+        &[
+            "--head", "first", "--head", "second", "--db", db_str, "--json",
+        ],
+        0,
+    );
+
+    // Backdate the trunk entry for `first` by 5 seconds and check that `evidence_age_ms` reflects it.
+    {
+        let mut store = SqliteStore::open(&db).unwrap();
+        let trunk_key = RehearsalKey {
+            kind: RehearsalKind::Trunk,
+            left_commit: &trunk_oid,
+            right_commit: &first_oid,
+            attributes: "",
+        };
+        let existing = store.get_rehearsal(trunk_key).unwrap().unwrap();
+        let backdated = CachedMerge {
+            computed_at_ms: existing.computed_at_ms - 5_000,
+            ..existing
+        };
+        store
+            .put_rehearsal_batch([(trunk_key, &backdated)])
+            .unwrap();
+    }
+
+    let data = json(
+        &repo.run(
+            "next",
+            &[
+                "--head", "first", "--head", "second", "--db", db_str, "--json",
+            ],
+            0,
+        ),
+        "next",
+        true,
+    );
+    let first_age = data["items"][0]["evidence_age_ms"].as_u64().unwrap();
+    assert!(
+        first_age >= 4_500,
+        "expected backdated cache age >= 4500ms, got {first_age}"
+    );
+
+    // Move all cache timestamps for `second` into the future to verify clock skew clamps to 0.
+    {
+        let mut store = SqliteStore::open(&db).unwrap();
+        let trunk_key = RehearsalKey {
+            kind: RehearsalKind::Trunk,
+            left_commit: &trunk_oid,
+            right_commit: &second_oid,
+            attributes: "",
+        };
+        let pair_key = RehearsalKey {
+            kind: RehearsalKind::Pair,
+            left_commit: &first_oid,
+            right_commit: &second_oid,
+            attributes: "",
+        };
+        let future_trunk = {
+            let existing = store.get_rehearsal(trunk_key).unwrap().unwrap();
+            CachedMerge {
+                computed_at_ms: existing.computed_at_ms + 60_000,
+                ..existing
+            }
+        };
+        let future_pair = {
+            let existing = store.get_rehearsal(pair_key).unwrap().unwrap();
+            CachedMerge {
+                computed_at_ms: existing.computed_at_ms + 60_000,
+                ..existing
+            }
+        };
+        store
+            .put_rehearsal_batch([(trunk_key, &future_trunk), (pair_key, &future_pair)])
+            .unwrap();
+    }
+
+    let data = json(
+        &repo.run(
+            "next",
+            &[
+                "--head", "first", "--head", "second", "--db", db_str, "--json",
+            ],
+            0,
+        ),
+        "next",
+        true,
+    );
+    assert_eq!(data["items"][1]["evidence_age_ms"], 0);
 }
 
 fn python_bin() -> &'static str {
