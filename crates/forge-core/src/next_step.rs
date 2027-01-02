@@ -214,6 +214,7 @@ const fn from_rule<'a>(
     rule: DecisionRule,
     evidence_age_ms: u64,
     queued: bool,
+    incident_open: bool,
     evidence: NextStepEvidence<'a>,
 ) -> NextStepDecision<'a> {
     NextStepDecision {
@@ -224,7 +225,8 @@ const fn from_rule<'a>(
         actor: rule.actor,
         evidence,
         evidence_age_ms,
-        do_not_push: rule.do_not_push || (queued && !matches!(rule.step, NextStep::Repair)),
+        do_not_push: rule.do_not_push
+            || ((queued || incident_open) && !matches!(rule.step, NextStep::Repair)),
     }
 }
 
@@ -298,6 +300,7 @@ pub const fn decide_next_step<'a>(state: &ChangeState<'a>) -> NextStepDecision<'
         NEXT_STEP_TABLE[idx],
         state.evidence_age_ms,
         state.queued,
+        state.incident_open,
         evidence,
     )
 }
@@ -391,7 +394,19 @@ mod tests {
             }
         );
         assert_eq!(d.evidence_age_ms, 900_000);
-        assert!(!d.do_not_push);
+        assert!(d.do_not_push);
+
+        let no_hold = decide_next_step(&ChangeState {
+            data_missing_or_stale: true,
+            missing_source: Some("trunk_verdict"),
+            missing_since: Some("2026-04-01T11:46:00Z"),
+            evidence_age_ms: 900_000,
+            ..base_state()
+        });
+        assert_eq!(no_hold.rule_order, 1);
+        assert_eq!(no_hold.step, NextStep::Unknown);
+        assert_eq!(no_hold.reason_code, "data_missing_or_stale");
+        assert!(!no_hold.do_not_push);
     }
 
     #[test]
