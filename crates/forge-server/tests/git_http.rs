@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
@@ -272,6 +272,7 @@ fn connect(server: &GitHttpServer) -> TcpStream {
 fn exchange(server: &GitHttpServer, request: &[u8]) -> Vec<u8> {
     let mut stream = connect(server);
     stream.write_all(request).unwrap();
+    let _ = stream.shutdown(Shutdown::Write);
     let mut response = Vec::new();
     stream.read_to_end(&mut response).unwrap();
     response
@@ -504,6 +505,7 @@ fn incomplete_headers_release_the_pre_authentication_slots() {
         server.local_addr()
     );
     admitted.write_all(admitted_req.as_bytes()).unwrap();
+    let _ = admitted.shutdown(Shutdown::Write);
     let mut response = String::new();
     admitted.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 200 "));
@@ -714,4 +716,251 @@ fn loopback_security_guards_reject_cross_origin_rebinding_and_emit_defensive_hea
     let not_found = get(&server, "/not-a-git-route", auth);
     assert!(not_found.starts_with("HTTP/1.1 404 "));
     assert_defensive_headers(&not_found);
+}
+
+fn read_chunked_response(reader: &mut BufReader<TcpStream>) -> (String, Vec<u8>) {
+    let mut headers = String::new();
+    loop {
+        let count = reader.read_line(&mut headers).unwrap();
+        assert!(count > 0, "unexpected EOF while reading response headers");
+        if headers.ends_with("\r\n\r\n") {
+            break;
+        }
+    }
+    let mut body = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        reader.read_line(&mut size_line).unwrap();
+        let size = usize::from_str_radix(size_line.trim(), 16).unwrap();
+        if size == 0 {
+            let mut trailer = [0; 2];
+            reader.read_exact(&mut trailer).unwrap();
+            assert_eq!(&trailer, b"\r\n");
+            break;
+        }
+        let start = body.len();
+        body.resize(start + size, 0);
+        reader.read_exact(&mut body[start..]).unwrap();
+        let mut crlf = [0; 2];
+        reader.read_exact(&mut crlf).unwrap();
+        assert_eq!(&crlf, b"\r\n");
+    }
+    (headers, body)
+}
+
+#[test]
+fn keep_alive_reuses_one_connection_across_info_refs_and_service_rpcs() {
+    let temp = Temp::new();
+    init(&temp.0, "sha1");
+    let server = GitHttpServer::bind(config(
+        &temp.0,
+        json!([token(
+            "writer",
+            "writer",
+            "repo",
+            "test-keepalive",
+            "write",
+            u64::MAX
+        )]),
+    ))
+    .unwrap();
+    let addr = server.local_addr();
+    let mut reader = BufReader::new(connect(&server));
+
+    let get_upload = format!(
+        "GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer test-keepalive\r\nGit-Protocol: version=2\r\n\r\n"
+    );
+    reader.get_mut().write_all(get_upload.as_bytes()).unwrap();
+    let (headers, body) = read_chunked_response(&mut reader);
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+    assert!(headers.contains("Connection: keep-alive\r\n"), "{headers}");
+    assert!(!body.is_empty());
+
+    let rpc_body = b"0014command=ls-refs\n00010000";
+    let post_upload = format!(
+        "POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer test-keepalive\r\nGit-Protocol: version=2\r\nContent-Type: application/x-git-upload-pack-request\r\nContent-Length: {}\r\n\r\n",
+        rpc_body.len()
+    );
+    reader.get_mut().write_all(post_upload.as_bytes()).unwrap();
+    reader.get_mut().write_all(rpc_body).unwrap();
+    let (headers, body) = read_chunked_response(&mut reader);
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+    assert!(headers.contains("Connection: keep-alive\r\n"), "{headers}");
+    assert_eq!(body, b"0000");
+
+    let get_receive = format!(
+        "GET /repo.git/info/refs?service=git-receive-pack HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer test-keepalive\r\n\r\n"
+    );
+    reader.get_mut().write_all(get_receive.as_bytes()).unwrap();
+    let (headers, body) = read_chunked_response(&mut reader);
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+    assert!(headers.contains("Connection: keep-alive\r\n"), "{headers}");
+    assert!(!body.is_empty());
+
+    let post_receive = format!(
+        "POST /repo.git/git-receive-pack HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer test-keepalive\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Length: 4\r\nConnection: close\r\n\r\n0000"
+    );
+    reader.get_mut().write_all(post_receive.as_bytes()).unwrap();
+    let (headers, _) = read_chunked_response(&mut reader);
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+    assert!(headers.contains("Connection: close\r\n"), "{headers}");
+    let mut eof = Vec::new();
+    reader.read_to_end(&mut eof).unwrap();
+    assert!(eof.is_empty());
+}
+
+#[test]
+fn concurrent_pushes_exceeding_combined_body_limit_succeed_without_503() {
+    let temp = Temp::new();
+    let root = &temp.0;
+    for name in ["repo-a.git", "repo-b.git"] {
+        checked(git(root).args([
+            "init",
+            "--bare",
+            "--initial-branch=main",
+            "--object-format=sha1",
+            name,
+        ]));
+    }
+    let mut configuration = config(
+        root,
+        json!([
+            token(
+                "writer-a",
+                "alice",
+                "repo-a",
+                "test-push-a",
+                "write",
+                u64::MAX
+            ),
+            token(
+                "writer-b",
+                "bob",
+                "repo-b",
+                "test-push-b",
+                "write",
+                u64::MAX
+            ),
+        ]),
+    );
+    configuration.limits.max_request_body_bytes = 512 * 1024;
+    let server = GitHttpServer::bind(configuration).unwrap();
+    let addr = server.local_addr();
+
+    let make_source = |dir_name: &str, seed: u32| {
+        checked(git(root).args([
+            "init",
+            "--initial-branch=main",
+            "--object-format=sha1",
+            dir_name,
+        ]));
+        let dir = root.join(dir_name);
+        let payload: Vec<u8> = (0u32..90_000)
+            .flat_map(|n| {
+                n.wrapping_add(seed)
+                    .wrapping_mul(2_654_435_761)
+                    .to_le_bytes()
+            })
+            .collect();
+        fs::write(dir.join("blob.bin"), &payload).unwrap();
+        checked(git(&dir).args(["add", "blob.bin"]));
+        checked(git(&dir).args(["commit", "-m", "large payload"]));
+        dir
+    };
+    let src_a = make_source("src-a", 1);
+    let src_b = make_source("src-b", 100_000);
+
+    let url_a = format!("http://{addr}/repo-a.git");
+    let url_b = format!("http://{addr}/repo-b.git");
+    std::thread::scope(|scope| {
+        let a = scope.spawn(move || {
+            checked(client(&src_a, "test-push-a", "2", false).args(["push", &url_a, "main"]))
+        });
+        let b = scope.spawn(move || {
+            checked(client(&src_b, "test-push-b", "2", false).args(["push", &url_b, "main"]))
+        });
+        a.join().unwrap();
+        b.join().unwrap();
+    });
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn receive_pack_policy_falls_back_to_git_config_for_includes() {
+    let temp = Temp::new();
+    init(&temp.0, "sha1");
+    let repo = temp.0.join("repo.git");
+    fs::write(repo.join("extra.conf"), "[http]\n\treceivepack = false\n").unwrap();
+    let mut cfg = fs::OpenOptions::new()
+        .append(true)
+        .open(repo.join("config"))
+        .unwrap();
+    writeln!(cfg, "[include]\n\tpath = extra.conf").unwrap();
+    drop(cfg);
+
+    let server = GitHttpServer::bind(config(
+        &temp.0,
+        json!([token(
+            "writer",
+            "writer",
+            "repo",
+            "test-include",
+            "write",
+            u64::MAX
+        )]),
+    ))
+    .unwrap();
+    let auth = "Authorization: Bearer test-include\r\n";
+    assert!(
+        get(
+            &server,
+            "/repo.git/info/refs?service=git-receive-pack",
+            auth
+        )
+        .starts_with("HTTP/1.1 403 ")
+    );
+    let post = format!(
+        "POST /repo.git/git-receive-pack HTTP/1.1\r\nHost: {}\r\n{auth}Content-Type: application/x-git-receive-pack-request\r\nContent-Length: 4\r\n\r\n0000",
+        server.local_addr()
+    );
+    assert!(exchange(&server, post.as_bytes()).starts_with(b"HTTP/1.1 403 "));
+}
+
+#[test]
+fn streaming_rpc_returns_413_when_later_chunk_exceeds_body_limit() {
+    let temp = Temp::new();
+    init(&temp.0, "sha1");
+    let mut configuration = config(
+        &temp.0,
+        json!([token(
+            "reader",
+            "reader",
+            "repo",
+            "test-stream-limit",
+            "read",
+            u64::MAX
+        )]),
+    );
+    configuration.limits.max_request_body_bytes = 128;
+    let server = GitHttpServer::bind(configuration).unwrap();
+
+    let chunk1 = vec![b'a'; 64];
+    let chunk2 = vec![b'b'; 65];
+    let mut request = format!(
+        "POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer test-stream-limit\r\nGit-Protocol: version=2\r\nContent-Type: application/x-git-upload-pack-request\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+        server.local_addr(),
+        chunk1.len()
+    )
+    .into_bytes();
+    request.extend(&chunk1);
+    write!(&mut request, "\r\n{:x}\r\n", chunk2.len()).unwrap();
+    request.extend(&chunk2);
+    request.extend(b"\r\n0\r\n\r\n");
+
+    let response = exchange(&server, &request);
+    assert!(
+        response.starts_with(b"HTTP/1.1 413 "),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
 }

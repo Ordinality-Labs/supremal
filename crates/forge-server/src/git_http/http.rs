@@ -13,6 +13,7 @@ pub(super) type Result<T> = std::result::Result<T, Fault>;
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_CHUNK_LINE: usize = 1024;
 const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(3);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const RESPONSE_PAYLOAD: usize = 64 * 1024;
 pub(super) const RESPONSE_OVERHEAD: usize = 9;
 pub(super) const RESPONSE_PREFIX: usize = 7;
@@ -50,6 +51,7 @@ impl Stream {
             duration,
             io_timeout,
             authenticated: false,
+            idle: false,
         };
         socket.socket.set_read_timeout(Some(io_timeout))?;
         socket.socket.set_write_timeout(Some(io_timeout))?;
@@ -65,15 +67,35 @@ impl Stream {
     }
 
     pub fn authenticated(&mut self) -> io::Result<()> {
-        let socket = match self {
-            Self::Plain(socket) => socket,
-            Self::Tls(tls) => tls.get_mut(),
-        };
+        let socket = self.socket_mut();
         socket.remaining()?;
         socket.socket.set_read_timeout(Some(socket.io_timeout))?;
         socket.socket.set_write_timeout(Some(socket.io_timeout))?;
         socket.authenticated = true;
         Ok(())
+    }
+
+    pub fn begin_idle(&mut self, now: Instant) -> io::Result<()> {
+        let socket = self.socket_mut();
+        socket.start = now;
+        socket.idle = true;
+        let idle = socket.io_timeout.min(IDLE_TIMEOUT);
+        socket.socket.set_read_timeout(Some(idle))
+    }
+
+    pub fn begin_request(&mut self, now: Instant) -> io::Result<()> {
+        let socket = self.socket_mut();
+        socket.start = now;
+        socket.idle = false;
+        socket.socket.set_read_timeout(Some(socket.io_timeout))?;
+        socket.socket.set_write_timeout(Some(socket.io_timeout))
+    }
+
+    fn socket_mut(&mut self) -> &mut DeadlineSocket {
+        match self {
+            Self::Plain(socket) => socket,
+            Self::Tls(tls) => tls.get_mut(),
+        }
     }
 
     pub fn close(&mut self) {
@@ -87,10 +109,11 @@ impl Stream {
         let _ = socket.socket.shutdown(Shutdown::Write);
     }
 
-    pub fn success(&mut self, action: GitAction, advertise: bool) -> Result<()> {
+    pub fn success(&mut self, action: GitAction, advertise: bool, keep_alive: bool) -> Result<()> {
         let kind = if advertise { "advertisement" } else { "result" };
+        let connection = if keep_alive { "keep-alive" } else { "close" };
         let head = format!(
-            "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Type: application/x-{}-{kind}\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nConnection: {connection}\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Type: application/x-{}-{kind}\r\nTransfer-Encoding: chunked\r\n\r\n",
             action.service()
         );
         self.write_all(head.as_bytes()).map_err(Fault::io)
@@ -140,7 +163,8 @@ impl Stream {
     }
 
     pub fn end_chunks(&mut self) -> Result<()> {
-        self.write_all(b"0\r\n\r\n").map_err(Fault::io)
+        self.write_all(b"0\r\n\r\n").map_err(Fault::io)?;
+        self.flush().map_err(Fault::io)
     }
 }
 
@@ -150,11 +174,14 @@ pub(super) struct DeadlineSocket {
     duration: Duration,
     io_timeout: Duration,
     authenticated: bool,
+    idle: bool,
 }
 
 impl DeadlineSocket {
     fn remaining(&self) -> io::Result<Option<Duration>> {
-        let duration = if self.authenticated {
+        let duration = if self.idle {
+            self.io_timeout.min(IDLE_TIMEOUT)
+        } else if self.authenticated {
             self.duration
         } else {
             self.duration.min(PRE_AUTH_TIMEOUT)
@@ -162,6 +189,8 @@ impl DeadlineSocket {
         let remaining = duration.saturating_sub(self.start.elapsed());
         if remaining.is_zero() {
             Err(io::ErrorKind::TimedOut.into())
+        } else if self.idle {
+            Ok(Some(remaining))
         } else {
             Ok((remaining < self.io_timeout).then_some(remaining))
         }
@@ -218,19 +247,36 @@ impl Write for Stream {
 pub(super) struct Request {
     pub method: String,
     pub target: String,
+    pub keep_alive: bool,
     headers: BTreeMap<String, String>,
 }
 
 impl Request {
-    pub fn read(buffered: &mut impl BufRead) -> Result<Self> {
+    pub fn read_next(buffered: &mut impl BufRead, allow_eof: bool) -> Result<Option<Self>> {
         let mut head = Vec::new();
         loop {
             let remaining = MAX_HEAD - head.len();
-            let count = buffered
-                .take(remaining as u64)
-                .read_until(b'\n', &mut head)
-                .map_err(Fault::io)?;
+            let count = match buffered.take(remaining as u64).read_until(b'\n', &mut head) {
+                Ok(count) => count,
+                Err(error)
+                    if allow_eof
+                        && head.is_empty()
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::TimedOut
+                                | io::ErrorKind::WouldBlock
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::UnexpectedEof
+                        ) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(Fault::io(error)),
+            };
             if count == 0 {
+                if allow_eof && head.is_empty() {
+                    return Ok(None);
+                }
                 return Err(Fault(if remaining == 0 { 431 } else { 400 }));
             }
             if head.ends_with(b"\r\n\r\n") {
@@ -254,11 +300,25 @@ impl Request {
                 return Err(Fault(400));
             }
         }
-        Ok(Self {
+        let connection = fields.get("connection").map(String::as_str);
+        let has_token = |needle: &str| {
+            connection.is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case(needle))
+            })
+        };
+        let keep_alive = match request.version {
+            Some(1) => !has_token("close"),
+            Some(0) => has_token("keep-alive"),
+            _ => false,
+        };
+        Ok(Some(Self {
             method: request.method.unwrap().to_owned(),
             target: request.path.unwrap().to_owned(),
+            keep_alive,
             headers: fields,
-        })
+        }))
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
