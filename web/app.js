@@ -157,6 +157,17 @@ function sectionHeading(key, className = "") {
   return `<h2 id="${key}-heading" tabindex="-1"${className ? ` class="${className}"` : ""}>${t(key)}</h2>`;
 }
 
+const BLOCKED_WAIT_REASON = /\b(?:paus(?:e[ds]?|ing)|conflict(?:s|ed|ing)?|blocked)\b/i;
+
+function waitState(row, data) {
+  if (row.wait_state === "blocked" || row.wait_state === "in_progress") return row.wait_state;
+  const reason = String(row.reason ?? "");
+  if ((data.open_incident || data.trunk?.verdict === "broken") && BLOCKED_WAIT_REASON.test(reason)) {
+    return "blocked";
+  }
+  return "in_progress";
+}
+
 function renderLanding(data, now = Date.now(), options) {
   if (!data || data.data_status === "empty") return "";
   const trunk = data.trunk;
@@ -178,20 +189,40 @@ function renderLanding(data, now = Date.now(), options) {
       <section class="notice state-${verdict(trunk?.verdict)[2]}" aria-labelledby="trunkState-heading">
         ${sectionHeading("trunkState")}${label(verdict(trunk?.verdict))}${summary}
       </section>
-      <section class="card" aria-labelledby="openIncident-heading">${sectionHeading("openIncident")}${openIncident}</section>
+      <section class="${incident ? "notice state-negative" : "card"}" aria-labelledby="openIncident-heading">
+        ${sectionHeading("openIncident")}${incident ? label(["activeIncident", "×", "negative"]) : ""}${openIncident}
+      </section>
     </div>
     <section aria-labelledby="changes-heading">
       ${sectionHeading("changes", "section-title")}
       <div class="sections">${BUCKETS.map(([key, text, glyph, tone]) => {
-        const rows = groups.get(key) ?? [];
+        const rawRows = groups.get(key) ?? [];
+        const isWait = key === "wait";
+        const entries = isWait
+          ? rawRows.map(row => ({ row, wait: waitState(row, data) }))
+              .sort((a, b) => Number(a.wait !== "blocked") - Number(b.wait !== "blocked"))
+          : rawRows.map(row => ({ row, wait: null }));
+        const blocked = isWait ? entries.filter(entry => entry.wait === "blocked").length : 0;
+        const inProgress = isWait ? entries.length - blocked : 0;
+        const bucketBadge = isWait && blocked > 0 ? [text, "!", "caution"] : [text, glyph, tone];
+        const bucketCount = isWait && blocked > 0
+          ? t("waitSummary", { blocked, inProgress })
+          : t("groupCount", { count: entries.length });
         return `<section class="card bucket" aria-labelledby="${key}-heading">
-          <h3 id="${key}-heading">${label([text, glyph, tone])}<span class="count">${t("groupCount", { count: rows.length })}</span></h3>
-          ${rows.length ? `<ul class="rows" role="list">${rows.map(row => `<li class="change">
+          <h3 id="${key}-heading">${label(bucketBadge)}<span class="count">${bucketCount}</span></h3>
+          ${entries.length ? `<ul class="rows" role="list">${entries.map(({ row, wait }) => {
+            const waitBadge = wait === "blocked"
+              ? `${label(["waitBlocked", "!", "caution"])} `
+              : wait === "in_progress"
+                ? `${label(["waitInProgress", "…", "neutral"])} `
+                : "";
+            return `<li class="change">
             <div><strong>${safeText(row.change)}</strong>
             <span class="meta">${t("rowAccount", { account: safeText(row.account) })}</span>
             <span class="meta">${t("rowRepository", { repository: safeText(row.repository) })}</span></div>
-            <div>${safeText(row.reason)}</div><div class="meta">${formatAge(row.age, now, options)}</div>
-          </li>`).join("")}</ul>` : `<p class="muted">${t("noChanges")}</p>`}
+            <div>${waitBadge}${safeText(row.reason)}</div><div class="meta">${formatAge(row.age, now, options)}</div>
+          </li>`;
+          }).join("")}</ul>` : `<p class="muted">${t("noChanges")}</p>`}
         </section>`;
       }).join("")}</div>
     </section>`;

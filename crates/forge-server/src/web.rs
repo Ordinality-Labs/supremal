@@ -71,6 +71,29 @@ impl ChangeBucket {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitState {
+    Blocked,
+    InProgress,
+}
+
+impl WaitState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Blocked => "blocked",
+            Self::InProgress => "in_progress",
+        }
+    }
+
+    pub fn from_reason_code(reason_code: &str) -> Option<Self> {
+        match reason_code {
+            "open_incident" | "queued_sibling_conflict" => Some(Self::Blocked),
+            "queued_or_running" => Some(Self::InProgress),
+            _ => None,
+        }
+    }
+}
+
 // Ages are Unix milliseconds of the source event, not a frozen relative duration.
 #[derive(Debug, Clone)]
 pub struct ChangeRow {
@@ -80,6 +103,7 @@ pub struct ChangeRow {
     pub repository: String,
     pub reason: String,
     pub age: Option<i64>,
+    pub wait_state: Option<WaitState>,
 }
 
 #[derive(Debug, Clone)]
@@ -176,10 +200,14 @@ impl LandingView {
     pub fn to_json(&self) -> Value {
         let mut groups = ChangeBucket::ORDER.map(|bucket| (bucket, Vec::new()));
         for change in &self.changes {
-            groups[change.bucket as usize].1.push(json!({
+            let mut row = json!({
                 "change": change.change, "account": change.account, "repository": change.repository,
                 "reason": change.reason, "age": change.age,
-            }));
+            });
+            if let Some(wait_state) = change.wait_state {
+                row["wait_state"] = json!(wait_state.as_str());
+            }
+            groups[change.bucket as usize].1.push(row);
         }
         redaction::redacted(json!({
             "data_status": self.data_status.as_str(),

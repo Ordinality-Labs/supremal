@@ -53,11 +53,72 @@ test("Landing answers all three questions on the first screen", () => {
   const html = renderLanding(landing, now);
   assert.match(html, /Trunk state.*×<\/span> Broken/s);
   assert.match(html, /main.*6d3be48.*0 passed · 1 failed · 0 not evaluated.*Updated/s);
-  assert.match(html, /Open incident.*INC-42.*Integration tests.*PR #218.*batch-77.*Batch ran check<\/dt><dd>No.*Affected changes<\/dt><dd>12/s);
-  assert.match(html, /Decide · Needs a decision.*Approve the integration test repair.*Repair · Needs a fix.*Wait · Blocked or in progress.*Landing is paused while trunk is broken.*Unknown · Not enough evidence/s);
+  assert.match(html, /<section class="notice state-negative" aria-labelledby="openIncident-heading">.*Open incident.*×<\/span> Active.*INC-42.*Integration tests.*PR #218.*batch-77.*Batch ran check<\/dt><dd>No.*Affected changes<\/dt><dd>12/s);
+  assert.match(html, /Decide · Needs a decision.*Approve the integration test repair.*Repair · Needs a fix.*class="status state-caution"><span aria-hidden="true">!<\/span> Wait<\/span><span class="count">\(1 blocked · 0 in progress\)<\/span>.*class="status state-caution"><span aria-hidden="true">!<\/span> Blocked<\/span>.*Landing is paused while trunk is broken.*Unknown · Not enough evidence/s);
   assert.match(html, /Account: <bdi dir="auto">工程 &amp; QA<\/bdi>.*Repository: <bdi dir="auto">例\/forge<\/bdi>/s);
-  assert.equal((html.match(/class="count">\(1\)/g) ?? []).length, 4);
+  assert.equal((html.match(/class="count">\(1\)/g) ?? []).length, 3);
   assert.match(html, /30m ago/);
+});
+
+test("Landing highlights active incidents, keeps empty incidents plain, and splits Wait states", () => {
+  const noIncidentHtml = renderLanding({ ...landing, open_incident: null, groups: [] }, now);
+  assert.match(noIncidentHtml, /<section class="card" aria-labelledby="openIncident-heading">\s*<h2 id="openIncident-heading"[^>]*>Open incident<\/h2><p class="muted">No open incident\.<\/p>/);
+  assert.doesNotMatch(noIncidentHtml, /×<\/span> Active/);
+
+  const waitRows = [
+    { change: "PR #225", account: "maintainer", repository: "example/forge", reason: "Checks are running in the landing queue", age: 1798647000000, wait_state: "in_progress" },
+    { change: "PR #221", account: "maintainer", repository: "example/forge", reason: "Landing is paused while trunk is broken", age: 1798645500000, wait_state: "blocked" },
+  ];
+  const mixedHtml = renderLanding({ ...landing, groups: [{ bucket: "wait", changes: waitRows }] }, now);
+  assert.equal(waitRows[0].change, "PR #225");
+  assert.match(mixedHtml, /<h3 id="wait-heading"><span class="status state-caution"><span aria-hidden="true">!<\/span> Wait<\/span><span class="count">\(1 blocked · 1 in progress\)<\/span><\/h3>/);
+  assert.match(mixedHtml, /PR #221.*state-caution"><span aria-hidden="true">!<\/span> Blocked<\/span>.*Landing is paused while trunk is broken.*PR #225.*state-neutral"><span aria-hidden="true">…<\/span> In progress<\/span>.*Checks are running in the landing queue/s);
+
+  const healthyWaitHtml = renderLanding({
+    ...landing,
+    open_incident: null,
+    trunk: { ...landing.trunk, verdict: "working" },
+    groups: [{
+      bucket: "wait",
+      changes: [
+        { change: "PR #225", account: "maintainer", repository: "example/forge", reason: "Checks are running in the landing queue", age: 1798647000000, wait_state: "in_progress" },
+        { change: "PR #226", account: "maintainer", repository: "example/forge", reason: "Queued behind PR #225", age: 1798647600000, wait_state: "in_progress" },
+      ],
+    }],
+  }, now);
+  assert.match(healthyWaitHtml, /<h3 id="wait-heading"><span class="status state-neutral"><span aria-hidden="true">…<\/span> Wait<\/span><span class="count">\(2\)<\/span><\/h3>/);
+  assert.equal((healthyWaitHtml.match(/…<\/span> In progress/g) ?? []).length, 2);
+  assert.doesNotMatch(healthyWaitHtml, /!<\/span> Blocked/);
+
+  const legacyMixedHtml = renderLanding({
+    ...landing,
+    open_incident: null,
+    trunk: { ...landing.trunk, verdict: "broken" },
+    groups: [{
+      bucket: "wait",
+      changes: [
+        { change: "PR #225", account: "maintainer", repository: "example/forge", reason: "Checks are running in the landing queue", age: 1798647000000 },
+        { change: "PR #221", account: "maintainer", repository: "example/forge", reason: "Landing is paused while trunk is broken", age: 1798645500000 },
+        { change: "PR #222", account: "maintainer", repository: "example/forge", reason: "Will conflict with a change ahead of it", age: 1798646000000 },
+      ],
+    }],
+  }, now);
+  assert.match(legacyMixedHtml, /<h3 id="wait-heading"><span class="status state-caution"><span aria-hidden="true">!<\/span> Wait<\/span><span class="count">\(2 blocked · 1 in progress\)<\/span><\/h3>/);
+  assert.match(legacyMixedHtml, /PR #221.*Blocked.*PR #222.*Blocked.*PR #225.*In progress/s);
+
+  const legacyWorkingHtml = renderLanding({
+    ...landing,
+    open_incident: null,
+    trunk: { ...landing.trunk, verdict: "working" },
+    groups: [{
+      bucket: "wait",
+      changes: [
+        { change: "PR #225", account: "maintainer", repository: "example/forge", reason: "Checks are running in the landing queue", age: 1798647000000 },
+      ],
+    }],
+  }, now);
+  assert.match(legacyWorkingHtml, /<h3 id="wait-heading"><span class="status state-neutral"><span aria-hidden="true">…<\/span> Wait<\/span><span class="count">\(1\)<\/span><\/h3>/);
+  assert.match(legacyWorkingHtml, /PR #225.*…<\/span> In progress/s);
 });
 
 test("Trunk shows verdict glyphs with words, accessible history, breakages, and exposure", () => {

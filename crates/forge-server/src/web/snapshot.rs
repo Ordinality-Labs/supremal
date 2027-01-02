@@ -1,7 +1,7 @@
 use super::{
     BreakageView, ChangeBucket, ChangeRow, CheckHistoryEntry, CheckVerdict, DataStatus,
     ExposureView, LandingView, OpenIncidentView, TrunkCheckView, TrunkHealth, TrunkSummary,
-    TrunkView, Value, Views,
+    TrunkView, Value, Views, WaitState,
 };
 
 type Parsed<T> = Result<T, &'static str>;
@@ -88,6 +88,14 @@ fn check_verdict(value: &Value) -> Parsed<CheckVerdict> {
     }
 }
 
+fn wait_state(value: &Value) -> Parsed<Option<WaitState>> {
+    optional(value, |value| match value.as_str() {
+        Some("blocked") => Ok(WaitState::Blocked),
+        Some("in_progress") => Ok(WaitState::InProgress),
+        _ => Err("invalid wait state"),
+    })
+}
+
 fn parse_landing(value: &Value) -> Parsed<LandingView> {
     let groups = array(&value["groups"], |group| {
         let bucket = ChangeBucket::ORDER
@@ -102,6 +110,7 @@ fn parse_landing(value: &Value) -> Parsed<LandingView> {
                 repository: string(&change["repository"])?,
                 reason: string(&change["reason"])?,
                 age: age(&change["age"])?,
+                wait_state: wait_state(&change["wait_state"])?,
             })
         })
     })?;
